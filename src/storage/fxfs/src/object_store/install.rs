@@ -413,9 +413,17 @@ async fn create_metadata_ownership_layer(
         key: ObjectKey::object(object_id),
         value: ObjectValue::Object {
             kind: ObjectKind::File { refs: 1 },
-            attributes: ObjectAttributes { allocated_size: size, ..Default::default() },
+            attributes: ObjectAttributes::default(),
+            legacy_allocated_size: 0,
         },
     })?;
+
+    if size > 0 {
+        layer.insert(Item {
+            key: ObjectKey::allocated_size(object_id),
+            value: ObjectValue::AllocatedSize(size),
+        })?;
+    }
 
     layer.insert(Item {
         key: ObjectKey::attribute(object_id, AttributeId::DATA, AttributeKey::Attribute),

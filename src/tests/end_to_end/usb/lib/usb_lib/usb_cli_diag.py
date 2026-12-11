@@ -33,7 +33,7 @@ _DIAG_RETRY_DELAY_SEC = 1.0
 USB_CLI_END_TOKENS = ("[usb-cli:DONE]", "usb-cli error:")
 # `usb-cli diag` prints the health dashboard, then this, then Inspect data.
 _DIAG_INSPECT_HEADER = "=== Device-Side USB Inspect Diagnostics ==="
-# Dashboard status tags for a disconnected, unconfigured, or broken device.
+# Legacy dashboard status tags for a disconnected, unconfigured, or broken device.
 _BAD_HEALTH_TAGS = (
     "[ERROR]",
     "[DISCONN]",
@@ -41,6 +41,20 @@ _BAD_HEALTH_TAGS = (
     "[ADDRESS]",
     "[SUSPENDED]",
     "[UNKNOWN]",
+)
+# Tag-free dashboard values indicating a disconnected, unconfigured, or broken function.
+_BAD_FUNCTION_PREFIXES = (
+    "error",
+    "cable disconnected",
+    "disconnected",
+    "enumerating",
+    "unknown",
+)
+_BAD_XHCI_PREFIXES = (
+    "error",
+    "disconnected",
+    "not bound (or inspect unavailable)",
+    "unknown",
 )
 # EP0 OUT and IN. Control endpoints stall by design to reject requests.
 _DWC3_EP0 = ("endpoint-0x00", "endpoint-0x01")
@@ -127,14 +141,39 @@ def parse_dwc3_endpoints(output: str) -> dict[str, Any]:
     return _get(root, "dwc3", "endpoints")
 
 
+def _is_bad_dashboard_line(line: str) -> bool:
+    """Returns True if a dashboard line reports a disconnected or error state.
+
+    Matches both legacy bracketed status tags (e.g. ``[ERROR]``) and the
+    tag-free ``Key: Value`` dashboard format emitted by ``usb-cli``.
+    """
+    if any(tag in line for tag in _BAD_HEALTH_TAGS):
+        return True
+    key, colon, raw_value = line.strip().partition(":")
+    if not colon:
+        return False
+    value = raw_value.strip()
+    value_lower = value.lower()
+    if key == "Cable":
+        return value in ("Disconnected", "Unknown")
+    if key == "Data Role":
+        return value in ("None", "Unknown")
+    if key in ("USB Peripheral", "USB Controller"):
+        return not (value == "Configured" or value.startswith("Configured "))
+    if key in ("ADB", "CDC Ethernet", "VSOCK"):
+        return value_lower.startswith(_BAD_FUNCTION_PREFIXES)
+    if key == "xHCI Host":
+        return value_lower.startswith(_BAD_XHCI_PREFIXES)
+    return False
+
+
 def find_diag_problems(output: str) -> list[str]:
     """Returns the health errors and stuck endpoints in `usb-cli diag`."""
     dashboard = KERNEL_LOG_RE.sub("", output).split(_DIAG_INSPECT_HEADER)[0]
-    # E.g. "  [ERROR]       VSOCK:          Endpoint error".
     errors = [
         line.strip()
         for line in dashboard.splitlines()
-        if any(tag in line for tag in _BAD_HEALTH_TAGS)
+        if _is_bad_dashboard_line(line)
     ]
     return errors + find_stuck_endpoints(parse_dwc3_endpoints(output))
 

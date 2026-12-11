@@ -48,6 +48,7 @@ COMPONENT_URL_PREFIXES = ("fuchsia-pkg://", "fuchsia-boot:///")
 
 PRODUCT_TARGET_ROOT = "//bundles/buildbot/core"
 PRODUCT_HOST_ROOT = "//bundles/buildbot/host"
+_VENDOR_REPO_PREFIX_RE = re.compile(r"^(vendor/[^/]+)(?:/|$)")
 ROOTS_MARKER = (
     "# Added by planter's tests_json_parity check; it restores this file."
 )
@@ -1052,22 +1053,127 @@ def sanitize_args_gn(
     return "".join(kept_lines)
 
 
+def _normalize_rel_dir(raw_dir: str | None) -> str:
+    """Normalizes a workspace-relative directory or GN label prefix."""
+    cleaned = re.sub(r"^(?://|\./)+", "", (raw_dir or "").strip()).strip("/")
+    return "" if cleaned == "." else cleaned
+
+
+def _vendor_prefix_for_dir(raw_dir: str | None) -> str:
+    """Returns `vendor/<name>` if `raw_dir` lies under a nested vendor tree, else ''."""
+    norm = _normalize_rel_dir(raw_dir)
+    if not norm:
+        return ""
+    m = _VENDOR_REPO_PREFIX_RE.match(norm)
+    return m.group(1) if m else ""
+
+
+def _vendor_product_root_available(
+    workdir: str, vendor_prefix: str, kind: str
+) -> bool:
+    """Returns True when `<vendor_prefix>/bundles/buildbot/<kind>` should be used."""
+    if not workdir:
+        return True
+    vendor_gn = os.path.join(
+        workdir, vendor_prefix, "bundles", "buildbot", kind, "BUILD.gn"
+    )
+    if os.path.isfile(vendor_gn):
+        return True
+    root_gn = os.path.join(workdir, "bundles", "buildbot", kind, "BUILD.gn")
+    return not os.path.isfile(root_gn)
+
+
+def resolve_product_roots(
+    target_dirs: Sequence[str] | None = None,
+    repo_prefix: str = "",
+    workdir: str = "",
+) -> tuple[list[str], list[str]]:
+    """Returns `(target_roots, host_roots)` for the active repo/target dirs.
+
+    Public `fuchsia.git` targets use `//bundles/buildbot/{core,host}`. Targets
+    under a nested `vendor/<name>/` repository with its own buildbot bundles
+    use `//vendor/<name>/bundles/buildbot/{core,host}` as the primary CQ roots.
+    """
+    raw_dirs: list[str] = []
+    for d in target_dirs or ():
+        norm = _normalize_rel_dir(d)
+        if norm:
+            raw_dirs.append(norm)
+    norm_prefix = _normalize_rel_dir(repo_prefix)
+    if not raw_dirs and norm_prefix:
+        raw_dirs.append(norm_prefix)
+
+    vendor_prefixes: list[str] = []
+    has_root_dir = False
+    for d in raw_dirs:
+        vpref = _vendor_prefix_for_dir(d)
+        if vpref:
+            if vpref not in vendor_prefixes:
+                vendor_prefixes.append(vpref)
+        else:
+            has_root_dir = True
+
+    if not vendor_prefixes:
+        return [PRODUCT_TARGET_ROOT], [PRODUCT_HOST_ROOT]
+
+    target_roots: list[str] = []
+    host_roots: list[str] = []
+    if has_root_dir:
+        target_roots.append(PRODUCT_TARGET_ROOT)
+        host_roots.append(PRODUCT_HOST_ROOT)
+
+    for vpref in vendor_prefixes:
+        if _vendor_product_root_available(workdir, vpref, "core"):
+            lbl = f"//{vpref}/bundles/buildbot/core"
+            if lbl not in target_roots:
+                target_roots.append(lbl)
+        elif PRODUCT_TARGET_ROOT not in target_roots:
+            target_roots.append(PRODUCT_TARGET_ROOT)
+
+        if _vendor_product_root_available(workdir, vpref, "host"):
+            lbl = f"//{vpref}/bundles/buildbot/host"
+            if lbl not in host_roots:
+                host_roots.append(lbl)
+        elif PRODUCT_HOST_ROOT not in host_roots:
+            host_roots.append(PRODUCT_HOST_ROOT)
+
+    return target_roots, host_roots
+
+
 def build_product_args_gn(
     original_args: str,
     gn_by_dir: Mapping[str, str | None] | None = None,
+    target_dirs: Sequence[str] | None = None,
+    repo_prefix: str = "",
+    workdir: str = "",
 ) -> str:
     """Appends true CQ product roots without per-directory `:tests` injection."""
     base_args = sanitize_args_gn(original_args, gn_by_dir=gn_by_dir)
     clean = _blank_gn_comments(base_args)
+    effective_dirs = (
+        list(target_dirs)
+        if target_dirs is not None
+        else (
+            [repo_prefix]
+            if repo_prefix
+            else (list(gn_by_dir.keys()) if gn_by_dir else [])
+        )
+    )
+    target_roots, host_roots = resolve_product_roots(
+        target_dirs=effective_dirs,
+        repo_prefix=repo_prefix,
+        workdir=workdir,
+    )
     lines: list[str] = []
-    for var, root_lbl in (
-        ("target_labels", PRODUCT_TARGET_ROOT),
-        ("host_labels", PRODUCT_HOST_ROOT),
+    for var, root_lbls in (
+        ("target_labels", target_roots),
+        ("host_labels", host_roots),
     ):
-        if f'"{root_lbl}"' in clean:
+        missing = [lbl for lbl in root_lbls if f'"{lbl}"' not in clean]
+        if not missing:
             continue
         op = "+=" if re.search(rf"^\s*{var}\s*\+?=", clean, re.M) else "="
-        lines.append(f"{var} {op} {json.dumps([root_lbl])}")
+        lines.append(f"{var} {op} {json.dumps(missing)}")
     if not lines:
         return base_args
     return base_args + "\n".join([f"\n{ROOTS_MARKER}"] + lines) + "\n"
@@ -1233,7 +1339,17 @@ def _extract_gn_groups(
 
 
 _STOP_CLIMB_PREFIXES = ("//:", "//bundles/", "//build/")
+_VENDOR_STOP_CLIMB_RE = re.compile(
+    r"^//vendor/[^/]+/(?:bundles|build)(?:/|:|$)"
+)
 MAX_GN_REFS_CALLS = 16
+
+
+def _is_stop_climb_label(lbl: str) -> bool:
+    """Returns True when upward group climbing should stop before `lbl`."""
+    return lbl.startswith(_STOP_CLIMB_PREFIXES) or bool(
+        _VENDOR_STOP_CLIMB_RE.match(lbl)
+    )
 
 
 def resolve_highest_enclosing_groups(
@@ -1242,6 +1358,7 @@ def resolve_highest_enclosing_groups(
     gn_files_by_pkg: Mapping[str, str],
     read_gn_fn: Callable[[str], str | None] | None = None,
     max_gn_refs_calls: int = MAX_GN_REFS_CALLS,
+    product_roots: Sequence[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Walks `fx gn refs` (with static BUILD.gn fallback) to top `group(...)`."""
     reverse_groups: dict[str, set[str]] = {}
@@ -1253,6 +1370,32 @@ def resolve_highest_enclosing_groups(
     pkg_gn_texts: dict[str, str] = {}
     refs_cache: dict[str, list[str]] = {}
     gn_refs_calls = 0
+
+    if product_roots is not None:
+        active_product_roots = [
+            r.strip() for r in product_roots if r and r.strip()
+        ]
+    else:
+        inferred_dirs = [
+            package_of(normalize_label(t["label"]))[2:].strip("/")
+            for t in uncovered_targets
+            if package_of(normalize_label(t["label"]))
+        ]
+        if not inferred_dirs:
+            inferred_dirs = [d.strip("/") for d in gn_files_by_pkg if d]
+        t_roots, h_roots = resolve_product_roots(target_dirs=inferred_dirs)
+        active_product_roots = t_roots + h_roots
+
+    product_root_pkgs = {
+        package_of(r) for r in active_product_roots if package_of(r)
+    }
+    product_root_labels = {
+        normalize_label(r) for r in active_product_roots if r
+    }
+    has_public_product_roots = (
+        PRODUCT_TARGET_ROOT in product_root_pkgs
+        or PRODUCT_HOST_ROOT in product_root_pkgs
+    )
 
     def _index_pkg(pkg_dir: str, gn_text: str | None) -> None:
         clean_dir = pkg_dir.strip("/")
@@ -1293,8 +1436,9 @@ def resolve_highest_enclosing_groups(
             cur_dir = os.path.dirname(cur_dir)
 
     if read_gn_fn is not None:
-        for prod_dir in ("bundles/buildbot/core", "bundles/buildbot/host"):
-            if prod_dir not in indexed_pkgs:
+        for root_pkg in sorted(product_root_pkgs):
+            prod_dir = root_pkg[2:].strip("/")
+            if prod_dir and prod_dir not in indexed_pkgs:
                 _index_pkg(prod_dir, read_gn_fn(prod_dir))
 
     def _cached_gn_refs(lbl: str) -> list[str]:
@@ -1312,14 +1456,6 @@ def resolve_highest_enclosing_groups(
 
     host_roots: set[str] = set()
     device_roots: set[str] = set()
-    product_root_pkgs = {
-        PRODUCT_TARGET_ROOT,
-        PRODUCT_HOST_ROOT,
-    }
-    product_root_labels = {
-        normalize_label(PRODUCT_TARGET_ROOT),
-        normalize_label(PRODUCT_HOST_ROOT),
-    }
 
     def _find_dynamic_parent_groups(start_lbl: str) -> list[str]:
         pkg = package_of(start_lbl)
@@ -1332,7 +1468,7 @@ def resolve_highest_enclosing_groups(
         cur_anc = os.path.dirname(pkg_dir)
         while cur_anc:
             anc_prefix = f"//{cur_anc}"
-            if anc_prefix.startswith(_STOP_CLIMB_PREFIXES):
+            if _is_stop_climb_label(anc_prefix):
                 break
             if cur_anc not in indexed_pkgs and read_gn_fn is not None:
                 _index_pkg(cur_anc, read_gn_fn(cur_anc))
@@ -1380,7 +1516,7 @@ def resolve_highest_enclosing_groups(
                 found_product = True
                 continue
 
-            if cur != start_lbl and cur.startswith(_STOP_CLIMB_PREFIXES):
+            if cur != start_lbl and _is_stop_climb_label(cur):
                 continue
 
             parents_with_host: dict[str, bool] = {}
@@ -1411,10 +1547,18 @@ def resolve_highest_enclosing_groups(
 
             next_steps: list[tuple[str, bool]] = []
             for p, p_host in sorted(parents_with_host.items()):
-                if p.startswith("//bundles/buildbot/"):
+                if (
+                    p in product_root_labels
+                    or package_of(p) in product_root_pkgs
+                ):
                     found_product = True
                     continue
-                if p.startswith(_STOP_CLIMB_PREFIXES):
+                if has_public_product_roots and p.startswith(
+                    "//bundles/buildbot/"
+                ):
+                    found_product = True
+                    continue
+                if _is_stop_climb_label(p):
                     continue
                 if cur in known_groups:
                     p_pkg = package_of(p)[2:].strip("/")

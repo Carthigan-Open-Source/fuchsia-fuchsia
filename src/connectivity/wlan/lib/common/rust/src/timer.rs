@@ -74,6 +74,16 @@ impl<E> Timer<E> {
         fasync::MonotonicInstant::now().into_zx()
     }
 
+    /// Returns the current boot time according to the global executor.
+    ///
+    /// # Panics
+    ///
+    /// This function will panic if it's called when no executor is set up.
+    pub fn boot_now(&self) -> zx::BootInstant {
+        // We use fasync to support time manipulation in tests.
+        fasync::BootInstant::now().into_zx()
+    }
+
     pub fn schedule_at(&mut self, deadline: zx::MonotonicInstant, event: E) -> EventHandle {
         let id = self.next_id;
         let timer_handle = EventHandle::new(id);

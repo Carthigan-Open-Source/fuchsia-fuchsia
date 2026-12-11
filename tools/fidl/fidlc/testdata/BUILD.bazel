@@ -9,6 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 # LINT.IfChange
 _STANDALONE_LIBRARIES = [
     "anonymous.test.fidl",
+    "arbitrary_error_types.test.fidl",
     "arrays.test.fidl",
     "bits_constants.test.fidl",
     "bits.test.fidl",
@@ -64,22 +65,23 @@ _LIBRARIES_WITH_DRIVERS = [
     "unknown_interactions.test.fidl",
 ]
 
-_LIBRARIES_WITH_ZX_C_TYPES = [
-    "experimental_zx_c_types.test.fidl",
-    "overlay.test.fidl",
-    "string_arrays.test.fidl",
-]
+_LIBRARIES_EXPERIMENTAL_FLAGS = {
+    "arbitrary_error_types.test.fidl": [
+        "allow_arbitrary_error_types",
+        "no_resource_attribute",
+    ],
+    "experimental_zx_c_types.test.fidl": ["zx_c_types"],
+    "new_type.test.fidl": ["allow_new_types"],
+    "overlay.test.fidl": ["zx_c_types"],
+    "string_arrays.test.fidl": ["zx_c_types"],
+}
 
 [
     fidl_golden_library(
         name = "test." + filename.removesuffix(".test.fidl").replace("_", ""),
         srcs = [filename],
         contains_drivers = filename in _LIBRARIES_WITH_DRIVERS,
-        experimental_flags = (
-            ["allow_new_types"] if filename == "new_type.test.fidl" else (
-                ["zx_c_types"] if filename in _LIBRARIES_WITH_ZX_C_TYPES else []
-            )
-        ),
+        experimental_flags = _LIBRARIES_EXPERIMENTAL_FLAGS.get(filename, []),
         versioned = "test:1" if filename == "versions.test.fidl" else None,
         deps = ["//zircon/vdso/zx"] + (
             ["//sdk/fidl/fdf"] if filename == "handles.test.fidl" else []

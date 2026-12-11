@@ -26,7 +26,9 @@ pub fn map_to_status(error: anyhow::Error) -> Status {
             }
             ChunkedArchiveError::InvalidVersion => Status::NOT_SUPPORTED,
             ChunkedArchiveError::OutOfRange => Status::INVALID_ARGS,
-            ChunkedArchiveError::CompressionError { .. } => Status::INTERNAL,
+            ChunkedArchiveError::CompressionError { .. } | ChunkedArchiveError::CommitError => {
+                Status::INTERNAL
+            }
         }
     } else {
         // Print the internal error if we re-map it because we will lose any context after this.

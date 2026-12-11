@@ -106,6 +106,33 @@ _PIC_PIE_FLAGS = frozenset(
     }
 )
 
+# Sub-checks enabled as part of Clang's `-fsanitize=undefined` group.
+_UBSAN_SUBCHECKS = frozenset(
+    {
+        "alignment",
+        "array-bounds",
+        "bool",
+        "builtin",
+        "enum",
+        "float-cast-overflow",
+        "function",
+        "integer-divide-by-zero",
+        "nonnull-attribute",
+        "null",
+        "object-size",
+        "pointer-overflow",
+        "return",
+        "returns-nonnull-attribute",
+        "shift",
+        "shift-base",
+        "shift-exponent",
+        "signed-integer-overflow",
+        "unreachable",
+        "vla-bound",
+        "vptr",
+    }
+)
+
 _WCONVERSION_SUBFLAGS = frozenset(
     {
         "shorten-64-to-32",
@@ -347,6 +374,7 @@ def normalize_clang_arg(
     arg: str,
     normalizer: path_normalizer.PathNormalizer,
     action_type: str = ACTION_CPP_COMPILE,
+    pgo_profile_path: str | None = None,
 ) -> str:
     """Normalize a single clang or lld argument.
 
@@ -397,11 +425,33 @@ def normalize_clang_arg(
                     "-msmall-data-limit=",
                     "-Xclang=",
                     "-mllvm=",
+                    "-fsanitize=",
+                    "-fno-sanitize=",
+                    "-fsanitize-coverage=",
+                    "-fno-sanitize-coverage=",
+                    "-fprofile-",
+                    "-fno-profile-",
+                    "-fcoverage-",
+                    "-fno-coverage-",
                 )
             )
         ):
             return ""
 
+    # Normalize profile-list and profile-use flags
+    if arg.startswith("-fprofile-list="):
+        if action_type == ACTION_CPP_LINK:
+            return ""
+        val = arg[len("-fprofile-list=") :]
+        basename = os.path.basename(val)
+        if basename in ("profile-source-files.list", "profile-cts.list"):
+            return f"-fprofile-list=<GENERATED>/{basename}"
+        return f"-fprofile-list={_normalize_path(val, normalizer)}"
+    if arg.startswith("-fprofile-use="):
+        val = arg[len("-fprofile-use=") :]
+        if not val:
+            return "-fprofile-use="
+        return f"-fprofile-use={path_normalizer.normalize_pgo_profile_path(val, normalizer, normalize_fn=_normalize_path, pgo_profile_path=pgo_profile_path)}"
     # Normalize prefix-map / determinism flags
     if arg.startswith("-"):
         if (
@@ -453,7 +503,7 @@ def normalize_clang_arg(
                 return ""
             if arg in ("-Wl,--start-group", "-Wl,--end-group"):
                 return ""
-            # Bazel models alwayslink = True libraries (such as scudo_default_options)
+            # Bazel models alwayslink = True libraries (such as sanitizer_default_options)
             # as static archives wrapped in -Wl,-whole-archive ... -Wl,-no-whole-archive,
             # whereas GN models them as source_set() raw object files inside @...rsp.
             if arg in (
@@ -541,8 +591,8 @@ def _is_subflag_of_warning_group(subdiag: str, group: str) -> bool:
 
 
 def _resolve_overridden_clang_flags(
-    args: list[str], action_type: str
-) -> list[str]:
+    args: Sequence[str], action_type: str
+) -> Sequence[str]:
     """Resolve left-to-right mutually overriding flags before set sorting."""
     resolved: list[str] = []
     is_compile = action_type in (ACTION_C_COMPILE, ACTION_CPP_COMPILE)
@@ -561,6 +611,95 @@ def _resolve_overridden_clang_flags(
         if arg in _PIC_PIE_FLAGS:
             resolved = [a for a in resolved if a not in _PIC_PIE_FLAGS]
             resolved.append(arg)
+            continue
+
+        if arg.startswith("-fno-sanitize="):
+            items = [
+                s.strip()
+                for s in arg[len("-fno-sanitize=") :].split(",")
+                if s.strip()
+            ]
+            for item in items:
+                if item == "all":
+                    resolved = [
+                        a
+                        for a in resolved
+                        if not a.startswith(("-fsanitize=", "-fno-sanitize="))
+                    ]
+                    resolved.append("-fno-sanitize=all")
+                else:
+                    disabled = {f"-fsanitize={item}", f"-fno-sanitize={item}"}
+                    if item == "undefined":
+                        for sub in _UBSAN_SUBCHECKS:
+                            disabled.add(f"-fsanitize={sub}")
+                            disabled.add(f"-fno-sanitize={sub}")
+                    resolved = [a for a in resolved if a not in disabled]
+                    resolved.append(f"-fno-sanitize={item}")
+            continue
+
+        if arg.startswith("-fsanitize="):
+            items = [
+                s.strip()
+                for s in arg[len("-fsanitize=") :].split(",")
+                if s.strip()
+            ]
+            for item in items:
+                overridden = {f"-fno-sanitize={item}", f"-fsanitize={item}"}
+                if item == "undefined":
+                    overridden.update(
+                        f"-fno-sanitize={sub}" for sub in _UBSAN_SUBCHECKS
+                    )
+                resolved = [a for a in resolved if a not in overridden]
+                resolved.append(f"-fsanitize={item}")
+            continue
+
+        if arg.startswith("-fno-sanitize-coverage="):
+            items = [
+                s.strip()
+                for s in arg[len("-fno-sanitize-coverage=") :].split(",")
+                if s.strip()
+            ]
+            for item in items:
+                resolved = [
+                    a
+                    for a in resolved
+                    if a
+                    not in (
+                        f"-fsanitize-coverage={item}",
+                        f"-fno-sanitize-coverage={item}",
+                    )
+                ]
+                resolved.append(f"-fno-sanitize-coverage={item}")
+            continue
+
+        if arg.startswith("-fsanitize-coverage="):
+            items = [
+                s.strip()
+                for s in arg[len("-fsanitize-coverage=") :].split(",")
+                if s.strip()
+            ]
+            for item in items:
+                if item == "0":
+                    resolved = [
+                        a
+                        for a in resolved
+                        if not a.startswith(
+                            ("-fsanitize-coverage=", "-fno-sanitize-coverage=")
+                        )
+                    ]
+                    resolved.append("-fsanitize-coverage=0")
+                else:
+                    resolved = [
+                        a
+                        for a in resolved
+                        if a
+                        not in (
+                            "-fsanitize-coverage=0",
+                            f"-fno-sanitize-coverage={item}",
+                            f"-fsanitize-coverage={item}",
+                        )
+                    ]
+                    resolved.append(f"-fsanitize-coverage={item}")
             continue
 
         if arg.startswith("-mno-") and "=" not in arg:
@@ -683,6 +822,7 @@ def normalize_clang_cmd(
     cmd: str,
     normalizer: path_normalizer.PathNormalizer,
     action_type: str = ACTION_CPP_COMPILE,
+    pgo_profile_path: str | None = None,
 ) -> list[str]:
     """Normalize a full clang / lld command.
 
@@ -751,11 +891,12 @@ def normalize_clang_cmd(
             t,
             normalizer=normalizer,
             action_type=action_type,
+            pgo_profile_path=pgo_profile_path,
         )
         if norm:
             normalized_args.append(norm)
 
-    normalized_args = _resolve_overridden_clang_flags(
+    resolved_args = _resolve_overridden_clang_flags(
         normalized_args, action_type
     )
 
@@ -763,6 +904,6 @@ def normalize_clang_cmd(
     # defaults to PIE on Linux. Strip it only after left-to-right PIC/PIE
     # override resolution so `-fPIC -fPIE` still overrides `-fPIC`.
     if is_linux_target and action_type != ACTION_CPP_LINK:
-        normalized_args = [a for a in normalized_args if a != "-fPIE"]
+        resolved_args = [a for a in resolved_args if a != "-fPIE"]
 
-    return sorted(set(normalized_args))
+    return sorted(set(resolved_args))

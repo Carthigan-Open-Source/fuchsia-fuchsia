@@ -1,0 +1,44 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "zxdump_collector.cc",
+        "zxdump_suspender.cc",
+    ],
+    hdrs = [
+        "zxdump_collector.h",
+        "zxdump_suspender.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/debug/debug_agent:zircon_utils",
+        "//src/lib/zxdump",
+        "//third_party/zstd",
+        "//zircon/system/ulib/fbl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/developer/debug/debug_agent:__pkg__",
+        "//src/developer/debug/zxdump_collector:__pkg__",
+    ],
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+# Inferior used by zxdump_collector_unittest.cc.
+# Don't sanitize the test program in ways that give it too much accessible
+# memory (e.g. multi-terabyte ASan shadow VMOs) to fit into a dump.
+fx_cc_test_binary(
+    name = "zxdump_test_child",
+    srcs = ["test_data/zxdump_test_child.cc"],
+    disable_instrumentation = True,
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)

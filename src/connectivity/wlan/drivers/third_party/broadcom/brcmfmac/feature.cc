@@ -221,6 +221,10 @@ void brcmf_feat_attach(struct brcmf_pub* drvr) {
   memset(buf, 0, sizeof(buf));
   err = brcmf_fil_iovar_data_get(ifp, "ver", buf, sizeof(buf), &fw_err);
   if (err == ZX_OK) {
+    if (strnlen((const char*)buf, sizeof(buf)) == sizeof(buf)) {
+      BRCMF_ERR("Firmware version is not NUL-terminated, truncating");
+      buf[sizeof(buf) - 1] = '\0';
+    }
     if (strstr((const char*)buf, "WLTEST") != nullptr) {
       ifp->drvr->feat_flags |= BIT(BRCMF_FEAT_MFG);
     }

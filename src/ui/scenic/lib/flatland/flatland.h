@@ -13,6 +13,7 @@
 #include <lib/fit/function.h>
 #include <lib/zx/channel.h>
 
+#include <algorithm>
 #include <functional>
 #include <initializer_list>
 #include <list>
@@ -421,6 +422,10 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   // not exist for this Flatland instance, returns `std::nullopt`.
   std::optional<TransformHandle> GetViewportHandleForTest(ViewportId viewport_id) const;
 
+  // Returns how many times `LeafViewTreeInputsChanged()` has run, for verifying diff gating in
+  // tests.
+  uint64_t view_tree_diff_count_for_test() const { return view_tree_diff_count_for_test_; }
+
   // For validating properties associated with transforms in tests only. If `transform_id` does
   // not exist for this Flatland instance, returns `std::nullopt`.
   std::optional<TransformHandle> GetTransformHandle(TransformId transform_id) const;
@@ -517,6 +522,24 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
   // Validates sample_rect extents for an image layer during Present().
   // Returns true if valid, otherwise logs an error via `error_reporter_` and returns false.
   bool IsLayerSampleRectValidForPresent(const LayerObject& layer_obj) const;
+
+  // Tracks whether `ViewTree`-observable state changed since the last `Present()`.
+  // Ordered by severity (`kClean < kMaybeDirty < kDirty`) so `MarkViewTreeDirty()` never
+  // downgrades a forced link recomputation.
+  enum class ViewTreeDirtyState : uint8_t {
+    kClean = 0,
+    kMaybeDirty = 1,
+    kDirty = 2,
+  };
+
+  void MarkViewTreeDirty(ViewTreeDirtyState state) {
+    view_tree_dirty_state_ = std::max(view_tree_dirty_state_, state);
+  }
+
+  // Diffs a leaf session's `ViewTree`-observable inputs in `uber_struct` against
+  // `last_uber_struct_`. Returns true if any `ViewTree`-observable input may have changed (or if
+  // no baseline exists yet), and false when hit-testing and `debug_name` are guaranteed unchanged.
+  bool LeafViewTreeInputsChanged(const UberStruct& uber_struct, bool trace_enabled) const;
 
   // The dispatcher this Flatland instance is running on.
   async_dispatcher_t* dispatcher() const { return dispatcher_holder_->dispatcher(); }
@@ -720,14 +743,14 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
 
   // Queues `operation` to run in the next `Present()`'s `fence_queue_` task once acquire fences
   // signal, after the `UberStruct` is pushed and before `ScheduleUpdateForSession()`, and marks
-  // `view_tree_dirty_` so the `ViewTree` is recomputed.
+  // `ViewTreeDirtyState::kDirty` so the `ViewTree` is recomputed.
   //
   // `operation` must release its captured links when invoked because the closure is destroyed only
   // after `ScheduleUpdateForSession()`. At teardown, `operation` either runs in `~Flatland()` or is
   // destroyed uninvoked if its `fence_queue_` task has not yet signaled.
   void DeferLinkDestruction(fit::function<void()> operation) {
     pending_link_operations_.push_back(std::move(operation));
-    view_tree_dirty_ = true;
+    MarkViewTreeDirty(ViewTreeDirtyState::kDirty);
   }
 
   // Link destruction operations queued by `DeferLinkDestruction()` and awaiting the next
@@ -834,15 +857,36 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
                                      fuchsia_ui_composition::wire::BufferCollectionImportToken>>
       import_tokens_;
 
-  // Tracks API calls which have the potential to modify the view tree.  If true, the next-presented
-  // frame will trigger view tree recomputation.
-  bool view_tree_dirty_ = false;
+  // Tracks whether `ViewTree`-observable state changed since the last `Present()`.
+  // - `kDirty`: forced recomputation after a link change (`CreateViewHelper()`,
+  //   `DeferLinkDestruction()`). Other viewport mutations while a child link is live (including
+  //   `SetContent()`, `SetTransformContent()`, and `ClearTransformContent()`) are covered by
+  //   `!links_to_children_.empty()` in `Present()`.
+  // - `kMaybeDirty`: leaf `ViewTree` inputs (transform topology, matrices, clips, hit regions,
+  //   `root_transform_`, `debug_name_`, or `Clear()`) were mutated; `Present()` diffs against
+  //   `last_uber_struct_` when `!links_to_children_.empty()` is false.
+  // - `kClean`: no `ViewTree`-relevant mutators ran (e.g., content-only or opacity frames), so
+  //   leaf `Present()` skips diffing.
+  ViewTreeDirtyState view_tree_dirty_state_ = ViewTreeDirtyState::kClean;
 
   // Tracks API calls which modify the session's transform graph (`local_topology`,
   // `local_matrices`, `local_clip_regions`, `local_opacity_values`, or links). Initialized to
   // `true` so the session's initial `Present()` triggers a full `SceneState` rebuild.
   // Transform-graph mutators set this directly even when calling helpers that also set it.
   bool scene_state_dirty_ = true;
+
+  // Baseline `UberStruct` and `root_transform_` from the last successful `Present()`, used by
+  // `LeafViewTreeInputsChanged()` to diff leaf updates. Replaced on every successful `Present()`
+  // (including viewport and content-only frames) so old monotonic-buffer arenas and
+  // `ImportedImage` references are not pinned across frames (`ImportedImage` destructors own
+  // nothing; see `image_import/DESIGN.md#ownership`). `last_root_transform_` prevents the
+  // root-only hit-region shortcut from missing a detached transform with explicit hit regions
+  // later promoted via `SetRootTransform()`.
+  std::shared_ptr<const UberStruct> last_uber_struct_;
+  TransformHandle last_root_transform_{0, 0};
+
+  // Number of times `LeafViewTreeInputsChanged()` has run, for verifying diff gating in tests.
+  uint64_t view_tree_diff_count_for_test_ = 0;
 
   // Callbacks for registering View-bound protocols.
   fit::function<void(fidl::ServerEnd<fuchsia_ui_views::Focuser>, zx_koid_t)> register_view_focuser_;

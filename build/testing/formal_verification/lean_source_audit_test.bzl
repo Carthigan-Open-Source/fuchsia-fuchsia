@@ -66,7 +66,7 @@ def lean_source_audit_test(
         proof_lean = [],
         tags = [],
         timeout = "short",
-        visibility = ["//:__subpackages__"]):
+        visibility = None):
     """Defines a host test that audits Lean sources for forbidden constructs.
 
     Runs `lean_source_audit_cli` unconditionally (never skipping) on staged

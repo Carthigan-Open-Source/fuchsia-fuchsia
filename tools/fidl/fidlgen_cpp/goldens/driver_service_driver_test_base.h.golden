@@ -18,6 +18,13 @@ class TestBase<::test_driverservice::SomeDriverProtocol> : public ::fdf::Server<
   virtual ~TestBase<::test_driverservice::SomeDriverProtocol>() = default;
   virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
 };
+
+template <>
+class TestBase<::test_driverservice::AnotherDriverProtocol> : public ::fdf::Server<::test_driverservice::AnotherDriverProtocol> {
+ public:
+  virtual ~TestBase<::test_driverservice::AnotherDriverProtocol>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+};
 #pragma clang diagnostic pop
 
 }  // namespace testing

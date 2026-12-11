@@ -15,7 +15,7 @@ rustc_library(
     srcs = ["src/lib.rs"],
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
-    visibility = ["//src/starnix/kernel/core:__pkg__"],
+    visibility = ["//src/starnix/kernel/syscall_loop:__pkg__"],
     with_unit_tests = True,
     deps = [
         "//sdk/rust/zx",

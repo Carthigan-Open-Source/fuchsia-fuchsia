@@ -137,6 +137,9 @@ function _metrics_run {
       "_METRICS_TESTING_DEBUG_LOG_FILE=${_METRICS_TESTING_DEBUG_LOG_FILE:-}"
     )
   fi
+  if [[ -n "${FUCHSIA_ANALYTICS_DISABLED+x}" ]]; then
+    _m_py_env_args+=("FUCHSIA_ANALYTICS_DISABLED=${FUCHSIA_ANALYTICS_DISABLED}")
+  fi
   env \
     ${_m_py_env_args[@]+"${_m_py_env_args[@]}"} \
     PYTHONDONTWRITEBYTECODE=1 \

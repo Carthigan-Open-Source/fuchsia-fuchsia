@@ -39,6 +39,7 @@ pub use crate::key::Pmk;
 pub use crate::key::gtk::{self, GtkProvider};
 pub use crate::key::igtk::{self, IgtkProvider};
 pub use crate::rsna::NegotiatedProtection;
+pub use crate::rsna::esssa::MichaelMicFailureOutcome;
 pub use wlan_fcg_crypto::sae::PweMethod;
 
 #[derive(Debug)]
@@ -143,7 +144,7 @@ impl Supplicant {
         &mut self,
         update_sink: &mut UpdateSink,
         key_type: eapol::KeyType,
-    ) -> Result<(), Error> {
+    ) -> Result<MichaelMicFailureOutcome, Error> {
         self.esssa.on_michael_mic_failure(update_sink, key_type)
     }
 

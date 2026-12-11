@@ -452,6 +452,134 @@ TEST(NetlinkAuditTest, AuditUnderHeldKernelLocks) {
   }
 }
 
+TEST(NetlinkAuditTest, SetAuditEnabled) {
+  fbl::unique_fd daemon_fd = OpenNetlinkAuditSocket();
+  fbl::unique_fd sender_fd = OpenNetlinkAuditSocket();
+  ASSERT_TRUE(daemon_fd.is_valid());
+  ASSERT_TRUE(sender_fd.is_valid());
+
+  auto daemon = ScopedAuditDaemon::Register(daemon_fd.get());
+  ASSERT_THAT(daemon, SyscallResultIsOk());
+
+  // Restore `enabled = 1` unconditionally so subsequent tests are unaffected.
+  auto restore_enabled = fit::defer([&] {
+    audit_utils::audit_status restore{};
+    restore.mask = AUDIT_STATUS_ENABLED;
+    restore.enabled = 1;
+    EXPECT_THAT(SetAuditStatus(sender_fd.get(), restore), SyscallResultIsOk());
+  });
+
+  auto initial = GetAuditStatus(sender_fd.get());
+  ASSERT_THAT(initial, SyscallResultIsOk());
+  ASSERT_EQ(initial.value().enabled, 1u);
+
+  // Invalid values (> 2) are rejected without mutating `enabled`.
+  audit_utils::audit_status invalid{};
+  invalid.mask = AUDIT_STATUS_ENABLED;
+  invalid.enabled = 3;
+  EXPECT_THAT(SetAuditStatus(sender_fd.get(), invalid), SyscallResultIsErrno(EINVAL));
+  auto after_invalid = GetAuditStatus(sender_fd.get());
+  ASSERT_THAT(after_invalid, SyscallResultIsOk());
+  EXPECT_EQ(after_invalid.value().enabled, 1u);
+
+  // Drain prior records before testing `AUDIT_CONFIG_CHANGE` emission and message suppression.
+  while (daemon->ReceiveRecord(/*wait=*/false).is_ok()) {
+  }
+
+  // Disable auditing and verify non-AVC user messages across all user ranges are suppressed while
+  // `AUDIT_CONFIG_CHANGE`, kernel `AUDIT_AVC`, and `AUDIT_USER_AVC` records continue to be
+  // delivered.
+  audit_utils::audit_status disable{};
+  disable.mask = AUDIT_STATUS_ENABLED;
+  disable.enabled = 0;
+  ASSERT_THAT(SetAuditStatus(sender_fd.get(), disable), SyscallResultIsOk());
+
+  auto disabled_status = GetAuditStatus(sender_fd.get());
+  ASSERT_THAT(disabled_status, SyscallResultIsOk());
+  ASSERT_EQ(disabled_status.value().enabled, 0u);
+
+  {
+    auto enforce = ScopedEnforcement::SetEnforcing();
+    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_netlink_audit_restricted_t:s0", [&] {
+      EXPECT_THAT(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT), SyscallFailsWithErrno(EACCES));
+    }));
+  }
+
+  ASSERT_THAT(
+      SendUserAuditMessage(sender_fd.get(), /*seq=*/1, "suppressed_user", /*ack=*/true, AUDIT_USER),
+      SyscallResultIsOk());
+  ASSERT_THAT(SendUserAuditMessage(sender_fd.get(), /*seq=*/2, "suppressed_first", /*ack=*/true,
+                                   AUDIT_FIRST_USER_MSG),
+              SyscallResultIsOk());
+  ASSERT_THAT(SendUserAuditMessage(sender_fd.get(), /*seq=*/3, "suppressed_second", /*ack=*/true,
+                                   AUDIT_FIRST_USER_MSG2),
+              SyscallResultIsOk());
+  ASSERT_THAT(SendUserAuditMessage(sender_fd.get(), /*seq=*/4, "delivered_avc", /*ack=*/true,
+                                   AUDIT_USER_AVC),
+              SyscallResultIsOk());
+
+  bool saw_disable_config_change = false;
+  bool saw_kernel_avc = false;
+  bool saw_suppressed = false;
+  bool saw_delivered_avc = false;
+  while (!saw_delivered_avc) {
+    auto record = daemon->ReceiveRecord();
+    ASSERT_THAT(record, SyscallResultIsOk());
+    if (record->type == AUDIT_CONFIG_CHANGE && record->payload.contains("audit_enabled=0 old=1") &&
+        record->payload.contains("res=1")) {
+      saw_disable_config_change = true;
+    }
+    if (record->type == AUDIT_AVC &&
+        record->payload.contains("scontext=test_u:test_r:test_netlink_audit_restricted_t:s0") &&
+        record->payload.contains("tclass=netlink_audit_socket")) {
+      saw_kernel_avc = true;
+    }
+    if ((record->type == AUDIT_USER && record->payload.contains("suppressed_user")) ||
+        (record->type == AUDIT_FIRST_USER_MSG && record->payload.contains("suppressed_first")) ||
+        (record->type == AUDIT_FIRST_USER_MSG2 && record->payload.contains("suppressed_second"))) {
+      saw_suppressed = true;
+    }
+    if (record->type == AUDIT_USER_AVC && record->payload.contains("delivered_avc")) {
+      saw_delivered_avc = true;
+    }
+  }
+  EXPECT_TRUE(saw_disable_config_change);
+  EXPECT_TRUE(saw_kernel_avc);
+  EXPECT_FALSE(saw_suppressed);
+
+  // Re-enable auditing and verify `AUDIT_USER` is delivered again (transitioning out of
+  // `enabled == 0` does not emit an `AUDIT_CONFIG_CHANGE` record).
+  restore_enabled.call();
+  auto reenabled_status = GetAuditStatus(sender_fd.get());
+  ASSERT_THAT(reenabled_status, SyscallResultIsOk());
+  ASSERT_EQ(reenabled_status.value().enabled, 1u);
+
+  ASSERT_THAT(
+      SendUserAuditMessage(sender_fd.get(), /*seq=*/5, "resumed_user", /*ack=*/true, AUDIT_USER),
+      SyscallResultIsOk());
+  ASSERT_THAT(SendUserAuditMessage(sender_fd.get(), /*seq=*/6, "resumed_sentinel", /*ack=*/true,
+                                   AUDIT_USER_AVC),
+              SyscallResultIsOk());
+  bool saw_enable_config_change = false;
+  bool saw_resumed = false;
+  bool saw_sentinel = false;
+  while (!saw_sentinel) {
+    auto record = daemon->ReceiveRecord();
+    ASSERT_THAT(record, SyscallResultIsOk());
+    if (record->type == AUDIT_CONFIG_CHANGE && record->payload.contains("audit_enabled=1 old=0")) {
+      saw_enable_config_change = true;
+    }
+    if (record->type == AUDIT_USER && record->payload.contains("resumed_user")) {
+      saw_resumed = true;
+    }
+    if (record->type == AUDIT_USER_AVC && record->payload.contains("resumed_sentinel")) {
+      saw_sentinel = true;
+    }
+  }
+  EXPECT_FALSE(saw_enable_config_change);
+  EXPECT_TRUE(saw_resumed);
+}
+
 TEST(NetlinkAuditTest, AvcHexEscapesComm) {
   struct EscapeCase {
     const char* comm;

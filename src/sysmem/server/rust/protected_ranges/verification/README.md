@@ -11,5 +11,5 @@ for architecture and local toolchain setup.
 ## Running the Verification Test
 
 ```bash
-fx test --host //src/sysmem/server/rust/protected_ranges/verification:protected_ranges_verification_test
+fx test --host --timeout 900 //src/sysmem/server/rust/protected_ranges/verification:protected_ranges_verification_test
 ```

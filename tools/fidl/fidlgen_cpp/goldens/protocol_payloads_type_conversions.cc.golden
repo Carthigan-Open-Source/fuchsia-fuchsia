@@ -124,6 +124,29 @@ namespace internal {
   }
 }
 
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult WireNaturalConversionTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult>::ToNatural(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult src) {
+  switch (src.Which()) {
+    case ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::Tag::kResponse:
+      return ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocolpayloads::wire::LocalStructPayload, ::test_protocolpayloads::LocalStructPayload>::ToNatural(std::move(src.response())));
+    case ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::Tag::kErr:
+      return ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::WithErr(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.err())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult WireNaturalConversionTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult>::ToWire(fidl::AnyArena& arena, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult src) {
+  switch (src.Which()) {
+    case ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kResponse:
+      return ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::WithResponse(arena,
+                                                                                                 WireNaturalConversionTraits<::test_protocolpayloads::wire::LocalStructPayload, ::test_protocolpayloads::LocalStructPayload>::ToWire(arena, std::move(src.response().value())));
+    case ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kErr:
+      return ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::WithErr(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
 ::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult WireNaturalConversionTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorResult, ::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult>::ToNatural(::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorResult src) {
   switch (src.Which()) {
     case ::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorResult::Tag::kResponse:
@@ -206,6 +229,15 @@ namespace internal {
 ::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>, ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError> src) {
   return ::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>(
       WireNaturalConversionTraits<::test_protocolpayloads::wire::MainProtocolTwoWayLocalWithErrorResult, ::fit::result<uint32_t, ::test_protocolpayloads::LocalStructPayload>>::ToWire(arena, std::move(src)));
+}
+
+::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>>::ToNatural(::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> src) {
+  return ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(
+      WireNaturalConversionTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::fit::result<uint32_t, ::test_protocolpayloads::LocalStructPayload>>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> src) {
+  return ::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(
+      WireNaturalConversionTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::fit::result<uint32_t, ::test_protocolpayloads::LocalStructPayload>>::ToWire(arena, std::move(src)));
 }
 
 ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayImport> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayImport>, ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayImport>>::ToNatural(::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayImport> src) {

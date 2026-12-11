@@ -162,10 +162,10 @@ struct IsResource<::fidl::internal::TransactionalRequest<::test_driverhandle::Ha
 
 template <>
 struct TypeTraits<::fidl::internal::TransactionalRequest<::test_driverhandle::HandlesInProtocol::SendHandles>> {
-  static constexpr uint32_t kMaxNumHandles = 2;
+  static constexpr uint32_t kMaxNumHandles = 4;
   static constexpr uint32_t kMaxDepth = 2;
   static constexpr uint32_t kPrimarySize = FIDL_ALIGN(16 + sizeof(fidl_message_header_t));
-  static constexpr uint32_t kMaxOutOfLine = 16;
+  static constexpr uint32_t kMaxOutOfLine = 32;
   static constexpr bool kHasFlexibleEnvelope = true;
   static constexpr bool kHasPointer = true;
   static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
@@ -325,7 +325,7 @@ class ::fidl::internal::WireWeakOnewayClientImpl<::test_driverhandle::HandlesInP
   WireWeakOnewayClientImpl(fidl::internal::ClientBase* client_base, const fdf::Arena& arena)
       : ClientImplBase(client_base), arena_(arena) {}
 
-  // Allocates 64 bytes of message buffer on the stack. No heap allocation necessary.
+  // Allocates 80 bytes of message buffer on the stack. No heap allocation necessary.
   ::fidl::OneWayStatus SendHandles(::test_driverhandle::wire::T t);
 
  protected:

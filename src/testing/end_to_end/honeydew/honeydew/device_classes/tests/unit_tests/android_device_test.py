@@ -6,6 +6,7 @@
 import asyncio
 import dataclasses
 import ipaddress
+import os
 import shutil
 import unittest
 from datetime import timedelta
@@ -94,6 +95,12 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
     """Unit tests for honeydew.device_classes.android_device.py."""
 
     def setUp(self) -> None:
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(android_device._ADB_SERIAL_ENV_VAR, None)
+        os.environ.pop(android_device._ADB_USE_SHARED_SERVER_ENV_VAR, None)
+
         adb_binary_patcher = mock.patch.object(
             adb_transport,
             "_get_adb_binary",
@@ -801,6 +808,143 @@ class AndroidDeviceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.ad_obj.__dict__.pop("adb", None)
             self.ad_obj._config = orig_config
+
+    @mock.patch.object(adb_transport, "Adb", autospec=True)
+    def test_adb_transport_configured_serial_override(
+        self, mock_adb_cls: mock.Mock
+    ) -> None:
+        """Test transports.adb.serial overrides automatic ADB serial resolution."""
+        orig_config = self.ad_obj._config
+        try:
+            self.ad_obj._config = {
+                "transports": {"adb": {"serial": " 127.0.0.1:29951 "}}
+            }
+            self.ad_obj.__dict__.pop("adb", None)
+            _ = self.ad_obj.adb
+            self.assertEqual(
+                mock_adb_cls.call_args.kwargs["serial_number"],
+                "127.0.0.1:29951",
+            )
+
+            for bad_serial in ("", "   ", 12345):
+                with self.subTest(bad_serial=bad_serial):
+                    self.ad_obj._config = {
+                        "transports": {"adb": {"serial": bad_serial}}
+                    }
+                    self.ad_obj.__dict__.pop("adb", None)
+                    with self.assertRaises(errors.ConfigError):
+                        _ = self.ad_obj.adb
+        finally:
+            self.ad_obj._config = orig_config
+            self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(adb_transport, "Adb", autospec=True)
+    def test_adb_transport_env_serial_override(
+        self, mock_adb_cls: mock.Mock
+    ) -> None:
+        """Test HONEYDEW_ADB_SERIAL overrides config and automatic serial resolution."""
+        orig_config = self.ad_obj._config
+        try:
+            self.ad_obj._config = {
+                "transports": {
+                    "adb": {
+                        "serial": "127.0.0.1:11111",
+                        "use_adb_usb": True,
+                    }
+                }
+            }
+            with mock.patch.dict(
+                os.environ,
+                {android_device._ADB_SERIAL_ENV_VAR: " 127.0.0.1:29951 "},
+            ):
+                self.ad_obj.__dict__.pop("adb", None)
+                _ = self.ad_obj.adb
+            self.assertEqual(
+                mock_adb_cls.call_args.kwargs["serial_number"],
+                "127.0.0.1:29951",
+            )
+
+            for bad_serial in ("", "   "):
+                with self.subTest(bad_serial=bad_serial):
+                    with mock.patch.dict(
+                        os.environ,
+                        {android_device._ADB_SERIAL_ENV_VAR: bad_serial},
+                    ):
+                        self.ad_obj.__dict__.pop("adb", None)
+                        with self.assertRaises(errors.ConfigError):
+                            _ = self.ad_obj.adb
+
+            # Disabled ADB raises NotEnabledError before reading env overrides.
+            self.ad_obj._config = {"transports": {"adb": {"enabled": False}}}
+            with mock.patch.dict(
+                os.environ,
+                {
+                    android_device._ADB_SERIAL_ENV_VAR: "",
+                    android_device._ADB_USE_SHARED_SERVER_ENV_VAR: "invalid",
+                },
+            ):
+                self.ad_obj.__dict__.pop("adb", None)
+                with self.assertRaises(errors.NotEnabledError):
+                    _ = self.ad_obj.adb
+        finally:
+            self.ad_obj._config = orig_config
+            self.ad_obj.__dict__.pop("adb", None)
+
+    @mock.patch.object(adb_transport, "Adb", autospec=True)
+    def test_adb_transport_env_use_shared_server_override(
+        self, mock_adb_cls: mock.Mock
+    ) -> None:
+        """Test HONEYDEW_ADB_USE_SHARED_SERVER overrides run_isolated_server."""
+        orig_config = self.ad_obj._config
+        try:
+            self.ad_obj._config = {
+                "transports": {"adb": {"run_isolated_server": True}}
+            }
+            for truthy_value in ("1", "true", "TRUE", "yes", "on", " 1 "):
+                with self.subTest(truthy_value=truthy_value):
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            android_device._ADB_USE_SHARED_SERVER_ENV_VAR: truthy_value
+                        },
+                    ):
+                        self.ad_obj.__dict__.pop("adb", None)
+                        _ = self.ad_obj.adb
+                    self.assertFalse(
+                        mock_adb_cls.call_args.kwargs["run_isolated_server"]
+                    )
+
+            self.ad_obj._config = {
+                "transports": {"adb": {"run_isolated_server": False}}
+            }
+            for falsy_value in ("0", "false", "FALSE", "no", "off", " 0 "):
+                with self.subTest(falsy_value=falsy_value):
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            android_device._ADB_USE_SHARED_SERVER_ENV_VAR: falsy_value
+                        },
+                    ):
+                        self.ad_obj.__dict__.pop("adb", None)
+                        _ = self.ad_obj.adb
+                    self.assertTrue(
+                        mock_adb_cls.call_args.kwargs["run_isolated_server"]
+                    )
+
+            for bad_value in ("", "   ", "2", "maybe"):
+                with self.subTest(bad_value=bad_value):
+                    with mock.patch.dict(
+                        os.environ,
+                        {
+                            android_device._ADB_USE_SHARED_SERVER_ENV_VAR: bad_value
+                        },
+                    ):
+                        self.ad_obj.__dict__.pop("adb", None)
+                        with self.assertRaises(errors.ConfigError):
+                            _ = self.ad_obj.adb
+        finally:
+            self.ad_obj._config = orig_config
+            self.ad_obj.__dict__.pop("adb", None)
 
     @mock.patch.object(
         adb_transport.Adb,

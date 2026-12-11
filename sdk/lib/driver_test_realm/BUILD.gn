@@ -353,4 +353,10 @@ fuchsia_component_manifest("test_realm_manifest") {
 
 expect_includes("client_includes") {
   includes = [ "meta/client.shard.cml" ]
+  visibility = [
+    ":*",
+    "//src/devices/tests/autobind:*",
+    "//src/devices/tests/devfs:*",
+    "//src/devices/tests/runtime-composite-test:*",
+  ]
 }

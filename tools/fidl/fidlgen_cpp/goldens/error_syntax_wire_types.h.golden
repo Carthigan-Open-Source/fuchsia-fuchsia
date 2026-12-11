@@ -36,7 +36,23 @@ struct ExampleUseOfErrorSyntaxCallWhichMayFailRequest;
 
 struct ExampleUseOfErrorSyntaxCallWhichMayFailResponse;
 
+struct ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse;
+
+struct ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse;
+
 class ExampleUseOfErrorSyntaxCallWhichMayFailResult;
+
+class ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+
+class ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
+
+struct ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse {
+  uint8_t __reserved = {};
+};
+
+struct ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse {
+  uint8_t __reserved = {};
+};
 
 class ExampleUseOfErrorSyntaxCallWhichMayFailResult {
  public:
@@ -89,6 +105,104 @@ class ExampleUseOfErrorSyntaxCallWhichMayFailResult {
 
   static void SizeAndOffsetAssertionHelper();
   ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult::Ordinal ordinal_;
+  FIDL_ALIGNDECL
+  ::fidl::UntypedEnvelope envelope_;
+};
+
+class ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult {
+ public:
+  using Response = test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse;
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult();
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult&) = default;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& operator=(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult&) = default;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult(ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult&&) = default;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& operator=(ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult&&) = default;
+
+  enum class Tag : fidl_union_tag_t {
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  bool has_invalid_tag() const;
+
+  bool is_response() const;
+
+  static ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult WithResponse(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse val);
+
+  ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& response();
+
+  const ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& response() const;
+
+  bool is_err() const;
+
+  static ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult WithErr(::test_errorsyntax_parent::wire::ParentStrictError val);
+
+  ::test_errorsyntax_parent::wire::ParentStrictError& err();
+
+  const ::test_errorsyntax_parent::wire::ParentStrictError& err() const;
+
+  ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag Which() const;
+
+ private:
+  enum class Ordinal : fidl_union_tag_t {
+    Invalid = 0,
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  static void SizeAndOffsetAssertionHelper();
+  ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Ordinal ordinal_;
+  FIDL_ALIGNDECL
+  ::fidl::UntypedEnvelope envelope_;
+};
+
+class ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult {
+ public:
+  using Response = test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse;
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult();
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult&) = default;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& operator=(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult&) = default;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult(ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult&&) = default;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& operator=(ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult&&) = default;
+
+  enum class Tag : fidl_union_tag_t {
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  bool has_invalid_tag() const;
+
+  bool is_response() const;
+
+  static ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult WithResponse(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse val);
+
+  ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& response();
+
+  const ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& response() const;
+
+  bool is_err() const;
+
+  static ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult WithErr(::test_errorsyntax_parent::wire::ParentFlexibleError val);
+
+  ::test_errorsyntax_parent::wire::ParentFlexibleError& err();
+
+  const ::test_errorsyntax_parent::wire::ParentFlexibleError& err() const;
+
+  ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag Which() const;
+
+ private:
+  enum class Ordinal : fidl_union_tag_t {
+    Invalid = 0,
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  static void SizeAndOffsetAssertionHelper();
+  ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Ordinal ordinal_;
   FIDL_ALIGNDECL
   ::fidl::UntypedEnvelope envelope_;
 };
@@ -170,6 +284,70 @@ struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOf
 };
 
 template <>
+struct TypeTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 1;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsFidlType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> : public std::true_type {};
+template <>
+struct IsWire<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> : public std::true_type {};
+template <>
+struct IsStruct<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 1;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<uint8_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>());
+  static constexpr bool kHasPadding = false;
+  using Base = WireStructCodingTraitsBase<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 1;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsFidlType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> : public std::true_type {};
+template <>
+struct IsWire<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> : public std::true_type {};
+template <>
+struct IsStruct<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 1;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<uint8_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>());
+  static constexpr bool kHasPadding = false;
+  using Base = WireStructCodingTraitsBase<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
 struct TypeTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult> {
   static constexpr uint32_t kMaxNumHandles = 0;
   static constexpr uint32_t kMaxDepth = 1;
@@ -201,6 +379,72 @@ struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOf
 template <bool IsRecursive>
 struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
     : public ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
+
+template <>
+struct TypeTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> : public std::true_type {};
+template <>
+struct IsWire<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> : public std::true_type {};
+template <>
+struct IsUnion<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> : public std::true_type {};
+
+template <typename Constraint, bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, Constraint, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+// Top-level union.
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
+
+template <>
+struct TypeTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> : public std::true_type {};
+template <>
+struct IsWire<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> : public std::true_type {};
+template <>
+struct IsUnion<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> : public std::true_type {};
+
+template <typename Constraint, bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, Constraint, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+// Top-level union.
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public ::fidl::internal::WireCodingTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
 
 #pragma clang diagnostic pop
 

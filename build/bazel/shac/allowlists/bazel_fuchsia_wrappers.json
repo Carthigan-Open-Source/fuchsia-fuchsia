@@ -867,6 +867,11 @@
             "comment": "Update `fx update-rustc-third-party` to use Fuchsia Rust wrappers (also https://fxbug.dev/587131950)."
         },
         {
+            "path_prefix": "third_party/rust_crates/intree/bluetooth/",
+            "bug": "https://fxbug.dev/590197976",
+            "comment": "Update `fx update-rustc-third-party` to use Fuchsia Rust wrappers (also https://fxbug.dev/587131950)."
+        },
+        {
             "path": "third_party/zstd/BUILD.bazel",
             "bug": "https://fxbug.dev/590197976",
             "targets": [

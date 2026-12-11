@@ -173,6 +173,7 @@ pub mod ioctl {
         let block_size = file.name.entry.node.fs().statfs(task)?.f_bsize as u32;
         // Nb: Lock order is important here.
         let args: fsverity_enable_arg = task.read_object(arg.into())?;
+        let _mount_write_guard = file.name.mount.try_add_writer()?;
         let mut descriptor = fsverity_descriptor_from_enable_arg(task, block_size, &args)?;
         descriptor.data_size = file.node().fetch_and_refresh_info(task)?.size as u64;
         // The "Exec" writeguard mode means 'no writers'.
@@ -392,7 +393,12 @@ mod tests {
             let ro_mount = root
                 .lookup_child(current_task, &mut LookupContext::default(), "ro".into())
                 .expect("lookup ro");
-            ro_mount.mount.as_ref().expect("ro mount").update_flags(MountpointFlags::RDONLY);
+            ro_mount
+                .mount
+                .as_ref()
+                .expect("ro mount")
+                .update_flags(MountpointFlags::RDONLY)
+                .expect("update_flags");
 
             let ro_file =
                 current_task.open_file("ro/file".into(), OpenFlags::RDONLY).expect("open ro/file");

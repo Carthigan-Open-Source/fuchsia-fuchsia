@@ -134,7 +134,7 @@ Options
 
   --unwinder <type>
       Force the unwinder to use ONLY the specified implementation. Supported
-      types: cfi, fp, scs, plt, armehabi, sigreturn. Implies --force.
+      types: cfi, fp, scs, plt, sigreturn. Implies --force.
 
   -v
   --verbose

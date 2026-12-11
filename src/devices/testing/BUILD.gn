@@ -7,7 +7,6 @@ group("tests") {
   deps = [
     "driver-unit-test:tests",
     "fake-bti:tests",
-    "fake-dma-buffer:tests",
     "fake-mmio-reg:tests",
     "fake-msi:tests",
     "fake-object:tests",

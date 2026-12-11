@@ -16,6 +16,7 @@ load("//build/bazel/platforms/transitions:transitions.bzl", "sdk_to_platform_tra
 visibility([
     "//products/...",
     "//tools/emulator/emulatortest",
+    "//vendor/google/products/...",
 ])
 
 def _package_from_fuchsia_platform_impl(ctx):

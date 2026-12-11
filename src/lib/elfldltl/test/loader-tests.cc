@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 
 #include <concepts>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -324,6 +325,70 @@ TYPED_TEST(ElfldltlLoaderTests, VmarBias) {
     ASSERT_NO_FATAL_FAILURE(this->Load(kRet24, {.reloc = false}, before_load, vmar_bias));
 
     EXPECT_EQ(this->template entry<decltype(Return24)>()(), 24);
+  }
+}
+
+TEST(ElfldltlLocalVmarLoaderTests, AllocateFailureKeepGoing) {
+  const size_t page_size = elfldltl::LocalVmarLoader::page_size();
+  zx::vmar small_vmar;
+  zx_vaddr_t base = 0;
+  ASSERT_EQ(zx::vmar::root_self()->allocate(ZX_VM_CAN_MAP_READ | ZX_VM_CAN_MAP_WRITE |
+                                                ZX_VM_CAN_MAP_EXECUTE | ZX_VM_CAN_MAP_SPECIFIC,
+                                            0, page_size, &small_vmar, &base),
+            ZX_OK);
+  auto cleanup = fit::defer([&small_vmar]() { small_vmar.destroy(); });
+
+  zx::vmo vmo;
+  ASSERT_EQ(zx::vmo::create(page_size, 0, &vmo), ZX_OK);
+
+  auto make_keep_going = [](size_t& errors) {
+    return elfldltl::Diagnostics(
+        [&errors](auto&&...) {
+          ++errors;
+          return true;
+        },
+        elfldltl::DiagnosticsFlags{.multiple_errors = true});
+  };
+
+  using LoadInfo =
+      elfldltl::LoadInfo<elfldltl::Elf<>, elfldltl::StdContainer<std::vector>::Container>;
+  using Phdr = elfldltl::Elf<>::Phdr;
+
+  // Empty LoadInfo (vaddr_size == 0) fails VMAR allocation with ZX_ERR_INVALID_ARGS.
+  {
+    LoadInfo empty_info;
+    size_t errors = 0;
+    auto diag = make_keep_going(errors);
+    elfldltl::LocalVmarLoader loader{small_vmar};
+    EXPECT_TRUE(loader.Load(diag, empty_info, vmo.borrow()));
+    EXPECT_EQ(errors, 1u);
+    EXPECT_TRUE(loader.memory().image().empty());
+  }
+
+  // Non-empty LoadInfo exceeding the containing VMAR fails with ZX_ERR_NO_RESOURCES.
+  {
+    LoadInfo big_info;
+    Phdr phdr{
+        .type = elfldltl::ElfPhdrType::kLoad,
+        .offset = 0,
+        .vaddr = page_size,
+        .filesz = 2 * page_size,
+        .memsz = 2 * page_size,
+        .align = page_size,
+    };
+    phdr.flags = Phdr::kRead;
+    auto ok_diag = elfldltl::testing::ExpectOkDiagnostics();
+    ASSERT_TRUE(elfldltl::DecodePhdrs(ok_diag, std::span<const Phdr>(&phdr, 1),
+                                      big_info.GetPhdrObserver(page_size)));
+    ASSERT_EQ(big_info.vaddr_start(), page_size);
+    ASSERT_EQ(big_info.vaddr_size(), 2 * page_size);
+
+    size_t errors = 0;
+    auto diag = make_keep_going(errors);
+    elfldltl::LocalVmarLoader loader{small_vmar};
+    EXPECT_TRUE(loader.Load(diag, big_info, vmo.borrow()));
+    EXPECT_EQ(errors, 1u);
+    EXPECT_TRUE(loader.memory().image().empty());
   }
 }
 #endif

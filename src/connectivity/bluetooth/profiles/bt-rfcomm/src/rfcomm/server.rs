@@ -377,7 +377,6 @@ mod tests {
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::types::Channel;
     use futures::channel::{mpsc, oneshot};
-    use futures::task::Poll;
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
     use test_case::test_case;

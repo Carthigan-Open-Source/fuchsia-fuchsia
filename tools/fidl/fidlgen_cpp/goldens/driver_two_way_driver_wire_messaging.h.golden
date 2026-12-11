@@ -25,6 +25,10 @@ namespace test_drivertwoway {
 
 class TwoWay;
 
+class DiscoverableDriverProtocol;
+
+class DriverComposesChannel;
+
 }  // namespace test_drivertwoway
 
 template <>
@@ -323,6 +327,596 @@ class ::fdf::WireServer<::test_drivertwoway::TwoWay> : public ::fidl::internal::
 };
 
 template <>
+struct ::fidl::internal::WireMethodTypes<::test_drivertwoway::DiscoverableDriverProtocol::Add> {
+  static constexpr bool HasRequestPayload = true;
+  using Request = ::test_drivertwoway::wire::TwoWayAddRequest;
+  using Response = ::test_drivertwoway::wire::TwoWayAddResponse;
+
+  using Completer = fidl::Completer<::fidl::internal::WireCompleterBase<::test_drivertwoway::DiscoverableDriverProtocol::Add>>;
+  using Thenable = ::fidl::internal::WireThenableImpl<
+      ::test_drivertwoway::DiscoverableDriverProtocol::Add,
+      ::fidl::internal::OwnedEncodedMessage<
+          ::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>, ::fidl::internal::DriverTransport>>;
+
+  using BufferThenable = ::fidl::internal::WireThenableImpl<
+      ::test_drivertwoway::DiscoverableDriverProtocol::Add,
+      ::fidl::internal::UnownedEncodedMessage<
+          ::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>, ::fidl::internal::DriverTransport>>;
+};
+
+template <>
+struct ::fidl::internal::WireServerDispatcher<::test_drivertwoway::DiscoverableDriverProtocol> final {
+  WireServerDispatcher() = delete;
+  static ::fidl::DispatchResult TryDispatch(::fdf::WireServer<::test_drivertwoway::DiscoverableDriverProtocol>* impl, ::fidl::IncomingHeaderAndMessage& msg,
+                                            internal::MessageStorageViewBase* storage_view,
+                                            ::fidl::Transaction* txn);
+  static void Dispatch(::fdf::WireServer<::test_drivertwoway::DiscoverableDriverProtocol>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+                       internal::MessageStorageViewBase* storage_view,
+                       ::fidl::Transaction* txn);
+
+ private:
+  static const ::fidl::internal::MethodEntry entries_[];
+  static const ::fidl::internal::MethodEntry* entries_end_;
+  static constexpr const ::fidl::internal::UnknownMethodHandlerEntry& unknown_method_handler_entry_ =
+      ::fidl::internal::UnknownMethodHandlerEntry::kClosedProtocolHandlerEntry;
+};
+
+template <>
+struct ::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  ::test_drivertwoway::wire::TwoWayAddRequest body;
+  explicit TransactionalRequest(uint16_t addend1, uint16_t addend2);
+
+  TransactionalRequest();
+  using ResponseType = ::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>;
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 4 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add> final : public ::test_drivertwoway::wire::TwoWayAddResponse {
+  explicit WireResponse(::test_drivertwoway::wire::TwoWayAddResponse base);
+  explicit WireResponse(uint16_t sum);
+  WireResponse() = default;
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 2;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  ::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add> body;
+  explicit TransactionalResponse(uint16_t sum);
+  TransactionalResponse();
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 2 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+namespace fidl {
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(4 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kRequest;
+};
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>> : public std::true_type {};
+template <>
+struct IsFidlType<::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>> {
+  static constexpr bool kHasServerToClientBody = true;
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(2 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kResponse;
+};
+template <>
+struct TypeTraits<::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>> {
+  static constexpr bool kHasServerToClientBody = true;
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 2;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kResponse;
+};
+}  // namespace fidl
+
+template <>
+struct ::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>> final
+    : public ::fidl::internal::DriverMessageStorageBase<::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>>> {};
+
+template <>
+struct ::fidl::internal::WireResultUnwrap<::test_drivertwoway::DiscoverableDriverProtocol::Add> {
+  using Type = ::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>;
+};
+
+template <>
+class [[nodiscard]] ::fdf::WireUnownedResult<::test_drivertwoway::DiscoverableDriverProtocol::Add> final : public ::fidl::BaseWireResult<::test_drivertwoway::DiscoverableDriverProtocol::Add> {
+ public:
+  explicit WireUnownedResult(::fdf::UnownedClientEnd<::test_drivertwoway::DiscoverableDriverProtocol> client_end, const ::fdf::Arena& arena, ::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add>* request);
+  explicit WireUnownedResult(::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>* response)
+      : ::fidl::BaseWireResult<::test_drivertwoway::DiscoverableDriverProtocol::Add>(fidl::Status::Ok()), decoded_(response) {
+    ExtractValueFromDecoded(decoded_.pointer());
+  }
+
+  explicit WireUnownedResult(
+      ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>>>&& decoded,
+      ::fidl::internal::MessageStorageViewBase* storage_view) : ::fidl::BaseWireResult<::test_drivertwoway::DiscoverableDriverProtocol::Add>(::fidl::internal::StatusFromResult(decoded)),
+                                                                arena_(::fidl::internal::TakeDriverArenaFromStorage(storage_view)) {
+    if (decoded.is_ok()) {
+      decoded_ = std::move(decoded.value());
+      ExtractValueFromDecoded(decoded_.pointer());
+    }
+  }
+
+  explicit WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_drivertwoway::DiscoverableDriverProtocol::Add>(result) {}
+  WireUnownedResult(WireUnownedResult&&) = default;
+  WireUnownedResult(const WireUnownedResult&) = delete;
+  WireUnownedResult& operator=(WireUnownedResult&&) = default;
+  WireUnownedResult* operator=(const WireUnownedResult&) = delete;
+  ~WireUnownedResult() = default;
+  fdf::Arena& arena() {
+    ZX_ASSERT(ok());
+    return arena_;
+  }
+
+ private:
+  ::fdf::Arena arena_{nullptr};
+  ::fidl::DecodedValue<::fidl::WireResponse<::test_drivertwoway::DiscoverableDriverProtocol::Add>> decoded_;
+};
+
+template <>
+class ::fidl::internal::WireEventHandlerInterface<::test_drivertwoway::DiscoverableDriverProtocol> : public ::fidl::internal::BaseEventHandlerInterface {
+ public:
+  WireEventHandlerInterface() = default;
+  virtual ~WireEventHandlerInterface() = default;
+};
+
+template <>
+class ::fdf::WireAsyncEventHandler<::test_drivertwoway::DiscoverableDriverProtocol>
+    : public ::fidl::internal::WireEventHandlerInterface<::test_drivertwoway::DiscoverableDriverProtocol>, public ::fidl::internal::AsyncEventHandler {
+ public:
+  WireAsyncEventHandler() = default;
+};
+
+template <>
+class ::fidl::internal::WireEventDispatcher<::test_drivertwoway::DiscoverableDriverProtocol> final : public ::fidl::internal::IncomingEventDispatcher<::fidl::internal::WireEventHandlerInterface<::test_drivertwoway::DiscoverableDriverProtocol>> {
+ public:
+  explicit WireEventDispatcher(::fidl::internal::WireEventHandlerInterface<::test_drivertwoway::DiscoverableDriverProtocol>* event_handler);
+};
+
+template <>
+class ::fidl::internal::WireSyncBufferClientImpl<::test_drivertwoway::DiscoverableDriverProtocol> final : public ::fdf::internal::SyncEndpointBufferVeneer<::fidl::internal::WireSyncBufferClientImpl<::test_drivertwoway::DiscoverableDriverProtocol>> {
+ public:
+  // Caller provides the backing storage for FIDL message via an argument to `.buffer()`.
+  ::fdf::WireUnownedResult<::test_drivertwoway::DiscoverableDriverProtocol::Add>
+  Add(uint16_t addend1, uint16_t addend2) {
+    ::fidl::internal::TransactionalRequest<::test_drivertwoway::DiscoverableDriverProtocol::Add> _request{addend1, addend2};
+    return ::fdf::WireUnownedResult<::test_drivertwoway::DiscoverableDriverProtocol::Add>(_client_end(), _arena(), &_request);
+  }
+
+ private:
+  ::fdf::UnownedClientEnd<::test_drivertwoway::DiscoverableDriverProtocol> _client_end() const {
+    return ::fdf::UnownedClientEnd<::test_drivertwoway::DiscoverableDriverProtocol>(
+        _transport().get<::fidl::internal::DriverTransport>());
+  }
+};
+
+template <>
+class ::fidl::internal::WireCompleterImpl<::test_drivertwoway::DiscoverableDriverProtocol::Add> : public ::fdf::internal::CompleterImplBase<::test_drivertwoway::DiscoverableDriverProtocol::Add> {
+ public:
+  using CompleterImplBase::CompleterImplBase;
+};
+
+template <>
+class ::fidl::internal::WireBufferCompleterImpl<::test_drivertwoway::DiscoverableDriverProtocol::Add> : public ::fdf::internal::BufferCompleterImplBase {
+ public:
+  using BufferCompleterImplBase::BufferCompleterImplBase;
+
+  void Reply(uint16_t sum);
+
+ private:
+  void MakeReply(uint16_t sum);
+};
+
+template <>
+class ::fidl::internal::WireCompleterBase<::test_drivertwoway::DiscoverableDriverProtocol::Add> : public ::fidl::CompleterBase, public ::fidl::internal::WireCompleterImpl<::test_drivertwoway::DiscoverableDriverProtocol::Add> {
+ public:
+  WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply)
+      : CompleterBase(transaction, owned, expects_reply),
+        WireCompleterImpl(this) {}
+  WireCompleterBase(WireCompleterBase&& other) noexcept
+      : CompleterBase(std::move(other)), WireCompleterImpl(this) {}
+  WireCompleterBase& operator=(WireCompleterBase&& other) noexcept {
+    CompleterBase::operator=(std::move(other));
+    WireCompleterImpl::_set_core(this);
+    return *this;
+  }
+};
+
+// Pure-virtual interface to be implemented by a server.
+// This interface uses typed channels (i.e. |::fdf::ClientEnd<::test_drivertwoway::DiscoverableDriverProtocol>|
+// and |::fdf::ServerEnd<::test_drivertwoway::DiscoverableDriverProtocol>|).
+template <>
+class ::fdf::WireServer<::test_drivertwoway::DiscoverableDriverProtocol> : public ::fidl::internal::IncomingMessageDispatcher {
+ public:
+  WireServer() = default;
+  virtual ~WireServer() = default;
+
+  // The FIDL protocol type that is implemented by this server.
+  using _EnclosingProtocol = ::test_drivertwoway::DiscoverableDriverProtocol;
+
+  using Handler = fidl::ProtocolHandler<::test_drivertwoway::DiscoverableDriverProtocol>;
+
+  using AddCompleter = ::fidl::internal::WireCompleter<::test_drivertwoway::DiscoverableDriverProtocol::Add>;
+  using AddRequestView = ::test_drivertwoway::wire::TwoWayAddRequest*;
+
+  virtual void Add(
+      ::test_drivertwoway::wire::TwoWayAddRequest* request,
+      fdf::Arena& arena,
+      AddCompleter::Sync& completer) = 0;
+
+  // |bind_handler| returns a handler that binds incoming connections to this
+  // server implementation.
+  //
+  // The returned handler borrows the server instance.
+  // The server must outlive the provided |dispatcher|. Only after
+  // the dispatcher is shutdown will it be safe to destroy the servers.
+  // The server should not be moved.
+  Handler bind_handler(fdf_dispatcher_t* dispatcher);
+
+ private:
+  void dispatch_message(
+      ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+      ::fidl::internal::MessageStorageViewBase* storage_view) final;
+};
+
+template <>
+struct ::fidl::internal::WireMethodTypes<::test_drivertwoway::DriverComposesChannel::Echo> {
+  static constexpr bool HasRequestPayload = true;
+  using Request = ::test_drivertwoway::wire::ChannelBaseEchoRequest;
+  using Response = ::test_drivertwoway::wire::ChannelBaseEchoResponse;
+
+  using Completer = fidl::Completer<::fidl::internal::WireCompleterBase<::test_drivertwoway::DriverComposesChannel::Echo>>;
+  using Thenable = ::fidl::internal::WireThenableImpl<
+      ::test_drivertwoway::DriverComposesChannel::Echo,
+      ::fidl::internal::OwnedEncodedMessage<
+          ::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>, ::fidl::internal::DriverTransport>>;
+
+  using BufferThenable = ::fidl::internal::WireThenableImpl<
+      ::test_drivertwoway::DriverComposesChannel::Echo,
+      ::fidl::internal::UnownedEncodedMessage<
+          ::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>, ::fidl::internal::DriverTransport>>;
+};
+
+template <>
+struct ::fidl::internal::WireServerDispatcher<::test_drivertwoway::DriverComposesChannel> final {
+  WireServerDispatcher() = delete;
+  static ::fidl::DispatchResult TryDispatch(::fdf::WireServer<::test_drivertwoway::DriverComposesChannel>* impl, ::fidl::IncomingHeaderAndMessage& msg,
+                                            internal::MessageStorageViewBase* storage_view,
+                                            ::fidl::Transaction* txn);
+  static void Dispatch(::fdf::WireServer<::test_drivertwoway::DriverComposesChannel>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+                       internal::MessageStorageViewBase* storage_view,
+                       ::fidl::Transaction* txn);
+
+ private:
+  static const ::fidl::internal::MethodEntry entries_[];
+  static const ::fidl::internal::MethodEntry* entries_end_;
+  static constexpr const ::fidl::internal::UnknownMethodHandlerEntry& unknown_method_handler_entry_ =
+      ::fidl::internal::UnknownMethodHandlerEntry::kClosedProtocolHandlerEntry;
+};
+
+template <>
+struct ::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  ::test_drivertwoway::wire::ChannelBaseEchoRequest body;
+  explicit TransactionalRequest(uint32_t val);
+
+  TransactionalRequest();
+  using ResponseType = ::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>;
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 4 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo> final : public ::test_drivertwoway::wire::ChannelBaseEchoResponse {
+  explicit WireResponse(::test_drivertwoway::wire::ChannelBaseEchoResponse base);
+  explicit WireResponse(uint32_t val);
+  WireResponse() = default;
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 4;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  ::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo> body;
+  explicit TransactionalResponse(uint32_t val);
+  TransactionalResponse();
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 4 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+namespace fidl {
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(4 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kRequest;
+};
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>> : public std::true_type {};
+template <>
+struct IsFidlType<::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>> {
+  static constexpr bool kHasServerToClientBody = true;
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(4 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kResponse;
+};
+template <>
+struct TypeTraits<::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>> {
+  static constexpr bool kHasServerToClientBody = true;
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 4;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kResponse;
+};
+}  // namespace fidl
+
+template <>
+struct ::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>> final
+    : public ::fidl::internal::DriverMessageStorageBase<::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_drivertwoway::DriverComposesChannel::Echo>>> {};
+
+template <>
+struct ::fidl::internal::WireResultUnwrap<::test_drivertwoway::DriverComposesChannel::Echo> {
+  using Type = ::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>;
+};
+
+template <>
+class [[nodiscard]] ::fdf::WireUnownedResult<::test_drivertwoway::DriverComposesChannel::Echo> final : public ::fidl::BaseWireResult<::test_drivertwoway::DriverComposesChannel::Echo> {
+ public:
+  explicit WireUnownedResult(::fdf::UnownedClientEnd<::test_drivertwoway::DriverComposesChannel> client_end, const ::fdf::Arena& arena, ::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo>* request);
+  explicit WireUnownedResult(::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>* response)
+      : ::fidl::BaseWireResult<::test_drivertwoway::DriverComposesChannel::Echo>(fidl::Status::Ok()), decoded_(response) {
+    ExtractValueFromDecoded(decoded_.pointer());
+  }
+
+  explicit WireUnownedResult(
+      ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>>>&& decoded,
+      ::fidl::internal::MessageStorageViewBase* storage_view) : ::fidl::BaseWireResult<::test_drivertwoway::DriverComposesChannel::Echo>(::fidl::internal::StatusFromResult(decoded)),
+                                                                arena_(::fidl::internal::TakeDriverArenaFromStorage(storage_view)) {
+    if (decoded.is_ok()) {
+      decoded_ = std::move(decoded.value());
+      ExtractValueFromDecoded(decoded_.pointer());
+    }
+  }
+
+  explicit WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_drivertwoway::DriverComposesChannel::Echo>(result) {}
+  WireUnownedResult(WireUnownedResult&&) = default;
+  WireUnownedResult(const WireUnownedResult&) = delete;
+  WireUnownedResult& operator=(WireUnownedResult&&) = default;
+  WireUnownedResult* operator=(const WireUnownedResult&) = delete;
+  ~WireUnownedResult() = default;
+  fdf::Arena& arena() {
+    ZX_ASSERT(ok());
+    return arena_;
+  }
+
+ private:
+  ::fdf::Arena arena_{nullptr};
+  ::fidl::DecodedValue<::fidl::WireResponse<::test_drivertwoway::DriverComposesChannel::Echo>> decoded_;
+};
+
+template <>
+class ::fidl::internal::WireEventHandlerInterface<::test_drivertwoway::DriverComposesChannel> : public ::fidl::internal::BaseEventHandlerInterface {
+ public:
+  WireEventHandlerInterface() = default;
+  virtual ~WireEventHandlerInterface() = default;
+};
+
+template <>
+class ::fdf::WireAsyncEventHandler<::test_drivertwoway::DriverComposesChannel>
+    : public ::fidl::internal::WireEventHandlerInterface<::test_drivertwoway::DriverComposesChannel>, public ::fidl::internal::AsyncEventHandler {
+ public:
+  WireAsyncEventHandler() = default;
+};
+
+template <>
+class ::fidl::internal::WireEventDispatcher<::test_drivertwoway::DriverComposesChannel> final : public ::fidl::internal::IncomingEventDispatcher<::fidl::internal::WireEventHandlerInterface<::test_drivertwoway::DriverComposesChannel>> {
+ public:
+  explicit WireEventDispatcher(::fidl::internal::WireEventHandlerInterface<::test_drivertwoway::DriverComposesChannel>* event_handler);
+};
+
+template <>
+class ::fidl::internal::WireSyncBufferClientImpl<::test_drivertwoway::DriverComposesChannel> final : public ::fdf::internal::SyncEndpointBufferVeneer<::fidl::internal::WireSyncBufferClientImpl<::test_drivertwoway::DriverComposesChannel>> {
+ public:
+  // Caller provides the backing storage for FIDL message via an argument to `.buffer()`.
+  ::fdf::WireUnownedResult<::test_drivertwoway::DriverComposesChannel::Echo>
+  Echo(uint32_t val) {
+    ::fidl::internal::TransactionalRequest<::test_drivertwoway::DriverComposesChannel::Echo> _request{val};
+    return ::fdf::WireUnownedResult<::test_drivertwoway::DriverComposesChannel::Echo>(_client_end(), _arena(), &_request);
+  }
+
+ private:
+  ::fdf::UnownedClientEnd<::test_drivertwoway::DriverComposesChannel> _client_end() const {
+    return ::fdf::UnownedClientEnd<::test_drivertwoway::DriverComposesChannel>(
+        _transport().get<::fidl::internal::DriverTransport>());
+  }
+};
+
+template <>
+class ::fidl::internal::WireCompleterImpl<::test_drivertwoway::DriverComposesChannel::Echo> : public ::fdf::internal::CompleterImplBase<::test_drivertwoway::DriverComposesChannel::Echo> {
+ public:
+  using CompleterImplBase::CompleterImplBase;
+};
+
+template <>
+class ::fidl::internal::WireBufferCompleterImpl<::test_drivertwoway::DriverComposesChannel::Echo> : public ::fdf::internal::BufferCompleterImplBase {
+ public:
+  using BufferCompleterImplBase::BufferCompleterImplBase;
+
+  void Reply(uint32_t val);
+
+ private:
+  void MakeReply(uint32_t val);
+};
+
+template <>
+class ::fidl::internal::WireCompleterBase<::test_drivertwoway::DriverComposesChannel::Echo> : public ::fidl::CompleterBase, public ::fidl::internal::WireCompleterImpl<::test_drivertwoway::DriverComposesChannel::Echo> {
+ public:
+  WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply)
+      : CompleterBase(transaction, owned, expects_reply),
+        WireCompleterImpl(this) {}
+  WireCompleterBase(WireCompleterBase&& other) noexcept
+      : CompleterBase(std::move(other)), WireCompleterImpl(this) {}
+  WireCompleterBase& operator=(WireCompleterBase&& other) noexcept {
+    CompleterBase::operator=(std::move(other));
+    WireCompleterImpl::_set_core(this);
+    return *this;
+  }
+};
+
+// Pure-virtual interface to be implemented by a server.
+// This interface uses typed channels (i.e. |::fdf::ClientEnd<::test_drivertwoway::DriverComposesChannel>|
+// and |::fdf::ServerEnd<::test_drivertwoway::DriverComposesChannel>|).
+template <>
+class ::fdf::WireServer<::test_drivertwoway::DriverComposesChannel> : public ::fidl::internal::IncomingMessageDispatcher {
+ public:
+  WireServer() = default;
+  virtual ~WireServer() = default;
+
+  // The FIDL protocol type that is implemented by this server.
+  using _EnclosingProtocol = ::test_drivertwoway::DriverComposesChannel;
+
+  using Handler = fidl::ProtocolHandler<::test_drivertwoway::DriverComposesChannel>;
+
+  using EchoCompleter = ::fidl::internal::WireCompleter<::test_drivertwoway::DriverComposesChannel::Echo>;
+  using EchoRequestView = ::test_drivertwoway::wire::ChannelBaseEchoRequest*;
+
+  virtual void Echo(
+      ::test_drivertwoway::wire::ChannelBaseEchoRequest* request,
+      fdf::Arena& arena,
+      EchoCompleter::Sync& completer) = 0;
+
+  // |bind_handler| returns a handler that binds incoming connections to this
+  // server implementation.
+  //
+  // The returned handler borrows the server instance.
+  // The server must outlive the provided |dispatcher|. Only after
+  // the dispatcher is shutdown will it be safe to destroy the servers.
+  // The server should not be moved.
+  Handler bind_handler(fdf_dispatcher_t* dispatcher);
+
+ private:
+  void dispatch_message(
+      ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+      ::fidl::internal::MessageStorageViewBase* storage_view) final;
+};
+
+template <>
 class ::fidl::internal::WireWeakOnewayBufferClientImpl<::test_drivertwoway::TwoWay> : public ::fdf::internal::BufferClientImplBase {
  public:
   using BufferClientImplBase::BufferClientImplBase;
@@ -365,6 +959,100 @@ class ::fidl::internal::WireWeakBufferEventSender<::test_drivertwoway::TwoWay> :
 template <>
 class ::fidl::internal::WireBufferEventSender<::test_drivertwoway::TwoWay>
     : public ::fdf::internal::SyncEndpointBufferVeneer<::fidl::internal::WireBufferEventSender<::test_drivertwoway::TwoWay>> {
+ public:
+  using SyncEndpointBufferVeneer::SyncEndpointBufferVeneer;
+};
+
+template <>
+class ::fidl::internal::WireWeakOnewayBufferClientImpl<::test_drivertwoway::DiscoverableDriverProtocol> : public ::fdf::internal::BufferClientImplBase {
+ public:
+  using BufferClientImplBase::BufferClientImplBase;
+};
+
+template <>
+class ::fidl::internal::WireWeakAsyncBufferClientImpl<::test_drivertwoway::DiscoverableDriverProtocol> final : public ::fidl::internal::WireWeakOnewayBufferClientImpl<::test_drivertwoway::DiscoverableDriverProtocol> {
+ public:
+  using WireWeakOnewayBufferClientImpl::WireWeakOnewayBufferClientImpl;
+
+  // Caller provides the backing storage for FIDL message.
+  ::fidl::internal::WireBufferThenable<::test_drivertwoway::DiscoverableDriverProtocol::Add> Add(uint16_t addend1, uint16_t addend2);
+};
+
+template <>
+class ::fidl::internal::WireWeakOnewayClientImpl<::test_drivertwoway::DiscoverableDriverProtocol> : public ::fidl::internal::ClientImplBase {
+ public:
+  WireWeakOnewayClientImpl(fidl::internal::ClientBase* client_base, const fdf::Arena& arena)
+      : ClientImplBase(client_base), arena_(arena) {}
+
+ protected:
+  const ::fdf::Arena& arena_;
+};
+
+template <>
+class ::fidl::internal::WireWeakSyncClientImpl<::test_drivertwoway::DiscoverableDriverProtocol> final : public ::fidl::internal::WireWeakOnewayClientImpl<::test_drivertwoway::DiscoverableDriverProtocol> {
+ public:
+  using WireWeakOnewayClientImpl::WireWeakOnewayClientImpl;
+
+  // Allocates 48 bytes of message buffer on the stack. No heap allocation necessary.
+  ::fdf::WireUnownedResult<::test_drivertwoway::DiscoverableDriverProtocol::Add> Add(uint16_t addend1, uint16_t addend2);
+};
+
+template <>
+class ::fidl::internal::WireWeakBufferEventSender<::test_drivertwoway::DiscoverableDriverProtocol> : public ::fdf::internal::WeakBufferEventSenderBase {
+ public:
+  using WeakBufferEventSenderBase::WeakBufferEventSenderBase;
+};
+
+template <>
+class ::fidl::internal::WireBufferEventSender<::test_drivertwoway::DiscoverableDriverProtocol>
+    : public ::fdf::internal::SyncEndpointBufferVeneer<::fidl::internal::WireBufferEventSender<::test_drivertwoway::DiscoverableDriverProtocol>> {
+ public:
+  using SyncEndpointBufferVeneer::SyncEndpointBufferVeneer;
+};
+
+template <>
+class ::fidl::internal::WireWeakOnewayBufferClientImpl<::test_drivertwoway::DriverComposesChannel> : public ::fdf::internal::BufferClientImplBase {
+ public:
+  using BufferClientImplBase::BufferClientImplBase;
+};
+
+template <>
+class ::fidl::internal::WireWeakAsyncBufferClientImpl<::test_drivertwoway::DriverComposesChannel> final : public ::fidl::internal::WireWeakOnewayBufferClientImpl<::test_drivertwoway::DriverComposesChannel> {
+ public:
+  using WireWeakOnewayBufferClientImpl::WireWeakOnewayBufferClientImpl;
+
+  // Caller provides the backing storage for FIDL message.
+  ::fidl::internal::WireBufferThenable<::test_drivertwoway::DriverComposesChannel::Echo> Echo(uint32_t val);
+};
+
+template <>
+class ::fidl::internal::WireWeakOnewayClientImpl<::test_drivertwoway::DriverComposesChannel> : public ::fidl::internal::ClientImplBase {
+ public:
+  WireWeakOnewayClientImpl(fidl::internal::ClientBase* client_base, const fdf::Arena& arena)
+      : ClientImplBase(client_base), arena_(arena) {}
+
+ protected:
+  const ::fdf::Arena& arena_;
+};
+
+template <>
+class ::fidl::internal::WireWeakSyncClientImpl<::test_drivertwoway::DriverComposesChannel> final : public ::fidl::internal::WireWeakOnewayClientImpl<::test_drivertwoway::DriverComposesChannel> {
+ public:
+  using WireWeakOnewayClientImpl::WireWeakOnewayClientImpl;
+
+  // Allocates 48 bytes of message buffer on the stack. No heap allocation necessary.
+  ::fdf::WireUnownedResult<::test_drivertwoway::DriverComposesChannel::Echo> Echo(uint32_t val);
+};
+
+template <>
+class ::fidl::internal::WireWeakBufferEventSender<::test_drivertwoway::DriverComposesChannel> : public ::fdf::internal::WeakBufferEventSenderBase {
+ public:
+  using WeakBufferEventSenderBase::WeakBufferEventSenderBase;
+};
+
+template <>
+class ::fidl::internal::WireBufferEventSender<::test_drivertwoway::DriverComposesChannel>
+    : public ::fdf::internal::SyncEndpointBufferVeneer<::fidl::internal::WireBufferEventSender<::test_drivertwoway::DriverComposesChannel>> {
  public:
   using SyncEndpointBufferVeneer::SyncEndpointBufferVeneer;
 };

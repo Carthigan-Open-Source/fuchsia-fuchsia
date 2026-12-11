@@ -76,6 +76,16 @@ test_protocolpayloads_MainProtocol_TwoWayAnonWithError_ResponseOutOfLine {
 test_protocolpayloads_MainProtocol_TwoWayAnonWithError_ResponseHandles {
     void void
 } [packed]
+test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultInLine [
+    responseInLine fidl_union_member[1, test_protocolpayloads_LocalStructPayloadInLine]
+    err fidl_union_member[2, int32]
+]
+test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultOutOfLine [
+    responseOutOfLine test_protocolpayloads_LocalStructPayloadOutOfLine
+][varlen]
+test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultHandles [
+    response test_protocolpayloads_LocalStructPayloadHandles
+][varlen]
 test_protocolpayloads_MainProtocol_TwoWayAnonWithError_ResultInLine [
     responseInLine fidl_union_member[1, test_protocolpayloads_MainProtocol_TwoWayAnonWithError_ResponseInLine]
     err fidl_union_member[2, int32]
@@ -187,6 +197,20 @@ test_protocolpayloads_MainProtocolTwoWayLocalWithErrorResponse {
 test_protocolpayloads_MainProtocolTwoWayLocalWithErrorResponseHandles {
     void void
 } [packed]
+test_protocolpayloads_MainProtocolTwoWayAliasWithErrorRequest {
+    hdr fidl_message_header[282935723361652603]
+    a int32
+    b int32
+} [packed]
+test_protocolpayloads_MainProtocolTwoWayAliasWithErrorRequestHandles {
+    void void
+} [packed]
+test_protocolpayloads_MainProtocolTwoWayAliasWithErrorResponse {
+    hdr fidl_message_header[282935723361652603]
+} [packed]
+test_protocolpayloads_MainProtocolTwoWayAliasWithErrorResponseHandles {
+    void void
+} [packed]
 test_protocolpayloads_MainProtocolOnLocalEvent {
     hdr fidl_message_header[5135782819583756313]
     a int32
@@ -295,6 +319,7 @@ zx_channel_read$test_protocolpayloads_MainProtocolOnComposed(handle zx_chan_test
 zx_channel_write$test_protocolpayloads_MainProtocolOneWayLocal(handle zx_chan_test_protocolpayloads_MainProtocol_client, options const[0], bytes ptr[in, test_protocolpayloads_MainProtocolOneWayLocalRequest], num_bytes bytesize[bytes], handles ptr[in, test_protocolpayloads_MainProtocolOneWayLocalRequestHandles], num_handles bytesize[handles])
 zx_channel_call$test_protocolpayloads_MainProtocolTwoWayLocal(handle zx_chan_test_protocolpayloads_MainProtocol_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocolpayloads_MainProtocolTwoWayLocalRequest, test_protocolpayloads_MainProtocolTwoWayLocalRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocolpayloads_MainProtocolTwoWayLocalResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 zx_channel_call$test_protocolpayloads_MainProtocolTwoWayLocalWithError(handle zx_chan_test_protocolpayloads_MainProtocol_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocolpayloads_MainProtocolTwoWayLocalWithErrorRequest, test_protocolpayloads_MainProtocolTwoWayLocalWithErrorRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocolpayloads_MainProtocolTwoWayLocalWithErrorResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+zx_channel_call$test_protocolpayloads_MainProtocolTwoWayAliasWithError(handle zx_chan_test_protocolpayloads_MainProtocol_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocolpayloads_MainProtocolTwoWayAliasWithErrorRequest, test_protocolpayloads_MainProtocolTwoWayAliasWithErrorRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocolpayloads_MainProtocolTwoWayAliasWithErrorResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 zx_channel_read$test_protocolpayloads_MainProtocolOnLocal(handle zx_chan_test_protocolpayloads_MainProtocol_client, options const[0], bytes ptr[out, array[int8, ZX_CHANNEL_MAX_MSG_BYTES]], num_bytes bytesize[bytes], handles ptr[out, test_protocolpayloads_MainProtocolOnLocalEventHandles], num_handles bytesize[handles], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 zx_channel_write$test_protocolpayloads_MainProtocolOneWayImport(handle zx_chan_test_protocolpayloads_MainProtocol_client, options const[0], bytes ptr[in, test_protocolpayloads_MainProtocolOneWayImportRequest], num_bytes bytesize[bytes], handles ptr[in, test_protocolpayloads_MainProtocolOneWayImportRequestHandles], num_handles bytesize[handles])
 zx_channel_call$test_protocolpayloads_MainProtocolTwoWayImport(handle zx_chan_test_protocolpayloads_MainProtocol_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocolpayloads_MainProtocolTwoWayImportRequest, test_protocolpayloads_MainProtocolTwoWayImportRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocolpayloads_MainProtocolTwoWayImportResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])

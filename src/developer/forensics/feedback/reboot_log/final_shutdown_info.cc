@@ -737,6 +737,15 @@ FinalShutdownInfo FinalShutdownInfo::MakeFinalShutdownInfo(
     case HwShutdownReason::kWatchdog:
       return FinalShutdownInfo(FinalShutdownReason::kHwWatchdog, uptime, runtime);
     case HwShutdownReason::kBrownout:
+      // A brownout recorded after a graceful poweroff (e.g., battery drain while powered off)
+      // should not override the graceful poweroff reason unless Zircon recorded a crash or
+      // interrupted shutdown (such as kUnknown when RAM survives a mid-poweroff brownout).
+      if ((zircon_reason == ZirconShutdownReason::kNoCrash ||
+           zircon_reason == ZirconShutdownReason::kNotSet) &&
+          graceful_shutdown_info.has_value() &&
+          graceful_shutdown_info->action == GracefulShutdownAction::kPoweroff) {
+        break;
+      }
       return FinalShutdownInfo(FinalShutdownReason::kBrownout, uptime, runtime);
     case HwShutdownReason::kUserHardReset:
       return FinalShutdownInfo(FinalShutdownReason::kUserHardReset, uptime, runtime);

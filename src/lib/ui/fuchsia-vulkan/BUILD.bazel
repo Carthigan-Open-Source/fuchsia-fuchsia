@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_build_info//:args.bzl", "target_cpu")
-load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component_manifest",
@@ -17,22 +15,13 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
-cc_import(
-    name = "libvulkan",
-    interface_library = "@fuchsia_in_tree_idk//arch/" + target_cpu + ":lib/libvulkan.so",
-    shared_library = "@fuchsia_in_tree_idk//arch/" + target_cpu + ":debug/libvulkan.so",
-    target_compatible_with = ["@platforms//os:fuchsia"],
-)
-
 rustc_library(
     name = "fuchsia-vulkan",
     srcs = ["src/lib.rs"],
     edition = "2024",
-    link_deps = [
-        ":libvulkan",  # @bazel2gn:path_overwrite://src/lib/vulkan
-    ],
+    link_deps = ["//src/lib/vulkan"],
     proc_macro_deps = ["//third_party/rust_crates/vendor:derivative"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/rust/zx",
         "//third_party/rust_crates/vendor:vk-sys",
@@ -47,7 +36,8 @@ rustc_test(
     # Explicit link_deps puts libvulkan.so in default_runfiles for
     # fx_packaged_binary; skip in bazel2gn since `crate` already supplies it.
     # @bazel2gn:skip
-    link_deps = [":libvulkan"],
+    link_deps = ["//src/lib/vulkan"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
 fx_packaged_binary(

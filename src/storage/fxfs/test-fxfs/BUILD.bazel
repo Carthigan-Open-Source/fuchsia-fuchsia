@@ -19,6 +19,14 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["meta/test-fxfs.shard.cml"],
+    visibility = [
+        "//src/starnix:__subpackages__",
+        "//src/starnix/tests:__pkg__",
+    ],
+)
+
 fx_component_manifest(
     name = "test-fxfs-manifest",
     component_name = "test-fxfs",

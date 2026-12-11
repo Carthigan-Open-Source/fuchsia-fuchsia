@@ -333,6 +333,40 @@ async fn tcp_socket_shutdown_listener<I: TestIpExt>(name: &str) {
 }
 
 #[netstack_test]
+#[variant(I, Ip)]
+async fn tcp_socket_shutdown_listener_clears_incoming<I: TestIpExt>(name: &str) {
+    let sandbox = netemul::TestSandbox::new().expect("failed to create sandbox");
+    let host = sandbox.create_netstack_realm::<Netstack3, _>(name).expect("failed to create realm");
+
+    let addr = std::net::SocketAddr::from((I::LOOPBACK_ADDRESS.to_ip_addr(), 8080));
+    let listener = host
+        .stream_socket(I::DOMAIN, fposix_socket::StreamSocketProtocol::Tcp)
+        .await
+        .expect("create TCP socket");
+    listener.bind(&addr.into()).expect("bind");
+    listener.listen(1).expect("listen");
+
+    let proxy = fposix_socket::StreamSocketProxy::new(fidl::AsyncChannel::from_channel(
+        fdio::clone_channel(&listener).expect("clone channel"),
+    ));
+    let fposix_socket::StreamSocketDescribeResponse { socket, .. } =
+        proxy.describe().await.expect("describe");
+    let zx_socket = socket.expect("zircon socket");
+
+    let _conn = fasync::net::TcpStream::connect_in_realm(&host, addr).await.expect("connect");
+
+    let incoming = zx::Signals::from_bits(fposix_socket::SIGNAL_STREAM_INCOMING).unwrap();
+    let _: zx::Signals =
+        fasync::OnSignals::new(&zx_socket, incoming).await.expect("wait for incoming");
+
+    listener.shutdown(std::net::Shutdown::Read).expect("shutdown");
+    assert_matches!(
+        zx_socket.wait_one(incoming, zx::MonotonicInstant::INFINITE_PAST),
+        zx::WaitResult::TimedOut(_)
+    );
+}
+
+#[netstack_test]
 async fn tcpv4_tcpv6_listeners_coexist(name: &str) {
     let sandbox = netemul::TestSandbox::new().expect("failed to create sandbox");
     let net = sandbox.create_network("net").await.expect("failed to create network");

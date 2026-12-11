@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
@@ -51,6 +52,19 @@ fx_cc_library(
     ],
 )
 # LINT.ThenChange(//src/lib/vulkan/BUILD.gn:vulkan_targets | //src/lib/vulkan/BUILD.gn:vulkan_hpp)
+
+# Disables UBSan's function sanitizer, which flags calls through Vulkan-Hpp's
+# `vk::PFN_*` function pointer types as mismatched with the C `PFN_*` types.
+# GN applies `-fno-sanitize=function` to every Vulkan loader user via the
+# `vulkan_loader_config` public config in //third_party/Vulkan-Loader/src, but
+# Bazel `copts` do not propagate to dependents, so Vulkan-Hpp C++ targets that
+# run under UBSan should list this in `build_flags`.
+# @bazel2gn:skip
+build_flags(
+    name = "no_sanitize_function",
+    cflags = ["-fno-sanitize=function"],
+    visibility = ["//:__subpackages__"],
+)
 
 # Provides the Vulkan validation layer module and its JSON manifest.
 alias(

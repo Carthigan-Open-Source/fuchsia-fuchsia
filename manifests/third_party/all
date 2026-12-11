@@ -108,7 +108,7 @@
     <project name="third_party/crashpad"
              path="third_party/crashpad/src"
              remote="https://fuchsia.googlesource.com/third_party/crashpad"
-             revision="0d052c87d0b1af68088a5cd4f2611baecd2ee451"
+             revision="36cad3aa9022e59a30ef1012f71e9d3c25cd876b"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="chromium/mini_chromium"
              path="third_party/mini_chromium/src"
@@ -174,7 +174,7 @@
              path="third_party/shac-project/generic-checks/src"
              remote="https://fuchsia.googlesource.com/shac-project/generic-checks"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="f547fe4fcaca5fd534a44dd78abda10cb35b3b62"/>
+             revision="e9675b4736134026a39ccc26e407e03734161f19"/>
     <project name="third_party/shac-project/fuchsia-checks"
              path="third_party/shac-project/fuchsia-checks/src"
              remote="https://fuchsia.googlesource.com/shac-project/fuchsia-checks"
@@ -296,7 +296,7 @@
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
-             revision="ed92f0ba0ab127422f6fd721bbc5cee74a86d000"/>
+             revision="310c4ef1b68fe3b54b0aeb0c0c10a4d912a2bf65"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
              revision="08cf78a72edb46eb528fd9b223105276b4116a44"
@@ -411,12 +411,12 @@
              path="third_party/perfetto"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/perfetto"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="1c5552801019779396683c9e4dd3e5f1cdaad96e" />
+             revision="b829597a1d5e58e5fdd713043c4ae2c1328b1306" />
     <project name="third_party/pigweed"
              path="third_party/pigweed/src"
              remote="https://fuchsia.googlesource.com/third_party/pigweed.googlesource.com/pigweed/pigweed"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="f3a66565bb5557ec40eb8c72fd8de009021dbf46"/>
+             revision="51cfd9153db29f6872df9de986d8729ffd6afd5f"/>
     <project name="third_party/github.com/google/python_portpicker"
              path="third_party/python_portpicker/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/python_portpicker"
@@ -431,7 +431,7 @@
     <project name="protobuf-gn"
              path="build/secondary/third_party/protobuf"
              remote="https://fuchsia.googlesource.com/protobuf-gn"
-             revision="7d409919a199abe7a629a43d0596c69efe589c1b"
+             revision="6b035a310dfe295086762f024a6af5f7a67d874e"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="third_party/github.com/wolever/parameterized"
              path="third_party/parameterized/src"

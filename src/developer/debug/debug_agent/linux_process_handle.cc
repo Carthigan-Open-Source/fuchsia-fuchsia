@@ -62,6 +62,11 @@ LinuxProcessHandle::LinuxProcessHandle(fxl::RefPtr<LinuxTask> task) : task_(std:
 
 LinuxProcessHandle::~LinuxProcessHandle() { task_->SetObserver(nullptr); }
 
+std::unique_ptr<ProcessHandle> LinuxProcessHandle::Duplicate() const {
+  // LinuxTask allows only one signal observer per PID.
+  return nullptr;
+}
+
 std::string LinuxProcessHandle::GetName() const {
   // Use only the module name. This process name will be used as the module name for the main
   // module so must not include the command line.

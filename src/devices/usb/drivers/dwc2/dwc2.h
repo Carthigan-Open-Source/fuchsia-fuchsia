@@ -154,12 +154,12 @@ class Dwc2 : public fdf::DriverBase2, public fidl::Server<fuchsia_hardware_usb_d
     void QueueRequests(QueueRequestsRequest& request,
                        QueueRequestsCompleter::Sync& completer) override;
     void CancelAll(CancelAllCompleter::Sync& completer) override {
-      CancelAll();
+      CancelAll(ZX_ERR_CANCELED);
       completer.Reply(fit::ok());
     }
 
     void QueueRequest(usb::FidlRequest request);
-    bool CancelAll();
+    bool CancelAll(zx_status_t status);
 
     // Requests waiting to be processed.
     std::queue<usb::RequestVariant> queued_reqs __TA_GUARDED(lock);

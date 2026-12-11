@@ -25,6 +25,22 @@ template <>
 struct fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult> {
   static std::ostream& Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult& value);
 };
+template <>
+struct fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> {
+  static std::ostream& Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> {
+  static std::ostream& Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> {
+  static std::ostream& Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> {
+  static std::ostream& Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& value);
+};
 
 namespace test_errorsyntax {
 
@@ -33,6 +49,14 @@ std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseO
 std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResponse& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& value);
 
 }  // namespace test_errorsyntax
 

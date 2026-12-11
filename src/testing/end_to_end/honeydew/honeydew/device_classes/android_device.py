@@ -12,6 +12,7 @@ import functools
 import ipaddress
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -54,6 +55,10 @@ _DEFAULT_TCP_ADB_SERIAL: str = (
     f"{_DEFAULT_TCP_ADB_HOST}:{_DEFAULT_TCP_ADB_PORT}"
 )
 _PONTIS_STATUS_TIMEOUT_SECS: float = 5.0
+_ADB_SERIAL_ENV_VAR = "HONEYDEW_ADB_SERIAL"
+_ADB_USE_SHARED_SERVER_ENV_VAR = "HONEYDEW_ADB_USE_SHARED_SERVER"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 _SCREEN_SIZE_ADB_TIMEOUT_SECS: float = 30.0
 
 _WAIT_FOR_DISCONNECT_TIMEOUT_SECS: float = 10.0
@@ -66,6 +71,43 @@ _DEFAULT_BOOT_POLL_INTERVAL_SECS: float = 1.0
 # Bitmask for Settings.Global.STAY_ON_WHILE_PLUGGED_IN:
 # BATTERY_PLUGGED_AC (1) | BATTERY_PLUGGED_USB (2) | BATTERY_PLUGGED_WIRELESS (4).
 _STAY_ON_WHILE_PLUGGED_IN_ALL: str = "7"
+
+
+def _parse_bool_env(env_var: str) -> bool | None:
+    """Parses an optional boolean environment variable.
+
+    Args:
+        env_var: Name of the environment variable to inspect.
+
+    Returns:
+        True or False if `env_var` is set to a recognized boolean string, or
+        None if `env_var` is unset.
+
+    Raises:
+        errors.ConfigError: If `env_var` is set to an unrecognized value.
+    """
+    raw = os.getenv(env_var)
+    if raw is None:
+        return None
+    normalized = raw.strip().lower()
+    if normalized in _TRUTHY_ENV_VALUES:
+        return True
+    if normalized in _FALSY_ENV_VALUES:
+        return False
+    raise errors.ConfigError(
+        f"Invalid {env_var} value: {raw!r}. Expected a boolean "
+        "('1'/'0', 'true'/'false', 'yes'/'no', or 'on'/'off')."
+    )
+
+
+def _parse_non_empty_serial(value: Any, source: str) -> str:
+    """Validates and normalizes a non-empty ADB serial override."""
+    if isinstance(value, str) and (stripped := value.strip()):
+        return stripped
+    raise errors.ConfigError(
+        f"Invalid ADB serial from {source}: {value!r}. "
+        "Expected a non-empty string."
+    )
 
 
 def _parse_screen_size(screen_size: Any) -> ui_types.Size | None:
@@ -130,7 +172,9 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                     "configure_on_boot": bool,  # Default True; applies post-boot settings
                     "transports": {
                         "adb": {
+                            "serial": str,  # Optional manual override for ADB serial or TCP host:port
                             "use_adb_usb": bool,  # Prefer USB serial over IP
+                            "run_isolated_server": bool,  # Default True; set False to reuse host port-5037 server
                         }
                     }
                 }
@@ -398,10 +442,22 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
     def adb(self) -> adb_transport.Adb:
         """Returns the ADB transport object.
 
+        Supports generic runtime environment overrides that take precedence over
+        `honeydew_config`:
+        - `HONEYDEW_ADB_SERIAL`: Explicit ADB serial or TCP `<host>:<port>`
+          endpoint (overrides `transports.adb.serial` and auto-discovery).
+        - `HONEYDEW_ADB_USE_SHARED_SERVER`: Boolean (`1`/`true`/`yes`/`on` or
+          `0`/`false`/`no`/`off`) overriding `transports.adb.run_isolated_server`
+          so local remoting workflows (such as Cadmium, Pontis, or
+          `fx lease-infra-device adb`) can reuse the host's shared ADB server.
+
         Returns:
             ADB transport interface implementation.
 
         Raises:
+            errors.ConfigError: If `HONEYDEW_ADB_SERIAL`,
+                `HONEYDEW_ADB_USE_SHARED_SERVER`, or `transports.adb.serial`
+                contains an invalid value.
             errors.NotEnabledError: If ADB transport is not enabled.
             errors.NotSupportedError: If ADB transport is not supported by Fuchsia device.
         """
@@ -449,12 +505,46 @@ class AndroidDevice(fuchsia_device.FuchsiaDevice):
                 f"ADB transport is not enabled for '{self.device_name}'"
             )
 
-        use_adb_usb: bool = (
-            adb_config["use_adb_usb"]
-            if "use_adb_usb" in adb_config
-            else not (self._is_pontis_target() or self._is_loopback_target())
-        )
-        adb_serial: str = self._resolve_adb_serial(use_adb_usb=use_adb_usb)
+        use_shared_server_env = _parse_bool_env(_ADB_USE_SHARED_SERVER_ENV_VAR)
+        if use_shared_server_env is not None:
+            run_isolated_server = not use_shared_server_env
+            _LOGGER.info(
+                "Overriding ADB server mode for '%s' via %s: "
+                "run_isolated_server=%s",
+                self.device_name,
+                _ADB_USE_SHARED_SERVER_ENV_VAR,
+                run_isolated_server,
+            )
+
+        env_serial = os.getenv(_ADB_SERIAL_ENV_VAR)
+        if env_serial is not None:
+            adb_serial = _parse_non_empty_serial(
+                env_serial,
+                source=(
+                    f"environment variable '{_ADB_SERIAL_ENV_VAR}' "
+                    f"for '{self.device_name}'"
+                ),
+            )
+            _LOGGER.info(
+                "Using ADB serial override %r for '%s' from %s",
+                adb_serial,
+                self.device_name,
+                _ADB_SERIAL_ENV_VAR,
+            )
+        elif (configured_serial := adb_config.get("serial")) is not None:
+            adb_serial = _parse_non_empty_serial(
+                configured_serial,
+                source=f"transports.adb.serial for '{self.device_name}'",
+            )
+        else:
+            use_adb_usb: bool = (
+                adb_config["use_adb_usb"]
+                if "use_adb_usb" in adb_config
+                else not (
+                    self._is_pontis_target() or self._is_loopback_target()
+                )
+            )
+            adb_serial = self._resolve_adb_serial(use_adb_usb=use_adb_usb)
 
         # `AndroidDevice.adb` is a `cached_property` that only caches `"adb"` in
         # `self.__dict__` after this method returns. If `Adb.__init__()` triggers

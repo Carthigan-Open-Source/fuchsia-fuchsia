@@ -3,9 +3,7 @@
 // found in the LICENSE file.
 
 use crate::bpf::EbpfState;
-use crate::device::remote_block_device::RemoteBlockDeviceRegistry;
 use crate::device::{DeviceMode, DeviceRegistry};
-use crate::execution::CrashReporter;
 use crate::mm::{FutexTable, MappingSummary, MlockPinFlavor};
 use crate::power::{SuspendResumeManagerHandle, create_watcher_for_wake_events};
 use crate::ptrace::StopState;
@@ -35,7 +33,6 @@ use devicetree::RawDevicetree;
 use expando::Expando;
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, ProtocolMarker, create_endpoints};
 use fidl_fuchsia_component_runner::{ComponentControllerControlHandle, ComponentStopInfo};
-use fidl_fuchsia_feedback::CrashReporterProxy;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_memory_attribution as fattribution;
 use fidl_fuchsia_net_power as fnet_power;
@@ -366,9 +363,6 @@ pub struct Kernel {
     /// throughout the `namespace` module to statically enforce exclusive write access.
     pub mounts_lock: RwSeqLock<LockDepMutex<MountsWriteToken, MountsLevel>>,
 
-    /// The registry of block devices backed by a remote fuchsia.io file.
-    pub remote_block_device_registry: Arc<RemoteBlockDeviceRegistry>,
-
     /// The iptables used for filtering network packets.
     iptables: OnceLock<IpTables>,
 
@@ -451,9 +445,6 @@ pub struct Kernel {
 
     /// The manager for monitoring and reporting resources used by the kernel.
     pub memory_attribution_manager: MemoryAttributionManager,
-
-    /// Handler for crashing Linux processes.
-    pub crash_reporter: CrashReporter,
 
     /// When this kernel started shutting down, if it has. See `run_shutdown()`.
     shutdown_start: OnceLock<zx::MonotonicInstant>,
@@ -572,7 +563,6 @@ impl Kernel {
         system_limits: SystemLimits,
         container_namespace: ContainerNamespace,
         scheduler: SchedulerManager,
-        crash_reporter_proxy: Option<CrashReporterProxy>,
         inspect_node: fuchsia_inspect::Node,
         security_state: security::KernelState,
         time_adjustment_proxy: Option<AdjustSynchronousProxy>,
@@ -584,12 +574,6 @@ impl Kernel {
             SocketAddress::Vsock { port: x, cid: VMADDR_CID_HOST }
         });
 
-        let crash_reporter = CrashReporter::new(
-            &inspect_node,
-            crash_reporter_proxy,
-            zx::Duration::from_minutes(8),
-            features.crash_report_throttling,
-        );
         let hrtimer_manager = HrTimerManager::new(&inspect_node);
 
         let cpu_feature_flags =
@@ -622,7 +606,6 @@ impl Kernel {
             device_registry: Default::default(),
             container_namespace,
             mounts_lock: RwSeqLock::new(MountsWriteToken::new().into()),
-            remote_block_device_registry: Default::default(),
             iptables: OnceLock::new(),
             shared_futexes: FutexTable::default(),
             root_uts_ns: Arc::new(UtsNamespace::default().into()),
@@ -651,7 +634,6 @@ impl Kernel {
             mounts: Mounts::new(),
             hrtimer_manager,
             memory_attribution_manager: MemoryAttributionManager::new(kernel.clone()),
-            crash_reporter,
             shutdown_start: OnceLock::new(),
             container_control_handle: Default::default(),
             ebpf_state: Default::default(),
@@ -1645,7 +1627,6 @@ mod test {
                 SystemLimits::default(),
                 container_namespace,
                 SchedulerManager::empty_for_tests(),
-                None,
                 inspect_node,
                 security_state,
                 /* time_adjustment_proxy = */ None,
@@ -1839,7 +1820,6 @@ mod test {
                 SystemLimits::default(),
                 real_ns,
                 SchedulerManager::empty_for_tests(),
-                None,
                 real_inspect_node,
                 real_security_state,
                 /* time_adjustment_proxy = */ None,

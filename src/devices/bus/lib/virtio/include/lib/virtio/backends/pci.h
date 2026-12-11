@@ -9,10 +9,12 @@
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/virtio/backends/backend.h>
 #include <lib/zx/port.h>
+#include <lib/zx/result.h>
 #include <zircon/compiler.h>
 
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 
 #include <fbl/macros.h>
 
@@ -170,21 +172,21 @@ class PciModernBackend : public PciBackend {
   // The dtor handles cleanup of allocated bars because we cannot tear down
   // the mappings safely while the virtio device is being used by a driver.
   ~PciModernBackend() override = default;
-  zx_status_t Init() final;
+  zx_status_t Init() final __TA_EXCLUDES(lock());
 
-  void DriverStatusOk() final;
-  void DriverStatusAck() final;
-  void DeviceReset() final;
-  void WaitForDeviceReset() final;
+  void DriverStatusOk() final __TA_EXCLUDES(lock());
+  void DriverStatusAck() final __TA_EXCLUDES(lock());
+  void DeviceReset() final __TA_EXCLUDES(lock());
+  void WaitForDeviceReset() final __TA_EXCLUDES(lock());
   uint32_t IsrStatus() final;
-  uint64_t ReadFeatures() final;
-  void SetFeatures(uint64_t bitmap) final;
-  zx_status_t ConfirmFeatures() final;
+  uint64_t ReadFeatures() final __TA_EXCLUDES(lock());
+  void SetFeatures(uint64_t bitmap) final __TA_EXCLUDES(lock());
+  zx_status_t ConfirmFeatures() final __TA_EXCLUDES(lock());
   zx_status_t ReadVirtioCap(uint8_t offset, virtio_pci_cap* cap);
   zx_status_t ReadVirtioCap64(uint8_t cap_config_offset, virtio_pci_cap& cap,
                               virtio_pci_cap64* cap64_out);
 
-  zx_status_t GetSharedMemoryVmo(zx::vmo* vmo_out) override;
+  zx_status_t GetSharedMemoryVmo(zx::vmo* vmo_out) override __TA_EXCLUDES(lock());
 
   // These handle writing to/from a device's device config to allow derived
   // virtio devices to work with fields only they know about.
@@ -199,32 +201,43 @@ class PciModernBackend : public PciBackend {
 
   // Callbacks called during PciBackend's parsing of capabilities in Bind()
   void CommonCfgCallbackLocked(const virtio_pci_cap_t& cap) __TA_REQUIRES(lock());
-  void NotifyCfgCallbackLocked(const virtio_pci_cap_t& cap) __TA_REQUIRES(lock());
+  void NotifyCfgCallbackLocked(const virtio_pci_cap_t& cap, uint32_t notify_off_mul)
+      __TA_REQUIRES(lock());
   void IsrCfgCallbackLocked(const virtio_pci_cap_t& cap) __TA_REQUIRES(lock());
   void DeviceCfgCallbackLocked(const virtio_pci_cap_t& cap) __TA_REQUIRES(lock());
-  void PciCfgCallbackLocked(const virtio_pci_cap_t& cap) __TA_REQUIRES(lock());
   void SharedMemoryCfgCallbackLocked(const virtio_pci_cap_t& cap, uint64_t offset, uint64_t length)
       __TA_REQUIRES(lock());
 
   // Handle the virtio queues for the device. Due to configuration layouts changing
   // depending on backend this has to be handled by the backend itself.
-  uint16_t GetRingSize(uint16_t index) final;
+  uint16_t GetRingSize(uint16_t index) final __TA_EXCLUDES(lock());
   zx_status_t SetRing(uint16_t index, uint16_t count, zx_paddr_t pa_desc, zx_paddr_t pa_avail,
-                      zx_paddr_t pa_used) final;
-  void RingKick(uint16_t ring_index) final;
+                      zx_paddr_t pa_used) final __TA_EXCLUDES(lock());
+  void RingKick(uint16_t ring_index) final __TA_EXCLUDES(lock());
 
  private:
   zx_status_t GetBarVmo(uint8_t bar, zx::vmo* vmo_out);
-  zx_status_t MapBar(uint8_t bar);
+  zx_status_t MapBar(uint8_t bar) __TA_REQUIRES(lock());
+  zx::result<fdf::MmioView> MapCapabilityView(uint8_t bar, uint64_t offset, uint64_t length,
+                                              size_t min_length) __TA_REQUIRES(lock());
+  template <typename T>
+  void ReadDeviceConfigLocked(uint16_t offset, T* value) __TA_REQUIRES(lock());
+  template <typename T>
+  void WriteDeviceConfigLocked(uint16_t offset, T value) __TA_REQUIRES(lock());
 
-  std::optional<fdf::MmioBuffer> bar_[6];
+  // Keep bar_ declared before any MmioView members so views are destroyed before
+  // the underlying BAR mappings are unmapped.
+  std::optional<fdf::MmioBuffer> bar_[6] __TA_GUARDED(lock());
 
-  uintptr_t notify_base_ = 0;
-  volatile uint32_t* isr_status_ = nullptr;
-  uintptr_t device_cfg_ __TA_GUARDED(lock()) = 0;
+  std::optional<fdf::MmioView> notify_mmio_ __TA_GUARDED(lock());
+  // Set once during Init() before Bind() returns and read-only in IsrStatus(),
+  // which runs without acquiring lock().
+  std::optional<fdf::MmioView> isr_status_mmio_;
+  std::optional<fdf::MmioView> device_cfg_mmio_ __TA_GUARDED(lock());
   MMIO_PTR volatile virtio_pci_common_cfg_t* common_cfg_ __TA_GUARDED(lock()) = nullptr;
-  uint32_t notify_off_mul_;
-  std::optional<uint8_t> shared_memory_bar_;
+  uint32_t notify_off_mul_ __TA_GUARDED(lock()) = 0;
+  std::optional<uint8_t> shared_memory_bar_ __TA_GUARDED(lock());
+  std::unordered_map<uint16_t, uint64_t> queue_notify_offsets_ __TA_GUARDED(lock());
 
   DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(PciModernBackend);
 };

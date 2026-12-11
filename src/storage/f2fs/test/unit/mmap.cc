@@ -27,7 +27,7 @@ TEST_F(MmapTest, GetVmo) {
     character = static_cast<uint8_t>(rand());
   }
 
-  FileTester::AppendToFile(test_file, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
 
   zx::vmo vmo;
   uint8_t read_buf[kBlockSize];
@@ -50,7 +50,7 @@ TEST_F(MmapTest, GetVmoSize) {
     character = static_cast<uint8_t>(rand());
   }
 
-  FileTester::AppendToFile(test_file, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
 
   // Create paged_vmo
   zx::vmo vmo;
@@ -60,7 +60,7 @@ TEST_F(MmapTest, GetVmoSize) {
       ZX_OK);
 
   // Increase file size
-  FileTester::AppendToFile(test_file, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
 
   // Get new Private VMO. paged_vmo size is increased.
   zx::vmo private_vmo;
@@ -98,7 +98,7 @@ TEST_F(MmapTest, GetVmoZeroSize) {
 TEST_F(MmapTest, GetVmoOnDirectory) {
   zx::vmo vmo;
   {
-    OpenVnode<Dir> test_dir = env_.CreateDir(root(), "dir");
+    TestDir test_dir = root().CreateDir("dir");
     ASSERT_TRUE(test_dir);
     ASSERT_EQ(
         test_dir->GetVmo(
@@ -117,7 +117,7 @@ TEST_F(MmapTest, GetVmoTruncatePartial) {
     memset(write_buf + (i * kBlockSize), static_cast<int>(i), kBlockSize);
   }
   File *test_vnode = &file();
-  FileTester::AppendToFile(test_vnode, write_buf, kBufferSize);
+  file_.Append(write_buf, kBufferSize);
   ASSERT_EQ(test_vnode->GetSize(), kBufferSize);
 
   zx::vmo vmo;
@@ -159,7 +159,7 @@ TEST_F(MmapTest, GetVmoTruncatePage) {
     memset(write_buf + (i * kBlockSize), static_cast<int>(i), kBlockSize);
   }
   File *test_vnode = &file();
-  FileTester::AppendToFile(test_vnode, write_buf, kBufferSize);
+  file_.Append(write_buf, kBufferSize);
   ASSERT_EQ(test_vnode->GetSize(), kBufferSize);
 
   zx::vmo vmo;
@@ -214,7 +214,7 @@ TEST_F(MmapTest, VmoRead) {
 
   File *test_vnode = &file();
   // trigger page fault to invoke Vnode::VmoRead()
-  FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
 
   zx::vmo vmo;
   uint8_t read_buf[kBlockSize];
@@ -238,7 +238,7 @@ TEST_F(MmapTest, VmoReadSizeException) {
   }
 
   File *test_vnode = &file();
-  FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
 
   zx::vmo vmo;
   uint8_t read_buf[kBlockSize];
@@ -250,7 +250,7 @@ TEST_F(MmapTest, VmoReadSizeException) {
   ASSERT_EQ(memcmp(read_buf, write_buf, kBlockSize), 0);
 
   // Append to file after mmap
-  FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
   memset(read_buf, 0, kBlockSize);
   vmo.read(read_buf, kBlockSize, kBlockSize);
   ASSERT_NE(memcmp(read_buf, write_buf, kBlockSize), 0);
@@ -269,7 +269,7 @@ TEST_F(MmapTest, AvoidPagedVmoRaceCondition) {
 
   File *test_vnode = &file();
   // trigger page fault to invoke Vnode::VmoRead()
-  FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
 
   // Clone a VMO from pager-backed VMO
   zx::vmo vmo;
@@ -286,7 +286,7 @@ TEST_F(MmapTest, AvoidPagedVmoRaceCondition) {
   ASSERT_EQ(test_vnode->HasPagedVmo(), true);
 
   // it should be able to handle page fault without any clones
-  FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
 
   // Make sure pager-backed VMO is not freed
   ASSERT_EQ(test_vnode->HasPagedVmo(), true);
@@ -301,7 +301,7 @@ TEST_F(MmapTest, ReleasePagedVmoInVnodeRecycle) TA_NO_THREAD_SAFETY_ANALYSIS {
   }
 
   File *test_vnode = &file();
-  FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
+  file_.Append(write_buf, kBlockSize);
 
   // Sync to remove vnode from dirty list.
   test_vnode->Writeback();

@@ -36,6 +36,7 @@ rustc_library("syscalls") {
   sources = [
     "lib.rs",
     "misc.rs",
+    "mm.rs",
     "reboot.rs",
   ]
   crate_name = "starnix_modules_syscalls"
@@ -51,6 +52,7 @@ rustc_library("syscalls") {
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
     "//sdk/rust/zx",
     "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
     "//src/starnix/kernel/core",
     "//src/starnix/lib/linux_uapi",
     "//src/starnix/lib/starnix_crypto",
@@ -68,26 +70,28 @@ rustc_test("syscalls_test") {
   sources = [
     "lib.rs",
     "misc.rs",
+    "mm.rs",
     "reboot.rs",
   ]
   source_root = "lib.rs"
   edition = "2024"
   deps = [
-    "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_rust",
-    "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
-    "//sdk/rust/zx",
-    "//src/lib/fuchsia-component",
-    "//src/starnix/kernel/core",
-    "//src/starnix/lib/linux_uapi",
-    "//src/starnix/lib/starnix_crypto",
-    "//src/starnix/lib/starnix_logging",
-    "//src/starnix/lib/starnix_sync",
-    "//src/starnix/lib/starnix_syscalls",
-    "//src/starnix/lib/starnix_types",
-    "//src/starnix/lib/starnix_uapi",
-    "//third_party/rust_crates:bstr",
-    "//third_party/rust_crates:zerocopy",
-  ]
+           "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_rust",
+           "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+           "//sdk/rust/zx",
+           "//src/lib/fuchsia-component",
+           "//src/lib/fuchsia-runtime",
+           "//src/starnix/kernel/core",
+           "//src/starnix/lib/linux_uapi",
+           "//src/starnix/lib/starnix_crypto",
+           "//src/starnix/lib/starnix_logging",
+           "//src/starnix/lib/starnix_sync",
+           "//src/starnix/lib/starnix_syscalls",
+           "//src/starnix/lib/starnix_types",
+           "//src/starnix/lib/starnix_uapi",
+           "//third_party/rust_crates:bstr",
+           "//third_party/rust_crates:zerocopy",
+         ] + [ "//src/lib/fuchsia" ]
   output_name = "starnix_modules_syscalls_lib_test"
   exclude_toolchain_tags = [
     "asan",

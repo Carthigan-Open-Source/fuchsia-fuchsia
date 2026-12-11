@@ -76,6 +76,7 @@ go_library(
         ":__subpackages__",
         # For e2e_test_libs in //build/config/BUILDCONFIG.gn.
         "//bundles/buildbot/core:__pkg__",
+        "//src/bringup/bin/console-launcher/qemu-tests:__pkg__",
         "//src/connectivity/network/testing/conformance/emulator:__pkg__",
         "//src/devices/block/drivers/ufs/test/e2e:__pkg__",
         "//src/recovery/simulator:__pkg__",

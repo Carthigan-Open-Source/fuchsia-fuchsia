@@ -432,7 +432,7 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
         });
 
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> captured_display_token;
-    if (image_importer_->config().enable_direct_to_display) {
+    if (image_importer_->SupportsDirectToDisplay()) {
       const display::WireBufferCollectionId display_collection_id =
           display::ToDisplayFidlBufferCollectionId(collection_id);
       EXPECT_CALL(
@@ -2535,6 +2535,168 @@ TEST_F(DisplayCompositorTest, ViewTreeRegeneratesForLinkChangeAfterRender) {
 
   auto second_snapshot = engine.GenerateViewTreeSnapshot(root);
   EXPECT_TRUE(std::holds_alternative<std::unique_ptr<view_tree::SubtreeSnapshot>>(second_snapshot));
+
+  flatland_display.reset();
+  RunLoopUntilIdle();
+
+  ExpectDisplayCleanup();
+}
+
+// Verifies that `Engine` regenerates the `ViewTree` while reusing `SceneState` when a leaf
+// session publishes `recompute_view_tree = true` and `recompute_scene_state = false` (hit-region
+// or debug-name updates), returns no-diff when both are false, and rebuilds both when a transform
+// moves.
+TEST_F(DisplayCompositorTest, LeafSessionHitRegionAndTransformUpdatesRegenerateViewTree) {
+  auto flatland_presenter =
+      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
+  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
+  auto link_system =
+      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
+
+  flatland::Engine engine(display_compositor_, flatland_presenter, uber_struct_system, link_system,
+                          inspect::Node(),
+                          /*get_root_transform=*/[]() -> std::optional<flatland::TransformHandle> {
+                            return std::nullopt;
+                          });
+
+  const display::DisplayId kDisplayId(1);
+  glm::uvec2 resolution(1024, 768);
+  auto display =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = kDisplayId.value()},
+                                         resolution.x, resolution.y, kMaxDisplayLayersCount);
+
+  // Set up mock coordinator expectations for AddDisplay().
+  next_layer_id_ = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(kMaxDisplayLayersCount + 1)
+      .WillRepeatedly(testing::Invoke(
+          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                     request,
+                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
+      .WillRepeatedly(Return(kPixelFormat));
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+
+  engine.AddDisplay(*display, /*num_vmos=*/0);
+  RunLoopUntilIdle();
+
+  const auto session_id = scheduling::GetNextSessionId();
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  auto uber_struct_queue = uber_struct_system->AllocateQueueForSession(session_id);
+  auto flatland_display = FlatlandDisplay::New(
+      std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
+      session_id, display,
+      /*destroy_display_function=*/[] {}, flatland_presenter, link_system, uber_struct_queue);
+
+  const flatland::TransformHandle root = flatland_display->root_transform();
+  const flatland::TransformHandle child(root.GetInstanceId(), root.GetTransformId() + 1);
+
+  zx::eventpair endpoint1, endpoint2;
+  ASSERT_EQ(zx::eventpair::create(0, &endpoint1, &endpoint2), ZX_OK);
+  const auto view_ref = std::make_shared<const flatland::ViewRef>(std::move(endpoint1));
+  const zx_koid_t view_koid = view_ref->koid();
+
+  // Publishes an `UberStruct` for a view that hit-tests only through `child`, renders a frame,
+  // and returns the generated view tree snapshot. The scene has no layers, so every frame prepares
+  // the `SceneState` and then skips rendering.
+  const auto present_and_generate = [&](uint64_t frame_number, types::RectangleF hit_region,
+                                        const char* debug_name, glm::vec2 child_translation,
+                                        bool recompute_view_tree, bool recompute_scene_state) {
+    auto uber_struct = std::make_unique<flatland::UberStruct>();
+    uber_struct->view_ref = view_ref;
+    uber_struct->debug_name = debug_name;
+    uber_struct->local_topology = {{root, 1}, {child, 0}};
+    uber_struct->local_matrices[child] = glm::translate(glm::mat3(1.f), child_translation);
+    uber_struct->local_hit_regions_map[child] = {flatland::HitRegion(hit_region)};
+    uber_struct_queue->Push(/*present_id=*/frame_number, std::move(uber_struct),
+                            recompute_view_tree, recompute_scene_state);
+    uber_struct_system->ForceUpdateAllSessions();
+
+    bool callback_called = false;
+    engine.RenderScheduledFrame(
+        frame_number, /*presentation_time=*/zx::time(static_cast<zx_time_t>(frame_number) * 1000),
+        flatland_display.get(),
+        [&callback_called](const scheduling::Timestamps&) { callback_called = true; });
+    // A skipped frame posts its callback to the dispatcher. Run it while `callback_called` is
+    // alive.
+    RunLoopUntilIdle();
+    EXPECT_TRUE(callback_called);
+    return engine.GenerateViewTreeSnapshot(root);
+  };
+
+  // Returns the views hit at `point`, front-most first.
+  const auto hit_test = [view_koid](const view_tree::SubtreeSnapshot& snapshot, glm::vec2 point) {
+    return snapshot.hit_tester(view_koid, point, /*is_semantic_hit_test=*/false).hits;
+  };
+  const types::RectangleF kInitialHitRegion({.x = 0.f, .y = 0.f, .width = 50.f, .height = 50.f});
+  const types::RectangleF kMovedHitRegion({.x = 60.f, .y = 60.f, .width = 50.f, .height = 50.f});
+
+  // Frame 1: the first frame builds the `SceneState` and the view tree.
+  {
+    auto snapshot_variant = present_and_generate(/*frame_number=*/1, kInitialHitRegion, "v1",
+                                                 /*child_translation=*/{0.f, 0.f},
+                                                 /*recompute_view_tree=*/true,
+                                                 /*recompute_scene_state=*/true);
+    EXPECT_EQ(engine.scene_state_for_test().rebuild_count, 1u);
+    ASSERT_TRUE(
+        std::holds_alternative<std::unique_ptr<view_tree::SubtreeSnapshot>>(snapshot_variant));
+    const auto& snapshot = std::get<std::unique_ptr<view_tree::SubtreeSnapshot>>(snapshot_variant);
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_EQ(snapshot->root, view_koid);
+    ASSERT_TRUE(snapshot->view_tree.contains(view_koid));
+    EXPECT_EQ(snapshot->view_tree.at(view_koid).debug_name, "v1");
+    EXPECT_THAT(hit_test(*snapshot, {25.f, 25.f}), testing::ElementsAre(view_koid));
+    EXPECT_TRUE(hit_test(*snapshot, {85.f, 85.f}).empty());
+  }
+
+  // Frame 2: an unchanged `UberStruct` that requests neither recomputation reuses the
+  // `SceneState` and answers "no diff".
+  {
+    auto snapshot_variant = present_and_generate(/*frame_number=*/2, kInitialHitRegion, "v1",
+                                                 /*child_translation=*/{0.f, 0.f},
+                                                 /*recompute_view_tree=*/false,
+                                                 /*recompute_scene_state=*/false);
+    EXPECT_EQ(engine.scene_state_for_test().rebuild_count, 1u);
+    EXPECT_TRUE(std::holds_alternative<view_tree::SubtreeSnapshotNoDiff>(snapshot_variant));
+  }
+
+  // Frame 3: new hit region and debug name, as published by a leaf session's `SetHitRegions()`
+  // and `SetDebugName()`. The `SceneState` is reused, but the view tree reads the new values.
+  {
+    auto snapshot_variant = present_and_generate(/*frame_number=*/3, kMovedHitRegion, "v2",
+                                                 /*child_translation=*/{0.f, 0.f},
+                                                 /*recompute_view_tree=*/true,
+                                                 /*recompute_scene_state=*/false);
+    EXPECT_EQ(engine.scene_state_for_test().rebuild_count, 1u);
+    ASSERT_TRUE(
+        std::holds_alternative<std::unique_ptr<view_tree::SubtreeSnapshot>>(snapshot_variant));
+    const auto& snapshot = std::get<std::unique_ptr<view_tree::SubtreeSnapshot>>(snapshot_variant);
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_TRUE(snapshot->view_tree.contains(view_koid));
+    EXPECT_EQ(snapshot->view_tree.at(view_koid).debug_name, "v2");
+    EXPECT_TRUE(hit_test(*snapshot, {25.f, 25.f}).empty());
+    EXPECT_THAT(hit_test(*snapshot, {85.f, 85.f}), testing::ElementsAre(view_koid));
+  }
+
+  // Frame 4: a translation, as published by a leaf session's `SetTranslation()`, rebuilds the
+  // `SceneState` and moves the hit region with the transform.
+  {
+    auto snapshot_variant = present_and_generate(/*frame_number=*/4, kMovedHitRegion, "v2",
+                                                 /*child_translation=*/{100.f, 100.f},
+                                                 /*recompute_view_tree=*/true,
+                                                 /*recompute_scene_state=*/true);
+    EXPECT_EQ(engine.scene_state_for_test().rebuild_count, 2u);
+    ASSERT_TRUE(
+        std::holds_alternative<std::unique_ptr<view_tree::SubtreeSnapshot>>(snapshot_variant));
+    const auto& snapshot = std::get<std::unique_ptr<view_tree::SubtreeSnapshot>>(snapshot_variant);
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_TRUE(hit_test(*snapshot, {85.f, 85.f}).empty());
+    EXPECT_THAT(hit_test(*snapshot, {185.f, 185.f}), testing::ElementsAre(view_koid));
+  }
 
   flatland_display.reset();
   RunLoopUntilIdle();

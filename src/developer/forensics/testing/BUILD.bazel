@@ -11,6 +11,19 @@ package(default_applicable_licenses = ["//:license"])
 ###############################################################################
 
 fx_cc_library(
+    name = "gmatchers",
+    testonly = True,
+    hdrs = ["gmatchers.h"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/utils:errors",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "backoff",
     testonly = True,
     hdrs = ["backoff.h"],

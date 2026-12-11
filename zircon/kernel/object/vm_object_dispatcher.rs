@@ -21,8 +21,9 @@ use crate::vm::vm_object::{
 };
 use crate::vm::vm_object_paged::VmObjectPaged;
 use boot_options::BootOptions;
+use core::mem::MaybeUninit;
 use debug::ltracef;
-use fbl::{Canary, RefPtr};
+use fbl::{Canary, NameArray, RefPtr};
 use ksync::{KMutex, LockToken, guarded};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -138,7 +139,35 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kVmObjectDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for VmObjectDispatcher {}
+impl VmObjectDispatcher {
+    pub(crate) const IS_WAITABLE: bool = true;
+}
+
+impl crate::object::DispatcherImpl for VmObjectDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        self.state().canary.assert();
+        self.vmo().get_name_into_bytes(out_name);
+        Ok(())
+    }
+
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
+        Self::set_name_from_bytes(self, name)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CreateStats {
@@ -154,7 +183,7 @@ pub fn vmo_to_info_entry(
 ) -> zx_info_vmo_t {
     let mut entry = zx_info_vmo_t::default();
     entry.koid = vmo.user_id();
-    vmo.get_name(&mut entry.name);
+    vmo.get_name_into_bytes(&mut entry.name);
     entry.num_children = vmo.num_children() as usize;
     entry.num_mappings = vmo.num_mappings() as usize;
     entry.share_count = vmo.share_count() as usize;
@@ -307,17 +336,34 @@ impl VmObjectDispatcher {
         }
     }
 
-    /// Gets the name of the underlying VMO.
-    pub fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+    /// Returns the name of the underlying VMO.
+    #[inline]
+    pub fn get_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        let mut out = MaybeUninit::uninit();
+        *self.get_name_into(&mut out)
+    }
+
+    /// Writes the name of the underlying VMO into `out_name` and returns it as initialized.
+    #[inline]
+    pub(super) fn get_name_into<'a>(
+        &self,
+        out_name: &'a mut MaybeUninit<NameArray<ZX_MAX_NAME_LEN>>,
+    ) -> &'a NameArray<ZX_MAX_NAME_LEN> {
         self.state().canary.assert();
-        self.vmo().get_name(out_name);
-        Ok(())
+        self.vmo().get_name_into(out_name)
     }
 
     /// Sets the name of the underlying VMO.
-    pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
+    pub fn set_name(&self, name: &NameArray<ZX_MAX_NAME_LEN>) -> Result<(), Status> {
         self.state().canary.assert();
         self.vmo().set_name(name)
+    }
+
+    /// Sets the name of the underlying VMO. Characters after the first NUL byte in `name` are
+    /// ignored.
+    pub fn set_name_from_bytes(&self, name: &[u8]) -> Result<(), Status> {
+        self.state().canary.assert();
+        self.vmo().set_name_from_bytes(name)
     }
 
     /// Invoked when the last handle to this dispatcher is closed.
@@ -908,12 +954,13 @@ mod tests {
     use crate::user_copy::UserInOutPtr;
     use crate::vm::stream_size_manager::StreamSizeManager;
     use crate::vm::vm_object_paged::VmObjectPaged;
+    use fbl::NameArray;
     use zx_status::Status;
     use zx_types::{
         ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_UNCACHED, ZX_INFO_VMO_IMMUTABLE,
         ZX_INFO_VMO_IS_COW_CLONE, ZX_INFO_VMO_TYPE_PAGED, ZX_INFO_VMO_VIA_HANDLE,
-        ZX_INFO_VMO_VIA_IOB_HANDLE, ZX_INFO_VMO_VIA_MAPPING, ZX_MAX_NAME_LEN, ZX_RIGHT_READ,
-        ZX_RIGHT_WRITE, ZX_VMO_OP_COMMIT, ZX_VMO_OP_DECOMMIT, ZX_VMO_OP_ZERO,
+        ZX_INFO_VMO_VIA_IOB_HANDLE, ZX_INFO_VMO_VIA_MAPPING, ZX_RIGHT_READ, ZX_RIGHT_WRITE,
+        ZX_VMO_OP_COMMIT, ZX_VMO_OP_DECOMMIT, ZX_VMO_OP_ZERO,
     };
 
     /// Tests creating a VmObjectDispatcher and accessing its underlying VMO.
@@ -1079,10 +1126,9 @@ mod tests {
         .expect("failed to create VmObjectDispatcher");
         let disp = handle.dispatcher();
 
-        unittest::assert_ok!(disp.set_name(b"test-vmo"));
-        let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
-        unittest::assert_ok!(disp.get_name(&mut name_buf));
-        unittest::expect_true!(&name_buf[..8] == b"test-vmo");
+        unittest::assert_ok!(disp.set_name(&NameArray::from_bytes(b"test-vmo")));
+        let name = disp.get_name();
+        unittest::expect_true!(name.as_bytes() == b"test-vmo");
 
         let info = disp.get_vmo_info(rights);
         unittest::expect_eq!(info.koid, disp.get_koid());

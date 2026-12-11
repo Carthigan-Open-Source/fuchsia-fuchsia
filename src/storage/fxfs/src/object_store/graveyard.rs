@@ -89,6 +89,7 @@ impl Graveyard {
                         modification_time: now,
                         ..Default::default()
                     },
+                    legacy_allocated_size: 0,
                 },
             ),
         );
@@ -180,29 +181,30 @@ impl Graveyard {
         let mut iter = Self::iter(graveyard_object_id, &mut merger).await?;
         let store_id = store.store_object_id();
         let mut queued_objects = BTreeSet::new();
-        while let Some(GraveyardEntryInfo { object_id, attribute_id, value }) = iter.get() {
+        while let Some(info) = iter.get() {
+            let object_id = info.object_id();
             store.graveyard_entries.fetch_add(1, Ordering::Relaxed);
-            match value {
-                ObjectValue::Some => {
-                    if let Some(attribute_id) = attribute_id {
-                        // If the object is already queued for tombstone, don't queue any attributes
-                        // under it as well. The object tombstone will clean up any attributes as
-                        // well as their graveyard entries.
-                        if !queued_objects.contains(&(store_id, object_id)) {
-                            self.queue_tombstone_attribute(store_id, object_id, attribute_id)
-                        }
-                    } else {
-                        queued_objects.insert((store_id, object_id));
-                        self.queue_tombstone_object(store_id, object_id)
+            match (info.kind(), info.value()) {
+                (GraveyardEntryKind::Object, ObjectValue::Some) => {
+                    queued_objects.insert((store_id, object_id));
+                    self.queue_tombstone_object(store_id, object_id);
+                }
+                (GraveyardEntryKind::Attribute(attribute_id), ObjectValue::Some) => {
+                    // If the object is already queued for tombstone, don't queue any attributes
+                    // under it as well. The object tombstone will clean up any attributes as well
+                    // as their graveyard entries.
+                    if !queued_objects.contains(&(store_id, object_id)) {
+                        self.queue_tombstone_attribute(store_id, object_id, attribute_id);
                     }
                 }
-                ObjectValue::Trim => {
-                    if attribute_id.is_some() {
-                        return Err(anyhow!(
-                            "Trim is not currently supported for a single attribute"
-                        ));
+                (GraveyardEntryKind::Trim, ObjectValue::Some)
+                | (GraveyardEntryKind::Object, ObjectValue::Trim) => {
+                    if !queued_objects.contains(&(store_id, object_id)) {
+                        self.queue_trim(store_id, object_id);
                     }
-                    self.queue_trim(store_id, object_id)
+                }
+                (GraveyardEntryKind::Attribute(_), ObjectValue::Trim) => {
+                    return Err(anyhow!("Trim is not currently supported for a single attribute"));
                 }
                 _ => bail!(anyhow!(FxfsError::Inconsistent).context("Bad graveyard value")),
             }
@@ -250,7 +252,12 @@ impl Graveyard {
             .store(store_id)
             .with_context(|| format!("Failed to get store {}", store_id))?;
         let truncate_guard = fs.truncate_guard(store_id, object_id).await;
-        if store.graveyard_entry(object_id).await?.is_none() {
+        // Check both `GraveyardTrimEntry` and `GraveyardEntry` (including `ObjectValue::Some`,
+        // which can overwrite a pre-V68 `ObjectValue::Trim` if the file is unlinked while open;
+        // see `ALLOCATED_SIZE_SPLIT_VERSION`).
+        if store.graveyard_trim_entry(object_id).await?.is_none()
+            && store.graveyard_entry(object_id).await?.is_none()
+        {
             return Ok(());
         }
         store.trim(object_id, &truncate_guard).await.context("Failed to trim object")
@@ -296,12 +303,19 @@ pub struct GraveyardIterator<'a, 'b> {
     iter: MergerIterator<'a, 'b, ObjectKey, ObjectValue>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GraveyardEntryKind {
+    Object,
+    Attribute(AttributeId),
+    Trim,
+}
+
 /// Contains information about a graveyard entry associated with a particular object or
 /// attribute.
 #[derive(Debug, PartialEq)]
 pub struct GraveyardEntryInfo {
     object_id: u64,
-    attribute_id: Option<AttributeId>,
+    kind: GraveyardEntryKind,
     value: ObjectValue,
 }
 
@@ -310,8 +324,15 @@ impl GraveyardEntryInfo {
         self.object_id
     }
 
+    pub fn kind(&self) -> GraveyardEntryKind {
+        self.kind
+    }
+
     pub fn attribute_id(&self) -> Option<AttributeId> {
-        self.attribute_id
+        match self.kind {
+            GraveyardEntryKind::Attribute(attribute_id) => Some(attribute_id),
+            GraveyardEntryKind::Object | GraveyardEntryKind::Trim => None,
+        }
     }
 
     pub fn value(&self) -> &ObjectValue {
@@ -351,7 +372,7 @@ impl<'a, 'b> GraveyardIterator<'a, 'b> {
                 ..
             }) if *oid == self.object_id => Some(GraveyardEntryInfo {
                 object_id: *object_id,
-                attribute_id: None,
+                kind: GraveyardEntryKind::Object,
                 value: value.clone(),
             }),
             Some(ItemRef {
@@ -364,7 +385,17 @@ impl<'a, 'b> GraveyardIterator<'a, 'b> {
                 ..
             }) if *oid == self.object_id => Some(GraveyardEntryInfo {
                 object_id: *object_id,
-                attribute_id: Some(*attribute_id),
+                kind: GraveyardEntryKind::Attribute(*attribute_id),
+                value: value.clone(),
+            }),
+            Some(ItemRef {
+                key:
+                    ObjectKey { object_id: oid, data: ObjectKeyData::GraveyardTrimEntry { object_id } },
+                value,
+                ..
+            }) if *oid == self.object_id => Some(GraveyardEntryInfo {
+                object_id: *object_id,
+                kind: GraveyardEntryKind::Trim,
                 value: value.clone(),
             }),
             _ => None,
@@ -379,7 +410,7 @@ impl<'a, 'b> GraveyardIterator<'a, 'b> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Graveyard, GraveyardEntryInfo, ObjectStore};
+    use super::{Graveyard, GraveyardEntryInfo, GraveyardEntryKind, ObjectStore};
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder};
     use crate::fsck::{FsckOptions, fsck, fsck_volume_with_options, fsck_with_options};
@@ -461,13 +492,13 @@ mod tests {
                 .expect("iter failed");
             assert_matches!(
                 iter.get().expect("missing entry"),
-                GraveyardEntryInfo { object_id, attribute_id: None, value: ObjectValue::Some }
+                GraveyardEntryInfo { object_id, kind: GraveyardEntryKind::Object, value: ObjectValue::Some }
                 if object_id == id1
             );
             iter.advance().await.expect("advance failed");
             assert_matches!(
                 iter.get().expect("missing entry"),
-                GraveyardEntryInfo { object_id, attribute_id: None, value: ObjectValue::Some }
+                GraveyardEntryInfo { object_id, kind: GraveyardEntryKind::Object, value: ObjectValue::Some }
                 if object_id == id2
             );
             iter.advance().await.expect("advance failed");
@@ -493,7 +524,7 @@ mod tests {
             .expect("iter failed");
         assert_matches!(
             iter.get().expect("missing entry"),
-            GraveyardEntryInfo { object_id, attribute_id: None, value: ObjectValue::Some }
+            GraveyardEntryInfo { object_id, kind: GraveyardEntryKind::Object, value: ObjectValue::Some }
             if object_id == id1
         );
         iter.advance().await.expect("advance failed");
@@ -842,7 +873,7 @@ mod tests {
                     store.store_object_id(),
                     Mutation::insert_object(
                         ObjectKey::object(oid),
-                        ObjectValue::file(1, 0, now, now, now, now, None, None),
+                        ObjectValue::file(1, now, now, now, now, None, None),
                     ),
                 );
                 transaction.add(
@@ -1214,6 +1245,98 @@ mod tests {
                 .await
                 .expect("post-reap fsck_volume failed");
         }
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_graveyard_coexisting_entry_and_trim_entry() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let (device, oid) = {
+            let fs = FxFilesystemBuilder::new()
+                .skip_initial_reap(true)
+                .format(device)
+                .await
+                .expect("format failed");
+            let root_store = fs.root_store();
+            let mut transaction = root_store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let handle = ObjectStore::create_object(
+                &root_store,
+                &mut transaction,
+                HandleOptions::default(),
+                None,
+            )
+            .await
+            .expect("create_object failed");
+            let oid = handle.object_id();
+            root_store.add_to_graveyard(&mut transaction, oid);
+            root_store.add_trim_to_graveyard(&mut transaction, oid);
+            transaction.commit().await.expect("commit failed");
+            assert_eq!(root_store.graveyard_count(), 2);
+            fs.close().await.expect("close failed");
+            (fs.take_device().await, oid)
+        };
+        device.reopen(false);
+
+        let fs = FxFilesystemBuilder::new().open(device).await.expect("open failed");
+        fs.graveyard().flush().await;
+        let root_store = fs.root_store();
+        assert_eq!(root_store.graveyard_entry(oid).await.unwrap(), None);
+        assert_eq!(root_store.graveyard_trim_entry(oid).await.unwrap(), None);
+        assert_eq!(root_store.graveyard_count(), 0);
+        assert!(root_store.tree().find(&ObjectKey::object(oid)).await.unwrap().is_none());
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_graveyard_legacy_trim_value_reap_and_cleanup() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let (device, oid) = {
+            let fs = FxFilesystemBuilder::new()
+                .skip_initial_reap(true)
+                .format(device)
+                .await
+                .expect("format failed");
+            let root_store = fs.root_store();
+            let root_dir = Directory::open(&root_store, root_store.root_directory_object_id())
+                .await
+                .expect("open root_dir failed");
+            let mut transaction = root_store
+                .new_transaction(
+                    lock_keys![LockKey::object(root_store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let handle = root_dir
+                .create_child_file(&mut transaction, "legacy_trim")
+                .await
+                .expect("create_child_file failed");
+            let oid = handle.object_id();
+            transaction.add(
+                root_store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::graveyard_entry(root_store.graveyard_directory_object_id(), oid),
+                    ObjectValue::Trim,
+                ),
+            );
+            transaction.commit().await.expect("commit failed");
+            assert_eq!(root_store.graveyard_count(), 1);
+            fs.close().await.expect("close failed");
+            (fs.take_device().await, oid)
+        };
+        device.reopen(false);
+
+        let fs = FxFilesystemBuilder::new().open(device).await.expect("open failed");
+        fs.graveyard().flush().await;
+        let root_store = fs.root_store();
+        assert_eq!(root_store.graveyard_entry(oid).await.unwrap(), None);
+        assert_eq!(root_store.graveyard_count(), 0);
+        assert!(root_store.tree().find(&ObjectKey::object(oid)).await.unwrap().is_some());
+        fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }
 }

@@ -161,6 +161,9 @@ target_dirs = pcl.with_overlaid_target_dirs(
         )
     )
 )
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
+)
 
 
 def _emit(findings, category, severity, file, line, message, remediation=""):
@@ -556,60 +559,6 @@ def _gn_body_local_refs(raw_body, pkg_dir):
         elif pkg_dir and tok == f"//{pkg_dir}":
             refs.add(os.path.basename(pkg_dir))
     return refs
-
-
-# Check whether seed targets in pdir/BUILD.bazel transitively depend on a rustc_dylib /
-# rust_dylib_library target that is still dual-built in BUILD.gn (which duplicates the
-# shared dylib in BlobFS across GN and Bazel packages) or lacks debug symbol collection.
-def find_uncollected_rust_dylib_dep(pdir, seed_names):
-    aspects_bzl = os.path.join(
-        workdir, "build", "bazel", "debug_symbols", "aspects.bzl"
-    )
-    has_dylib_debug_symbols = False
-    try:
-        has_dylib_debug_symbols = (
-            "rust_dylib_library" in open(aspects_bzl, encoding="utf-8").read()
-        )
-    except OSError:
-        pass
-    queue = [(pdir, name, None) for name in seed_names if name]
-    visited = set()
-    visited_pkgs = set()
-    while queue:
-        cur_pkg, cur_name, entry_lbl = queue.pop(0)
-        if (cur_pkg, cur_name) in visited:
-            continue
-        visited.add((cur_pkg, cur_name))
-        visited_pkgs.add(cur_pkg)
-        if len(visited_pkgs) > 250:
-            break
-        tmap = _get_pkg_bazel_targets_map(cur_pkg)
-        if cur_name not in tmap:
-            continue
-        rule, refs = tmap[cur_name]
-        if rule in ("rustc_dylib", "rust_dylib_library") and (
-            not has_dylib_debug_symbols
-            or os.path.isfile(os.path.join(workdir, cur_pkg, "BUILD.gn"))
-        ):
-            return f"//{cur_pkg}:{cur_name}"
-        cur_entry = entry_lbl if cur_pkg != pdir else None
-        for r in refs:
-            if r.startswith(":"):
-                queue.insert(0, (cur_pkg, r[1:], cur_entry or f"//{cur_pkg}:{cur_name}"))
-            elif r.startswith("//") and not r[2:].startswith(
-                ("conditions:", "third_party/", "prebuilt/", "build/", "sdk/fidl/")
-            ):
-                body = r[2:]
-                if ":" in body:
-                    sub_pkg, sub_t = body.split(":", 1)
-                else:
-                    sub_pkg = body.strip("/")
-                    sub_t = os.path.basename(sub_pkg)
-                sub_pkg = sub_pkg.strip("/")
-                if sub_pkg:
-                    next_entry = cur_entry or f"//{sub_pkg}:{sub_t}"
-                    queue.append((sub_pkg, sub_t, next_entry))
-    return None
 
 
 _3p_repo_map_cache = {}
@@ -1166,13 +1115,34 @@ GN_TEST_PACKAGE_BLOCKERS = (
 
 
 def git_lines(args):
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
-        )
-    except Exception:
-        return []
-    return [l.strip() for l in out.splitlines() if l.strip()]
+    return pcl.git_lines(git_root, args)
+
+
+def git_ws_lines(args):
+    return pcl.git_ws_lines(git_root, args, repo_prefix=repo_prefix)
+
+
+def git_show(ref, ws_path, default=""):
+    return pcl.git_show(
+        git_root, ref, ws_path, repo_prefix=repo_prefix, default=default
+    )
+
+
+def git_cat_file_exists(ref, ws_path):
+    return pcl.git_cat_file_exists(
+        git_root, ref, ws_path, repo_prefix=repo_prefix
+    )
+
+
+def git_grep_ws_files(grep_args, include_workdir=True, timeout=None):
+    return pcl.git_grep_ws_files(
+        workdir,
+        grep_args,
+        git_root=git_root,
+        repo_prefix=repo_prefix,
+        include_workdir=include_workdir,
+        timeout=timeout,
+    )
 
 
 candidate_dirs = set(target_dirs)
@@ -1242,7 +1212,7 @@ head_is_merged_cl = bool(re.search(r"(?m)^Reviewed-on:\s*\S", head_body)) or boo
 parent_subj = git_lines(["log", "-1", "--format=%s", "HEAD~1"])
 mig_prefixes = ("[bazel_migration]", "[bazel2gn]", "[bazel]")
 _ms_pcl = globals().get("_pcl")
-_ms_head_files = git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
+_ms_head_files = git_ws_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
 _ms_prereq_head = bool(
     _ms_pcl is not None
     and _ms_pcl.is_stacked_prerequisite_head(
@@ -1253,17 +1223,18 @@ _ms_prereq_head = bool(
     )
 )
 _ms_wt_dirty = bool(
-    _ms_pcl is not None and _ms_pcl.has_uncommitted_worktree_edits(workdir)
+    _ms_pcl is not None
+    and _ms_pcl.has_uncommitted_worktree_edits(workdir, target_dirs=target_dirs)
 )
 if (
     head_subj
     and head_subj[0].startswith(mig_prefixes)
     and not head_is_merged_cl
-    and not _is_head_merged_upstream(workdir)
+    and not _is_head_merged_upstream(git_root)
     and not _ms_prereq_head
 ):
     head_files = _ms_head_files
-    worktree_changed = git_lines(["diff", "--name-only", change_base]) + git_lines(
+    worktree_changed = git_ws_lines(["diff", "--name-only", change_base]) + git_ws_lines(
         ["ls-files", "--others", "--exclude-standard"]
     )
     # Match HEAD's files against every assigned target directory (multi-directory batches).
@@ -1311,17 +1282,16 @@ def get_file_added_lines(rel_path):
     if not change_base:
         _changed_lines_cache[rel_path] = None
         return None
-    try:
-        subprocess.check_call(
-            ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{rel_path}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
+    if not git_cat_file_exists(change_base, rel_path):
         _changed_lines_cache[rel_path] = None
         return None
 
-    diff_lines = git_lines(["diff", "-U0", change_base, "--", rel_path])
+    repo_rel = pcl.to_repo_path(rel_path, repo_prefix)
+    diff_lines = (
+        git_lines(["diff", "-U0", change_base, "--", repo_rel])
+        if repo_rel
+        else []
+    )
     added_lines = set()
     hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
     for dl in diff_lines:
@@ -1875,69 +1845,6 @@ def _collect_ast_str_literals(node, var_map, _seen=frozenset()):
                 )
             )
     return out
-
-
-_ASSEMBLY_BOOTFS_ATTRS = frozenset(
-    {
-        "bootfs_packages",
-        "bootfs_files_package",
-        "compiled_packages",
-    }
-)
-
-
-def _assembly_uses_pkg_in_bootfs(pdir, gname):
-    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
-    if not os.path.isfile(asm_bz):
-        return False
-    try:
-        asm_txt = open(asm_bz, encoding="utf-8").read()
-        if pdir not in asm_txt:
-            return False
-        asm_tree = ast.parse(asm_txt, filename=asm_bz)
-    except Exception:
-        return False
-    var_map = {
-        st.targets[0].id: st.value
-        for st in asm_tree.body
-        if isinstance(st, ast.Assign)
-        and len(st.targets) == 1
-        and isinstance(st.targets[0], ast.Name)
-    }
-    direct_lbls = {f"//{pdir}:{gname}"}
-    if os.path.basename(pdir) == gname:
-        direct_lbls.add(f"//{pdir}")
-    bridge_prefix = f"//bundles/assembly/bazel_inputs/{pdir}"
-    for st in asm_tree.body:
-        if not (
-            isinstance(st, ast.Expr)
-            and isinstance(st.value, ast.Call)
-            and isinstance(st.value.func, ast.Name)
-        ):
-            continue
-        for kw in st.value.keywords:
-            if kw.arg not in _ASSEMBLY_BOOTFS_ATTRS:
-                continue
-            for s in _collect_ast_str_literals(kw.value, var_map):
-                if (
-                    s in direct_lbls
-                    or s == bridge_prefix
-                    or s.startswith(bridge_prefix + ":")
-                ):
-                    return True
-    return False
-
-
-def _assembly_blobfs_has_bazel_libvfs():
-    """Return True once SWD base packages ship Bazel-built libvfs_rust.so in BlobFS."""
-    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
-    if not os.path.isfile(asm_bz):
-        return False
-    try:
-        asm_txt = open(asm_bz, encoding="utf-8").read()
-    except OSError:
-        return False
-    return '"//src/sys/pkg/bin/pkg-resolver"' in asm_txt
 
 
 def _assembly_has_non_testonly_caller_for_pkg(pdir, gname):
@@ -3111,7 +3018,7 @@ def _inspect_unmigrated_pkg_external_blockers(pkg_dir, gn_abs):
     all_ext_blockers = []
     unmig_children = []
     any_blocked = bool(local_blockers)
-    head_prereq_files = set(git_lines(["diff", "--name-only", "HEAD~1", "HEAD"]))
+    head_prereq_files = set(git_ws_lines(["diff", "--name-only", "HEAD~1", "HEAD"]))
     head_touches_in_scope = any(
         f == td or f.startswith(td + "/")
         for td in in_scope_roots
@@ -3433,21 +3340,45 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
     clean_gn = re.sub(r"#[^\n]*", "", gn_txt)
     if re.search(r"\b(?:sdk_[a-z0-9_]+\s*\(|sdk_category\s*=)", clean_gn):
         return False
-    parent_dir = os.path.dirname(pkg_dir)
-    leaf_name = os.path.basename(pkg_dir)
-    if parent_dir and leaf_name:
-        parent_gn = os.path.join(workdir, parent_dir, "BUILD.gn")
-        if os.path.isfile(parent_gn):
-            try:
-                with open(parent_gn, encoding="utf-8") as pf:
-                    parent_clean = re.sub(r"#[^\n]*", "", pf.read())
-                if re.search(
-                    r'["/:]' + re.escape(leaf_name) + r'(?:["/:(\s]|$)',
-                    parent_clean,
-                ):
-                    return False
-            except OSError:
-                pass
+    def _has_ancestor_gn_ref(pkg_d, check_base):
+        parts = [p for p in pkg_d.split("/") if p]
+        for idx in range(len(parts) - 1, -1, -1):
+            anc_dir = "/".join(parts[:idx])
+            rel_sub = "/".join(parts[idx:])
+            anc_rel = f"{anc_dir}/BUILD.gn" if anc_dir else "BUILD.gn"
+            rel_pat = re.compile(
+                r'"(?:\./)?' + re.escape(rel_sub) + r'(?:[:(]|")'
+            )
+            abs_pat = re.compile(
+                r'"//' + re.escape(pkg_d) + r'(?:[:(]|")'
+            )
+            candidates = []
+            anc_abs = os.path.join(workdir, anc_rel)
+            if os.path.isfile(anc_abs):
+                try:
+                    with open(anc_abs, encoding="utf-8") as pf:
+                        candidates.append(pf.read())
+                except OSError:
+                    pass
+            if check_base and change_base:
+                try:
+                    base_anc = subprocess.check_output(
+                        ["git", "-C", workdir, "show", f"{change_base}:{anc_rel}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    if base_anc:
+                        candidates.append(base_anc)
+                except Exception:
+                    pass
+            for raw_anc in candidates:
+                anc_clean = re.sub(r"#[^\n]*", "", raw_anc)
+                if rel_pat.search(anc_clean) or abs_pat.search(anc_clean):
+                    return True
+        return False
+
+    if _has_ancestor_gn_ref(pkg_dir, check_base=ignore_changed):
+        return False
     pkg_abs = os.path.join(workdir, pkg_dir)
     try:
         for root, subdirs, files in os.walk(pkg_abs):
@@ -3458,10 +3389,97 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
                 return False
     except OSError:
         return False
+    if ignore_changed and change_base:
+        for base_f in git_lines(
+            ["ls-tree", "-r", "--name-only", change_base, "--", f"{pkg_dir}/"]
+        ):
+            rel_inside = (
+                base_f[len(pkg_dir) + 1 :]
+                if base_f.startswith(pkg_dir + "/")
+                else ""
+            )
+            if "/" in rel_inside and os.path.basename(base_f) in (
+                "BUILD.gn",
+                "BUILD.bazel",
+                "BUILD",
+            ):
+                return False
     try:
         import rdeps_lib as _rl
 
-        orig_vis = _rl.get_orig_gn_visibility_scopes(workdir, pkg_dir)
+        orig_vis = _rl.get_orig_gn_visibility_scopes(
+            workdir,
+            pkg_dir,
+            change_base=change_base if ignore_changed else None,
+        )
+        file_cache = None
+        om_sources = {}
+        if ignore_changed and change_base:
+            matched = _rl.discover_referencing_build_files(
+                workdir,
+                [pkg_dir],
+                candidate_files=changed,
+                change_base=change_base,
+                origin_main_sources=om_sources,
+            )
+            for ch_p in changed:
+                if ch_p.endswith(("BUILD.gn", "BUILD.bazel", ".gni", ".bzl")):
+                    matched.add(os.path.join(workdir, ch_p))
+            p_parts = [seg for seg in pkg_dir.split("/") if seg]
+            base_terms = [f"//{pkg_dir}:", f'//{pkg_dir}"', f"//{pkg_dir}("]
+            for i in range(1, len(p_parts)):
+                rel_p = "../" + "/".join(p_parts[i:])
+                base_terms.extend([f"{rel_p}:", f'{rel_p}"', f"{rel_p}("])
+            grep_cmd = (
+                ["git", "-C", workdir, "grep", "-l", "--fixed-strings"]
+                + [arg for term in base_terms for arg in ("-e", term)]
+                + [change_base, "--", "*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"]
+            )
+            try:
+                g_out = subprocess.run(
+                    grep_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                for gl in g_out.stdout.splitlines():
+                    if ":" in gl:
+                        _, rel_hit = gl.split(":", 1)
+                        if rel_hit:
+                            matched.add(os.path.join(workdir, rel_hit))
+            except OSError:
+                pass
+            file_cache = _rl.build_file_cache(matched, om_sources)
+            base_prefix = workdir.rstrip("/") + "/"
+            for fpath in sorted(matched):
+                if not fpath.startswith(base_prefix):
+                    continue
+                rel_p = fpath[len(base_prefix) :]
+                if rel_p not in changed and fpath in file_cache:
+                    continue
+                try:
+                    base_raw = subprocess.check_output(
+                        ["git", "-C", workdir, "show", f"{change_base}:{rel_p}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except Exception:
+                    base_raw = ""
+                if not base_raw:
+                    continue
+                no_c = re.sub(r"#[^\n]*", "", base_raw)
+                stripped_b = _rl.strip_non_dep_lists(
+                    no_c, fpath.endswith((".gn", ".gni"))
+                )
+                if fpath in file_cache:
+                    prev_nc, prev_st = file_cache[fpath]
+                    file_cache[fpath] = (
+                        prev_nc + "\n" + no_c,
+                        prev_st + "\n" + stripped_b,
+                    )
+                else:
+                    file_cache[fpath] = (no_c, stripped_b)
+
         excl_gn_refs = set()
         (
             true_rdeps,
@@ -3480,6 +3498,8 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
             orig_gn_vis_map=orig_vis,
             test_rule_targets=set(),
             idk_targets=set(),
+            file_cache=file_cache,
+            origin_main_sources=om_sources,
             target_dir=pkg_dir,
             excluded_gn_only_out=excl_gn_refs,
         )
@@ -3538,10 +3558,12 @@ def _find_docs_includecode_refs(gn_rel):
         _docs_includecode_cache[norm_gn] = []
         return []
     cand_docs = set(
-        git_lines(["grep", "-Fl", "--fixed-strings", norm_gn, "--", "docs/"])
+        pcl.git_lines(
+            workdir, ["grep", "-Fl", "--fixed-strings", norm_gn, "--", "docs/"]
+        )
     )
-    for untrk in git_lines(
-        ["ls-files", "--others", "--exclude-standard", "--", "docs/"]
+    for untrk in pcl.git_lines(
+        workdir, ["ls-files", "--others", "--exclude-standard", "--", "docs/"]
     ):
         cand_docs.add(untrk)
     refs = []
@@ -3882,23 +3904,9 @@ for pkg_dir in sorted(candidate_dirs):
     # Guard against creating a new BUILD.bazel (or dual-building) for a GN package that was
     # completely disconnected with zero callers across fuchsia.git and vendor/* at change_base.
     if change_base:
-        try:
-            subprocess.check_output(
-                ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{bazel_rel}"],
-                stderr=subprocess.DEVNULL,
-            )
-            had_base_bazel = True
-        except Exception:
-            had_base_bazel = False
+        had_base_bazel = git_cat_file_exists(change_base, bazel_rel)
         if not had_base_bazel:
-            try:
-                base_gn_raw = subprocess.check_output(
-                    ["git", "-C", workdir, "show", f"{change_base}:{gn_rel}"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-            except Exception:
-                base_gn_raw = ""
+            base_gn_raw = git_show(change_base, gn_rel)
             if base_gn_raw and _is_disconnected_dead_gn_pkg(
                 pkg_dir, gn_abs, gn_txt=base_gn_raw, ignore_changed=True
             ):
@@ -4032,33 +4040,21 @@ for pkg_dir in sorted(candidate_dirs):
     def find_colliding_fuchsia_package(cand_pkg_name, cur_pkg_dir):
         if not cand_pkg_name:
             return None
-        try:
-            grep_out = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    workdir,
-                    "grep",
-                    "-l",
-                    "--fixed-strings",
-                    "-e",
-                    f'"{cand_pkg_name}"',
-                    "--",
-                    "BUILD.gn",
-                    "*/BUILD.gn",
-                    "BUILD.bazel",
-                    "*/BUILD.bazel",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=30,
-                check=False,
-            ).stdout
-        except Exception:
-            return None
-        for raw_line in grep_out.splitlines():
-            other_rel = raw_line.strip()
+        hit_files = git_grep_ws_files(
+            [
+                "-l",
+                "--fixed-strings",
+                "-e",
+                f'"{cand_pkg_name}"',
+                "--",
+                "BUILD.gn",
+                "*/BUILD.gn",
+                "BUILD.bazel",
+                "*/BUILD.bazel",
+            ],
+            timeout=30,
+        )
+        for other_rel in hit_files:
             if not other_rel:
                 continue
             other_dir = os.path.dirname(other_rel).strip("/")
@@ -4339,14 +4335,7 @@ for pkg_dir in sorted(candidate_dirs):
     for rev_cand in dict.fromkeys((change_base, "HEAD~1", "origin/main")):
         if not rev_cand:
             continue
-        try:
-            base_bazel_for_anc = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{rev_cand}:{bazel_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            continue
+        base_bazel_for_anc = git_show(rev_cand, bazel_rel)
         if base_bazel_for_anc:
             break
     base_targets_for_anc = (
@@ -4433,23 +4422,9 @@ for pkg_dir in sorted(candidate_dirs):
         # Skips that already existed at the change base were added by code owners and are kept.
         # The harness always sets PLANTER_CHANGE_BASE (HEAD~1 once the task is committed); like
         # every other check, an unset value falls back to HEAD.
-        try:
-            base_bazel_text = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{bazel_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            base_bazel_text = ""
+        base_bazel_text = git_show(change_base, bazel_rel)
         if not base_bazel_text:
-            try:
-                base_bazel_text = subprocess.check_output(
-                    ["git", "-C", workdir, "show", f"origin/main:{bazel_rel}"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-            except Exception:
-                base_bazel_text = ""
+            base_bazel_text = git_show("origin/main", bazel_rel)
         base_targets = parse_bazel_targets(bazel_rel, pkg_dir, text=base_bazel_text) if base_bazel_text else []
         base_target_skips = {bt["name"]: bt["skip_line"] is not None for bt in base_targets}
         base_attr_skips = {(bt["name"], a) for bt in base_targets for a, _, _ in bt.get("skipped_test_attrs", [])}
@@ -4460,14 +4435,7 @@ for pkg_dir in sorted(candidate_dirs):
         for rev_cand in dict.fromkeys((change_base, "HEAD~1", "origin/main")):
             if not rev_cand:
                 continue
-            try:
-                rev_gn_txt = subprocess.check_output(
-                    ["git", "-C", workdir, "show", f"{rev_cand}:{gn_rel}"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-            except Exception:
-                continue
+            rev_gn_txt = git_show(rev_cand, gn_rel)
             if rev_gn_txt:
                 cand_gn_info = parse_gn_text(rev_gn_txt)
                 if base_gn_info_for_sentinel is None:
@@ -5258,16 +5226,23 @@ for pkg_dir in sorted(candidate_dirs):
                         has_local_bazel = False
                 if has_local_bazel:
                     continue
-                try:
-                    origin_bazel_txt = subprocess.check_output(
-                        ["git", "-C", workdir, "show", f"origin/main:{dep_pkg}/BUILD.bazel"],
-                        stderr=subprocess.DEVNULL,
-                        text=True,
+                origin_bazel_txt = git_show("origin/main", f"{dep_pkg}/BUILD.bazel")
+                if (
+                    not origin_bazel_txt
+                    and repo_prefix
+                    and pcl.to_repo_path(f"{dep_pkg}/BUILD.bazel", repo_prefix) is None
+                ):
+                    origin_bazel_txt = pcl.git_show(
+                        workdir, "origin/main", f"{dep_pkg}/BUILD.bazel"
                     )
-                    has_origin_bazel = _bazel_pkg_has_target(
-                        origin_bazel_txt, dep_tname, dep_gn_abs
-                    )
-                except Exception:
+                if origin_bazel_txt:
+                    try:
+                        has_origin_bazel = _bazel_pkg_has_target(
+                            origin_bazel_txt, dep_tname, dep_gn_abs
+                        )
+                    except Exception:
+                        has_origin_bazel = False
+                else:
                     has_origin_bazel = False
                 if has_origin_bazel:
                     dep_label = f"//{dep_pkg}"
@@ -5457,8 +5432,7 @@ for pkg_dir in sorted(candidate_dirs):
             # hand-written above the sentinel in a dual-build BUILD.gn without fx_package in
             # BUILD.bazel (bazel2gn does not translate non-test fx_package, so GN subpackages/deps
             # callers and `fuchsia_prebuilt_package` board_input_bundle bridges still need the GN
-            # package, and switching an assembled package with dual-built rustc_dylib deps to
-            # Bazel fx_package duplicates the dylib in BlobFS across GN and Bazel packages).
+            # package).
             if (
                 gtmpl
                 in (
@@ -5486,9 +5460,7 @@ for pkg_dir in sorted(candidate_dirs):
                     "in BUILD.gn (above the bazel2gn sentinel) and is not migrated to "
                     "`fx_package`: `bazel2gn` does not translate non-test `fx_package`, so "
                     f"`{gtmpl}(\"{gname}\")` stays above the sentinel for GN `subpackages`/"
-                    "`deps` callers or `fuchsia_prebuilt_package` board input bundles and "
-                    "avoids duplicating dual-built `rustc_dylib` blobs in BlobFS across GN "
-                    "and Bazel packages."
+                    "`deps` callers or `fuchsia_prebuilt_package` board input bundles."
                 )
                 _emit(findings, "gn_package_kept_above_sentinel", "INFO", gn_rel, gline, pkg_msg, pkg_rem)
                 continue
@@ -6610,14 +6582,7 @@ for pkg_dir in sorted(candidate_dirs):
             pname = pt["name"]
             if pt.get("has_attention_marker"):
                 return None, []
-            try:
-                upstream_bz = subprocess.check_output(
-                    ["git", "-C", workdir, "show", f"origin/main:{bazel_rel}"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-            except Exception:
-                upstream_bz = ""
+            upstream_bz = git_show("origin/main", bazel_rel)
             upstream_skips = {
                 bt["name"]: bt["skip_line"] is not None
                 for bt in (
@@ -6758,14 +6723,7 @@ for pkg_dir in sorted(candidate_dirs):
         for rev_cand in dict.fromkeys((change_base, "HEAD~1", "origin/main")):
             if not rev_cand:
                 continue
-            try:
-                rev_gn = subprocess.check_output(
-                    ["git", "-C", workdir, "show", f"{rev_cand}:{gn_rel}"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-            except Exception:
-                continue
+            rev_gn = git_show(rev_cand, gn_rel)
             if rev_gn:
                 base_gn_info = parse_gn_text(rev_gn)
                 if (
@@ -7475,25 +7433,6 @@ for pkg_dir in sorted(candidate_dirs):
                         info_rem,
                     )
                     continue
-            # Keep fuchsia_package in BUILD.gn when a packaged component binary depends
-            # on a rustc_dylib target and collect_debug_symbols_manifest_aspect in
-            # //build/bazel/debug_symbols/aspects.bzl does not yet collect rust_dylib_library.
-            dylib_dep = find_uncollected_rust_dylib_dep(pdir, dep_locals)
-            if dylib_dep:
-                info_msg = (
-                    f'GN `{gtmpl}("{gname}")` in \'{grel}\' stays above '
-                    "`## BAZEL2GN SENTINEL` because its packaged component binary "
-                    f"depends on dual-built `rustc_dylib` `{dylib_dep}`, which would "
-                    "duplicate the shared dylib in BlobFS across GN and Bazel packages "
-                    "in assembled images."
-                )
-                info_rem = (
-                    f'Keep `{gtmpl}("{gname}")` in \'{grel}\' bridged via '
-                    f"`//bundles/assembly/bazel_inputs/{pdir}` while `{dylib_dep}` is "
-                    "dual-built in GN and shared by GN-assembled packages."
-                )
-                _emit(findings, "gn_fuchsia_package_kept_for_rust_dylib_debug_symbols", "INFO", grel, gline, info_msg, info_rem)
-                continue
             # Keep fuchsia_package in BUILD.gn when its transitive Bazel dependency
             # closure reaches third_party, prebuilt, or external-repository targets
             # lacking Bazel applicable_licenses metadata (which fails
@@ -7670,13 +7609,8 @@ for pkg_dir in sorted(candidate_dirs):
     def check_reordered_gn_targets_above_sentinel(grel, g_info):
         if not g_info or not g_info.get("pre_targets"):
             return
-        try:
-            base_gn_raw = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{grel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
+        base_gn_raw = git_show(change_base, grel, default=None)
+        if base_gn_raw is None:
             return
         base_parsed = parse_gn_text(base_gn_raw)
         cur_decls = _gn_target_decls_in_order(g_info.get("pre_text", ""))
@@ -7745,10 +7679,10 @@ for pkg_dir in sorted(candidate_dirs):
     def load_change_base_bazel_targets(brel, pdir):
         if not change_base:
             return []
-        raw_lines = git_lines(["show", f"{change_base}:{brel}"])
-        if not raw_lines:
+        raw_txt = git_show(change_base, brel)
+        if not raw_txt:
             return []
-        return parse_bazel_targets(brel, pdir, text="\n".join(raw_lines))
+        return parse_bazel_targets(brel, pdir, text=raw_txt)
 
     base_cb_targets = load_change_base_bazel_targets(bazel_rel, pkg_dir)
     base_cb_unskipped_names = {
@@ -7805,98 +7739,6 @@ for pkg_dir in sorted(candidate_dirs):
 
     if fx_pkgs:
         fx_pkg_name = fx_pkgs[0]["name"]
-        # Check whether an assembled fx_package packages a component whose binary depends on a
-        # dual-built rustc_dylib target (or when aspects.bzl omits rust_dylib_library).
-        def check_fx_package_rust_dylib_debug_symbols(f_pkgs, brel, grel, pdir):
-            found_dylib = False
-            bridge_rel = f"bundles/assembly/bazel_inputs/{pdir}/BUILD.gn"
-            has_pkg_bridge = os.path.isfile(os.path.join(workdir, bridge_rel)) or bool(
-                git_lines(["show", f"{change_base}:{bridge_rel}"])
-            )
-            for fpkg in f_pkgs:
-                vis = fpkg.get("vis_items") or []
-                is_assembled = has_pkg_bridge or any(
-                    v.startswith("//bundles/assembly") for v in vis
-                )
-                if not is_assembled:
-                    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
-                    if os.path.isfile(asm_bz):
-                        try:
-                            asm_txt = open(asm_bz, encoding="utf-8").read()
-                            is_assembled = f'"//{pdir}' in asm_txt
-                        except OSError:
-                            pass
-                if not is_assembled:
-                    continue
-                seeds = [fpkg["name"]] + sorted(fpkg.get("dep_refs", ()))
-                dylib_dep = find_uncollected_rust_dylib_dep(pdir, seeds)
-                if not dylib_dep:
-                    continue
-                # Once SWD ships Bazel-built libvfs_rust.so in BlobFS (fxr/1922706) and
-                # aspects.bzl collects rust_dylib_library debug symbols, BlobFS packages
-                # (base_packages/cache_packages/flexible_packages) deduplicate against SWD
-                # and can cut over safely. Keep blocking bootfs packages linking dual-built
-                # rustc_dylib (Astro 16 MiB zircon_a partition limit, fxbug.dev/583936559).
-                if (
-                    _assembly_blobfs_has_bazel_libvfs()
-                    and not _assembly_uses_pkg_in_bootfs(pdir, fpkg["name"])
-                ):
-                    aspects_bzl = os.path.join(
-                        workdir, "build", "bazel", "debug_symbols", "aspects.bzl"
-                    )
-                    try:
-                        if "rust_dylib_library" in open(
-                            aspects_bzl, encoding="utf-8"
-                        ).read():
-                            continue
-                    except OSError:
-                        pass
-                # Reject non-test assembled fx_package targets whose binary transitively
-                # depends on a dual-built rustc_dylib (bootfs ZBI partition limit or
-                # pre-cutover BlobFS duplication).
-                found_dylib = True
-                pname = fpkg["name"]
-                if is_unstaged_preexisting_fx_pkg(pname, pdir, gn_info):
-                    continue
-                prule = fpkg.get("rule", "fx_package")
-                msg = (
-                    f'Target `{prule}(name = "{pname}")` in \'{brel}\' packages a binary '
-                    f"that depends on dual-built `rustc_dylib` `{dylib_dep}`. Switching "
-                    "assembled packages that link a dual-built `rustc_dylib` from a GN "
-                    f"`fuchsia_package` to a Bazel `{prule}` ships a second copy of the "
-                    "shared dylib in BlobFS alongside the GN-built copy shared by remaining "
-                    "GN packages (exceeding release binary size creep budgets on size-checked "
-                    "builders). Intra-package `fx_package` runfiles deduplication and "
-                    "`aspects.bzl` debug-symbol support do NOT deduplicate across the GN/Bazel "
-                    "boundary, so a passing local `fx bazel build` is not a ground to dispute "
-                    "this finding."
-                )
-                rem = (
-                    f'Do NOT dispute this finding in `disputed_findings`. Remove '
-                    f'`{prule}(name = "{pname}")` (and any unused `{prule}` load) from '
-                    f"'{brel}', keep `fuchsia_package(\"{pname}\")` above `## BAZEL2GN SENTINEL` "
-                    f"in '{grel}' (while keeping `fx_component`, `fx_component_manifest`, and "
-                    f"`fx_packaged_binary` in '{brel}'), restore `testonly = True` on any "
-                    "component or manifest targets whose `testonly` attribute was dropped only "
-                    f"for the `{prule}` cutover (and re-run `fx bazel2gn`), restore any "
-                    f"deleted parent `BUILD.gn` group references to `{pname}`, keep the "
-                    f"`//bundles/assembly/bazel_inputs/{pdir}` bridge in "
-                    "`bundles/assembly/BUILD.bazel` and `bundles/assembly/bazel_inputs/BUILD.gn`, "
-                    f"remove `Bazel-Migration-Target: //{pdir}:{pname}` and any commit-body "
-                    "claims about migrating the package, and never include "
-                    "`fx_package_missing_rust_dylib_debug_symbols` in `disputed_findings`."
-                )
-                _emit(
-                    findings,
-                    "fx_package_missing_rust_dylib_debug_symbols",
-                    "error",
-                    brel,
-                    fpkg["line"],
-                    msg,
-                    rem,
-                )
-            return found_dylib
-
         # Reject assembled non-test fx_package targets whose transitive Bazel closure
         # reaches third-party, prebuilt, or external-repository targets without
         # applicable_licenses metadata (which fails verify_licenses_collection in CQ).
@@ -7904,7 +7746,7 @@ for pkg_dir in sorted(candidate_dirs):
             found_unlicensed = False
             bridge_rel = f"bundles/assembly/bazel_inputs/{pdir}/BUILD.gn"
             has_pkg_bridge = os.path.isfile(os.path.join(workdir, bridge_rel)) or bool(
-                git_lines(["show", f"{change_base}:{bridge_rel}"])
+                git_show(change_base, bridge_rel)
             )
             for fpkg in f_pkgs:
                 if fpkg.get("testonly"):
@@ -7981,7 +7823,7 @@ for pkg_dir in sorted(candidate_dirs):
             found_dfv1 = False
             bridge_rel = f"bundles/assembly/bazel_inputs/{pdir}/BUILD.gn"
             has_pkg_bridge = os.path.isfile(os.path.join(workdir, bridge_rel)) or bool(
-                git_lines(["show", f"{change_base}:{bridge_rel}"])
+                git_show(change_base, bridge_rel)
             )
             for fpkg in f_pkgs:
                 if fpkg.get("testonly"):
@@ -8051,9 +7893,6 @@ for pkg_dir in sorted(candidate_dirs):
                 )
             return found_dfv1
 
-        has_uncollected_dylib_fx_pkg = check_fx_package_rust_dylib_debug_symbols(
-            fx_pkgs, bazel_rel, gn_rel, pkg_dir
-        )
         has_unlicensed_3p_fx_pkg = check_fx_package_unlicensed_3p_deps(
             fx_pkgs, bazel_rel, gn_rel, pkg_dir
         )
@@ -8061,8 +7900,7 @@ for pkg_dir in sorted(candidate_dirs):
             fx_pkgs, bazel_targets, bazel_rel, gn_rel, pkg_dir
         )
         has_blocked_assembled_fx_pkg = (
-            has_uncollected_dylib_fx_pkg
-            or has_unlicensed_3p_fx_pkg
+            has_unlicensed_3p_fx_pkg
             or has_legacy_dfv1_compat_fx_pkg
         )
         bazel_text_raw = open(bazel_abs, encoding="utf-8").read()
@@ -8076,9 +7914,8 @@ for pkg_dir in sorted(candidate_dirs):
                 return set()
             default_t = os.path.basename(pdir)
             ref_files = set(
-                git_lines(
+                git_grep_ws_files(
                     [
-                        "grep",
                         "-l",
                         "--fixed-strings",
                         f"//{pdir}",
@@ -8159,26 +7996,17 @@ for pkg_dir in sorted(candidate_dirs):
             # Check whether any external BUILD.gn/.gni file (including ancestor BUILD.gn
             # files using relative subpackage labels) depends on `//{pkg_d}:{target_n}`.
             def _gn_pkg_has_external_gn_callers(pkg_d, target_n):
-                try:
-                    hit_files = set(
-                        subprocess.check_output(
-                            [
-                                "git",
-                                "-C",
-                                workdir,
-                                "grep",
-                                "-Fl",
-                                f"//{pkg_d}",
-                                "--",
-                                "*.gn",
-                                "*.gni",
-                            ],
-                            stderr=subprocess.DEVNULL,
-                            text=True,
-                        ).splitlines()
+                hit_files = set(
+                    git_grep_ws_files(
+                        [
+                            "-Fl",
+                            f"//{pkg_d}",
+                            "--",
+                            "*.gn",
+                            "*.gni",
+                        ]
                     )
-                except Exception:
-                    hit_files = set()
+                )
                 parts = pkg_d.split("/")
                 for i in range(1, len(parts)):
                     anc_rel = "/".join(parts[:i]) + "/BUILD.gn"
@@ -8583,16 +8411,10 @@ for pkg_dir in sorted(candidate_dirs):
                 for pm in re.finditer(r'^\s*[a-zA-Z0-9_]+\(\s*"([^"]+)"\s*\)\s*\{', gn_info["post_text"], re.M):
                     gn_now_targets.add(pm.group(1))
             base_gn_targets = set()
-            try:
-                base_gn_text = subprocess.check_output(
-                    ["git", "-C", workdir, "show", f"{change_base}:{gn_rel}"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
+            base_gn_text = git_show(change_base, gn_rel)
+            if base_gn_text:
                 for bm in re.finditer(r'^\s*[a-zA-Z0-9_]+\(\s*"([^"]+)"\s*\)\s*\{', base_gn_text, re.M):
                     base_gn_targets.add(bm.group(1))
-            except Exception:
-                pass
             if parent_info and base_gn_targets:
                 ref_re = re.compile(
                     r'"((?://' + re.escape(pkg_dir) + r'|' + re.escape(child_name) + r')(?::([A-Za-z0-9_.-]+))?)"'
@@ -8713,14 +8535,7 @@ for pkg_dir in sorted(candidate_dirs):
                 for rev_c in dict.fromkeys((change_base, "HEAD~1", "origin/main")):
                     if not rev_c:
                         continue
-                    try:
-                        b_txt = subprocess.check_output(
-                            ["git", "-C", workdir, "show", f"{rev_c}:{b_rel}"],
-                            stderr=subprocess.DEVNULL,
-                            text=True,
-                        )
-                    except Exception:
-                        continue
+                    b_txt = git_show(rev_c, b_rel)
                     if b_txt:
                         base_skips = {
                             bt["name"]
@@ -9059,12 +8874,17 @@ for pkg_dir in sorted(candidate_dirs):
     is_ancillary_candidate = is_out_of_target_pkg
     base_btext_flat = ""
     base_refs = ["HEAD~1", change_base] if change_base == "HEAD" else [change_base, "HEAD~1"]
+    _repo_bz_rel = pcl.to_repo_path(bazel_rel, repo_prefix)
     for _ref in dict.fromkeys(base_refs):
-        _lines = git_lines(["show", f"{_ref}:{bazel_rel}"])
-        if _lines:
-            base_btext_flat = re.sub(r"\s+", "", "\n".join(_lines))
+        _btext = git_show(_ref, bazel_rel)
+        if _btext:
+            base_btext_flat = re.sub(r"\s+", "", _btext)
             if not is_ancillary_candidate and not target_dirs:
-                _diff = git_lines(["diff", "--unified=0", _ref, "--", bazel_rel])
+                _diff = (
+                    git_lines(["diff", "--unified=0", _ref, "--", _repo_bz_rel])
+                    if _repo_bz_rel
+                    else []
+                )
                 _chg = [
                     ln[1:].strip()
                     for ln in _diff
@@ -9130,9 +8950,7 @@ for pkg_dir in sorted(candidate_dirs):
                         lmap[kw.value.value] = m_lbl
         return lmap
 
-    base_btext_for_loads = "\n".join(
-        git_lines(["show", f"{change_base or 'HEAD'}:{bazel_rel}"])
-    )
+    base_btext_for_loads = git_show(change_base or "HEAD", bazel_rel)
     try:
         base_btree_for_loads = (
             ast.parse(base_btext_for_loads, filename=bazel_rel)
@@ -9479,14 +9297,7 @@ for pkg_dir in sorted(candidate_dirs):
             if not os.path.isfile(cml_abs):
                 continue
             # Pre-existing .cml manifests in git at change_base are intentional custom manifests.
-            if (
-                subprocess.call(
-                    ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{cml_rel}"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                == 0
-            ):
+            if git_cat_file_exists(change_base, cml_rel):
                 continue
             is_std_cml, expect_labels = inspect_standard_unittest_cml(cml_abs)
             if not is_std_cml:
@@ -9568,11 +9379,7 @@ for pkg_dir in sorted(candidate_dirs):
 
     base_manual_targets = set()
     try:
-        base_bz_txt = subprocess.check_output(
-            ["git", "-C", workdir, "show", f"{change_base}:{bazel_rel}"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
+        base_bz_txt = git_show(change_base, bazel_rel)
         for bnode in ast.parse(base_bz_txt, filename=bazel_rel).body:
             if (
                 isinstance(bnode, ast.Expr)
@@ -9711,13 +9518,10 @@ for pkg_dir in sorted(candidate_dirs):
     def has_external_test_plumbing_rdeps(tname):
         default_t = os.path.basename(pkg_dir)
         needle = f":{tname}" if tname != default_t else f"//{pkg_dir}"
-        try:
-            out = subprocess.check_output(
+        cand_files = [
+            os.path.join(workdir, ws_rel)
+            for ws_rel in git_grep_ws_files(
                 [
-                    "git",
-                    "-C",
-                    workdir,
-                    "grep",
                     "--untracked",
                     "-l",
                     "--fixed-strings",
@@ -9728,15 +9532,9 @@ for pkg_dir in sorted(candidate_dirs):
                     "*BUILD.bazel",
                     "*.gni",
                     "*.bzl",
-                ],
-                stderr=subprocess.DEVNULL,
-                text=True,
+                ]
             )
-            cand_files = [
-                os.path.join(workdir, l.strip()) for l in out.splitlines() if l.strip()
-            ]
-        except Exception:
-            cand_files = []
+        ]
         pkg_parts = pkg_dir.split("/") if pkg_dir else []
         for i in range(1, len(pkg_parts)):
             anc_gn = os.path.join(workdir, "/".join(pkg_parts[:i]), "BUILD.gn")
@@ -10029,7 +9827,7 @@ for pkg_dir in sorted(candidate_dirs):
                 break
         return base in GENERIC_RUST_CRATE_NAMES
 
-    base_btext = "\n".join(git_lines(["show", f"{change_base}:{bazel_rel}"]))
+    base_btext = git_show(change_base, bazel_rel)
     for tname, (rule, kws, line) in calls.items():
         if rule not in ("rustc_test", "host_rustc_test"):
             continue
@@ -10079,7 +9877,7 @@ for pkg_dir in sorted(candidate_dirs):
                 or (
                     _is_unchanged_base_call(tname)
                     and "## BAZEL2GN SENTINEL"
-                    in "\n".join(git_lines(["show", f"{change_base or 'HEAD'}:{gn_rel}"]))
+                    in git_show(change_base or "HEAD", gn_rel)
                 )
             ):
                 continue
@@ -10162,14 +9960,7 @@ def _git_show_base_file(rel_path, fallback_refs=()):
     """Reads `rel_path` from the effective git change base (then any `fallback_refs`), or ''."""
     refs = [change_base] + [r for r in fallback_refs if r != change_base]
     for ref in refs:
-        try:
-            out = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{ref}:{rel_path}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            continue
+        out = git_show(ref, rel_path)
         if out:
             return out
     return ""
@@ -10789,14 +10580,7 @@ def check_gn_only_constructs_below_sentinel(dirs_to_check):
             return segs
 
         base_keys = {}
-        try:
-            base_txt = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{gn_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            base_txt = ""
+        base_txt = git_show(change_base, gn_rel)
         bsm = GN_SENTINEL_RE.search(base_txt) if base_txt else None
         if bsm:
             for name, _, _, body in segments(base_txt[bsm.end() :]):
@@ -10962,28 +10746,17 @@ def _vis_covers_entry(cur_vis_set, req_v, pkg_dir):
 
 # Find BUILD.bazel or .bzl files outside bazel_rel that reference a given label string.
 def _find_external_bazel_label_callers(label_str, bazel_rel):
-    try:
-        out = subprocess.check_output(
-            [
-                "git",
-                "-C",
-                workdir,
-                "grep",
-                "-l",
-                "-F",
-                label_str,
-                "--",
-                "*BUILD.bazel",
-                "*.bzl",
-            ],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
-        return []
-    return sorted(
-        f.strip() for f in out.splitlines() if f.strip() and f.strip() != bazel_rel
+    hits = git_grep_ws_files(
+        [
+            "-l",
+            "-F",
+            label_str,
+            "--",
+            "*BUILD.bazel",
+            "*.bzl",
+        ]
     )
+    return sorted(f for f in hits if f and f != bazel_rel)
 
 
 # Find the deepest Bazel subpackage under pkg_dir that now owns a nested relative file path.
@@ -11149,12 +10922,10 @@ def check_preexisting_bazel_exports_and_targets(dirs_to_check):
         b_abs = os.path.join(workdir, bazel_rel)
         if not os.path.isfile(b_abs):
             continue
+        base_txt = git_show(change_base, bazel_rel, default=None)
+        if base_txt is None:
+            continue
         try:
-            base_txt = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{bazel_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
             cur_txt = open(b_abs, encoding="utf-8").read()
             base_tree = ast.parse(base_txt, filename=bazel_rel)
             cur_tree = ast.parse(cur_txt, filename=bazel_rel)
@@ -11506,14 +11277,7 @@ def check_helper_components_and_dead_selects(dirs):
         except Exception:
             continue
         lines = text.splitlines()
-        try:
-            base_text = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{bazel_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            base_text = ""
+        base_text = git_show(change_base, bazel_rel)
         base_names = set(re.findall(r'^\s*name\s*=\s*"([^"]+)"', base_text, re.M))
 
         gn_rel = os.path.join(pkg_dir, "BUILD.gn")
@@ -11565,8 +11329,8 @@ def check_helper_components_and_dead_selects(dirs):
                 rule == "fx_test_component"
                 and name not in base_names
                 and name not in test_component_refs
-                and not git_lines(
-                    ["grep", "-l", "--fixed-strings"] + ext_ref_args + ["--", "*BUILD.bazel"]
+                and not git_grep_ws_files(
+                    ["-l", "--fixed-strings"] + ext_ref_args + ["--", "*BUILD.bazel"]
                 )
             ):
                 _emit(findings, "test_component_not_test_root", "error", bazel_rel, lineno, (
@@ -11788,8 +11552,8 @@ def _has_external_component_callers(pkg_dir, tname, all_dirs):
     ext_args = []
     for needle in needles:
         ext_args.extend(["-e", needle])
-    hits = git_lines(
-        ["grep", "-l", "--fixed-strings"]
+    hits = git_grep_ws_files(
+        ["-l", "--fixed-strings"]
         + ext_args
         + ["--", "*BUILD.gn", "*.gni", "*BUILD.bazel", "*BUILD"]
     )
@@ -11815,8 +11579,8 @@ def _has_external_component_callers(pkg_dir, tname, all_dirs):
 def _modified_external_shard_files(shard_pkgs):
     if not shard_pkgs:
         return []
-    changed = set(git_lines(["diff", "--name-only", change_base]))
-    changed.update(git_lines(["diff", "--name-only", "--cached"]))
+    changed = set(git_ws_lines(["diff", "--name-only", change_base]))
+    changed.update(git_ws_lines(["diff", "--name-only", "--cached"]))
     return sorted(
         f"{sp}/BUILD.bazel" for sp in shard_pkgs if f"{sp}/BUILD.bazel" in changed
     )
@@ -11848,23 +11612,9 @@ def check_premature_gn_test_package_components(dirs):
         if "## BAZEL2GN SENTINEL" not in gn_full:
             continue
         lines = bazel_text.splitlines()
-        try:
-            base_bz = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{bazel_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            base_bz = ""
+        base_bz = git_show(change_base, bazel_rel)
         base_names = set(re.findall(r'^\s*name\s*=\s*"([^"]+)"', base_bz, re.M))
-        try:
-            base_gn = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{gn_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            base_gn = ""
+        base_gn = git_show(change_base, gn_rel)
         base_gn_tmpls = {m.group(2): m.group(1) for m in target_re.finditer(base_gn)}
 
         gn_pre = gn_hand_written_text(gn_full)
@@ -12098,7 +11848,7 @@ def _collect_gn_get_target_outputs_refs(code, target_blocks, pkg_dir):
 def check_gn_get_target_outputs_order(dirs):
     target_def_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     non_target_kw = {"template", "declare_args", "foreach", "forward_variables_from", "if"}
-    base_ref = os.environ.get("PLANTER_CHANGE_BASE", "").strip() or "HEAD"
+    base_ref = change_base or os.environ.get("PLANTER_CHANGE_BASE", "").strip() or "HEAD"
 
     for pkg_dir in sorted(dirs):
         gn_rel = os.path.join(pkg_dir, "BUILD.gn")
@@ -12141,18 +11891,12 @@ def check_gn_get_target_outputs_order(dirs):
             known_candidates.update(re.findall(r'^\s*name\s*=\s*"([^"]+)"', bz_txt, re.M))
         except OSError:
             pass
-        try:
-            base_gn = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{base_ref}:{gn_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
+        base_gn = git_show(base_ref, gn_rel)
+        if base_gn:
             base_code = _blank_gn_templates(_blank_gn_comments(base_gn))
             for bm in target_def_re.finditer(base_code):
                 if bm.group(1) not in non_target_kw:
                     known_candidates.add(bm.group(2))
-        except Exception:
-            pass
 
         for call_line, caller_name, caller_desc, ref_name, raw_lbl in refs:
             if ref_name is None:
@@ -13168,9 +12912,15 @@ def _check_unsynced_ancillary_and_hdrs():
 
 # Return (byte_size, decoded_text) for a Git blob spec, or (0, "") when absent.
 def _git_blob_size_and_text(spec):
+    if ":" in spec:
+        rev_prefix, _, ws_rel = spec.partition(":")
+        repo_rel = pcl.to_repo_path(ws_rel, repo_prefix)
+        if not repo_rel:
+            return 0, ""
+        spec = f"{rev_prefix}:{repo_rel}"
     try:
         raw = subprocess.check_output(
-            ["git", "-C", workdir, "cat-file", "blob", spec],
+            ["git", "-C", git_root, "cat-file", "blob", spec],
             stderr=subprocess.DEVNULL,
         )
         return len(raw), raw.decode("utf-8", errors="replace")
@@ -13221,8 +12971,8 @@ def _check_corrupted_working_tree_build_files():
     first_td = target_dirs[0] if target_dirs else ""
     if target_dir and first_td and target_dir != first_td:
         return
-    unstaged_del = set(git_lines(["ls-files", "--deleted"]))
-    unstaged_mod = set(git_lines(["ls-files", "--modified"]))
+    unstaged_del = set(git_ws_lines(["ls-files", "--deleted"]))
+    unstaged_mod = set(git_ws_lines(["ls-files", "--modified"]))
     candidates = sorted(unstaged_del | unstaged_mod)
     if not candidates:
         return
@@ -13230,7 +12980,7 @@ def _check_corrupted_working_tree_build_files():
         head_subj and head_subj[0].startswith(mig_prefixes) and not head_is_merged_cl
     )
     local_head_files = (
-        set(git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])) if is_local_mig else set()
+        set(git_ws_lines(["diff", "--name-only", "HEAD~1", "HEAD"])) if is_local_mig else set()
     )
     corrupted_items = []
     for rel in candidates:
@@ -13415,9 +13165,8 @@ def _check_already_migrated_target_dirs():
             continue
         if "## BAZEL2GN SENTINEL" not in gn_txt:
             continue
-        raw_hits = git_lines(
+        raw_hits = git_grep_ws_files(
             [
-                "grep",
                 "-l",
                 "--fixed-strings",
                 "-e",

@@ -29,11 +29,103 @@ use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::mount_flags::{AtomicFileSystemFlags, FileSystemFlags};
-use starnix_uapi::{error, ino_t, statfs};
+use starnix_uapi::{errno, error, ino_t, statfs};
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+
+/// High bit of `WriteCounter`, set while the mount or filesystem is sealed read-only.
+const WRITER_RDONLY_BIT: usize = 1 << (usize::BITS - 1);
+
+/// Maximum active writer count representable in the lower bits of `WriteCounter`.
+const MAX_WRITERS: usize = WRITER_RDONLY_BIT - 1;
+
+/// Atomic active-writer counter with a packed read-only bit.
+///
+/// Prevents concurrent transitions to read-only while active writers exist and rejects new
+/// writers with `EROFS` once sealed read-only.
+pub(super) struct WriteCounter {
+    state: AtomicUsize,
+}
+
+impl WriteCounter {
+    pub(super) fn new(read_only: bool) -> Self {
+        Self { state: AtomicUsize::new(if read_only { WRITER_RDONLY_BIT } else { 0 }) }
+    }
+
+    /// Returns whether the read-only seal bit is currently set.
+    pub(super) fn is_readonly(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & WRITER_RDONLY_BIT != 0
+    }
+
+    /// Increments the active writer count, returning `EROFS` if sealed read-only.
+    pub(super) fn try_acquire(&self) -> Result<(), Errno> {
+        // `Acquire` on success pairs with `clear_readonly` (`Release`) so writers observe the
+        // writable flags published before unsealing; retries and `EROFS` read no synchronized
+        // state, so `Relaxed` suffices on failure.
+        self.state
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                if state & WRITER_RDONLY_BIT != 0 {
+                    return None;
+                }
+                assert!(state < MAX_WRITERS, "active writer count overflow");
+                Some(state + 1)
+            })
+            .map(|_| ())
+            .map_err(|_| errno!(EROFS))
+    }
+
+    /// Decrements the active writer count.
+    pub(super) fn release(&self) {
+        // `Release` pairs with `try_set_readonly` (`AcqRel`) via the release sequence on `state`
+        // so mutations made while holding a writer guard happen-before sealing read-only.
+        let prev = self.state.fetch_sub(1, Ordering::Release);
+        debug_assert!(prev & WRITER_RDONLY_BIT == 0, "released writer on read-only counter");
+        debug_assert!(prev >= 1, "active writer count underflow");
+    }
+
+    /// Seals the counter read-only if no active writers are present.
+    ///
+    /// Returns `Ok(true)` if the counter transitioned from writable to read-only, `Ok(false)` if
+    /// it was already read-only, or `Err(EBUSY)` if active writers exist.
+    pub(super) fn try_set_readonly(&self) -> Result<bool, Errno> {
+        // `AcqRel` on success pairs with prior `release` (`Release`) calls so completed writes
+        // happen-before publishing read-only flags; failure returns immediately and reads no
+        // synchronized state.
+        match self.state.compare_exchange(0, WRITER_RDONLY_BIT, Ordering::AcqRel, Ordering::Relaxed)
+        {
+            Ok(_) => Ok(true),
+            Err(WRITER_RDONLY_BIT) => Ok(false),
+            Err(_) => error!(EBUSY),
+        }
+    }
+
+    /// Clears the read-only bit so new writers may be acquired.
+    pub(super) fn clear_readonly(&self) {
+        // `Release` pairs with `try_acquire` (`Acquire`) so writable flag stores preceding this
+        // call are visible to newly acquired writers.
+        self.state.fetch_and(!WRITER_RDONLY_BIT, Ordering::Release);
+    }
+}
+
+/// Guard returned by [`FileSystem::reconfigure_locked`], holding `reconfigure_lock` across
+/// follow-up per-mount flag updates and unsealing filesystem writers on drop when remounting
+/// writable.
+pub(super) struct ReconfigureGuard<'a> {
+    fs: &'a FileSystem,
+    _lock: LockDepGuard<'a, ()>,
+    clear_readonly_on_drop: bool,
+}
+
+impl Drop for ReconfigureGuard<'_> {
+    fn drop(&mut self) {
+        if self.clear_readonly_on_drop {
+            // `_lock` is still held until after `drop` returns.
+            self.fs.writers.clear_readonly();
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct FileSystemRenameToken {}
@@ -64,6 +156,9 @@ pub struct FileSystem {
 
     /// Serializes `MS_REMOUNT` superblock reconfiguration and updates to `options.flags`.
     reconfigure_lock: LockDepMutex<(), FileSystemReconfigureLock>,
+
+    /// Active writers on this filesystem, packed with a read-only seal bit.
+    pub(super) writers: WriteCounter,
 
     /// The device ID of this filesystem. Returned in the st_dev field when stating an inode in
     /// this filesystem.
@@ -216,6 +311,7 @@ impl FileSystem {
 
         let mount_options = security::sb_eat_lsm_opts(&kernel, &mut options.params)?;
         let security_state = security::file_system_init_security(&mount_options, &ops)?;
+        let read_only = options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY);
 
         let dev_id = kernel.device_registry.next_anonymous_dev_id();
         let bdi_device =
@@ -227,6 +323,7 @@ impl FileSystem {
             ops: Box::new(ops),
             options,
             reconfigure_lock: Default::default(),
+            writers: WriteCounter::new(read_only),
             dev_id,
             bdi_device,
             rename_mutex: match fs_lockdep_type {
@@ -610,6 +707,10 @@ impl FileSystem {
     /// Reconfigures the filesystem with `flags` and `params` during `MS_REMOUNT`, serializing
     /// concurrent superblock remounts and centrally publishing and returning the effective
     /// [`FileSystemFlags`] from [`FileSystemOps::reconfigure`].
+    ///
+    /// Fails with `EBUSY` if `flags` (or the effective flags returned by
+    /// [`FileSystemOps::reconfigure`]) sets [`FileSystemFlags::RDONLY`] while writers are active
+    /// on this filesystem, or propagates any error returned by [`FileSystemOps::reconfigure`].
     pub fn reconfigure(
         &self,
         current_task: &CurrentTask,
@@ -620,19 +721,43 @@ impl FileSystem {
         Ok(flags)
     }
 
-    /// Reconfigures the filesystem with `flags` and `params` during `MS_REMOUNT`, returning the
-    /// reconfigure lock guard alongside the effective [`FileSystemFlags`] so callers can perform
-    /// follow-up per-mount flag updates before releasing the lock.
+    /// Reconfigures the filesystem with `flags` and `params` during `MS_REMOUNT`, returning a
+    /// [`ReconfigureGuard`] alongside the effective [`FileSystemFlags`] so callers can perform
+    /// follow-up per-mount flag updates while holding `reconfigure_lock` and before unsealing
+    /// superblock writers.
     pub(super) fn reconfigure_locked(
         &self,
         current_task: &CurrentTask,
         flags: FileSystemFlags,
         params: &MountParams,
-    ) -> Result<(LockDepGuard<'_, ()>, FileSystemFlags), Errno> {
-        let guard = self.reconfigure_lock.lock();
-        let effective_flags = self.ops.reconfigure(current_task, flags, params)?;
+    ) -> Result<(ReconfigureGuard<'_>, FileSystemFlags), Errno> {
+        let lock = self.reconfigure_lock.lock();
+        let requesting_ro = flags.contains(FileSystemFlags::RDONLY);
+        let sealed_ro = if requesting_ro { self.writers.try_set_readonly()? } else { false };
+        let effective_flags = match self.ops.reconfigure(current_task, flags, params) {
+            Ok(effective_flags) => effective_flags,
+            Err(e) => {
+                if sealed_ro {
+                    self.writers.clear_readonly();
+                }
+                return Err(e);
+            }
+        };
+        let clear_readonly_on_drop = if effective_flags.contains(FileSystemFlags::RDONLY) {
+            if !requesting_ro {
+                // `ops.reconfigure` forced `RDONLY` even though the caller did not request it;
+                // seal the writer counter before publishing the read-only flag.
+                self.writers.try_set_readonly()?;
+            }
+            false
+        } else {
+            // Defer unsealing superblock writers until the returned guard drops so callers
+            // updating/unsealing a mount finish before new writers observe the superblock as
+            // writable.
+            true
+        };
         self.options.flags.store(effective_flags, Ordering::Release);
-        Ok((guard, effective_flags))
+        Ok((ReconfigureGuard { fs: self, _lock: lock, clear_readonly_on_drop }, effective_flags))
     }
 
     /// Returns filesystem-specific mount options to display in `/proc/mounts` and
@@ -901,3 +1026,138 @@ impl Drop for FileSystem {
 }
 
 pub type FileSystemHandle = Arc<FileSystem>;
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::testing::spawn_kernel_and_run;
+    use starnix_types::vfs::default_statfs;
+    use starnix_uapi::TMPFS_MAGIC;
+    use std::sync::atomic::AtomicU8;
+
+    const MODE_PASSTHROUGH: u8 = 0;
+    const MODE_FAIL_EINVAL: u8 = 1;
+    const MODE_FORCE_RDONLY: u8 = 2;
+
+    struct ConfigurableTestFs {
+        mode: Arc<AtomicU8>,
+    }
+
+    impl FileSystemOps for ConfigurableTestFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(default_statfs(TMPFS_MAGIC))
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "configurable_test_fs".into()
+        }
+
+        fn reconfigure(
+            &self,
+            _current_task: &CurrentTask,
+            new_flags: FileSystemFlags,
+            _params: &MountParams,
+        ) -> Result<FileSystemFlags, Errno> {
+            match self.mode.load(Ordering::Relaxed) {
+                MODE_PASSTHROUGH => Ok(new_flags),
+                MODE_FAIL_EINVAL => error!(EINVAL),
+                MODE_FORCE_RDONLY => Ok(new_flags | FileSystemFlags::RDONLY),
+                other => panic!("unexpected test reconfigure mode: {other}"),
+            }
+        }
+    }
+
+    #[::fuchsia::test]
+    fn test_write_counter_transitions() {
+        let counter = WriteCounter::new(false);
+        assert!(!counter.is_readonly());
+        assert_eq!(counter.try_acquire(), Ok(()));
+        assert_eq!(counter.try_set_readonly(), Err(errno!(EBUSY)));
+        counter.release();
+
+        assert_eq!(counter.try_set_readonly(), Ok(true));
+        assert!(counter.is_readonly());
+        assert_eq!(counter.try_set_readonly(), Ok(false));
+        assert_eq!(counter.try_acquire(), Err(errno!(EROFS)));
+
+        counter.clear_readonly();
+        assert!(!counter.is_readonly());
+        assert_eq!(counter.try_acquire(), Ok(()));
+        // Clearing read-only while writers are active must preserve the active writer count.
+        counter.clear_readonly();
+        assert!(!counter.is_readonly());
+        assert_eq!(counter.try_set_readonly(), Err(errno!(EBUSY)));
+        counter.release();
+        assert_eq!(counter.try_set_readonly(), Ok(true));
+        counter.clear_readonly();
+
+        let ro_counter = WriteCounter::new(true);
+        assert!(ro_counter.is_readonly());
+        assert_eq!(ro_counter.try_acquire(), Err(errno!(EROFS)));
+        assert_eq!(ro_counter.try_set_readonly(), Ok(false));
+    }
+
+    #[::fuchsia::test]
+    async fn test_reconfigure_rollback_and_forced_readonly() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = Arc::new(AtomicU8::new(MODE_FAIL_EINVAL));
+            let fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Uncached,
+                ConfigurableTestFs { mode: Arc::clone(&mode) },
+                FileSystemOptions::default(),
+            )
+            .expect("FileSystem::new");
+
+            // A failing writable -> read-only remount must roll back the writer seal.
+            assert_eq!(
+                fs.reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default()),
+                Err(errno!(EINVAL))
+            );
+            assert!(!fs.writers.is_readonly());
+            assert_eq!(fs.writers.try_acquire(), Ok(()));
+            fs.writers.release();
+            assert!(!fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+
+            // Transition to read-only, then verify a failing read-only remount keeps the seal.
+            mode.store(MODE_PASSTHROUGH, Ordering::Relaxed);
+            assert_eq!(
+                fs.reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default()),
+                Ok(FileSystemFlags::RDONLY)
+            );
+            mode.store(MODE_FAIL_EINVAL, Ordering::Relaxed);
+            assert_eq!(
+                fs.reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default()),
+                Err(errno!(EINVAL))
+            );
+            assert!(fs.writers.is_readonly());
+            assert_eq!(fs.writers.try_acquire(), Err(errno!(EROFS)));
+
+            // Remount writable, then verify forced `RDONLY` fails with `EBUSY` while a writer is
+            // active and seals writers once the writer is released.
+            mode.store(MODE_PASSTHROUGH, Ordering::Relaxed);
+            assert_eq!(
+                fs.reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default()),
+                Ok(FileSystemFlags::empty())
+            );
+            mode.store(MODE_FORCE_RDONLY, Ordering::Relaxed);
+
+            assert_eq!(fs.writers.try_acquire(), Ok(()));
+            assert_eq!(
+                fs.reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default()),
+                Err(errno!(EBUSY))
+            );
+            assert!(!fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+            fs.writers.release();
+
+            assert_eq!(
+                fs.reconfigure(current_task, FileSystemFlags::empty(), &MountParams::default()),
+                Ok(FileSystemFlags::RDONLY)
+            );
+            assert!(fs.writers.is_readonly());
+            assert_eq!(fs.writers.try_acquire(), Err(errno!(EROFS)));
+            assert!(fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+        })
+        .await;
+    }
+}

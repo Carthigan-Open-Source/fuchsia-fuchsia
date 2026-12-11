@@ -59,6 +59,7 @@ fx_host_tool(
     name = "fx_revert",
     binary = ":revert_bin",
     tool_name = "revert",
+    verify_expected_exit_code = 1,
     visibility = ["//visibility:private"],
 )
 

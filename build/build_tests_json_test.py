@@ -586,7 +586,8 @@ class BuildTestsJsonTest(unittest.TestCase):
             ],
             "product_bundle": "core.x64",
         }
-        # A host test that only drives a NUC11, so it's only built.
+        # A host test that only drives a NUC11, so it's only built, and its
+        # product bundle doesn't have to be in this build.
         hw_only_e2e_test = common | {
             "label": "@@//src/e2e:hw_only_e2e_test",
             "launcher_execroot_path": "bin/hw_only_e2e_test",
@@ -594,7 +595,7 @@ class BuildTestsJsonTest(unittest.TestCase):
             "environments": [
                 {"dimensions": {"device_type": "Intel NUC Kit NUC11TNHv5"}},
             ],
-            "product_bundle": "",
+            "product_bundle": "core.x64-nuc",
         }
         mock_runner.push_result(
             stdout=json.dumps(e2e_test) + "\n" + json.dumps(hw_only_e2e_test)
@@ -603,7 +604,7 @@ class BuildTestsJsonTest(unittest.TestCase):
         _, tests = self._test(
             [],
             [],
-            [],
+            [{"name": "core.x64"}],
             command_runner=mock_runner,
         )
 
@@ -621,7 +622,38 @@ class BuildTestsJsonTest(unittest.TestCase):
         hw_only = tests_by_name["//src/e2e:hw_only_e2e_test"]
         self.assertEqual(hw_only["environments"], [])
         self.assertTrue(hw_only["build_only"])
-        self.assertNotIn("product_bundle", hw_only)
+        self.assertEqual(hw_only["product_bundle"], "core.x64-nuc")
+
+    def test_bazel_e2e_host_test_missing_product_bundle(self) -> None:
+        mock_runner = MockCommandRunner()
+        self._set_bazel_tests(mock_runner, host=["//src/e2e:e2e_test"])
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "label": "@@//src/e2e:e2e_test",
+                    "launcher_execroot_path": "bin/e2e_test",
+                    "runtime_deps_json_execroot_path": "bin/e2e_test.runtime_deps.json",
+                    "os": "linux",
+                    "cpu": "x64",
+                    "list_cases_argument": "",
+                    "environments": [{"dimensions": {"device_type": "AEMU"}}],
+                    "expects_ssh": True,
+                    "product_bundle": "core.x64",
+                }
+            )
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            r"@@//src/e2e:e2e_test: product_bundle 'core\.x64' is not in "
+            r"product_bundles\.json, available names are: \['minimal\.x64'\]",
+        ):
+            self._test(
+                [],
+                [],
+                [{"name": "minimal.x64"}],
+                command_runner=mock_runner,
+            )
 
     def test_bazel_device_tests_invalid_environment(self) -> None:
         mock_runner = MockCommandRunner()

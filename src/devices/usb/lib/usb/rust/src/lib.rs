@@ -6,7 +6,7 @@
 
 pub mod descriptors;
 
-use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
+use fidl_fuchsia_hardware_usb_descriptor_common as fusb_descriptor;
 use std::fmt::{Display, Formatter, LowerHex, Result as FmtResult};
 use std::num::NonZeroU8;
 use std::time::Duration;

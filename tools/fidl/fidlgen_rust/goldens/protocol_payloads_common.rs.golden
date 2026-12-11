@@ -10,6 +10,8 @@ use fidl::encoding::{MessageBufFor, ProxyChannelBox, ResourceDialect};
 use futures::future::{self, MaybeDone, TryFutureExt};
 use zx_status;
 
+pub type LocalStructPayloadAlias = LocalStructPayload;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(C)]
 pub struct LocalStructPayload {
@@ -81,6 +83,7 @@ pub mod main_protocol_ordinals {
     pub const ONE_WAY_LOCAL: u64 = 0x6b9feaf9305b0715;
     pub const TWO_WAY_LOCAL: u64 = 0x743776548de3af0f;
     pub const TWO_WAY_LOCAL_WITH_ERROR: u64 = 0x2839c029915cb8fc;
+    pub const TWO_WAY_ALIAS_WITH_ERROR: u64 = 0x3ed308a953d4f7b;
     pub const ON_LOCAL: u64 = 0x4745f7438cd80819;
     pub const ONE_WAY_IMPORT: u64 = 0x2e6b091ae4cee40c;
     pub const TWO_WAY_IMPORT: u64 = 0x20f4a8f65ff69473;

@@ -2,76 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Builds upon gtest_vulkan to provide the functions SetUpTestEscher()
-# and TearDownTestEscher(), which should be called from main(), and
-# GetTestEscher(), which may be called from VK_TEST().  All of these
-# functions are in namespace escher.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/lib/escher/test/common:gtest_escher_no_runtime_glsl migrate
-source_set("gtest_escher") {
-  testonly = true
-  public_deps = [ ":gtest_escher_no_runtime_glsl" ]
-}
-
-template("gtest_escher_library") {
-  source_set(target_name) {
-    testonly = true
-
-    forward_variables_from(invoker, "*")
-
-    sources = [
-      "gtest_escher.cc",
-      "gtest_escher.h",
-      "test_with_vk_validation_layer.cc",
-      "test_with_vk_validation_layer.h",
-      "test_with_vk_validation_layer_macros.h",
-      "test_with_vk_validation_layer_macros_internal.h",
-      "vk/render_pass_test_utils.h",
-      "vk/vk_debug_utils_message_callback_registry.cc",
-      "vk/vk_debug_utils_message_callback_registry.h",
-      "vk/vk_debug_utils_message_collector.cc",
-      "vk/vk_debug_utils_message_collector.h",
-    ]
-    public_deps = [ ":gtest_vulkan" ]
-
-    # Explicitly check for runtime glsl here instead of simply
-    # doing "public_deps += [ "//src/ui/lib/escher" ] and letting
-    # it set automatically, so that we can have tests with and without
-    # glsl, regardless of what the rest of Scenic is doing.
-    if (gtest_escher_library_use_runtime_glsl) {
-      public_deps += [ "//src/ui/lib/escher:escher_with_glslang" ]
-    } else {
-      public_deps += [ "//src/ui/lib/escher:escher_no_glslang" ]
-    }
-
-    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
-    configs += [ "//build/config:Wno-conversion" ]
-  }
-}
-
-set_defaults("gtest_escher_library") {
-  configs = default_common_binary_configs
-}
-
-gtest_escher_library("gtest_escher_no_runtime_glsl") {
-  gtest_escher_library_use_runtime_glsl = false
-}
-
-gtest_escher_library("gtest_escher_with_runtime_glsl") {
-  gtest_escher_library_use_runtime_glsl = true
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/lib/escher/test/common:gtest_escher, //src/ui/lib/escher/test/common:gtest_escher_no_runtime_glsl migrate
-source_set("readback_fixtures") {
-  sources = [
-    "readback_test.cc",
-    "readback_test.h",
-  ]
-
-  deps = [ ":gtest_escher" ]
-
-  testonly = true
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -97,6 +27,73 @@ source_set("readback_fixtures") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+source_set("gtest_escher") {
+  testonly = true
+  visibility = [
+    ":*",
+    "//src/ui/lib/escher/test:*",
+    "//src/ui/scenic/lib/flatland/engine/tests/pixeltests:*",
+    "//src/ui/scenic/lib/flatland/engine/tests/smoketests:*",
+    "//src/ui/scenic/lib/flatland/renderer/tests:*",
+    "//src/ui/scenic/lib/screen_capture/tests:*",
+  ]
+  public_deps = [ ":gtest_escher_no_runtime_glsl" ]
+}
+
+source_set("gtest_escher_no_runtime_glsl") {
+  testonly = true
+  sources = [
+    "gtest_escher.cc",
+    "test_with_vk_validation_layer.cc",
+    "vk/vk_debug_utils_message_callback_registry.cc",
+    "vk/vk_debug_utils_message_collector.cc",
+  ]
+  public = [
+    "gtest_escher.h",
+    "test_with_vk_validation_layer.h",
+    "test_with_vk_validation_layer_macros.h",
+    "test_with_vk_validation_layer_macros_internal.h",
+    "vk/render_pass_test_utils.h",
+    "vk/vk_debug_utils_message_callback_registry.h",
+    "vk/vk_debug_utils_message_collector.h",
+  ]
+  configs += [ "//build/config:Wno-conversion" ]
+  public_deps = [
+    ":gtest_vulkan",
+    "//src/ui/lib/escher:escher_no_glslang",
+    "//src/ui/lib/escher:hack_filesystem",
+  ]
+}
+
+source_set("gtest_escher_with_runtime_glsl") {
+  testonly = true
+  sources = [
+    "gtest_escher.cc",
+    "test_with_vk_validation_layer.cc",
+    "vk/vk_debug_utils_message_callback_registry.cc",
+    "vk/vk_debug_utils_message_collector.cc",
+  ]
+  public = [
+    "gtest_escher.h",
+    "test_with_vk_validation_layer.h",
+    "test_with_vk_validation_layer_macros.h",
+    "test_with_vk_validation_layer_macros_internal.h",
+    "vk/render_pass_test_utils.h",
+    "vk/vk_debug_utils_message_callback_registry.h",
+    "vk/vk_debug_utils_message_collector.h",
+  ]
+  configs += [ "//build/config:Wno-conversion" ]
+  visibility = [
+    ":*",
+    "//src/ui/examples/escher/test:*",
+  ]
+  public_deps = [
+    ":gtest_vulkan",
+    "//src/ui/lib/escher:escher_with_glslang",
+    "//src/ui/lib/escher:hack_filesystem",
+  ]
+}
+
 source_set("gtest_vulkan") {
   testonly = true
   sources = [ "gtest_vulkan.cc" ]
@@ -113,4 +110,16 @@ source_set("gtest_vulkan") {
     "//src/ui/lib/escher/util:check_vulkan_support",
     "//third_party/googletest:gtest",
   ]
+}
+
+source_set("readback_fixtures") {
+  testonly = true
+  sources = [ "readback_test.cc" ]
+  public = [ "readback_test.h" ]
+  visibility = [
+    ":*",
+    "//src/ui/lib/escher/test:*",
+    "//src/ui/scenic/lib/flatland/renderer/tests:*",
+  ]
+  public_deps = [ ":gtest_escher" ]
 }

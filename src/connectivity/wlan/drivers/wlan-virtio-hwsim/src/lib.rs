@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in upcoming transport/softmac commits"))]
+pub(crate) mod netlink;
+
 use fdf_component::{Driver, DriverContext, DriverError, ServiceInstance};
 use fidl_next::Responder;
 use fidl_next_fuchsia_hardware_pci as pci;

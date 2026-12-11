@@ -215,7 +215,11 @@ struct DirectoryEntry {
   char name[0];
 } __PACKED;
 
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+static_assert(sizeof(DirectoryEntry) == fuchsia_io::kDirentHeaderSize);
+#else
 static_assert(sizeof(DirectoryEntry) == 10);
+#endif
 static_assert(std::is_standard_layout_v<DirectoryEntry>);
 static_assert(std::is_trivially_copyable_v<DirectoryEntry>);
 static_assert(std::has_unique_object_representations_v<DirectoryEntry>);

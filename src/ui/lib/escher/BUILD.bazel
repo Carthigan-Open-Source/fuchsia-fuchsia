@@ -314,6 +314,7 @@ fx_cc_library(
         "paper/paper_renderer_static_config.h",
     ],
     visibility = [
+        "//src/ui/examples/escher/rainfall:__pkg__",
         "//src/ui/lib/escher:__subpackages__",
         "//src/ui/tools/paper_shader_compiler:__pkg__",
     ],

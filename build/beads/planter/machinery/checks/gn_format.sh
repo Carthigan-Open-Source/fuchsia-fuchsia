@@ -38,6 +38,9 @@ if script_dir and script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 import planter_check_lib as pcl
 
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=raw_target_dirs
+)
 change_base = pcl.resolve_change_base(
     workdir, sys.argv[2].strip() or "HEAD", target_dirs=raw_target_dirs
 )
@@ -53,32 +56,26 @@ PREBUILT_CANDIDATES = (
 )
 
 
-# Collect modified and untracked GN files across the change.
-def git_lines(args):
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
-        )
-    except Exception:
-        return []
-    return [l.strip() for l in out.splitlines() if l.strip()]
+# Collect modified and untracked GN files across the change in git_root as workspace paths.
+def git_ws_lines(args):
+    return pcl.git_ws_lines(git_root, args, repo_prefix=repo_prefix)
 
 
 def collect_changed_gn_files():
     tdirs = pcl._resolve_active_target_dirs(workdir, raw_target_dirs)
-    changed = set(git_lines(["diff", "--name-only", change_base]))
-    changed.update(git_lines(["ls-files", "--others", "--exclude-standard"]))
+    changed = set(git_ws_lines(["diff", "--name-only", change_base]))
+    changed.update(git_ws_lines(["ls-files", "--others", "--exclude-standard"]))
     if change_base == "HEAD" and not any(
         p.endswith(".gn") or p.endswith(".gni") for p in changed
     ):
-        changed.update(git_lines(["diff", "--name-only", "HEAD~1", "HEAD"]))
+        changed.update(git_ws_lines(["diff", "--name-only", "HEAD~1", "HEAD"]))
     # Exclude GN files from unmodified stacked prerequisite commits outside target_dirs.
     if tdirs:
-        worktree_dirty = set(git_lines(["diff", "--name-only", "HEAD"]))
+        worktree_dirty = set(git_ws_lines(["diff", "--name-only", "HEAD"]))
         worktree_dirty.update(
-            git_lines(["ls-files", "--others", "--exclude-standard"])
+            git_ws_lines(["ls-files", "--others", "--exclude-standard"])
         )
-        head_files = set(git_lines(["diff", "--name-only", "HEAD~1", "HEAD"]))
+        head_files = set(git_ws_lines(["diff", "--name-only", "HEAD~1", "HEAD"]))
         head_touches_tdirs = any(
             f == td or f.startswith(td + "/")
             for td in tdirs
@@ -99,10 +96,8 @@ def collect_changed_gn_files():
                 or p in head_files
                 or any(p == td or p.startswith(td + "/") for td in tdirs)
             }
-    for raw_dir in re.split(r"[\s,]+", raw_target_dirs):
-        d = raw_dir.strip().strip("/")
-        if d:
-            changed.add(os.path.join(d, "BUILD.gn"))
+    for d in pcl.parse_target_dirs(raw_target_dirs, workdir):
+        changed.add(os.path.join(d, "BUILD.gn"))
     return sorted(
         p for p in changed
         if (p.endswith(".gn") or p.endswith(".gni"))
@@ -146,8 +141,8 @@ def parse_gn_version_from_toolchain_text(toolchain_text):
     return (m.group(1), m.group(2)) if m else (None, None)
 
 
-# Read the pinned gn/gn/<platform> git_revision from manifests/jiri.lock or manifests/toolchain,
-# preferring origin/main's version when origin/main has advanced across a GN roll.
+# Read the pinned gn/gn/<platform> git_revision from outer workdir's manifests/jiri.lock or
+# manifests/toolchain, preferring origin/main's version when origin/main has advanced across a GN roll.
 def read_pinned_gn_version(cipd_pkg):
     if not cipd_pkg:
         return None, None, False

@@ -84,7 +84,7 @@ CRATE_ANNOTATIONS = {
     ],
     "crc32fast": [
         crate.annotation(
-            version = "1.5.5",
+            version = "1.5.6",
             rustc_flags = [
                 "--cfg=stable_arm_crc32_intrinsics",
             ],

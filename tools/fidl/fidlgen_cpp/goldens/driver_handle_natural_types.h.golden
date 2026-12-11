@@ -29,6 +29,8 @@ class ClientEndWrapper;
 
 class ServerEndWrapper;
 
+class OptionalDriverEnds;
+
 class HandlesInProtocolSendHandlesRequest;
 
 class T;
@@ -121,6 +123,61 @@ class ServerEndWrapper {
   static constexpr auto kPadding = std::make_tuple();
 };
 
+class OptionalDriverEnds {
+ private:
+  struct Storage_;
+
+ public:
+  OptionalDriverEnds(Storage_ storage) noexcept;
+  OptionalDriverEnds(::fdf::ClientEnd<::test_driverhandle::DriverProtocol> client, ::fdf::ServerEnd<::test_driverhandle::DriverProtocol> server) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |OptionalDriverEnds| only if all of its members are default constructible.
+  OptionalDriverEnds() = default;
+#pragma clang diagnostic pop
+
+  OptionalDriverEnds(OptionalDriverEnds&&) noexcept = default;
+  OptionalDriverEnds& operator=(OptionalDriverEnds&&) noexcept = default;
+
+  const ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>&
+  client() const;
+
+  ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>& client();
+
+  // Setter for client.
+  //
+
+  OptionalDriverEnds& client(::fdf::ClientEnd<::test_driverhandle::DriverProtocol> value);
+
+  const ::fdf::ServerEnd<::test_driverhandle::DriverProtocol>&
+  server() const;
+
+  ::fdf::ServerEnd<::test_driverhandle::DriverProtocol>& server();
+
+  // Setter for server.
+  //
+
+  OptionalDriverEnds& server(::fdf::ServerEnd<::test_driverhandle::DriverProtocol> value);
+
+  OptionalDriverEnds(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    ::fdf::ClientEnd<::test_driverhandle::DriverProtocol> client;
+    ::fdf::ServerEnd<::test_driverhandle::DriverProtocol> server;
+  };
+
+  Storage_ storage_;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_driverhandle::OptionalDriverEnds, 8>;
+  friend struct ::fidl::internal::MemberVisitor<::test_driverhandle::OptionalDriverEnds>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, true>>{
+                                                       &Storage_::client, 0},
+                                                   ::fidl::internal::NaturalStructMember<Storage_, ::fdf::ServerEnd<::test_driverhandle::DriverProtocol>, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, true>>{&Storage_::server, 4});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
 class T {
  private:
   struct Storage_;
@@ -149,12 +206,30 @@ class T {
 
   T& fdf_handle(std::optional<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>> value);
 
+  const std::optional<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>>& channel_client_end() const;
+  ::std::optional<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>>& channel_client_end();
+
+  // Setter for channel_client_end.
+  //
+
+  T& channel_client_end(std::optional<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>> value);
+
+  const std::optional<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>>& channel_server_end() const;
+  ::std::optional<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>>& channel_server_end();
+
+  // Setter for channel_server_end.
+  //
+
+  T& channel_server_end(std::optional<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>> value);
+
   T(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
 
  private:
   struct Storage_ final {
     ::std::optional<::zx::event> zircon_handle;
     ::std::optional<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>> fdf_handle;
+    ::std::optional<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>> channel_client_end;
+    ::std::optional<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>> channel_server_end;
   };
 
   // TODO(https://fxbug.dev/42172795): Box the storage.
@@ -163,7 +238,7 @@ class T {
   friend struct ::fidl::internal::MemberVisitor<::test_driverhandle::T>;
   static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalTableMember<Storage_, ::zx::event, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_EVENT, 0x80000000, false>>{
                                                        1, &Storage_::zircon_handle},
-                                                   ::fidl::internal::NaturalTableMember<Storage_, ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>>{2, &Storage_::fdf_handle});
+                                                   ::fidl::internal::NaturalTableMember<Storage_, ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>>{2, &Storage_::fdf_handle}, ::fidl::internal::NaturalTableMember<Storage_, ::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>>{3, &Storage_::channel_client_end}, ::fidl::internal::NaturalTableMember<Storage_, ::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::NaturalCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>>{4, &Storage_::channel_server_end});
 };
 
 class HandlesInProtocolSendHandlesRequest {
@@ -259,16 +334,37 @@ struct internal::NaturalCodingTraits<::test_driverhandle::ServerEndWrapper, ::fi
     : public ::fidl::internal::NaturalStructCodingTraits<::test_driverhandle::ServerEndWrapper, 4> {};
 
 template <>
+struct IsResource<::test_driverhandle::OptionalDriverEnds> : public std::true_type {};
+template <>
+struct IsFidlType<::test_driverhandle::OptionalDriverEnds> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_driverhandle::OptionalDriverEnds> {
+  static constexpr uint32_t kMaxNumHandles = 2;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 8;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsStruct<::test_driverhandle::OptionalDriverEnds> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_driverhandle::OptionalDriverEnds, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_driverhandle::OptionalDriverEnds, 8> {};
+
+template <>
 struct IsResource<::test_driverhandle::HandlesInProtocolSendHandlesRequest> : public std::true_type {};
 template <>
 struct IsFidlType<::test_driverhandle::HandlesInProtocolSendHandlesRequest> : public std::true_type {};
 
 template <>
 struct TypeTraits<::test_driverhandle::HandlesInProtocolSendHandlesRequest> {
-  static constexpr uint32_t kMaxNumHandles = 2;
+  static constexpr uint32_t kMaxNumHandles = 4;
   static constexpr uint32_t kMaxDepth = 2;
   static constexpr uint32_t kPrimarySize = 16;
-  static constexpr uint32_t kMaxOutOfLine = 16;
+  static constexpr uint32_t kMaxOutOfLine = 32;
   static constexpr bool kHasPointer = true;
 };
 
@@ -286,10 +382,10 @@ struct IsFidlType<::test_driverhandle::T> : public std::true_type {};
 
 template <>
 struct TypeTraits<::test_driverhandle::T> {
-  static constexpr uint32_t kMaxNumHandles = 2;
+  static constexpr uint32_t kMaxNumHandles = 4;
   static constexpr uint32_t kMaxDepth = 2;
   static constexpr uint32_t kPrimarySize = 16;
-  static constexpr uint32_t kMaxOutOfLine = 16;
+  static constexpr uint32_t kMaxOutOfLine = 32;
   static constexpr bool kHasPointer = true;
 };
 

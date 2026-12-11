@@ -590,9 +590,24 @@ impl WorkloadSubcommand {
             WorkloadSubcommand::Transfer(_) => "transfer",
         }
     }
+}
 
-    pub fn persona(&self) -> &'static str {
-        match self {
+/// A workload paired with an explicit persona label for metrics and time-series output.
+#[derive(Debug, Clone)]
+pub struct WorkloadSpec {
+    pub persona: &'static str,
+    pub subcommand: WorkloadSubcommand,
+}
+
+impl WorkloadSpec {
+    pub fn new(persona: &'static str, subcommand: WorkloadSubcommand) -> Self {
+        Self { persona, subcommand }
+    }
+}
+
+impl From<WorkloadSubcommand> for WorkloadSpec {
+    fn from(subcommand: WorkloadSubcommand) -> Self {
+        let persona = match &subcommand {
             WorkloadSubcommand::Random(args) => {
                 if args.rate_mibs == 0 {
                     "AppLaunch"
@@ -615,7 +630,8 @@ impl WorkloadSubcommand {
                 }
             }
             WorkloadSubcommand::Burst(_) => "Media",
-        }
+        };
+        Self { persona, subcommand }
     }
 }
 
@@ -775,7 +791,7 @@ fn open_timeseries_csv(path: &Path) -> anyhow::Result<std::fs::File> {
 
 pub async fn run_workloads(
     run_name: &str,
-    subcommands: Vec<WorkloadSubcommand>,
+    workloads: Vec<WorkloadSpec>,
     duration_secs: u64,
     mem_stats: Arc<MemoryPressureStats>,
     timeseries_csv: Option<&Path>,
@@ -801,10 +817,9 @@ pub async fn run_workloads(
     let mut live_workers: Vec<(String, Arc<LiveCounters>)> = Vec::new();
     let mut persona_counters = std::collections::HashMap::new();
 
-    for sub in subcommands {
+    for WorkloadSpec { persona, subcommand: sub } in workloads {
         let sub_clone = sub.clone();
         let stop_signal = stop_signal.clone();
-        let persona = sub.persona();
 
         let entry = persona_counters.entry(persona).or_insert(0);
         *entry += 1;
@@ -1076,6 +1091,36 @@ pub async fn run_workloads(
             direction: Direction::BiggerBetter,
             values: vec![throughput],
         });
+        // Scoped to streaming_* runs to keep Track 1-3 expected CI metric names unchanged.
+        if run_name.starts_with("streaming_") && m.write_ops > 0 {
+            perf_results.push(FuchsiaPerfBenchmarkResult {
+                label: format!("{}/{}/max_write_latency", run_name, persona),
+                test_suite: "fuchsia.io_stress".to_string(),
+                unit: Unit::Nanoseconds,
+                direction: Direction::SmallerBetter,
+                values: vec![m.max_write_latency_ns as f64],
+            });
+        }
+        if m.write_ops > 0 {
+            println!(
+                "{}/{}: throughput={:.2} MiB/s p95_op={:.2} ms p99_op={:.2} ms max_write={:.2} ms",
+                run_name,
+                persona,
+                throughput / MB as f64,
+                p95_op / NS_PER_MS,
+                p99_op / NS_PER_MS,
+                m.max_write_latency_ns as f64 / NS_PER_MS,
+            );
+        } else {
+            println!(
+                "{}/{}: throughput={:.2} MiB/s p95_op={:.2} ms p99_op={:.2} ms",
+                run_name,
+                persona,
+                throughput / MB as f64,
+                p95_op / NS_PER_MS,
+                p99_op / NS_PER_MS,
+            );
+        }
         if m.fsync_ops > 0 {
             let p95_fsync = calc_percentile(m.fsync_latencies_ns.clone(), 0.95);
             let p99_fsync = calc_percentile(m.fsync_latencies_ns.clone(), 0.99);

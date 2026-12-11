@@ -8,7 +8,7 @@ use crate::error::AccessorError;
 use crate::formatter::{
     FormattedStream, FxtPacketSerializer, JsonPacketSerializer, SerializedVmo, new_batcher,
 };
-use crate::inspect::ReaderServer;
+use crate::inspect::reader::stream_filtered_inspect_data;
 use crate::inspect::repository::InspectRepository;
 use crate::logs::repository::LogsRepository;
 use crate::logs::servers::LogStreamServer;
@@ -199,6 +199,7 @@ impl ArchiveAccessorServer {
                 let static_hierarchy_allowlist = pipeline.static_hierarchy_allowlist();
                 let unpopulated_container_vec =
                     inspect_repo.fetch_inspect_data(&selectors, static_hierarchy_allowlist);
+                drop(selectors);
 
                 let per_component_budget_opt = if unpopulated_container_vec.is_empty() {
                     None
@@ -212,10 +213,9 @@ impl ArchiveAccessorServer {
                     stats.global_stats().record_max_snapshot_size_config(max_snapshot_size);
                 }
                 BatchIterator::new(
-                    ReaderServer::stream(
+                    stream_filtered_inspect_data(
                         unpopulated_container_vec,
                         performance_config,
-                        selectors,
                         Arc::clone(&stats),
                         trace_id,
                     ),

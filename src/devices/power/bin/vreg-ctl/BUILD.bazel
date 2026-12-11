@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
@@ -16,4 +18,16 @@ rustc_binary(
         "//src/lib/fuchsia-component",
         "//third_party/rust_crates/vendor:argh",
     ],
+)
+
+fx_packaged_binary(
+    name = "vreg-ctl_packaged_bin",
+    binary = ":vreg-ctl",
+    binary_name = "vreg-ctl",
+)
+
+fx_package(
+    name = "vreg_ctl_pkg",
+    resources = [":vreg-ctl_packaged_bin"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

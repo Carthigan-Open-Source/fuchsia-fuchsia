@@ -24,6 +24,11 @@ import("//build/config/profile/config.gni")
 # _build_args are the arguments used by all commands that require a build
 # configuration, this include "build", but also "cquery" and "aquery".
 #
+# IMPORTANT: Set every _build_args flag unconditionally. They become the flags
+# of the host and Fuchsia platforms, and a platform only overrides the flags it
+# lists, so a flag that one platform leaves out keeps the other platform's
+# value across a host <-> Fuchsia transition.
+#
 # _remote_build_args are arguments specifically related to remote builds.
 # They are separated from _build_args because they must always be passed
 # explicitly to our Bazel shell wrapper, which will detect them to setup
@@ -260,14 +265,16 @@ if (_is_compilation_mode_dbg) {
 }
 
 # To work around https://github.com/bazelbuild/bazel/issues/22453,
-# Do not pass feature names with a series of `--features=<name>`
-# _build_args values. Instead if a build setting, which
+# do not pass feature names with a series of `--features=<name>`
+# _build_args values. Instead, pass them in a build setting, which
 # is consumed by our C++ toolchain configuration to enable the
 # features from its values.
-if (_enabled_features != []) {
-  _build_args += [ "--@fuchsia_rules_common//build_flags:enabled_features=" +
-                   string_join(",", _enabled_features) ]
-}
+#
+# This is set even when the list is empty. Otherwise a host test built with
+# `host_asan-ubsan` that packages Fuchsia binaries would build them with ASan
+# and UBSan too, even though Fuchsia has no variant selected.
+_build_args += [ "--@fuchsia_rules_common//build_flags:enabled_features=" +
+                 string_join(",", _enabled_features) ]
 
 # LINT.IfChange(bazel_args_json_schema)
 bazel_args = {

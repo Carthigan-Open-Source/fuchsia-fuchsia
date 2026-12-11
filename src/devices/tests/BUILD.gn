@@ -15,7 +15,6 @@ group("tests") {
     "ddk-firmware-test:tests",
     "ddk-lifecycle:tests",
     "ddk-topology-test:tests",
-    "devfs:tests",
     "device-controller-fidl:tests",
     "driver-development:tests",
     "driver-inspect-test",
@@ -29,7 +28,6 @@ group("tests") {
     "isolateddevmgr:tests",
     "multibind-composite-test:tests",
     "nonbindable:tests",
-    "runtime-composite-test:tests",
     "v2:tests",
   ]
 }

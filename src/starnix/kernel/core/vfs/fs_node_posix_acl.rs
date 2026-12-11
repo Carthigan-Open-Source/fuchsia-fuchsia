@@ -388,9 +388,10 @@ impl FsNode {
     /// bits change (`mode_changed == true`) or `self.fs_manages_timestamps` is `true`
     /// (`mode_changed == false`), allowing backing filesystems to persist raw attributes and
     /// refresh `new_info.time_status_change` atomically while `self.info.write()` is held (without
-    /// re-acquiring `self.info`). When `self.fs_manages_timestamps` is `true`,
-    /// `info.time_status_change` is guaranteed to advance strictly past its pre-mutation value
-    /// before committing the cache.
+    /// re-acquiring `self.info`). `FsNodeOps::{validate_update_attributes, get_posix_acl,
+    /// get_xattr, set_xattr, remove_xattr}` are also invoked while `self.info.write()` is held, so
+    /// those hooks must not re-acquire `self.info`. `info.time_status_change` is guaranteed to
+    /// advance strictly past its pre-mutation value before committing.
     pub fn xattr_set_posix_acl<F>(
         &self,
         current_task: &CurrentTask,
@@ -422,7 +423,7 @@ impl FsNode {
         if !mode_changed && !self.fs_manages_timestamps {
             let mutation = self.begin_posix_acl_mutation(kind, WriteProofToken::from(&info));
             self.persist_posix_acl_xattr(current_task, kind, resolved.stored_acl.as_deref())?;
-            info.time_status_change = utc::utc_now();
+            info.time_status_change = Self::advance_ctime(info.time_status_change);
             mutation.commit(resolved.stored_acl);
             return Ok(());
         }
@@ -433,7 +434,7 @@ impl FsNode {
             new_info.mode = new_mode;
         }
         if !self.fs_manages_timestamps {
-            new_info.time_status_change = utc::utc_now();
+            new_info.time_status_change = Self::advance_ctime(prev_ctime);
         }
 
         let mutation = match resolved.stored_acl.as_deref() {
@@ -453,18 +454,10 @@ impl FsNode {
                 // bits to match `ACL_MASK` never leaves the node fail-open on crash or `ENOSPC`.
                 self.persist_posix_acl_xattr(current_task, kind, Some(acl))?;
                 if let Err(err) = persist_attrs(&mut new_info, mode_changed) {
-                    match previous_acl {
-                        Some(prev) => {
-                            if self
-                                .persist_posix_acl_xattr(current_task, kind, prev.as_deref())
-                                .is_err()
-                            {
-                                mutation.invalidate();
-                            }
-                        }
-                        None => {
-                            mutation.invalidate();
-                        }
+                    if previous_acl.is_none_or(|prev| {
+                        self.persist_posix_acl_xattr(current_task, kind, prev.as_deref()).is_err()
+                    }) {
+                        mutation.invalidate();
                     }
                     return Err(err);
                 }
@@ -480,9 +473,7 @@ impl FsNode {
                     if mode_changed {
                         let mut rollback_info = info.clone();
                         if persist_attrs(&mut rollback_info, true).is_err() {
-                            *info = new_info;
-                            self.update_has_no_privileges(&info);
-                            self.sync_cached_mode(info.mode);
+                            self.commit_xattr_acl_info(&mut info, new_info, prev_ctime, true);
                             mutation.invalidate();
                         }
                     }
@@ -492,17 +483,39 @@ impl FsNode {
             }
         };
 
-        if self.fs_manages_timestamps && new_info.time_status_change <= prev_ctime {
-            new_info.time_status_change =
-                UtcInstant::from_nanos(prev_ctime.into_nanos().saturating_add(1));
-        }
-        *info = new_info;
-        if mode_changed {
-            self.update_has_no_privileges(&info);
-            self.sync_cached_mode(info.mode);
-        }
+        self.commit_xattr_acl_info(&mut info, new_info, prev_ctime, mode_changed);
         mutation.commit(resolved.stored_acl);
         Ok(())
+    }
+
+    /// Returns a status-change timestamp strictly later than `prev_ctime`, using `utc::utc_now()`
+    /// when the UTC clock has moved forward and `prev_ctime + 1ns` otherwise.
+    pub(super) fn advance_ctime(prev_ctime: UtcInstant) -> UtcInstant {
+        Self::clamp_ctime_past(utc::utc_now(), prev_ctime)
+    }
+
+    fn clamp_ctime_past(candidate: UtcInstant, prev_ctime: UtcInstant) -> UtcInstant {
+        if candidate > prev_ctime {
+            candidate
+        } else {
+            UtcInstant::from_nanos(prev_ctime.into_nanos().saturating_add(1))
+        }
+    }
+
+    fn commit_xattr_acl_info(
+        &self,
+        info: &mut FsNodeInfo,
+        mut new_info: FsNodeInfo,
+        prev_ctime: UtcInstant,
+        mode_changed: bool,
+    ) {
+        new_info.time_status_change =
+            Self::clamp_ctime_past(new_info.time_status_change, prev_ctime);
+        *info = new_info;
+        if mode_changed {
+            self.update_has_no_privileges(info);
+            self.sync_cached_mode(info.mode);
+        }
     }
 
     /// Synchronizes an xattr-backed node's access ACL xattr (and VFS cache when cached) during
@@ -511,7 +524,9 @@ impl FsNode {
     /// When the node has an access ACL whose permission bits change for `new_mode`, marks the
     /// `Access` slot generation odd (if cached), persists the updated xattr, runs `persist_attrs`,
     /// and commits the cache on success or rolls back the xattr (invalidating the cache if
-    /// rollback fails) on error.
+    /// rollback fails) on error. `FsNodeOps::{get_posix_acl, get_xattr, set_xattr, remove_xattr}`
+    /// are invoked while `self.info.write()` is held, so those hooks must not re-acquire
+    /// `self.info`.
     pub fn xattr_sync_posix_acl_on_chmod<F>(
         &self,
         current_task: &CurrentTask,

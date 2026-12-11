@@ -19,7 +19,7 @@ class BitmapTest : public F2fsTest {
 
   zx::result<fbl::RefPtr<VnodeF2fs>> Create(std::string name, bool is_file = true) {
     zx::result vnode =
-        root().Create(name, is_file ? fs::CreationType::kFile : fs::CreationType::kDirectory);
+        root()->Create(name, is_file ? fs::CreationType::kFile : fs::CreationType::kDirectory);
     if (vnode.is_error()) {
       return vnode.take_error();
     }

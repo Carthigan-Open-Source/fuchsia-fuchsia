@@ -3,16 +3,132 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "aml-canvas-dml",
+    dml = "meta/aml-canvas.dml",
+    driver_name = "aml-canvas",
 )
 
+dml_parser_cc_library(
+    name = "aml-canvas-metadata",
+    dml = ":aml-canvas-dml",
+)
+
+driver_bind_bytecode(
+    name = "aml_canvas_bind",
+    bind_output = "aml-canvas.bindbc",
+    dml = ":aml-canvas-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+    ],
+)
+
+fx_cc_library(
+    name = "common_srcs",
+    srcs = [
+        "aml-canvas.cc",
+        "aml-canvas-driver.cc",
+        "board-resources.cc",
+    ],
+    hdrs = [
+        "aml-canvas.h",
+        "aml-canvas-driver.h",
+        "board-resources.h",
+        "dmc-regs.h",
+    ],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    deps = [
+        ":aml-canvas-metadata",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//sdk/fidl/fuchsia.hardware.amlogiccanvas:fuchsia.hardware.amlogiccanvas_cpp",
+        "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/compat/cpp:logging",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+        "//zircon/third_party/ulib/safemath",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "aml-canvas-driver",
+    output_name = "aml-canvas",
+    deps = [
+        ":common_srcs",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+    ],
+)
+
+driver_component(
+    name = "aml-canvas-component",
+    component_name = "aml-canvas",
+    dml = ":aml-canvas-dml",
+    visibility = ["//visibility:private"],
+    deps = [
+        ":aml-canvas-driver",
+        ":aml_canvas_bind",
+    ],
+)
+
+# Existing prebuilt package wrapper used by board_input_bundles in vendor/*.
+# @bazel2gn:skip
 fuchsia_prebuilt_package(
     name = "aml-canvas",
     archive = "@gn_targets//src/graphics/display/drivers/aml-canvas:package",
     drivers = [
         "meta/aml-canvas.cm",
     ],
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "aml-canvas-tests",
+    srcs = [
+        "aml-canvas-driver-test.cc",
+        "aml-canvas-test.cc",
+        "board-resources-test.cc",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":common_srcs",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop-testing/cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/mock-mmio/cpp",
+        "//sdk/lib/driver/runtime/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "aml-canvas-tests-package",
+    package_name = "aml-canvas-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":aml-canvas-tests"],
 )

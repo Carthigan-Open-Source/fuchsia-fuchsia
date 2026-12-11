@@ -902,6 +902,38 @@ TEST_F(DataFrameTest, WmeRxErrorHighBackoffPerBssidTest) {
   EXPECT_EQ(assoc_context_.deauth_ind_count, 2U);
 }
 
+TEST_F(DataFrameTest, WmeRxErrorBadPollsRestartOnRoam) {
+  std::deque<simulation::FakeAp> aps;
+  StartDriverDeauthTest(&aps, 2);
+  SetHighWmeRxErrorRate(true);
+
+  // One bad poll on the first BSSID at 30s, then roam to the second BSSID at 45s.
+  env_->Run(zx::sec(45));
+  // This test connects without SimInterface, so give it the state its roam handling expects: the
+  // IEs that carry the SSID for the roam request, and an associated client.
+  client_ifc_.assoc_ctx_.ies = assoc_context_.ies;
+  client_ifc_.assoc_ctx_.state = SimInterface::AssocContext::kAssociated;
+  env_->ScheduleNotification(
+      [this, &aps] {
+        client_ifc_.StartRoam(aps[1].GetBssid(), aps[1].GetChannel(), aps[1].GetChannelBandwidth(),
+                              aps[1].GetSecondary80());
+      },
+      zx::msec(1));
+  env_->Run(zx::sec(1));
+  ASSERT_EQ(client_ifc_.stats_.roam_successes, 1U);
+
+  // The roam restarts the 30s poll timer, so the next poll is about 1m15s in. It is the second bad
+  // poll in a row but the first on the new BSSID, so it must not deauth.
+  env_->Run(zx::sec(44));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 0U);
+
+  // The new BSSID deauths after two bad polls of its own, about 1m45s in.
+  env_->Run(zx::sec(30));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwHighWmeRxErrRate);
+}
+
 TEST_F(DataFrameTest, WmeRxErrorHighNoDeauthWhenApDisconnectsTest) {
   std::deque<simulation::FakeAp> aps;
   StartDriverDeauthTest(&aps);

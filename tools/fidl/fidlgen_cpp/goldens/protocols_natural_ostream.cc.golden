@@ -22,6 +22,42 @@ std::ostream& fidl::ostream::Formatter<::test_protocols::ErrorEnum>::Format(std:
   }
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_protocols::FlexibleErrorEnum>::Format(std::ostream& os, const ::test_protocols::FlexibleErrorEnum& value) {
+  os << "test_protocols::FlexibleErrorEnum";
+  os << "::";
+  switch (value) {
+    case ::test_protocols::FlexibleErrorEnum::kErrFoo:
+      os << "kErrFoo";
+      break;
+    case ::test_protocols::FlexibleErrorEnum::kErrBar:
+      os << "kErrBar";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<uint32_t>(value) << ")";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError& value) {
+  os << "test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError";
+  os << "::";
+  switch (value) {
+    default:
+      os << "UNKNOWN(" << static_cast<uint32_t>(value) << ")";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_protocols::CustomErrorEnum>::Format(std::ostream& os, const ::test_protocols::CustomErrorEnum& value) {
+  os << "test_protocols::CustomErrorEnum";
+  os << "::";
+  switch (value) {
+    case ::test_protocols::CustomErrorEnum::kErrFoo:
+      os << "kErrFoo";
+      break;
+    default:
+      os << "UNKNOWN(" << static_cast<uint32_t>(value) << ")";
+  }
+  return os;
+}
 std::ostream& fidl::ostream::Formatter<::test_protocols::WithAndWithoutRequestResponseNoRequestWithResponseResponse>::Format(std::ostream& os, const ::test_protocols::WithAndWithoutRequestResponseNoRequestWithResponseResponse& value) {
   os << "test_protocols::WithAndWithoutRequestResponseNoRequestWithResponseResponse";
   os << "{ ";
@@ -92,6 +128,30 @@ std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsP
 }
 std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEnumResponse>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEnumResponse& value) {
   os << "test_protocols::WithErrorSyntaxErrorAsEnumResponse";
+  os << "{ ";
+  os << "__reserved";
+  os << " = " << fidl::ostream::Formatted<uint8_t>(value.__reserved()) << ", ";
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse& value) {
+  os << "test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse";
+  os << "{ ";
+  os << "__reserved";
+  os << " = " << fidl::ostream::Formatted<uint8_t>(value.__reserved()) << ", ";
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse& value) {
+  os << "test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse";
+  os << "{ ";
+  os << "__reserved";
+  os << " = " << fidl::ostream::Formatted<uint8_t>(value.__reserved()) << ", ";
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse& value) {
+  os << "test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse";
   os << "{ ";
   os << "__reserved";
   os << " = " << fidl::ostream::Formatted<uint8_t>(value.__reserved()) << ", ";
@@ -351,6 +411,21 @@ std::ostream& fidl::ostream::Formatter<::test_protocols::MethodWithUnionUnionMet
   os << "}";
   return os;
 }
+#if __FIDL_SUPPORT_HANDLES
+
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceTableInResultResponse& value) {
+  os << "test_protocols::WithErrorSyntaxResourceTableInResultResponse";
+  os << "{ ";
+  if (value.h().has_value()) {
+    os << "h";
+    os << " = " << fidl::ostream::Formatted<::zx::handle>(value.h().value()) << ", ";
+  }
+  os << "}";
+  return os;
+}
+
+#endif  // __FIDL_SUPPORT_HANDLES
+
 std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResponseAsStructResult>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResponseAsStructResult& value) {
   os << "test_protocols::WithErrorSyntaxResponseAsStructResult::";
   switch (value.Which()) {
@@ -393,6 +468,48 @@ std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsE
   }
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult& value) {
+  os << "test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::";
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::Tag::kResponse:
+      os << "response(" << fidl::ostream::Formatted<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse>(value.response().value()) << ")";
+      break;
+    case ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::Tag::kErr:
+      os << "err(" << fidl::ostream::Formatted<::test_protocols::FlexibleErrorEnum>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult& value) {
+  os << "test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::";
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::Tag::kResponse:
+      os << "response(" << fidl::ostream::Formatted<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse>(value.response().value()) << ")";
+      break;
+    case ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::Tag::kErr:
+      os << "err(" << fidl::ostream::Formatted<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult& value) {
+  os << "test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::";
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::Tag::kResponse:
+      os << "response(" << fidl::ostream::Formatted<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse>(value.response().value()) << ")";
+      break;
+    case ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::Tag::kErr:
+      os << "err(" << fidl::ostream::Formatted<::test_protocols::CustomErrorEnum>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
 #if __FIDL_SUPPORT_HANDLES
 
 std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxHandleInResultResult>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxHandleInResultResult& value) {
@@ -402,6 +519,48 @@ std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxHandleIn
       os << "response(" << fidl::ostream::Formatted<::test_protocols::WithErrorSyntaxHandleInResultResponse>(value.response().value()) << ")";
       break;
     case ::test_protocols::WithErrorSyntaxHandleInResultResult::Tag::kErr:
+      os << "err(" << fidl::ostream::Formatted<uint32_t>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceTableInResultResult>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceTableInResultResult& value) {
+  os << "test_protocols::WithErrorSyntaxResourceTableInResultResult::";
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceTableInResultResult::Tag::kResponse:
+      os << "response(" << fidl::ostream::Formatted<::test_protocols::WithErrorSyntaxResourceTableInResultResponse>(value.response().value()) << ")";
+      break;
+    case ::test_protocols::WithErrorSyntaxResourceTableInResultResult::Tag::kErr:
+      os << "err(" << fidl::ostream::Formatted<uint32_t>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse& value) {
+  os << "test_protocols::WithErrorSyntaxResourceUnionInResultResponse::";
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse::Tag::kH:
+      os << "h(" << fidl::ostream::Formatted<::zx::handle>(value.h().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+
+std::ostream& fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceUnionInResultResult>::Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceUnionInResultResult& value) {
+  os << "test_protocols::WithErrorSyntaxResourceUnionInResultResult::";
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResult::Tag::kResponse:
+      os << "response(" << fidl::ostream::Formatted<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>(value.response().value()) << ")";
+      break;
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResult::Tag::kErr:
       os << "err(" << fidl::ostream::Formatted<uint32_t>(value.err().value()) << ")";
       break;
     default:
@@ -515,6 +674,51 @@ std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protoc
 std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformServer>& value) {
   return fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::PlatformServer>>::Format(os, value);
 }
+std::ostream& fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::PlatformClient>>::Format(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformClient>& value) {
+  return os << "ClientEnd<" << "test_protocols::PlatformClient" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::PlatformClient>>::Format(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformClient>& value) {
+  return os << "ServerEnd<" << "test_protocols::PlatformClient" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformClient>& value) {
+  return fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::PlatformClient>>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformClient>& value) {
+  return fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::PlatformClient>>::Format(os, value);
+}
+std::ostream& fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>>::Format(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>& value) {
+  return os << "ClientEnd<" << "test_protocols::PlatformServerAndExternalClient" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>>::Format(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>& value) {
+  return os << "ServerEnd<" << "test_protocols::PlatformServerAndExternalClient" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>& value) {
+  return fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>& value) {
+  return fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>>::Format(os, value);
+}
+std::ostream& fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::WithSelector>>::Format(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::WithSelector>& value) {
+  return os << "ClientEnd<" << "test_protocols::WithSelector" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::WithSelector>>::Format(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::WithSelector>& value) {
+  return os << "ServerEnd<" << "test_protocols::WithSelector" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::WithSelector>& value) {
+  return fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::WithSelector>>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::WithSelector>& value) {
+  return fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::WithSelector>>::Format(os, value);
+}
 std::ostream& fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::HandleRightsProtocol>>::Format(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::HandleRightsProtocol>& value) {
   return os << "ClientEnd<" << "test_protocols::HandleRightsProtocol" << ">(" << value.channel().get() << ")";
 }
@@ -607,6 +811,10 @@ std::ostream& operator<<(std::ostream& os, const ::test_protocols::ErrorEnum& va
   return fidl::ostream::Formatter<::test_protocols::ErrorEnum>::Format(os, value);
 }
 
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::FlexibleErrorEnum& value) {
+  return fidl::ostream::Formatter<::test_protocols::FlexibleErrorEnum>::Format(os, value);
+}
+
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResponseAsStructResponse& value) {
   return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResponseAsStructResponse>::Format(os, value);
 }
@@ -631,6 +839,38 @@ std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSynt
   return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEnumResult>::Format(os, value);
 }
 
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::CustomErrorEnum& value) {
+  return fidl::ostream::Formatter<::test_protocols::CustomErrorEnum>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult>::Format(os, value);
+}
+
 #if __FIDL_SUPPORT_HANDLES
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxHandleInResultResponse& value) {
@@ -639,6 +879,22 @@ std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSynt
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxHandleInResultResult& value) {
   return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxHandleInResultResult>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceTableInResultResponse& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceTableInResultResult& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceTableInResultResult>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceUnionInResultResult& value) {
+  return fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceUnionInResultResult>::Format(os, value);
 }
 
 #endif  // __FIDL_SUPPORT_HANDLES

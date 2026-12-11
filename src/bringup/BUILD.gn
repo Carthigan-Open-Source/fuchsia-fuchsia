@@ -20,7 +20,14 @@ bazel_test_suite("bazel_tests") {
     # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
     # not core/minimal images.
     "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
+
+    # Exported by //src/bringup/tests:bazel_bootfs_tests instead, only in
+    # builds that install it in BootFS.
     "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
+
+    # Runs from //src/bringup/tests:emulator_tests instead, only on bringup
+    # builders.
+    "//src/bringup/bin/console-launcher/qemu-tests/...",
   ]
 }
 

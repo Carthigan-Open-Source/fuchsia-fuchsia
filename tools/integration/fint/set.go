@@ -101,6 +101,48 @@ func canonicalizeBuildEventService(configName string) string {
 	return configName
 }
 
+// FormatArgs computes and GN-formats the contents of args.gn for a static and
+// context spec without running `gn gen` or modifying the filesystem.
+func FormatArgs(
+	ctx context.Context,
+	staticSpec *fintpb.Static,
+	contextSpec *fintpb.Context,
+	skipLocalArgs bool,
+	assemblyOverridesStrings []string,
+) (string, error) {
+	platform, err := hostplatform.Name()
+	if err != nil {
+		return "", err
+	}
+	// Use a bare runner rather than newRunner(contextSpec) so FormatArgs never
+	// creates or writes files (such as __pycache__) inside contextSpec.BuildDir.
+	return formatArgsImpl(ctx, &subprocess.Runner{}, staticSpec, contextSpec, platform, skipLocalArgs, assemblyOverridesStrings)
+}
+
+func formatArgsImpl(
+	ctx context.Context,
+	runner subprocessRunner,
+	staticSpec *fintpb.Static,
+	contextSpec *fintpb.Context,
+	platform string,
+	skipLocalArgs bool,
+	assemblyOverridesStrings []string,
+) (string, error) {
+	if contextSpec.CheckoutDir == "" {
+		return "", fmt.Errorf("checkout_dir must be set")
+	}
+	enabledExperiments, err := GetEnabledExperiments(staticSpec.Experiments)
+	if err != nil {
+		return "", err
+	}
+	args, err := genArgs(ctx, staticSpec, contextSpec, skipLocalArgs, assemblyOverridesStrings, enabledExperiments)
+	if err != nil {
+		return "", err
+	}
+	gn := thirdPartyPrebuilt(contextSpec.CheckoutDir, platform, "gn")
+	return gnFormat(ctx, gn, runner, args)
+}
+
 // Set runs `gn gen` given a static and context spec. It's intended to be
 // consumed as a library function.
 func Set(
@@ -156,6 +198,11 @@ func setImpl(
 	genArgs, err := genArgs(ctx, staticSpec, contextSpec, skipLocalArgs, assemblyOverridesStrings, enabledExperiments)
 	if err != nil {
 		return nil, err
+	}
+	if staticSpec.UseTemporaryGoCache {
+		if err := resetTemporaryGoCacheDir(); err != nil {
+			return nil, err
+		}
 	}
 
 	artifacts := &fintpb.SetArtifacts{
@@ -233,7 +280,17 @@ func runGen(
 ) (output string, err error) {
 	gn := thirdPartyPrebuilt(contextSpec.CheckoutDir, platform, "gn")
 
-	formattedArgs := gnFormat(ctx, gn, runner, args)
+	// Best-effort formatting in runGen: if `gn format` fails (e.g. due to a
+	// syntax error), fall back to unformatted args so `gn gen` surfaces the
+	// canonical error message.
+	formattedArgs, err := gnFormat(ctx, gn, runner, args)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		logger.Warningf(ctx, "gn format failed, using unformatted args: %v", err)
+		formattedArgs = strings.Join(args, "\n")
+	}
 	logger.Infof(ctx, "GN args:\n%s\n", formattedArgs)
 
 	// gn will return an error if the argument list is too long, so write the
@@ -414,29 +471,11 @@ func genArgs(
 	}
 
 	if staticSpec.UseTemporaryGoCache {
-		// We wish to have the go cache directory be deterministic,
-		// because the cache directory winds up in various ninja action
-		// commandlines, so having the cache directory change between
-		// builds means that those action's outputs are dirtied, and we
-		// re-run actions on incremental builds that differ only in go
-		// cache directory.
-		// However, we do still wish to preserve the invariant that the
-		// cache directory is empty when UseTemporaryGoCache is
-		// requested.  Thus, instead of generating a random directory
-		// with os.TempDir(), we generate a predictable, deterministic
-		// path to serve as the go cache directory, and ensure that it
-		// is empty at the time of `fint set`, which assuming no racing
-		// work is occurring on the same machine (which is a safe
-		// assumption in our build infra), is semantically equivalent
-		// while allowing better build caching.
-		dir := filepath.Join(os.TempDir(), "fuchsia_go_cache")
-		if err := os.RemoveAll(dir); err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
-		vars["gocache_dir"] = dir
+		// Use a predictable, deterministic path for the temporary Go cache so
+		// ninja action command lines stay cacheable across builds. The
+		// directory itself is reset in setImpl before `gn gen` so pure
+		// argument generation (e.g. FormatArgs) has no filesystem side effects.
+		vars["gocache_dir"] = temporaryGoCacheDir()
 	}
 
 	var importArgs, varArgs, targetListArgs, localArgs, overridesArgs, compileArgs []string
@@ -560,24 +599,42 @@ func genArgs(
 	return finalArgs, nil
 }
 
-// gnFormat makes a best-effort attempt to format the input arguments using `gn
-// format` so that the output will be more readable in case of any errors like
-// unknown variables. If formatting fails (e.g. due to a syntax error) we'll
-// just return the unformatted args and let `gn gen` return an error; otherwise
-// we'd need duplicated error handling code to handle both syntax errors from
-// `gn format` and non-syntax errors from `gn gen`.
-func gnFormat(ctx context.Context, gn string, runner subprocessRunner, args []string) string {
+func temporaryGoCacheDir() string {
+	return filepath.Join(os.TempDir(), "fuchsia_go_cache")
+}
+
+func resetTemporaryGoCacheDir() error {
+	dir := temporaryGoCacheDir()
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return os.MkdirAll(dir, 0o700)
+}
+
+// gnFormat formats the input GN arguments using `gn format --stdin`.
+func gnFormat(ctx context.Context, gn string, runner subprocessRunner, args []string) (string, error) {
 	unformatted := strings.Join(args, "\n")
-	var output bytes.Buffer
+	var output, stderr bytes.Buffer
 	opts := subprocess.RunOptions{
 		Stdout: &output,
-		Stderr: io.Discard,
+		Stderr: &stderr,
 		Stdin:  strings.NewReader(unformatted),
 	}
 	if err := runner.Run(ctx, []string{gn, "format", "--stdin"}, opts); err != nil {
-		return unformatted
+		// `gn format --stdin` writes parse errors to stdout rather than stderr.
+		var details []string
+		if s := strings.TrimSpace(output.String()); s != "" {
+			details = append(details, s)
+		}
+		if s := strings.TrimSpace(stderr.String()); s != "" {
+			details = append(details, s)
+		}
+		if len(details) > 0 {
+			return "", fmt.Errorf("gn format failed: %w: %s", err, strings.Join(details, "\n"))
+		}
+		return "", fmt.Errorf("gn format failed: %w", err)
 	}
-	return output.String()
+	return output.String(), nil
 }
 
 // toGNValue converts a Go value to a string representation of the corresponding

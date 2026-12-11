@@ -28,7 +28,15 @@ class ExampleUseOfErrorSyntaxCallWhichMayFailRequest;
 
 class ExampleUseOfErrorSyntaxCallWhichMayFailResponse;
 
+class ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse;
+
+class ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse;
+
 class ExampleUseOfErrorSyntaxCallWhichMayFailResult;
+
+class ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+
+class ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
 
 class ExampleUseOfErrorSyntaxCallWhichMayFailRequest {
  private:
@@ -181,6 +189,210 @@ class ExampleUseOfErrorSyntaxCallWhichMayFailResult {
   static std::optional<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult::Tag> IndexToTag(size_t index);
 };
 
+class ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse {
+ private:
+  struct Storage_;
+
+ public:
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse(Storage_ storage) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse(uint8_t __reserved) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse| only if all of its members are default constructible.
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse() = default;
+#pragma clang diagnostic pop
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse(ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse&&) noexcept = default;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& operator=(ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse&&) noexcept = default;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& other) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& operator=(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& other) noexcept;
+
+  bool operator==(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& other) const noexcept;
+  bool operator!=(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& other) const noexcept;
+
+  uint8_t
+  __reserved() const;
+
+  uint8_t& __reserved();
+
+  // Setter for __reserved.
+  //
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& __reserved(uint8_t value);
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    uint8_t __reserved = 0u;
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, 1>;
+  friend struct ::fidl::internal::MemberVisitor<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, uint8_t, fidl::internal::NaturalCodingConstraintEmpty>{
+      &Storage_::__reserved, 0});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
+class ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult {
+ private:
+  using Storage_ =
+      std::variant<
+          std::monostate, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::test_errorsyntax_parent::ParentStrictError>;
+
+ public:
+  // TODO: share union tag types between wire & natural.
+  enum class Tag : fidl_union_tag_t {
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult(ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult&& other) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& operator=(ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult&& other) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& other) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& operator=(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& other) noexcept;
+  bool operator==(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& other) const noexcept;
+  bool operator!=(const ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& other) const noexcept;
+
+  ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag Which() const;
+  static ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult WithResponse(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse val);
+  const ::fidl::internal::UnionMemberView<1, Storage_> response() const;
+  ::fidl::internal::UnionMemberView<1, Storage_> response();
+
+  // Sets the union to hold the response member.
+  //
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& response(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse value);
+  static ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult WithErr(::test_errorsyntax_parent::ParentStrictError val);
+  const ::fidl::internal::UnionMemberView<2, Storage_> err() const;
+  ::fidl::internal::UnionMemberView<2, Storage_> err();
+
+  // Sets the union to hold the err member.
+  //
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& err(::test_errorsyntax_parent::ParentStrictError value);
+
+  ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  std::shared_ptr<Storage_> storage_;
+  std::shared_ptr<Storage_> CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalUnionCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult>;
+  static constexpr auto kMembers = std::make_tuple(
+      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>());
+
+  explicit ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult(std::shared_ptr<Storage_> storage);
+
+  static size_t TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag tag);
+  static std::optional<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag> IndexToTag(size_t index);
+};
+
+class ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse {
+ private:
+  struct Storage_;
+
+ public:
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse(Storage_ storage) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse(uint8_t __reserved) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse| only if all of its members are default constructible.
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse() = default;
+#pragma clang diagnostic pop
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse(ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse&&) noexcept = default;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& operator=(ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse&&) noexcept = default;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& other) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& operator=(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& other) noexcept;
+
+  bool operator==(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& other) const noexcept;
+  bool operator!=(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& other) const noexcept;
+
+  uint8_t
+  __reserved() const;
+
+  uint8_t& __reserved();
+
+  // Setter for __reserved.
+  //
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& __reserved(uint8_t value);
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    uint8_t __reserved = 0u;
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, 1>;
+  friend struct ::fidl::internal::MemberVisitor<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, uint8_t, fidl::internal::NaturalCodingConstraintEmpty>{
+      &Storage_::__reserved, 0});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
+class ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult {
+ private:
+  using Storage_ =
+      std::variant<
+          std::monostate, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::test_errorsyntax_parent::ParentFlexibleError>;
+
+ public:
+  // TODO: share union tag types between wire & natural.
+  enum class Tag : fidl_union_tag_t {
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult(ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult&& other) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& operator=(ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult&& other) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& other) noexcept;
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& operator=(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& other) noexcept;
+  bool operator==(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& other) const noexcept;
+  bool operator!=(const ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& other) const noexcept;
+
+  ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag Which() const;
+  static ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult WithResponse(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse val);
+  const ::fidl::internal::UnionMemberView<1, Storage_> response() const;
+  ::fidl::internal::UnionMemberView<1, Storage_> response();
+
+  // Sets the union to hold the response member.
+  //
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& response(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse value);
+  static ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult WithErr(::test_errorsyntax_parent::ParentFlexibleError val);
+  const ::fidl::internal::UnionMemberView<2, Storage_> err() const;
+  ::fidl::internal::UnionMemberView<2, Storage_> err();
+
+  // Sets the union to hold the err member.
+  //
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& err(::test_errorsyntax_parent::ParentFlexibleError value);
+
+  ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  std::shared_ptr<Storage_> storage_;
+  std::shared_ptr<Storage_> CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalUnionCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult>;
+  static constexpr auto kMembers = std::make_tuple(
+      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>());
+
+  explicit ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult(std::shared_ptr<Storage_> storage);
+
+  static size_t TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag tag);
+  static std::optional<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag> IndexToTag(size_t index);
+};
+
 }  // namespace test_errorsyntax
 namespace fidl {
 
@@ -220,6 +432,42 @@ struct IsStruct<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailRespo
 template <>
 struct internal::NaturalCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResponse, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalStructCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResponse, 8> {};
+template <>
+struct IsFidlType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 1;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsStruct<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalEmptyStructCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> {};
+template <>
+struct IsFidlType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 1;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsStruct<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalEmptyStructCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> {};
 
 template <>
 struct IsFidlType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult> : public std::true_type {};
@@ -239,6 +487,42 @@ struct IsUnion<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult
 template <>
 struct internal::NaturalCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalUnionCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult> {};
+template <>
+struct IsFidlType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsUnion<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalUnionCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> {};
+template <>
+struct IsFidlType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsUnion<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalUnionCodingTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> {};
 
 #pragma clang diagnostic pop
 

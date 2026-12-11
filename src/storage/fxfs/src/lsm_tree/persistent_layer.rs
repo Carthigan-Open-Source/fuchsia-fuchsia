@@ -284,7 +284,7 @@ const MAX_BLOOM_FILTER_SIZE: usize = 64 * 1024 * 1024;
 const MAX_SEEK_TABLE_SIZE: usize = 64 * 1024 * 1024;
 
 // The following constants refer to sizes of metadata in the data blocks.
-const PER_DATA_BLOCK_HEADER_SIZE: usize = 2;
+pub(crate) const PER_DATA_BLOCK_HEADER_SIZE: usize = 2;
 const PER_DATA_BLOCK_SEEK_ENTRY_SIZE: usize = 2;
 
 enum KeyState<K> {

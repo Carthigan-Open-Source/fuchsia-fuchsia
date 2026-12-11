@@ -833,6 +833,90 @@ TEST_F(CapDacTest, CapDacReadSearchDoesNotPartiallySatisfyCombinedFileAccess) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+TEST_F(CapDacTest, PartialModeGrantCapabilitySemantics) {
+  ASSERT_THAT(chown(test_folder_.c_str(), geteuid(), getegid()), SyscallSucceeds());
+  ASSERT_THAT(chown(test_file_.c_str(), geteuid(), getegid()), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  auto run_with_cap = [&](int kept_cap, int dropped_cap, auto &&check) {
+    helper.RunInForkedProcess([&] {
+      test_helper::UnsetCapability(dropped_cap);
+      ASSERT_TRUE(test_helper::HasCapability(kept_cap));
+      check();
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  };
+
+  // 1. Write-only file (0o200) owned by caller: CAP_DAC_READ_SEARCH allows O_RDONLY and mode
+  // grants O_WRONLY, but O_RDWR and combined R_OK|W_OK or W_OK|X_OK must fail with EACCES.
+  ASSERT_THAT(chmod(test_file_.c_str(), 0200), SyscallSucceeds());
+  run_with_cap(CAP_DAC_READ_SEARCH, CAP_DAC_OVERRIDE, [this] {
+    fbl::unique_fd rfd(open(test_file_.c_str(), O_RDONLY));
+    EXPECT_THAT(rfd.get(), SyscallSucceeds());
+    fbl::unique_fd wfd(open(test_file_.c_str(), O_WRONLY));
+    EXPECT_THAT(wfd.get(), SyscallSucceeds());
+    fbl::unique_fd rwfd(open(test_file_.c_str(), O_RDWR));
+    EXPECT_THAT(rwfd.get(), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK | W_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), W_OK | X_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+  });
+
+  // With only CAP_DAC_OVERRIDE on 0o200 file: O_RDWR succeeds, but X_OK and W_OK|X_OK fail because
+  // no execute bit is set on the file.
+  run_with_cap(CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, [this] {
+    fbl::unique_fd rwfd(open(test_file_.c_str(), O_RDWR));
+    EXPECT_THAT(rwfd.get(), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), X_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), W_OK | X_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+  });
+
+  // 2. Exec-only file (0o100) owned by caller: CAP_DAC_READ_SEARCH allows R_OK and mode grants
+  // X_OK, but R_OK|X_OK fails with EACCES; CAP_DAC_OVERRIDE allows R_OK|X_OK.
+  ASSERT_THAT(chmod(test_file_.c_str(), 0100), SyscallSucceeds());
+  run_with_cap(CAP_DAC_READ_SEARCH, CAP_DAC_OVERRIDE, [this] {
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), X_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK | X_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+  });
+
+  run_with_cap(CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, [this] {
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK | X_OK, AT_EACCESS),
+                SyscallSucceeds());
+  });
+
+  // Non-owner execute bit (0o001) also satisfies CAP_DAC_OVERRIDE for R_OK|X_OK.
+  ASSERT_THAT(chmod(test_file_.c_str(), 0001), SyscallSucceeds());
+  run_with_cap(CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, [this] {
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), X_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK | X_OK, AT_EACCESS),
+                SyscallSucceeds());
+  });
+
+  // 3. Write-only directory (0o200) owned by caller: CAP_DAC_READ_SEARCH allows R_OK|X_OK and mode
+  // grants W_OK, but combined R_OK|W_OK and W_OK|X_OK fail with EACCES; CAP_DAC_OVERRIDE allows
+  // R_OK|W_OK|X_OK.
+  ASSERT_THAT(chmod(test_folder_.c_str(), 0200), SyscallSucceeds());
+  run_with_cap(CAP_DAC_READ_SEARCH, CAP_DAC_OVERRIDE, [this] {
+    EXPECT_THAT(faccessat(AT_FDCWD, test_folder_.c_str(), R_OK | X_OK, AT_EACCESS),
+                SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_folder_.c_str(), W_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_folder_.c_str(), R_OK | W_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(faccessat(AT_FDCWD, test_folder_.c_str(), W_OK | X_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+  });
+
+  run_with_cap(CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, [this] {
+    EXPECT_THAT(faccessat(AT_FDCWD, test_folder_.c_str(), R_OK | W_OK | X_OK, AT_EACCESS),
+                SyscallSucceeds());
+  });
+}
+
 class AccessTest : public ::testing::Test {
  protected:
   void SetUp() {
@@ -3335,6 +3419,31 @@ TEST_P(FsCasefoldTest, SetCasefoldRequiresInodeOwnerOrCapFowner) {
     EXPECT_EQ(updated_flags & kCasefoldFlag, 0u);
   });
   ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_P(FsCasefoldTest, SetFlagsOnReadOnlyBindMount) {
+  std::string source_dir = base_dir() + "/ro_flags_source";
+  ASSERT_THAT(mkdir(source_dir.c_str(), 0755), SyscallSucceeds());
+
+  test_helper::ScopedTempDir ro_parent;
+  std::string ro_mount_path = ro_parent.path() + "/mnt";
+  auto ro_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::CreateDirAndMount(source_dir, ro_mount_path, "", MS_BIND));
+  ASSERT_THAT(
+      mount(nullptr, ro_mount_path.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+      SyscallSucceeds());
+
+  fbl::unique_fd dir_fd(open(ro_mount_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+
+  // Reading the userspace argument precedes the read-only mount check.
+  EXPECT_THAT(ioctl(dir_fd.get(), FS_IOC_SETFLAGS, nullptr), SyscallFailsWithErrno(EFAULT));
+
+  uint32_t flags = 0;
+  ASSERT_THAT(ioctl(dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+  EXPECT_THAT(ioctl(dir_fd.get(), FS_IOC_SETFLAGS, &flags), SyscallFailsWithErrno(EROFS));
+  flags |= FS_CASEFOLD_FL;
+  EXPECT_THAT(ioctl(dir_fd.get(), FS_IOC_SETFLAGS, &flags), SyscallFailsWithErrno(EROFS));
 }
 
 TEST_P(FsCasefoldTest, UnicodeCanonicalEquivalenceWithMultiByteExpansion) {

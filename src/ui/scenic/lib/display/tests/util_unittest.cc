@@ -8,28 +8,28 @@
 
 #include <gtest/gtest.h>
 
-namespace scenic_impl::display::test {
+namespace display::test {
 
 TEST(DisplayUtilTest, BufferCollectionPixelFormatToImageTilingType) {
-  EXPECT_EQ(::display::BufferCollectionPixelFormatToImageTilingType(
+  EXPECT_EQ(BufferCollectionPixelFormatToImageTilingType(
                 fuchsia_images2::PixelFormatModifier::kIntelI915XTiled),
             1u);
 
-  EXPECT_EQ(::display::BufferCollectionPixelFormatToImageTilingType(
+  EXPECT_EQ(BufferCollectionPixelFormatToImageTilingType(
                 fuchsia_images2::PixelFormatModifier::kIntelI915YTiled),
             2u);
 
-  EXPECT_EQ(::display::BufferCollectionPixelFormatToImageTilingType(
+  EXPECT_EQ(BufferCollectionPixelFormatToImageTilingType(
                 fuchsia_images2::PixelFormatModifier::kIntelI915YfTiled),
             3u);
 
-  EXPECT_EQ(::display::BufferCollectionPixelFormatToImageTilingType(
-                fuchsia_images2::PixelFormatModifier::kLinear),
-            fuchsia_hardware_display_types::wire::kImageTilingTypeLinear);
+  EXPECT_EQ(
+      BufferCollectionPixelFormatToImageTilingType(fuchsia_images2::PixelFormatModifier::kLinear),
+      fuchsia_hardware_display_types::wire::kImageTilingTypeLinear);
 
-  EXPECT_EQ(::display::BufferCollectionPixelFormatToImageTilingType(
+  EXPECT_EQ(BufferCollectionPixelFormatToImageTilingType(
                 fuchsia_images2::PixelFormatModifier::kArmAfbc16X16),
             fuchsia_hardware_display_types::wire::kImageTilingTypeLinear);
 }
 
-}  // namespace scenic_impl::display::test
+}  // namespace display::test

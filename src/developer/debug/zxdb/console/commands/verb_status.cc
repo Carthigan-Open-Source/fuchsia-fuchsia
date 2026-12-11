@@ -108,9 +108,9 @@ VerbRecord GetStatusVerbRecord() {
 OutputBuffer GetConnectionStatus(const Session* session) {
   OutputBuffer result;
   result.Append(Syntax::kHeading, "Connection\n");
-  if (session->is_minidump()) {
-    result.Append(Syntax::kHeading, "  Opened minidump: ");
-    result.Append(session->minidump_path() + "\n");
+  if (session->is_dump()) {
+    result.Append(Syntax::kHeading, "  Opened dump: ");
+    result.Append(session->dump_path() + "\n");
     result.Append(GetPlatformArchLine(session));
   } else if (session->IsConnected()) {
     result.Append(fxl::StringPrintf("  Connected to \"%s\"", session->connected_host().c_str()));

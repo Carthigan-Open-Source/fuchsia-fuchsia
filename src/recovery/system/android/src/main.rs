@@ -62,6 +62,8 @@ const LOG_COLOR: Color = Color { r: 196, g: 196, b: 196, a: 255 };
 // Minimum vertical gap between the menu block and the bottom-aligned log tail.
 const MENU_LOG_GAP: f32 = 20.0;
 const LOG_BOTTOM_MARGIN: f32 = 10.0;
+const MENU_HELP_BUTTONS: &str = "Use volume up/down and power.";
+const MENU_HELP_TOUCH: &str = "Swipe up/down to move.\nSwipe left/right to select.";
 const SIDELOAD_FAILED_WARNING: &str = "WARNING: Previous installation has failed.";
 const SIDELOAD_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(5);
 const CONSECUTIVE_POWER_KEYS_FOR_REBOOT: u8 = 7;
@@ -735,6 +737,9 @@ impl RecoveryViewAssistant {
                         },
                     );
 
+                    let info = if in_fastboot { &self.fastboot_info } else { &self.build_info };
+                    let help =
+                        if self.touch_screen_enabled { MENU_HELP_TOUCH } else { MENU_HELP_BUTTONS };
                     builder
                         .group()
                         .row()
@@ -744,7 +749,7 @@ impl RecoveryViewAssistant {
                             builder.space(size2(size.width * 0.1, text_size));
                             builder.text(
                                 self.font_face.clone(),
-                                if in_fastboot { &self.fastboot_info } else { &self.build_info },
+                                &format!("{info}\n{help}"),
                                 text_size,
                                 Point::zero(),
                                 TextFacetOptions {

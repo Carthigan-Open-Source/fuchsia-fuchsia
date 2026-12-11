@@ -20,6 +20,8 @@ mod userfault;
 mod vmex_resource;
 mod vmsplice;
 
+pub use barrier::*;
+pub use debugger::notify_debugger_of_module_list;
 pub use futex_table::*;
 pub use map_info_cache::*;
 pub use mapping::*;

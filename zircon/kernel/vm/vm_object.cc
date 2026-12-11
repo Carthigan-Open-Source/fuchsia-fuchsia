@@ -5,27 +5,19 @@
 // https://opensource.org/licenses/MIT
 #include "vm/vm_object.h"
 
-#include <assert.h>
-#include <trace.h>
 #include <zircon/types.h>
 
 #include <ktl/optional.h>
 #include <ktl/utility.h>
 
-#include "vm_priv.h"
-
 #include <ktl/enforce.h>
 
-#define LOCAL_TRACE VM_GLOBAL_TRACE(0)
-
 extern "C" {
-void rust_vm_object_global_list_node_init(VmObject* vmo);
-void rust_vm_object_global_list_node_destroy(VmObject* vmo);
 void rust_vm_object_add_to_global_list(VmObject* vmo);
 void rust_vm_object_recycle(VmObject* vmo);
 bool rust_vm_object_is_child_observer_valid(const VmObject* vmo);
-void rust_vm_object_get_name(const VmObject* vmo, char* out_name, size_t len);
-void rust_vm_object_get_name_locked(const VmObject* vmo, char* out_name, size_t len);
+void rust_vm_object_get_name(const VmObject* vmo, char (*out_name)[ZX_MAX_NAME_LEN]);
+void rust_vm_object_get_name_locked(const VmObject* vmo, char (*out_name)[ZX_MAX_NAME_LEN]);
 void rust_vm_object_copy_name_locked(VmObject* dst, const VmObject* src);
 uint64_t rust_vm_object_user_id(const VmObject* vmo);
 uint32_t rust_vm_object_debug_lookup_depth(const VmObject* vmo);
@@ -39,22 +31,6 @@ bool rust_vm_object_get_maximal_mapped_range(const VmObject* vmo, uint64_t* out_
                                              uint64_t* out_max);
 }
 
-VmObject::VmObject(uint32_t options) : options_(options) {
-  LTRACEF("%p\n", this);
-  rust_vm_object_global_list_node_init(this);
-}
-
-VmObject::~VmObject() {
-  canary_.Assert();
-  LTRACEF("%p\n", this);
-
-  DEBUG_ASSERT(mapping_list_.is_empty());
-  DEBUG_ASSERT(children_list_.is_empty());
-  // Asserts `!in_container()` via `DoublyLinkedListNode::drop` without re-acquiring
-  // `AllVmosList::lock`.
-  rust_vm_object_global_list_node_destroy(this);
-}
-
 // The final strong refcount of this VMO has reached zero in blockable thread context (and in
 // drain-safe context if no DeferredDeleteScope is active), with `delete_node_` unqueued and full
 // enclosing allocation provenance exposed: forward to `rust_vm_object_recycle` (`<VmObject as
@@ -66,12 +42,12 @@ uint32_t VmObject::DebugLookupDepth() const { return rust_vm_object_debug_lookup
 
 void VmObject::AddToGlobalList() { rust_vm_object_add_to_global_list(this); }
 
-void VmObject::get_name(char* out_name, size_t len) const {
-  rust_vm_object_get_name(this, out_name, len);
+void VmObject::get_name(char (&out_name)[ZX_MAX_NAME_LEN]) const {
+  rust_vm_object_get_name(this, &out_name);
 }
 
-void VmObject::get_name_locked(char* out_name, size_t len) const {
-  rust_vm_object_get_name_locked(this, out_name, len);
+void VmObject::get_name_locked(char (&out_name)[ZX_MAX_NAME_LEN]) const {
+  rust_vm_object_get_name_locked(this, &out_name);
 }
 
 void VmObject::CopyNameLocked(const VmObject* src) { rust_vm_object_copy_name_locked(this, src); }

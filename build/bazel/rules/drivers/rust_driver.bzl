@@ -37,8 +37,12 @@ def _rust_driver_impl(
         # `fx_packaged_binary()` installs it as `binary_name`.
         crate_name = resolved_crate_name,
         compile_data = (compile_data if compile_data != None else []) + [_DRIVER_LINKER_SCRIPT],
-        rustc_flags = (rustc_flags if rustc_flags != None else []) + [
-            "-Clink-arg=-Wl,--version-script=$(location {})".format(_DRIVER_LINKER_SCRIPT),
+        rustc_flags = [
+            # Override `rustc_cdylib()`'s `lib<crate_name>.so` default so driver
+            # SONAME matches `binary_name` (GN `fuchsia_rust_driver` and `cc_driver`).
+            "-Clink-arg=-Wl,-soname={}".format(binary_name),
+        ] + (rustc_flags if rustc_flags != None else []) + [
+            "-Clink-arg=-Wl,--version-script=$(execpath {})".format(_DRIVER_LINKER_SCRIPT),
         ],
         tags = [
             "manual",

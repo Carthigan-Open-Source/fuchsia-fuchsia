@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "src/lib/unwinder/arm_ehabi_unwinder.h"
 #include "src/lib/unwinder/cfi_unwinder.h"
 #include "src/lib/unwinder/error.h"
 #include "src/lib/unwinder/fp_unwinder.h"
@@ -41,9 +40,6 @@ std::string Frame::Describe() const {
       break;
     case Trust::kPLT:
       res += "PLT";
-      break;
-    case Trust::kArmEhAbi:
-      res += "ArmEhAbi";
       break;
     case Trust::kCFI:
       res += "CFI";
@@ -93,7 +89,6 @@ std::vector<Frame> Unwinder::Unwind(Memory* stack, const Registers& registers, s
 }
 
 void Unwinder::Step(Memory* stack, Frame& current, Frame& next) {
-  ArmEhAbiUnwinder arm_ehabi_unwinder(module_cache_);
   FramePointerUnwinder fp_unwinder(module_cache_);
   PltUnwinder plt_unwinder(module_cache_);
   ShadowCallStackUnwinder scs_unwinder(module_cache_);
@@ -118,23 +113,6 @@ void Unwinder::Step(Memory* stack, Frame& current, Frame& next) {
     success = true;
   } else {
     err_msg += "; CFI: " + err.msg();
-  }
-
-  // Try ArmEhAbi before the others because it will play well with CFI. Note that this is only
-  // possible today by running a 32 bit ARM binary in Starnix - which will be running as a typical
-  // 64 bit Fuchsia program. The unwinder implementation will only participate in unwinding if it
-  // can successfully probe that the current PC is within a 32 bit ELF module. It's also possible
-  // for some binaries to have both CFI and EHABI for a particular address. We want to make sure
-  // that the CFI gets to go first, since that will recover the most information, if and only if the
-  // CFI was not able to recover PC, we should also consult the EHABI instructions for this address
-  // as well.
-  uint64_t maybe_pc = 0;
-  if (!success || next.regs.GetPC(maybe_pc).has_err() || maybe_pc == 0) {
-    if (auto err = TryUnwinder(&arm_ehabi_unwinder, stack, current, next); err.ok()) {
-      success = true;
-    } else {
-      err_msg += "; ARMEHABI: " + err.msg();
-    }
   }
 
   if (!success && !current.pc_is_return_address) {
@@ -185,16 +163,11 @@ AsyncUnwinder::AsyncUnwinder(AsyncMemory::Delegate* delegate, std::span<const Mo
   //   2. Next try the SigReturnUnwinder, which will restore all registers found in the sigcontext
   //      struct if one is found. This works well in this case since CFI can then take over the
   //      following frame again.
-  //   3. Arm EH ABI comes next, since it is also metadata based and can restore as many registers
-  //      as the metadata specifies. One downside of this method (which makes it inferior to CFI) is
-  //      that it only captures the register state at the beginning of a function call, if SP is
-  //      modified after that point then the unwinding information is no longer valid.
-  //   4. After that we try frame pointers, which also work well with all of the above since both SP
-  //      and PC are recovered for each frame.
-  //   5. Finally try to use the shadow call stack. If it works, then any remaining frames must also
+  //   3. After that we try PLT and frame pointers, which also work well with all of the above since
+  //      both SP and PC are recovered for each frame.
+  //   4. Finally try to use the shadow call stack. If it works, then any remaining frames must also
   //      be unwound from the shadow call stack as well since the SP is lost.
   unwinders_.emplace_back(std::make_unique<SigReturnUnwinder>(module_cache_));
-  unwinders_.emplace_back(std::make_unique<ArmEhAbiUnwinder>(module_cache_));
   unwinders_.emplace_back(std::make_unique<PltUnwinder>(module_cache_));
   unwinders_.emplace_back(std::make_unique<FramePointerUnwinder>(module_cache_));
   unwinders_.emplace_back(std::make_unique<ShadowCallStackUnwinder>(module_cache_));

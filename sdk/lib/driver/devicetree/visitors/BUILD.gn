@@ -107,13 +107,6 @@ sdk_source_set("property-parser") {
   ]
 }
 
-source_set("interrupt-parser") {
-  sources = [ "interrupt-parser.cc" ]
-  public = [ "interrupt-parser.h" ]
-  deps = [ "//sdk/lib/driver/logging/cpp" ]
-  public_deps = [ ":property-parser" ]
-}
-
 sdk_source_set("common-types") {
   sdk_name = "devicetree-common-types"
   category = "internal"

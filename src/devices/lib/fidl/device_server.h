@@ -9,6 +9,9 @@
 #include <lib/ddk/device.h>
 #include <lib/fidl/cpp/wire/internal/server_details.h>
 
+#include <memory>
+#include <vector>
+
 namespace devfs_fidl {
 
 class DeviceInterface : public fidl::WireServer<fuchsia_device::Controller> {
@@ -27,11 +30,15 @@ class DeviceServer {
   // `device` must outlive `DeviceServer`.
   DeviceServer(DeviceInterface& device, async_dispatcher_t* dispatcher);
 
+  // Unbinds any remaining connections. Must be called on `dispatcher_` (or after it has shut down,
+  // at which point all connections have already been torn down).
+  ~DeviceServer();
+
   void ServeDeviceFidl(zx::channel channel);
 
   // Asynchronously close all connections and call `callback` when all connections have completed
-  // their teardown. Must not be called with `callback != nullptr` while a previous `callback` is
-  // pending.
+  // their teardown. May be called again while a previous `callback` is pending, in which case all
+  // pending callbacks are called once all connections have completed their teardown.
   void CloseAllConnections(fit::callback<void()> callback);
 
  private:
@@ -59,7 +66,12 @@ class DeviceServer {
 
   std::unordered_map<zx_handle_t, fidl::ServerBindingRef<TypeErasedProtocol>> bindings_;
   // Set via `CloseAllConnections` and called when all bindings have completed their teardown.
-  std::optional<fit::callback<void()>> callback_;
+  std::vector<fit::callback<void()>> callbacks_;
+
+  // Asynchronous tasks and binding teardown handlers capture a weak reference to this token and do
+  // nothing if it has expired, so that they cannot access this object after it has been destroyed.
+  // This is only checked and destroyed on `dispatcher_` (or after it has shut down).
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 }  // namespace devfs_fidl

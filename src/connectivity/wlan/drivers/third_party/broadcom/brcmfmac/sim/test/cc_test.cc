@@ -116,8 +116,9 @@ TEST_F(CountryCodeTest, SetCCode) {
   status = SetCountryCode(valid_country);
   ASSERT_EQ(status, ZX_OK);
   GetCountryCodeFromFirmware(&country_code);
-  code = memcmp(valid_country.data(), country_code.ccode, fuchsia_wlan_internal::kCountryCodeLen);
-  ASSERT_EQ(code, 0);
+  const char expected[BRCMF_COUNTRY_BUF_SZ] = {'U', 'S'};
+  EXPECT_BYTES_EQ(country_code.ccode, expected, BRCMF_COUNTRY_BUF_SZ);
+  EXPECT_BYTES_EQ(country_code.country_abbrev, expected, BRCMF_COUNTRY_BUF_SZ);
 }
 
 TEST_F(CountryCodeTest, GetCCode) {

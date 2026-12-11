@@ -10,19 +10,40 @@
 #include <zircon/status.h>
 
 #include <memory>
+#include <mutex>
 #include <utility>
-
-#include <fbl/auto_lock.h>
 
 #define LOCAL_TRACE 0
 
 namespace virtio {
 
-RngDevice::RngDevice(zx::bti bti, std::unique_ptr<Backend> backend)
-    : virtio::Device(std::move(bti), std::move(backend)) {}
+RngDevice::RngDevice(zx::bti bti, std::unique_ptr<Backend> backend, EntropyCallback add_entropy)
+    : virtio::Device(std::move(bti), std::move(backend)), add_entropy_(std::move(add_entropy)) {}
 
-RngDevice::~RngDevice() {
-  // TODO: clean up allocated physical memory
+RngDevice::~RngDevice() { Release(); }
+
+void RngDevice::Release() {
+  if (!backend_) {
+    return;
+  }
+
+  if (seed_thread_started_) {
+    seed_thread_stop_event_.signal(0, kSeedThreadStopSignal);
+    thrd_join(seed_thread_, nullptr);
+    seed_thread_started_ = false;
+  }
+
+  // VIRTIO 1.4 Section 3.3.1: Reset the device before freeing virtqueue and DMA buffers so
+  // hardware DMA cannot target memory after teardown.
+  DeviceReset();
+  WaitForDeviceReset();
+
+  if (irq_thread_started_) {
+    Device::Release();
+    irq_thread_started_ = false;
+  } else {
+    backend_.reset();
+  }
 }
 
 zx_status_t RngDevice::Init() {
@@ -40,28 +61,40 @@ zx_status_t RngDevice::Init() {
     }
   }
 
-  // allocate the main vring
-  zx_status_t status = vring_.Init(kRingIndex, kRingSize);
-  if (status != ZX_OK) {
-    fdf::error("{}: failed to allocate vring", tag());
-    return status;
+  {
+    std::scoped_lock lock(lock_);
+
+    // allocate the main vring
+    zx_status_t status = vring_.Init(kRingIndex, kRingSize);
+    if (status != ZX_OK) {
+      fdf::error("{}: failed to allocate vring", tag());
+      return status;
+    }
+
+    // allocate the entropy buffer
+    assert(kBufferSize <= zx_system_get_page_size());
+    auto factory = dma_buffer::CreateBufferFactory();
+    status = factory->CreateContiguous(bti(), zx_system_get_page_size(), 0,
+                                       dma_buffer::CacheOptions::kEnabled, &buf_);
+    if (status != ZX_OK) {
+      fdf::error("{}: cannot allocate entropy buffer: {}", tag(), status);
+      return status;
+    }
+
+    fdf::debug("{}: allocated entropy buffer at {:p}, physical address {:#x}", tag(), buf_->virt(),
+               buf_->phys());
   }
 
-  // allocate the entropy buffer
-  assert(kBufferSize <= zx_system_get_page_size());
-  auto factory = dma_buffer::CreateBufferFactory();
-  status = factory->CreateContiguous(bti(), zx_system_get_page_size(), 0,
-                                     dma_buffer::CacheOptions::kEnabled, &buf_);
+  zx_status_t status = zx::event::create(0, &seed_thread_stop_event_);
   if (status != ZX_OK) {
-    fdf::error("{}: cannot allocate entropy buffer: {}", tag(), status);
+    fdf::error("{}: failed to create seed thread stop event: {}", tag(),
+               zx_status_get_string(status));
     return status;
   }
-
-  fdf::debug("{}: allocated entropy buffer at {:p}, physical address {:#x}", tag(), buf_->virt(),
-             buf_->phys());
 
   // start the interrupt thread
   StartIrqThread();
+  irq_thread_started_ = true;
 
   // set DRIVER_OK
   DriverStatusOk();
@@ -69,8 +102,13 @@ zx_status_t RngDevice::Init() {
   // TODO(https://fxbug.dev/42098992): The kernel should trigger entropy requests, instead of
   // relying on this userspace thread to push entropy whenever it wants to. As a temporary hack,
   // this thread pushes entropy to the kernel every 300 seconds instead.
-  thrd_create_with_name(&seed_thread_, RngDevice::SeedThreadEntry, this, "virtio-rng-seed-thread");
-  thrd_detach(seed_thread_);
+  if (thrd_create_with_name(&seed_thread_, RngDevice::SeedThreadEntry, this,
+                            "virtio-rng-seed-thread") != thrd_success) {
+    fdf::error("{}: failed to create seed thread", tag());
+    Release();
+    return ZX_ERR_NO_RESOURCES;
+  }
+  seed_thread_started_ = true;
 
   fdf::info("{}: initialization succeeded", tag());
 
@@ -80,26 +118,37 @@ zx_status_t RngDevice::Init() {
 void RngDevice::IrqRingUpdate() {
   fdf::debug("{}: Got irq ring update", tag());
 
-  // parse our descriptor chain, add back to the free queue
-  auto free_chain = [this](vring_used_elem* used_elem) {
-    uint32_t i = static_cast<uint16_t>(used_elem->id);
-    struct vring_desc* desc = vring_.DescFromIndex(static_cast<uint16_t>(i));
+  std::scoped_lock lock(lock_);
+  // Ring::IrqRingUpdate invokes the callback synchronously while lock_ is held.
+  vring_.IrqRingUpdate([this](vring_used_elem* used_elem)
+                           TA_NO_THREAD_SAFETY_ANALYSIS { OnUsedElem(used_elem); });
+}
 
-    if (desc->addr != buf_->phys() || desc->len != kBufferSize) {
-      fdf::error("{}: entropy response with unexpected buffer", tag());
-    } else {
-      fdf::debug("{}: received entropy; adding to kernel pool", tag());
-      zx_status_t rc = zx_cprng_add_entropy(buf_->virt(), kBufferSize);
-      if (rc != ZX_OK) {
-        fdf::error("{}: add_entropy failed ({})", tag(), rc);
-      }
-    }
+void RngDevice::OnUsedElem(vring_used_elem* used_elem) {
+  // VIRTIO 1.4 Section 5.4.6.1-5.4.6.2: The device places one or more random bytes into the
+  // buffer and may use less than the entire buffer length.
+  const uint16_t index = static_cast<uint16_t>(used_elem->id);
+  if (!vring_.FreeDesc(index)) {
+    return;
+  }
 
-    vring_.FreeDesc(static_cast<uint16_t>(i));
-  };
+  if (used_elem->len == 0) {
+    fdf::warn("{}: entropy response has zero length", tag());
+    return;
+  }
 
-  // tell the ring to find free chains and hand it back to our lambda
-  vring_.IrqRingUpdate(free_chain);
+  size_t entropy_len = used_elem->len;
+  if (entropy_len > kBufferSize) {
+    fdf::warn("{}: entropy response length {} exceeds buffer size {}; clamping", tag(), entropy_len,
+              kBufferSize);
+    entropy_len = kBufferSize;
+  }
+
+  fdf::debug("{}: received {} bytes of entropy; adding to kernel pool", tag(), entropy_len);
+  zx_status_t rc = add_entropy_(buf_->virt(), entropy_len);
+  if (rc != ZX_OK) {
+    fdf::error("{}: add_entropy failed ({})", tag(), rc);
+  }
 }
 
 void RngDevice::IrqConfigChange() { fdf::debug("{}: Got irq config change (ignoring)", tag()); }
@@ -109,13 +158,17 @@ int RngDevice::SeedThreadEntry(void* arg) {
   for (;;) {
     zx_status_t rc = d->Request();
     fdf::debug("virtio-rng-seed-thread: RngDevice::Request() returned {}", rc);
-    zx_nanosleep(zx_deadline_after(ZX_SEC(300)));
+    zx_status_t wait_status = d->seed_thread_stop_event_.wait_one(
+        kSeedThreadStopSignal, zx::deadline_after(kSeedInterval), nullptr);
+    if (wait_status != ZX_ERR_TIMED_OUT) {
+      return 0;
+    }
   }
 }
 
 zx_status_t RngDevice::Request() {
   fdf::debug("{}: sending entropy request", tag());
-  std::lock_guard lock(lock_);
+  std::scoped_lock lock(lock_);
   uint16_t i;
   vring_desc* desc = vring_.AllocDescChain(1, &i);
   if (!desc) {
@@ -162,6 +215,13 @@ zx::result<> RngDriver::Start(fdf::DriverContext context) {
   }
 
   return zx::ok();
+}
+
+void RngDriver::Stop(fdf::StopCompleter completer) {
+  if (device_) {
+    device_->Release();
+  }
+  completer(zx::ok());
 }
 
 }  // namespace virtio

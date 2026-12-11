@@ -117,14 +117,16 @@ void ComputeGlobalMatrices(GlobalMatrixVector& output,
 
   output.reserve(global_topology.size());
 
+  UberStructLookupCache uber_struct_cache(uber_structs);
+
   // The root entry's parent pointer points to itself, so special case it.
   const auto& root_handle = global_topology.front();
-  const auto root_uber_struct_kv = uber_structs.find(root_handle.GetInstanceId());
-  FX_DCHECK(root_uber_struct_kv != uber_structs.end());
+  const UberStruct* root_uber_struct = uber_struct_cache.Find(root_handle.GetInstanceId());
+  FX_DCHECK(root_uber_struct != nullptr);
 
-  const auto root_matrix_kv = root_uber_struct_kv->second->local_matrices.find(root_handle);
+  const auto root_matrix_kv = root_uber_struct->local_matrices.find(root_handle);
 
-  if (root_matrix_kv == root_uber_struct_kv->second->local_matrices.end()) {
+  if (root_matrix_kv == root_uber_struct->local_matrices.end()) {
     output.emplace_back(glm::mat3());
   } else {
     const auto& matrix = root_matrix_kv->second;
@@ -136,12 +138,12 @@ void ComputeGlobalMatrices(GlobalMatrixVector& output,
     const size_t parent_index = parent_indices[i];
 
     // Every entry in the global topology comes from an UberStruct.
-    const auto uber_struct_kv = uber_structs.find(handle.GetInstanceId());
-    FX_DCHECK(uber_struct_kv != uber_structs.end());
+    const UberStruct* uber_struct = uber_struct_cache.Find(handle.GetInstanceId());
+    FX_DCHECK(uber_struct != nullptr);
 
-    const auto matrix_kv = uber_struct_kv->second->local_matrices.find(handle);
+    const auto matrix_kv = uber_struct->local_matrices.find(handle);
 
-    if (matrix_kv == uber_struct_kv->second->local_matrices.end()) {
+    if (matrix_kv == uber_struct->local_matrices.end()) {
       // This is *definitely* safe because we reserve storage above, so there is no chance of
       // reallocation.  However, a close reading of the C++ spec requires this to be safe even
       // with reallocation.
@@ -180,15 +182,17 @@ void ComputeGlobalTransformClipRegions(GlobalTransformClipRegionVector& output,
 
   output.reserve(global_topology.size());
 
+  UberStructLookupCache uber_struct_cache(uber_structs);
+
   // The root entry's parent pointer points to itself, so special case it.
   const auto& root_handle = global_topology.front();
-  const auto root_uber_struct_kv = uber_structs.find(root_handle.GetInstanceId());
-  FX_DCHECK(root_uber_struct_kv != uber_structs.end());
+  const UberStruct* root_uber_struct = uber_struct_cache.Find(root_handle.GetInstanceId());
+  FX_DCHECK(root_uber_struct != nullptr);
 
-  const auto root_regions_kv = root_uber_struct_kv->second->local_clip_regions.find(root_handle);
+  const auto root_regions_kv = root_uber_struct->local_clip_regions.find(root_handle);
 
   // Process the root separately from the rest of the tree.
-  if (root_regions_kv == root_uber_struct_kv->second->local_clip_regions.end()) {
+  if (root_regions_kv == root_uber_struct->local_clip_regions.end()) {
     output.emplace_back(kUnclippedRegion);
   } else {
     output.emplace_back(MatrixMultiplyRect(matrix_vector[0], root_regions_kv->second));
@@ -200,15 +204,15 @@ void ComputeGlobalTransformClipRegions(GlobalTransformClipRegionVector& output,
     auto parent_clip = output[parent_index];
 
     // Every entry in the global topology comes from an UberStruct.
-    const auto uber_stuct_kv = uber_structs.find(handle.GetInstanceId());
-    FX_DCHECK(uber_stuct_kv != uber_structs.end());
-    const auto regions_kv = uber_stuct_kv->second->local_clip_regions.find(handle);
+    const UberStruct* uber_struct = uber_struct_cache.Find(handle.GetInstanceId());
+    FX_DCHECK(uber_struct != nullptr);
+    const auto regions_kv = uber_struct->local_clip_regions.find(handle);
 
     // A clip region is bounded to that of its parent region. If the current clip region
     // is empty, then it defaults to that of its parent. Otherwise, we must find the
     // intersection of the parent clip region and the current clip region, in the global
     // coordinate space.
-    if (regions_kv == uber_stuct_kv->second->local_clip_regions.end()) {
+    if (regions_kv == uber_struct->local_clip_regions.end()) {
       output.emplace_back(parent_clip);
     } else {
       // Calculate the global position of the current clip region.
@@ -237,15 +241,16 @@ GlobalHitRegionsMap ComputeGlobalHitRegions(
   FX_DCHECK(global_topology.size() == matrix_vector.size());
 
   GlobalHitRegionsMap global_hit_regions;
+  UberStructLookupCache uber_struct_cache(uber_structs);
 
   for (size_t i = 0; i < global_topology.size(); ++i) {
     const TransformHandle& handle = global_topology[i];
 
     // Every entry in the global topology comes from an UberStruct.
-    const auto uber_struct_kv = uber_structs.find(handle.GetInstanceId());
-    FX_DCHECK(uber_struct_kv != uber_structs.end());
+    const UberStruct* uber_struct = uber_struct_cache.Find(handle.GetInstanceId());
+    FX_DCHECK(uber_struct != nullptr);
 
-    const auto& local_hit_regions_map = uber_struct_kv->second->local_hit_regions_map;
+    const auto& local_hit_regions_map = uber_struct->local_hit_regions_map;
     const auto regions_vec_kv = local_hit_regions_map.find(handle);
 
     if (regions_vec_kv != local_hit_regions_map.end()) {

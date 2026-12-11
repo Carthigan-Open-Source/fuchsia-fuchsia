@@ -11,97 +11,94 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+_BLOCK_SERVER_SRCS = [
+    "src/async_interface.rs",
+    "src/c_interface.rs",
+    "src/callback_interface.rs",
+    "src/callback_interface/block_service.rs",
+    "src/decompression_tests.rs",
+    "src/lib.rs",
+    "src/mapper.rs",
+    "src/testing.rs",
+    "src/verifier.rs",
+]
+
+# @bazel2gn:transformer=deps
+_BLOCK_SERVER_DEPS = [
+    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+    "//sdk/rust/zx",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-async",
+    "//src/lib/fuchsia-runtime",
+    "//src/lib/fuchsia-sync",
+    "//src/lib/trace/rust:trace",
+    "//src/storage/lib/block_protocol",
+    "//src/storage/lib/delivery_blob",
+    "//src/storage/lib/mapping",
+    "//src/storage/lib/ptr_slice",
+    "//src/storage/lib/storage_device",
+    "//src/storage/lib/units",
+    "//src/storage/lib/vmo-fifo",
+    "//third_party/rust_crates/vendor:anyhow",
+    "//third_party/rust_crates/vendor:futures",
+    "//third_party/rust_crates/vendor:log",
+    "//third_party/rust_crates/vendor:scopeguard",
+    "//third_party/rust_crates/vendor:slab",
+    "//third_party/rust_crates/vendor:zstd",
+]
+
 rustc_library(
     name = "block_server",
-    srcs = [
-        "src/async_interface.rs",
-        "src/c_interface.rs",
-        "src/callback_interface.rs",
-        "src/callback_interface/block_service.rs",
-        "src/decompression_tests.rs",
-        "src/lib.rs",
-        "src/mapper.rs",
-        "src/testing.rs",
-        "src/verifier.rs",
-    ],
+    srcs = _BLOCK_SERVER_SRCS,
     edition = "2024",
     link_deps = ["//third_party/zstd"],
     visibility = [
         "//src/devices/block/drivers:__subpackages__",
         "//src/storage/fvm:__pkg__",
         "//src/storage/fxfs/platform:__pkg__",
-        "//src/storage/fxfs/tools:__pkg__",
         "//src/storage/gpt/component:__pkg__",
         "//src/storage/gpt/rust:__pkg__",
         "//src/storage/lib/block_client/rust:__pkg__",
         "//src/storage/lib/block_server/integration:__pkg__",
         "//src/storage/lib/block_server/vmo_backed:__pkg__",
     ],
+    deps = _BLOCK_SERVER_DEPS,
+)
+
+rustc_library(
+    name = "block_server_testing",
+    testonly = True,
+    srcs = ["src/device_mapper.rs"],
+    crate_root = "src/device_mapper.rs",
+    edition = "2024",
+    visibility = [
+        "//src/storage/fxfs/platform:__pkg__",
+        "//src/storage/fxfs/tools:__pkg__",
+    ],
     deps = [
+        ":block_server",
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
         "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
-        "//src/lib/fuchsia-runtime",
-        "//src/lib/fuchsia-sync",
-        "//src/lib/trace/rust:trace",
-        "//src/storage/lib/block_protocol",
-        "//src/storage/lib/delivery_blob",
         "//src/storage/lib/mapping",
-        "//src/storage/lib/ptr_slice",
         "//src/storage/lib/storage_device",
         "//src/storage/lib/units",
-        "//src/storage/lib/vmo-fifo",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
-        "//third_party/rust_crates/vendor:log",
-        "//third_party/rust_crates/vendor:scopeguard",
-        "//third_party/rust_crates/vendor:slab",
-        "//third_party/rust_crates/vendor:zstd",
     ],
 )
 
 rustc_staticlib(
     name = "block_server_c",
-    srcs = [
-        "src/async_interface.rs",
-        "src/c_interface.rs",
-        "src/callback_interface.rs",
-        "src/callback_interface/block_service.rs",
-        "src/decompression_tests.rs",
-        "src/lib.rs",
-        "src/mapper.rs",
-        "src/testing.rs",
-        "src/verifier.rs",
-    ],
+    srcs = _BLOCK_SERVER_SRCS,
     crate_features = ["c_interface"],
     edition = "2024",
     # Before this migration, GN listed //third_party/zstd in `deps` because:
     # `rustc_staticlib` does not forward `link_deps`.
     # Both the GN and Bazel `rustc_staticlib` forward `link_deps` now.
     link_deps = ["//third_party/zstd"],
-    deps = [
-        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
-        "//sdk/rust/zx",
-        "//src/lib/fidl/rust/fidl",
-        "//src/lib/fuchsia-async",
-        "//src/lib/fuchsia-runtime",
-        "//src/lib/fuchsia-sync",
-        "//src/lib/trace/rust:trace",
-        "//src/storage/lib/block_protocol",
-        "//src/storage/lib/delivery_blob",
-        "//src/storage/lib/mapping",
-        "//src/storage/lib/ptr_slice",
-        "//src/storage/lib/storage_device",
-        "//src/storage/lib/units",
-        "//src/storage/lib/vmo-fifo",
-        "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:futures",
-        "//third_party/rust_crates/vendor:log",
-        "//third_party/rust_crates/vendor:scopeguard",
-        "//third_party/rust_crates/vendor:slab",
-        "//third_party/rust_crates/vendor:zstd",
-    ],
+    deps = _BLOCK_SERVER_DEPS,
 )
 
 # `rustc_staticlib` has no `hdrs` attribute, so the generated C header for
@@ -134,6 +131,7 @@ fx_cc_library(
         "//src/developer/adb/bin/adb-reboot:__pkg__",
         "//src/firmware/lib/fastboot/test:__pkg__",
         "//src/firmware/paver/test:__pkg__",
+        "//src/storage/bin/dd:__pkg__",
         "//src/storage/fvm:__pkg__",
         "//src/storage/lib/fs_management/cpp:__pkg__",
     ],
@@ -185,4 +183,20 @@ fx_unittest_package(
     name = "block_server_tests",
     max_log_severity = "ERROR",
     unit_tests = [":block_server_test"],
+)
+
+rustc_test(
+    name = "block_server_testing_test",
+    crate = ":block_server_testing",
+    edition = "2024",
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/lib/vmo-fifo",
+    ],
+)
+
+fx_unittest_package(
+    name = "block_server_testing_tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":block_server_testing_test"],
 )

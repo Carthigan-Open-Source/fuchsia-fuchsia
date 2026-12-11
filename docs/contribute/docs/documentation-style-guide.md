@@ -139,6 +139,37 @@ list at the top of the section:
 4. [Serve packages](#serve-packages)
 ```
 
+### Keep outline links on a single line {#keep-outline-links-on-a-single-line}
+
+Keep each outline or sub-section navigation list item on a single line, even if
+the item exceeds 80 characters. Do not wrap a link across lines immediately
+before `#anchor`. On `fuchsia.dev`, DevSite's Markdown parser treats an indented
+`#` continuation line inside a loose list as a level-1 heading instead of part
+of the link, which breaks the link and generates duplicate anchor IDs.
+
+<span class="compare-better">Recommended</span>: Keep the navigation link and
+its `#anchor` target on a single line:
+
+```none
+The steps are:
+
+1. [Prerequisites](#prerequisites)
+
+2. [Unlock a retail device for development](#unlock-a-retail-device-for-development)
+```
+
+<span class="compare-worse">Not recommended</span>: Wrap a navigation link
+across lines before `#anchor`:
+
+```none
+The steps are:
+
+1. [Prerequisites](#prerequisites)
+
+2. [Unlock a retail device for development](
+   #unlock-a-retail-device-for-development)
+```
+
 ## Text and links {#text-and-links}
 
 ### Follow the 80 character limit {#follow-the-80-character-limit}
@@ -147,9 +178,11 @@ In the Fuchsia project, the maximum line length for code is 100 characters,
 while the maximum line length for documentation is 80 characters. Wrap all
 prose lines at a maximum length of 80 characters.
 
-Notable exceptions to this rule are URLs, reference link definitions (such as
-`[reference-id]: https://...`), and top-level YAML frontmatter, which remain on
-a single line without wrapping.
+Notable exceptions to this rule are URLs, standalone outline navigation list
+items (such as `1. [Section title](#anchor)` or `* [Section title](#anchor)`),
+reference link definitions (such as `[reference-id]: https://...`), and
+top-level YAML frontmatter, which remain on a single line without wrapping. Use
+reference-style links for long anchor links in body prose.
 
 Code tends to be indented (blank space on the left of the page), while English
 prose (documentation) tends to form paragraphs of text. This difference leads to

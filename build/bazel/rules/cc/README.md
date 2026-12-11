@@ -50,6 +50,9 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
   Defines `built_cc_shared_library_import()`, a macro that imports a
   Bazel-built `fx_cc_shared_library_only()` via `cc_import()` and augments its
   `CcInfo` and `DefaultInfo` providers using the underlying `fx_cc_library()`.
+* [`private/fx_cc_binary.bzl`](./private/fx_cc_binary.bzl): Defines
+  `fx_cc_binary()`, Fuchsia's wrapper macro for `@rules_cc`'s `cc_binary()`
+  (re-exported by [`fx_cc_binary.bzl`](./fx_cc_binary.bzl)).
 * [`private/fx_cc_shared_library.bzl`](./private/fx_cc_shared_library.bzl):
   Defines `fx_cc_shared_library()` (a complete C++ shared library that can be
   referenced in the `deps` and `link_deps` of other targets, plus optional

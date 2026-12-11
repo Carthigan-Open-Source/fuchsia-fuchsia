@@ -27,9 +27,11 @@ class AttachmentManager {
   // |GetAttachments| invokes |providers| in the order given.
   explicit AttachmentManager(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
                              const std::set<std::string>& allowlist,
-                             const std::vector<AttachmentProvider*>& providers = {});
+                             const std::vector<AttachmentProvider*>& providers = {},
+                             const std::vector<AttachmentProvider*>& opt_in_providers = {});
 
-  ::fpromise::promise<Attachments> GetAttachments(zx::duration timeout);
+  ::fpromise::promise<Attachments> GetAttachments(zx::duration timeout,
+                                                  const AttachmentKeys& opt_in_keys = {});
 
  private:
   struct ActiveProvider {
@@ -41,6 +43,7 @@ class AttachmentManager {
   timekeeper::Clock* clock_;
 
   std::vector<ActiveProvider> providers_;
+  std::vector<ActiveProvider> opt_in_providers_;
   uint64_t next_ticket_{0};
   fxl::WeakPtrFactory<AttachmentManager> weak_factory_{this};
 };

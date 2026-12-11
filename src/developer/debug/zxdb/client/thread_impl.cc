@@ -619,10 +619,11 @@ void ThreadImpl::UnwindWithRegisters(const unwinder::Registers& regs,
               bool should_fallback =
                   unwinder_frames.empty() ||
                   (!options.forced_unwinder && unwinder_frames.back().error.has_err()) ||
-                  (options.forced_unwinder && !weak_this->session()->is_minidump() &&
+                  (options.forced_unwinder && !weak_this->session()->is_dump() &&
                    unwinder_frames.size() == 1 && unwinder_frames.back().error.has_err());
               if (should_fallback) {
-                weak_this->SyncFramesFromTarget(options, std::move(cb));
+                weak_this->SyncFramesFromTarget(options, std::move(cb),
+                                                debug_ipc::ConvertFrames(unwinder_frames));
                 return;
               }
 
@@ -637,22 +638,39 @@ void ThreadImpl::UnwindWithRegisters(const unwinder::Registers& regs,
 }
 
 void ThreadImpl::SyncFramesFromTarget(const Stack::SyncFrameOptions& options,
-                                      fit::callback<void(const Err&)> callback) {
+                                      fit::callback<void(const Err&)> callback,
+                                      std::vector<debug_ipc::StackFrame> host_frames) {
   debug_ipc::ThreadStatusRequest request;
   request.id = {.process = process_->GetKoid(), .thread = koid_};
   request.forced_unwinder = options.forced_unwinder;
 
   session()->remote_api()->ThreadStatus(
-      request, [callback = std::move(callback), thread = weak_factory_.GetWeakPtr()](
-                   const Err& err, debug_ipc::ThreadStatusReply reply) mutable {
+      request, [callback = std::move(callback), host_frames = std::move(host_frames),
+                thread = weak_factory_.GetWeakPtr()](const Err& err,
+                                                     debug_ipc::ThreadStatusReply reply) mutable {
         if (!thread) {
           callback(Err("Thread destroyed."));
           return;
         }
 
         if (err.has_error()) {
+          // AsyncUnwind always seeds the initial kContext frame, so require > 1 frame before
+          // falling back to host_frames instead of propagating the ThreadStatus error.
+          if (host_frames.size() > 1) {
+            thread->stack_.SetFrames(debug_ipc::ThreadRecord::StackAmount::kFull, host_frames);
+            callback(Err());
+            return;
+          }
           callback(err);
           return;
+        }
+
+        // Only keep host_frames when the target still reports a stopped stack; a running or dead
+        // thread returns StackAmount::kNone and must not cache stale host frames.
+        if (reply.record.stack_amount != debug_ipc::ThreadRecord::StackAmount::kNone &&
+            host_frames.size() > reply.record.frames.size()) {
+          reply.record.stack_amount = debug_ipc::ThreadRecord::StackAmount::kFull;
+          reply.record.frames = std::move(host_frames);
         }
 
         thread->SetMetadata(reply.record);

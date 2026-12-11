@@ -28,6 +28,7 @@ class LinuxProcessHandle final : public ProcessHandle, public LinuxTaskObserver 
   // ProcessHandle implementation.
   const NativeProcessHandle& GetNativeHandle() const override { return task_; }
   NativeProcessHandle& GetNativeHandle() override { return task_; }
+  std::unique_ptr<ProcessHandle> Duplicate() const override;
   zx_koid_t GetKoid() const override { return task_->pid(); }
   std::string GetName() const override;
   std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const override;

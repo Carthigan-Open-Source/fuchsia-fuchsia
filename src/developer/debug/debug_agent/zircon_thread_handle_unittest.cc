@@ -32,6 +32,7 @@
 #include "src/developer/debug/debug_agent/test_utils.h"
 #include "src/developer/debug/debug_agent/time.h"
 #include "src/developer/debug/debug_agent/zircon_binary_launcher.h"
+#include "src/developer/debug/ipc/records.h"
 
 namespace debug_agent {
 namespace {
@@ -178,6 +179,48 @@ TEST(ZirconThreadHandleTest, WaitForSuspensionSignalReturnsFalseWhenBlockedOnExc
   ASSERT_TRUE(thread_handle.GetState().is_blocked_on_exception());
   EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(TickTimePoint{}));
   EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(std::chrono::steady_clock::now()));
+}
+
+TEST(ZirconThreadHandleTest, WaitForSuspensionSignalWaitsForExceptionReleaseWhenSuspended) {
+  // Declare suspend before child so child_process is killed before the suspend token closes.
+  std::unique_ptr<SuspendHandle> suspend;
+  ExceptionBlockedChild child;
+  ASSERT_NO_FATAL_FAILURE(StartChildBlockedInStartException(&child));
+
+  zx::thread waiter_thread;
+  ASSERT_ZX_EQ(zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &waiter_thread), ZX_OK);
+
+  ZirconThreadHandle thread_handle(std::move(child.thread));
+  ASSERT_TRUE(thread_handle.GetState().is_blocked_on_exception());
+
+  suspend = thread_handle.Suspend();
+  ASSERT_TRUE(suspend);
+  EXPECT_FALSE(thread_handle.WaitForSuspensionSignal(std::chrono::steady_clock::now() +
+                                                     std::chrono::milliseconds(20)));
+  EXPECT_TRUE(thread_handle.GetState().is_blocked_on_exception());
+
+  std::atomic<bool> wait_done{false};
+  zx_status_t wait_status = ZX_ERR_INTERNAL;
+  std::thread releaser;
+  auto cleanup_releaser = fit::defer([&] {
+    wait_done.store(true, std::memory_order_release);
+    if (releaser.joinable()) {
+      releaser.join();
+    }
+  });
+
+  releaser = std::thread([&] {
+    wait_status = WaitForThreadBlockedWaitOne(waiter_thread.borrow(), wait_done);
+    if (wait_status == ZX_OK) {
+      child.exception.reset();
+    }
+  });
+  EXPECT_TRUE(thread_handle.WaitForSuspensionSignal(std::chrono::steady_clock::now() +
+                                                    std::chrono::seconds(10)));
+  wait_done.store(true, std::memory_order_release);
+  cleanup_releaser.call();
+  ASSERT_ZX_EQ(wait_status, ZX_OK);
+  EXPECT_EQ(thread_handle.GetState().state, debug_ipc::ThreadRecord::State::kSuspended);
 }
 
 void CreateTerminatedZirconThread(zx::thread* out) {

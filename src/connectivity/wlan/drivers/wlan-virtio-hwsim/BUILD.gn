@@ -57,7 +57,11 @@ driver_bind_rules("wlan_virtio_hwsim_bind") {
 }
 
 fuchsia_rust_driver("wlan-virtio-hwsim-driver") {
-  sources = [ "src/lib.rs" ]
+  sources = [
+    "src/lib.rs",
+    "src/netlink.rs",
+    "src/netlink/nlas.rs",
+  ]
   edition = "2024"
   output_name = "wlan-virtio-hwsim"
   deps = [
@@ -66,33 +70,46 @@ fuchsia_rust_driver("wlan-virtio-hwsim-driver") {
     "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_rust_next",
     "//sdk/lib/driver/component/rust",
     "//sdk/rust/zx",
+    "//src/connectivity/wlan/lib/ieee80211",
     "//src/connectivity/wlan/lib/trace:wlan-trace",
     "//src/lib/fidl/rust_next/fidl_next",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/trace/rust:trace",
+    "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
+    "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
+    "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
 }
 if (is_fuchsia) {
   rustc_test("wlan-virtio-hwsim-driver_test") {
-    sources = [ "src/lib.rs" ]
+    sources = [
+      "src/lib.rs",
+      "src/netlink.rs",
+      "src/netlink/nlas.rs",
+    ]
     edition = "2024"
-    deps = [
-             "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
-             "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_rust_next",
-             "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_rust_next",
-             "//sdk/lib/driver/component/rust",
-             "//sdk/rust/zx",
-             "//src/connectivity/wlan/lib/trace:wlan-trace",
-             "//src/lib/fidl/rust_next/fidl_next",
-             "//src/lib/fuchsia-async",
-             "//src/lib/fuchsia-component",
-             "//src/lib/trace/rust:trace",
-             "//third_party/rust_crates:futures",
-             "//third_party/rust_crates:log",
-           ] + [ "//src/lib/fuchsia" ]
+    deps =
+        [
+          "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
+          "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_rust_next",
+          "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_rust_next",
+          "//sdk/lib/driver/component/rust",
+          "//sdk/rust/zx",
+          "//src/connectivity/wlan/lib/ieee80211",
+          "//src/connectivity/wlan/lib/trace:wlan-trace",
+          "//src/lib/fidl/rust_next/fidl_next",
+          "//src/lib/fuchsia-async",
+          "//src/lib/fuchsia-component",
+          "//src/lib/trace/rust:trace",
+          "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
+          "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
+          "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
+          "//third_party/rust_crates:futures",
+          "//third_party/rust_crates:log",
+        ] + [ "//src/lib/fuchsia" ]
     link_deps = [ "//src/devices/bin/driver_runtime" ]
   }
 }

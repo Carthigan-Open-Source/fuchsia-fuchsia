@@ -20,8 +20,8 @@ pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
     ActiveNamespaceNode, AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode,
     FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
-    FsNodeAttrFlags, FsNodeHandle, FsString, FscryptPolicyFlags, NamespaceNode, RecordLockCommand,
-    RecordLockOwner,
+    FsNodeAttrFlags, FsNodeHandle, FsString, FscryptPolicyFlags, MountWriteGuard, NamespaceNode,
+    RecordLockCommand, RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -38,7 +38,8 @@ use linux_uapi::{
 use smallvec::SmallVec;
 use starnix_logging::{CATEGORY_STARNIX_MM, log_error, track_stub};
 use starnix_sync::{
-    FileAsyncOwnerLock, FileEpollFilesLock, FileLeaseLock, FileObjectOffset, LockDepMutex,
+    AsyncCompleterLock, FileAsyncOwnerLock, FileEpollFilesLock, FileLeaseLock, FileObjectOffset,
+    LockDepMutex,
 };
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::math::round_up_to_system_page_size;
@@ -66,7 +67,7 @@ use starnix_uapi::{
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use zerocopy::IntoBytes;
 
@@ -127,6 +128,363 @@ impl SeekTarget {
     }
 }
 
+/// Cancels an in-flight asynchronous [`FileOps::async_read`] or [`FileOps::async_write`]
+/// operation when invoked.
+#[must_use = "dropping AsyncIoCanceler detaches rather than cancels the in-flight operation"]
+pub struct AsyncIoCanceler(Box<dyn FnOnce() + Send + Sync + 'static>);
+
+impl fmt::Debug for AsyncIoCanceler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncIoCanceler").finish_non_exhaustive()
+    }
+}
+
+impl AsyncIoCanceler {
+    pub fn new(cancel: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Box::new(cancel))
+    }
+
+    /// Requests cancellation of the in-flight async I/O operation.
+    ///
+    /// Cancellation is best-effort against a concurrent completion, and the cancel closure may
+    /// synchronously disarm or drop the completer (invoking its callback with `ECANCELED`).
+    /// Callers must not hold locks across `cancel()` that the completion callback also acquires,
+    /// and should invoke it on a thread that flushes `DelayedReleaser`.
+    pub fn cancel(self) {
+        (self.0)();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum DeferredCancelPhase {
+    Deferred = 0,
+    Armed = 1,
+    DroppedEarly = 2,
+    Consumed = 3,
+}
+
+impl DeferredCancelPhase {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Deferred,
+            1 => Self::Armed,
+            2 => Self::DroppedEarly,
+            3 => Self::Consumed,
+            other => unreachable!("unexpected deferred completer state: {other}"),
+        }
+    }
+}
+
+struct AtomicDeferredCancelPhase(AtomicU8);
+
+impl AtomicDeferredCancelPhase {
+    fn new(phase: DeferredCancelPhase) -> Self {
+        Self(AtomicU8::new(phase as u8))
+    }
+
+    fn load(&self, ordering: Ordering) -> DeferredCancelPhase {
+        DeferredCancelPhase::from_u8(self.0.load(ordering))
+    }
+
+    fn store(&self, phase: DeferredCancelPhase, ordering: Ordering) {
+        self.0.store(phase as u8, ordering);
+    }
+
+    fn compare_exchange(
+        &self,
+        current: DeferredCancelPhase,
+        new: DeferredCancelPhase,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<DeferredCancelPhase, DeferredCancelPhase> {
+        self.0
+            .compare_exchange(current as u8, new as u8, success, failure)
+            .map(DeferredCancelPhase::from_u8)
+            .map_err(DeferredCancelPhase::from_u8)
+    }
+}
+
+/// Coordinates deferred drop-cancellation between a submitting thread inside `FileOps::async_*`
+/// and another thread that may complete, disarm, or drop the inner completer concurrently.
+struct DeferredCancelState<C> {
+    state: AtomicDeferredCancelPhase,
+    parked: LockDepMutex<Option<C>, AsyncCompleterLock>,
+}
+
+impl<C> DeferredCancelState<C> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: AtomicDeferredCancelPhase::new(DeferredCancelPhase::Deferred),
+            parked: LockDepMutex::new(None),
+        })
+    }
+
+    fn mark_consumed(&self) {
+        self.state.store(DeferredCancelPhase::Consumed, Ordering::Release);
+    }
+
+    fn on_drop(&self, callback: C, invoke_canceled: impl FnOnce(C)) {
+        match self.state.load(Ordering::Acquire) {
+            DeferredCancelPhase::Armed => {
+                invoke_canceled(callback);
+                return;
+            }
+            DeferredCancelPhase::Consumed => return,
+            DeferredCancelPhase::Deferred => {}
+            DeferredCancelPhase::DroppedEarly => {
+                unreachable!("DeferredCancelState::on_drop called more than once");
+            }
+        }
+
+        // Park the callback before announcing `DroppedEarly` so the submitting thread is
+        // guaranteed to observe it if this CAS wins.
+        *self.parked.lock() = Some(callback);
+        match self.state.compare_exchange(
+            DeferredCancelPhase::Deferred,
+            DeferredCancelPhase::DroppedEarly,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {}
+            Err(DeferredCancelPhase::Armed) => {
+                let callback = self.parked.lock().take();
+                if let Some(callback) = callback {
+                    invoke_canceled(callback);
+                }
+            }
+            Err(DeferredCancelPhase::Consumed) => {
+                let callback = self.parked.lock().take();
+                drop(callback);
+            }
+            Err(other @ (DeferredCancelPhase::Deferred | DeferredCancelPhase::DroppedEarly)) => {
+                unreachable!("unexpected deferred completer state after on_drop CAS: {other:?}");
+            }
+        }
+    }
+
+    fn finish_submission(&self, accepted: bool, invoke_canceled: impl FnOnce(C)) {
+        let target =
+            if accepted { DeferredCancelPhase::Armed } else { DeferredCancelPhase::Consumed };
+        match self.state.compare_exchange(
+            DeferredCancelPhase::Deferred,
+            target,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {}
+            Err(DeferredCancelPhase::DroppedEarly) => {
+                let callback = self.parked.lock().take();
+                if accepted {
+                    if let Some(callback) = callback {
+                        invoke_canceled(callback);
+                    }
+                } else {
+                    drop(callback);
+                }
+            }
+            Err(DeferredCancelPhase::Consumed) => {}
+            Err(other @ (DeferredCancelPhase::Deferred | DeferredCancelPhase::Armed)) => {
+                unreachable!(
+                    "unexpected deferred completer state after finish_submission CAS: {other:?}"
+                );
+            }
+        }
+    }
+}
+
+enum CompleterInner<C> {
+    Immediate(C),
+    Deferred { callback: C, state: Arc<DeferredCancelState<C>> },
+}
+
+impl<C> CompleterInner<C> {
+    fn take_callback(self) -> C {
+        match self {
+            Self::Immediate(callback) => callback,
+            Self::Deferred { callback, state } => {
+                state.mark_consumed();
+                callback
+            }
+        }
+    }
+
+    fn on_drop(self, invoke_canceled: impl FnOnce(C)) {
+        match self {
+            Self::Immediate(callback) => invoke_canceled(callback),
+            Self::Deferred { callback, state } => state.on_drop(callback, invoke_canceled),
+        }
+    }
+}
+
+type AsyncReadCallback = Box<
+    dyn FnOnce(Result<&mut dyn FnMut(&mut dyn OutputBuffer) -> Result<usize, Errno>, Errno>)
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Completes an asynchronous read operation submitted via [`FileOps::async_read`].
+///
+/// [`Self::complete_with`] streams slices directly into the caller's destination [`OutputBuffer`]
+/// without allocating an intermediate heap bounce buffer. If an accepted completer is dropped
+/// without calling [`Self::complete_with`], [`Self::fail`], or [`Self::disarm`], [`Drop`]
+/// automatically fails the operation with `ECANCELED`.
+///
+/// Implementers must not hold internal `FileOps` or `LockDepMutex` locks across
+/// [`Self::complete_with`], [`Self::fail`], [`Self::disarm`], or [`Drop`]: [`Self::complete_with`]
+/// writes to `OutputBuffer` (which may fault user memory and acquire `MemoryManager` locks),
+/// completion callbacks synchronously acquire VFS/inotify and caller locks, [`Self::disarm`] drops
+/// the caller's callback immediately (which may run caller destructors or drop a captured
+/// `FileHandle`), and an undisarmed [`Drop`] may acquire `Terminal(AsyncCompleterLock)` even
+/// before submission returns. Callers may also retain a strong `FileHandle` inside the callback,
+/// so accepted completers must always complete or drop independently of [`FileOps::close`] to
+/// avoid `FileObject` <-> `AsyncReadCompleter` reference cycles, and all completion, disarm, or
+/// drop paths must run on a thread that flushes `DelayedReleaser`.
+pub struct AsyncReadCompleter {
+    inner: Option<CompleterInner<AsyncReadCallback>>,
+}
+
+impl fmt::Debug for AsyncReadCompleter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncReadCompleter").finish_non_exhaustive()
+    }
+}
+
+impl AsyncReadCompleter {
+    pub fn new(
+        completer: impl FnOnce(
+            Result<&mut dyn FnMut(&mut dyn OutputBuffer) -> Result<usize, Errno>, Errno>,
+        ) + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self { inner: Some(CompleterInner::Immediate(Box::new(completer))) }
+    }
+
+    fn new_deferred(
+        completer: impl FnOnce(
+            Result<&mut dyn FnMut(&mut dyn OutputBuffer) -> Result<usize, Errno>, Errno>,
+        ) + Send
+        + Sync
+        + 'static,
+    ) -> (Arc<DeferredCancelState<AsyncReadCallback>>, Self) {
+        let state = DeferredCancelState::new();
+        (
+            Arc::clone(&state),
+            Self { inner: Some(CompleterInner::Deferred { callback: Box::new(completer), state }) },
+        )
+    }
+
+    fn take_callback(&mut self) -> Option<AsyncReadCallback> {
+        self.inner.take().map(CompleterInner::take_callback)
+    }
+
+    pub fn complete_with(
+        mut self,
+        writer: impl FnOnce(&mut dyn OutputBuffer) -> Result<usize, Errno>,
+    ) {
+        if let Some(callback) = self.take_callback() {
+            let mut writer = Some(writer);
+            callback(Ok(&mut |out| (writer.take().expect("writer invoked once"))(out)));
+        }
+    }
+
+    pub fn fail(mut self, err: Errno) {
+        if let Some(callback) = self.take_callback() {
+            callback(Err(err));
+        }
+    }
+
+    /// Suppresses the automatic `ECANCELED` completion on [`Drop`], e.g. when the caller cancels
+    /// an in-flight read via [`AsyncIoCanceler`].
+    ///
+    /// Drops the caller's callback immediately, so callers must not hold internal locks across
+    /// this call and must invoke it on a thread that flushes `DelayedReleaser`.
+    pub fn disarm(&mut self) {
+        drop(self.take_callback());
+    }
+}
+
+impl Drop for AsyncReadCompleter {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            inner.on_drop(|cb| cb(Err(errno!(ECANCELED))));
+        }
+    }
+}
+
+type AsyncWriteCallback = Box<dyn FnOnce(Result<usize, Errno>) + Send + Sync + 'static>;
+
+/// Completes an asynchronous write operation submitted via [`FileOps::async_write`].
+///
+/// [`Self::complete`] may be invoked synchronously during [`FileOps::async_write`] or
+/// asynchronously from another thread once the underlying I/O finishes. If an accepted completer
+/// is dropped without calling [`Self::complete`] or [`Self::disarm`], [`Drop`] automatically
+/// resolves the operation with `ECANCELED`.
+///
+/// Implementers must not hold internal `FileOps` or `LockDepMutex` locks across [`Self::complete`],
+/// [`Self::disarm`], or [`Drop`]: completion callbacks synchronously acquire VFS/inotify and
+/// caller locks, [`Self::disarm`] drops the caller's callback immediately (which may run caller
+/// destructors or drop a captured `FileHandle`), and an undisarmed [`Drop`] may acquire
+/// `Terminal(AsyncCompleterLock)` even before submission returns. Callers may also retain a strong
+/// `FileHandle` inside the callback across implicit context teardown, so accepted completers must
+/// always complete or drop independently of [`FileOps::close`] to avoid `FileObject` <->
+/// `AsyncWriteCompleter` reference cycles, and all completion, disarm, or drop paths must run on a
+/// thread that flushes `DelayedReleaser`.
+pub struct AsyncWriteCompleter {
+    inner: Option<CompleterInner<AsyncWriteCallback>>,
+}
+
+impl fmt::Debug for AsyncWriteCompleter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncWriteCompleter").finish_non_exhaustive()
+    }
+}
+
+impl AsyncWriteCompleter {
+    pub fn new(completer: impl FnOnce(Result<usize, Errno>) + Send + Sync + 'static) -> Self {
+        Self { inner: Some(CompleterInner::Immediate(Box::new(completer))) }
+    }
+
+    fn new_deferred(
+        completer: impl FnOnce(Result<usize, Errno>) + Send + Sync + 'static,
+    ) -> (Arc<DeferredCancelState<AsyncWriteCallback>>, Self) {
+        let state = DeferredCancelState::new();
+        (
+            Arc::clone(&state),
+            Self { inner: Some(CompleterInner::Deferred { callback: Box::new(completer), state }) },
+        )
+    }
+
+    fn take_callback(&mut self) -> Option<AsyncWriteCallback> {
+        self.inner.take().map(CompleterInner::take_callback)
+    }
+
+    pub fn complete(mut self, result: Result<usize, Errno>) {
+        if let Some(callback) = self.take_callback() {
+            callback(result);
+        }
+    }
+
+    /// Suppresses the automatic `ECANCELED` completion on [`Drop`], e.g. when the caller cancels
+    /// an in-flight write via [`AsyncIoCanceler`].
+    ///
+    /// Drops the caller's callback immediately, so callers must not hold internal locks across
+    /// this call and must invoke it on a thread that flushes `DelayedReleaser`.
+    pub fn disarm(&mut self) {
+        drop(self.take_callback());
+    }
+}
+
+impl Drop for AsyncWriteCompleter {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            inner.on_drop(|cb| cb(error!(ECANCELED)));
+        }
+    }
+}
+
 /// Corresponds to struct file_operations in Linux, plus any filesystem-specific data.
 pub trait FileOps: Send + Sync + AsAny + 'static {
     /// Called when the FileObject is opened/created
@@ -155,6 +513,17 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         self.has_persistent_offsets()
     }
 
+    /// Returns true if this `FileOps` implementation supports non-blocking asynchronous I/O via
+    /// [`Self::async_read`] or [`Self::async_write`].
+    ///
+    /// Asynchronous I/O is only dispatched when [`Self::has_persistent_offsets`] also returns
+    /// `false`; [`FileObject::supports_async_io`] checks both conditions. Returning `false` lets
+    /// callers and [`FileObject::async_read`] / [`FileObject::async_write`] short-circuit in O(1)
+    /// without running permission checks, clearing privilege bits, or allocating completer state.
+    fn supports_async_io(&self) -> bool {
+        false
+    }
+
     /// Read from the file at an offset. If the file does not have persistent offsets (either
     /// directly, or because it is not seekable), `offset` is 0 for non-positioned operations;
     /// positioned operations on seekable files pass the caller-supplied offset.
@@ -178,6 +547,84 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
         offset: usize,
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno>;
+
+    /// Submit an asynchronous read without blocking the calling thread.
+    ///
+    /// Returns `Ok(None)` when asynchronous reads are unsupported for this file, allowing the
+    /// caller to fall back to synchronous [`Self::read`]. When `Ok(Some(canceler))` is returned,
+    /// `completer` will be invoked once the read finishes (or if dropped without
+    /// [`AsyncReadCompleter::disarm`]).
+    ///
+    /// Implementers must:
+    /// - Return `true` from [`Self::supports_async_io`] and `false` from
+    ///   [`Self::has_persistent_offsets`] so [`FileObject::async_read`] dispatches here.
+    /// - Avoid holding internal `FileOps` or `LockDepMutex` locks across
+    ///   [`AsyncReadCompleter::complete_with`], [`AsyncReadCompleter::fail`],
+    ///   [`AsyncReadCompleter::disarm`], or any [`Drop`]: completion writes into `OutputBuffer`
+    ///   (potentially acquiring `MemoryManager` locks) and synchronously acquires VFS/inotify and
+    ///   caller locks, `disarm()` drops the caller's callback immediately (which may drop a
+    ///   captured `FileHandle` or run caller destructors), and an undisarmed `Drop` acquires
+    ///   `Terminal(AsyncCompleterLock)` even before `async_read` returns.
+    /// - Ensure accepted completers always complete or drop independently of [`Self::close`]:
+    ///   callers may retain a strong `FileHandle` inside `AsyncReadCompleter`, so waiting for
+    ///   [`Self::close`] to drop a completer would create a reference cycle.
+    /// - Invoke, disarm, or drop completers on a thread that flushes the thread-local
+    ///   `DelayedReleaser` (such as a Starnix task thread or a future spawned via
+    ///   `KernelThreads::spawn_future` / `DynamicThreadSpawner`), as completion or disarm may drop
+    ///   the final `FileHandle` for the operation.
+    /// - Call [`AsyncReadCompleter::disarm`] before dropping `completer` when returning `Ok(None)`
+    ///   or `Err(_)` so direct callers do not observe a spurious `ECANCELED`.
+    fn async_read(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _offset: usize,
+        _max_len: usize,
+        mut completer: AsyncReadCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        completer.disarm();
+        Ok(None)
+    }
+
+    /// Submit an asynchronous write without blocking the calling thread.
+    ///
+    /// Returns `Ok(None)` when asynchronous writes are unsupported for this file, allowing the
+    /// caller to fall back to synchronous [`Self::write`]. When `Ok(Some(canceler))` is returned,
+    /// `completer` will be invoked once the write finishes (or if dropped without
+    /// [`AsyncWriteCompleter::disarm`]).
+    ///
+    /// Implementers must:
+    /// - Return `true` from [`Self::supports_async_io`] and `false` from
+    ///   [`Self::has_persistent_offsets`] so [`FileObject::async_write`] dispatches here.
+    /// - Leave `data` unconsumed when returning `Ok(None)` so callers can fall back to synchronous
+    ///   [`FileObject::write`] with the same `InputBuffer`.
+    /// - Avoid holding internal `FileOps` or `LockDepMutex` locks across
+    ///   [`AsyncWriteCompleter::complete`], [`AsyncWriteCompleter::disarm`], or any [`Drop`]:
+    ///   completion callbacks synchronously acquire VFS/inotify and caller locks, `disarm()` drops
+    ///   the caller's callback immediately (which may drop a captured `FileHandle` or run caller
+    ///   destructors), and an undisarmed `Drop` acquires `Terminal(AsyncCompleterLock)` even
+    ///   before `async_write` returns.
+    /// - Ensure accepted completers always complete or drop independently of [`Self::close`]:
+    ///   callers may retain a strong `FileHandle` inside `AsyncWriteCompleter` across implicit
+    ///   context teardown, so waiting for [`Self::close`] to drop a completer would create a
+    ///   reference cycle.
+    /// - Invoke, disarm, or drop completers on a thread that flushes the thread-local
+    ///   `DelayedReleaser` (such as a Starnix task thread or a future spawned via
+    ///   `KernelThreads::spawn_future` / `DynamicThreadSpawner`), as completion or disarm may drop
+    ///   the final `FileHandle` for the operation.
+    /// - Call [`AsyncWriteCompleter::disarm`] before dropping `completer` when returning
+    ///   `Ok(None)` or `Err(_)` so direct callers do not observe a spurious `ECANCELED`.
+    fn async_write(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _offset: usize,
+        _data: &mut dyn InputBuffer,
+        mut completer: AsyncWriteCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        completer.disarm();
+        Ok(None)
+    }
 
     /// Read from the file at an offset into a pipe during a `splice()` operation. If the file does
     /// not have persistent offsets (either directly, or because it is not seekable), `offset` is 0
@@ -546,6 +993,10 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         self.deref().is_seekable()
     }
 
+    fn supports_async_io(&self) -> bool {
+        self.deref().supports_async_io()
+    }
+
     fn read(
         &self,
         file: &FileObject,
@@ -564,6 +1015,28 @@ impl<T: FileOps + CloseFreeSafe, P: Deref<Target = T> + Send + Sync + 'static> F
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
         self.deref().write(file, current_task, offset, data)
+    }
+
+    fn async_read(
+        &self,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        max_len: usize,
+        completer: AsyncReadCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.deref().async_read(file, current_task, offset, max_len, completer)
+    }
+
+    fn async_write(
+        &self,
+        file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn InputBuffer,
+        completer: AsyncWriteCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.deref().async_write(file, current_task, offset, data, completer)
     }
 
     fn splice_read(
@@ -820,8 +1293,20 @@ pub fn unbounded_seek(current_offset: off_t, target: SeekTarget) -> Result<off_t
 #[macro_export]
 macro_rules! fileops_impl_delegate_read_write_and_seek {
     ($self:ident, $delegate:expr) => {
-        fn is_seekable(&self) -> bool {
-            true
+        fn is_seekable(&$self) -> bool {
+            $delegate.is_seekable()
+        }
+
+        fn has_persistent_offsets(&$self) -> bool {
+            $delegate.has_persistent_offsets()
+        }
+
+        fn writes_update_seek_offset(&$self) -> bool {
+            $delegate.writes_update_seek_offset()
+        }
+
+        fn supports_async_io(&$self) -> bool {
+            $delegate.supports_async_io()
         }
 
         fn read(
@@ -842,6 +1327,28 @@ macro_rules! fileops_impl_delegate_read_write_and_seek {
             data: &mut dyn $crate::vfs::buffers::InputBuffer,
         ) -> Result<usize, starnix_uapi::errors::Errno> {
             $delegate.write(file, current_task, offset, data)
+        }
+
+        fn async_read(
+            &$self,
+            file: &FileObject,
+            current_task: &$crate::task::CurrentTask,
+            offset: usize,
+            max_len: usize,
+            completer: $crate::vfs::AsyncReadCompleter,
+        ) -> Result<Option<$crate::vfs::AsyncIoCanceler>, starnix_uapi::errors::Errno> {
+            $delegate.async_read(file, current_task, offset, max_len, completer)
+        }
+
+        fn async_write(
+            &$self,
+            file: &FileObject,
+            current_task: &$crate::task::CurrentTask,
+            offset: usize,
+            data: &mut dyn $crate::vfs::buffers::InputBuffer,
+            completer: $crate::vfs::AsyncWriteCompleter,
+        ) -> Result<Option<$crate::vfs::AsyncIoCanceler>, starnix_uapi::errors::Errno> {
+            $delegate.async_write(file, current_task, offset, data, completer)
         }
 
         fn splice_read(
@@ -1245,12 +1752,12 @@ pub fn default_vfs_ioctl(
         }
         uapi::FS_IOC_SETFLAGS => {
             track_stub!(TODO("https://fxbug.dev/322875367"), "FS_IOC_SETFLAGS");
+            let arg = UserRef::<u32>::from(arg);
+            let flags: u32 = current_task.read_object(arg)?;
             // In Linux, FS_IOC_SETFLAGS operates on the mount and inode ownership rather than
             // requiring an FD opened for writing (directories can only be opened O_RDONLY) or
             // checking DAC write permissions on the file mode.
-            file.name.mount.check_readonly_filesystem()?;
-            let arg = UserRef::<u32>::from(arg);
-            let flags: u32 = current_task.read_object(arg)?;
+            let _mount_write_guard = file.name.mount.try_add_writer()?;
             let new_casefold = flags & FS_CASEFOLD_FL != 0;
             file.name.entry.set_casefold(current_task, new_casefold)?;
 
@@ -1289,26 +1796,6 @@ pub fn default_vfs_ioctl(
                     policy.filenames_encryption_mode
                 );
             }
-            let user_id = current_task.current_creds().uid;
-            if user_id != file.node().info().uid {
-                security::check_task_capable(current_task, CAP_FOWNER)
-                    .map_err(|_| errno!(EACCES))?;
-            }
-
-            if let Some(users) =
-                crypt_service.get_users_for_key(EncryptionKeyId::from(policy.master_key_identifier))
-            {
-                if !users.contains(&user_id) {
-                    return error!(ENOKEY);
-                }
-            } else {
-                track_stub!(
-                    TODO("https://fxbug.dev/375067633"),
-                    "users with CAP_FOWNER can set encryption policies with unadded keys"
-                );
-                return error!(ENOKEY);
-            }
-
             // Like Linux, reject flags that aren't defined rather than silently ignoring them.
             let flags =
                 FscryptPolicyFlags::from_bits(policy.flags).ok_or_else(|| errno!(EINVAL))?;
@@ -1329,6 +1816,28 @@ pub fn default_vfs_ioctl(
             {
                 return error!(EINVAL);
             }
+
+            let user_id = current_task.current_creds().uid;
+            if user_id != file.node().info().uid {
+                security::check_task_capable(current_task, CAP_FOWNER)
+                    .map_err(|_| errno!(EACCES))?;
+            }
+
+            let _mount_write_guard = file.name.mount.try_add_writer()?;
+            if let Some(users) =
+                crypt_service.get_users_for_key(EncryptionKeyId::from(policy.master_key_identifier))
+            {
+                if !users.contains(&user_id) {
+                    return error!(ENOKEY);
+                }
+            } else {
+                track_stub!(
+                    TODO("https://fxbug.dev/375067633"),
+                    "users with CAP_FOWNER can set encryption policies with unadded keys"
+                );
+                return error!(ENOKEY);
+            }
+
             let new_policy = crate::vfs::FscryptNodePolicy {
                 key_identifier: policy.master_key_identifier,
                 flags,
@@ -1732,6 +2241,9 @@ impl FileOps for ProxyFileOps {
     fn is_seekable(&self) -> bool {
         self.0.ops().is_seekable()
     }
+    fn supports_async_io(&self) -> bool {
+        self.0.ops().supports_async_io()
+    }
     fn can_map_executable(&self) -> bool {
         self.0.can_map_executable()
     }
@@ -1775,6 +2287,26 @@ impl FileOps for ProxyFileOps {
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
         self.0.ops().write(&self.0, current_task, offset, data)
+    }
+    fn async_read(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        max_len: usize,
+        completer: AsyncReadCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.0.ops().async_read(&self.0, current_task, offset, max_len, completer)
+    }
+    fn async_write(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        offset: usize,
+        data: &mut dyn InputBuffer,
+        completer: AsyncWriteCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.0.ops().async_write(&self.0, current_task, offset, data, completer)
     }
     fn splice_read(
         &self,
@@ -2000,6 +2532,16 @@ pub struct FileObjectState {
     /// A unique identifier for this file object.
     pub id: FileObjectId,
 
+    /// Writer reservation held for writable opens of non-special nodes, released after
+    /// `FileOps::close` and `ops` drop.
+    ///
+    /// Drop-order invariant: MUST be declared before `name` so that `mount.writers`,
+    /// `mount.fs.writers`, and the guard's `Arc<Mount>` are released before `name` releases its
+    /// active client pin. Otherwise, a concurrent non-`MNT_DETACH` unmount could observe zero
+    /// active clients and detach the mount while this file's writer count and `Arc<Mount>` are
+    /// still held.
+    _mount_write_guard: Option<MountWriteGuard>,
+
     /// The NamespaceNode associated with this FileObject.
     ///
     /// Represents the name the process used to open this file.
@@ -2111,18 +2653,24 @@ impl FileObject {
         name: NamespaceNode,
         flags: OpenFlags,
     ) -> Result<FileHandle, Errno> {
-        Self::new_with_write_guard(current_task, ops, name, flags, None)
+        let mount_write_guard = if flags.can_write() && !name.entry.node.is_special() {
+            name.mount.try_add_writer()?
+        } else {
+            None
+        };
+        Self::new_with_write_guard(current_task, ops, name, flags, None, mount_write_guard)
     }
 
     /// Creates a [`FileObject`] adopting an optional pre-acquired [`FileWriteGuardMode::WriteFile`]
     /// reservation (falling back to acquiring one if `flags.can_write()` and `write_guard` is
-    /// `None`).
+    /// `None`) and an optional pre-acquired [`MountWriteGuard`].
     pub(in crate::vfs) fn new_with_write_guard(
         current_task: &CurrentTask,
         ops: Box<dyn FileOps>,
         name: NamespaceNode,
         flags: OpenFlags,
         write_guard: Option<FileWriteGuardRef<'_>>,
+        mount_write_guard: Option<MountWriteGuard>,
     ) -> Result<FileHandle, Errno> {
         let _mysterious_node = if flags.can_write() {
             if let Some(guard) = write_guard {
@@ -2161,6 +2709,7 @@ impl FileObject {
                     epoll_files: Default::default(),
                     lease: Default::default(),
                     _mysterious_node,
+                    _mount_write_guard: mount_write_guard,
                     security_state,
                 },
             }
@@ -2348,26 +2897,35 @@ impl FileObject {
         self.ops().has_persistent_offsets()
     }
 
-    /// Common implementation for `read` and `read_at`.
-    fn read_internal<R>(&self, current_task: &CurrentTask, read: R) -> Result<usize, Errno>
-    where
-        R: FnOnce() -> Result<usize, Errno>,
-    {
+    pub fn supports_async_io(&self) -> bool {
+        !self.ops().has_persistent_offsets() && self.ops().supports_async_io()
+    }
+
+    fn check_read_permissions(&self, current_task: &CurrentTask) -> Result<(), Errno> {
         if !self.can_read() {
             return error!(EBADF);
         }
-
         security::file_permission(current_task, self, security::PermissionFlags::READ)?;
+        Ok(())
+    }
 
-        let bytes_read = read()?;
-
+    fn notify_read_completed(&self, bytes_read: usize) {
         // TODO(steveaustin) - omit updating time_access to allow info to be immutable
         // and thus allow simultaneous reads.
         self.update_atime();
         if bytes_read > 0 {
             self.notify(InotifyMask::ACCESS);
         }
+    }
 
+    /// Common implementation for `read` and `read_at`.
+    fn read_internal<R>(&self, current_task: &CurrentTask, read: R) -> Result<usize, Errno>
+    where
+        R: FnOnce() -> Result<usize, Errno>,
+    {
+        self.check_read_permissions(current_task)?;
+        let bytes_read = read()?;
+        self.notify_read_completed(bytes_read);
         Ok(bytes_read)
     }
 
@@ -2440,16 +2998,28 @@ impl FileObject {
         })
     }
 
-    /// Common pre-write checks for `write`, `write_at`, and `splice_write`.
-    fn prepare_write(&self, current_task: &CurrentTask, available: usize) -> Result<(), Errno> {
+    fn check_write_permissions(&self, current_task: &CurrentTask) -> Result<(), Errno> {
         if !self.can_write() {
             return error!(EBADF);
         }
         security::file_permission(current_task, self, security::PermissionFlags::WRITE)?;
+        Ok(())
+    }
+
+    /// Common pre-write checks for `write`, `write_at`, and `splice_write`.
+    fn prepare_write(&self, current_task: &CurrentTask, available: usize) -> Result<(), Errno> {
+        self.check_write_permissions(current_task)?;
         if available > 0 {
             self.node().clear_privilege_bits(current_task)?;
         }
         Ok(())
+    }
+
+    fn notify_write_completed(&self, bytes_written: usize) {
+        self.node().update_ctime_mtime();
+        if bytes_written > 0 {
+            self.notify(InotifyMask::MODIFY);
+        }
     }
 
     /// Flushes data (and metadata for `O_SYNC`) if this file was opened with `O_SYNC` or `O_DSYNC`
@@ -2625,6 +3195,137 @@ impl FileObject {
         data: &mut dyn InputBuffer,
     ) -> Result<usize, Errno> {
         self.write_with_sync(current_task, Some(offset), data, /* sync = */ true)
+    }
+
+    fn validate_async_offset(&self, offset: Option<usize>, len: usize) -> Result<usize, Errno> {
+        let effective_offset = offset.unwrap_or(0);
+        checked_add_offset_and_length(effective_offset, len)?;
+        Ok(effective_offset)
+    }
+
+    /// Submits a non-blocking asynchronous read to [`FileOps::async_read`].
+    ///
+    /// Returns `Ok(None)` when async I/O is unsupported for this file (disarming `completer`
+    /// without invoking its callback). When `Ok(Some(canceler))` is returned, `completer`'s
+    /// callback may have already run synchronously before this method returns (via inline
+    /// completion or an early-drop race), so callers must not hold locks across submission that
+    /// the callback also acquires.
+    ///
+    /// The `writer` closure passed to `completer` runs `notify_read_completed` (which acquires VFS
+    /// and inotify locks) and panics if called more than once.
+    pub fn async_read(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        max_len: usize,
+        mut completer: AsyncReadCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        if !self.supports_async_io() {
+            completer.disarm();
+            return Ok(None);
+        }
+        let check_res = (|| -> Result<usize, Errno> {
+            if offset.is_some() && !self.ops().is_seekable() {
+                return error!(ESPIPE);
+            }
+            self.check_read_permissions(current_task)?;
+            self.validate_async_offset(offset, max_len)
+        })();
+        let effective_offset = match check_res {
+            Ok(off) => off,
+            Err(err) => {
+                completer.disarm();
+                return Err(err);
+            }
+        };
+
+        let outer_callback = completer.take_callback();
+        let weak_file = self.weak_handle().clone();
+        let (deferred, inner_completer) = AsyncReadCompleter::new_deferred(move |res| {
+            let Some(outer_callback) = outer_callback else {
+                return;
+            };
+            match res {
+                Ok(writer) => {
+                    let mut wrapped = |out: &mut dyn OutputBuffer| {
+                        let bytes_read = writer(out)?;
+                        if let Some(file) = weak_file.upgrade() {
+                            file.notify_read_completed(bytes_read);
+                        }
+                        Ok(bytes_read)
+                    };
+                    outer_callback(Ok(&mut wrapped));
+                }
+                Err(err) => outer_callback(Err(err)),
+            }
+        });
+        let result =
+            self.ops().async_read(self, current_task, effective_offset, max_len, inner_completer);
+        deferred.finish_submission(matches!(result, Ok(Some(_))), |cb| cb(Err(errno!(ECANCELED))));
+        result
+    }
+
+    /// Submits a non-blocking asynchronous write to [`FileOps::async_write`].
+    ///
+    /// Returns `Ok(None)` when async I/O is unsupported for this file (disarming `completer`
+    /// without invoking its callback or consuming `data`). When `Ok(Some(canceler))` is returned,
+    /// `completer`'s callback may have already run synchronously before this method returns (via
+    /// inline completion or an early-drop race), so callers must not hold locks across submission
+    /// that the callback also acquires.
+    pub fn async_write(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        data: &mut dyn InputBuffer,
+        mut completer: AsyncWriteCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        if !self.supports_async_io() {
+            completer.disarm();
+            return Ok(None);
+        }
+        let check_res = (|| -> Result<usize, Errno> {
+            if offset.is_some() && !self.ops().is_seekable() {
+                return error!(ESPIPE);
+            }
+            self.check_write_permissions(current_task)?;
+            let effective_offset = self.validate_async_offset(offset, data.available())?;
+            if data.available() > 0 {
+                self.node().clear_privilege_bits(current_task)?;
+            }
+            Ok(effective_offset)
+        })();
+        let effective_offset = match check_res {
+            Ok(off) => off,
+            Err(err) => {
+                completer.disarm();
+                return Err(err);
+            }
+        };
+
+        let outer_callback = completer.take_callback();
+        let weak_file = self.weak_handle().clone();
+        let (deferred, inner_completer) = AsyncWriteCompleter::new_deferred(move |result| {
+            if let Ok(bytes_written) = result {
+                if let Some(file) = weak_file.upgrade() {
+                    file.notify_write_completed(bytes_written);
+                }
+            }
+            if let Some(outer_callback) = outer_callback {
+                outer_callback(result);
+            }
+        });
+        let initial_bytes_read = data.bytes_read();
+        let result =
+            self.ops().async_write(self, current_task, effective_offset, data, inner_completer);
+        deferred.finish_submission(matches!(result, Ok(Some(_))), |cb| cb(error!(ECANCELED)));
+        if matches!(result, Ok(None)) {
+            debug_assert_eq!(
+                data.bytes_read(),
+                initial_bytes_read,
+                "FileOps::async_write must leave InputBuffer unconsumed when returning Ok(None)"
+            );
+        }
+        result
     }
 
     /// Writes spliced pipe data to this file, running `after_write` on the buffer once bytes are
@@ -3169,9 +3870,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        AES256_KEY_SIZE, CloseFreeSafe, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE,
-        FileObject, FileOps, MAX_LFS_FILESIZE, ProxyFileOps, SeekTarget, default_mmap,
-        enforce_and_strip_memory_rights,
+        AES256_KEY_SIZE, AsyncIoCanceler, AsyncReadCompleter, AsyncWriteCompleter, CloseFreeSafe,
+        FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE, FileObject, FileOps,
+        MAX_LFS_FILESIZE, ProxyFileOps, SeekTarget, default_mmap, enforce_and_strip_memory_rights,
     };
     use crate::device::mem::{DevNull, mem_device_init, new_null_file};
     use crate::fs::tmpfs::TmpFs;
@@ -3187,13 +3888,14 @@ mod tests {
     use crate::testing::*;
     use crate::vfs::buffers::{InputBuffer, OutputBuffer, VecInputBuffer, VecOutputBuffer};
     use crate::vfs::fs_registry::FsRegistry;
+    use crate::vfs::inotify_hook::{InotifyWatchers, NotifyHook};
     use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::pipe::{new_pipe, register_pipe_fs};
     use crate::vfs::pseudo::simple_file::SimpleFileNode;
     use crate::vfs::{
         Anon, CacheMode, DirEntry, EpollFileObject, FdFlags, FdNumber, FileHandle, FileMapping,
         FileSystem, FileSystemOps, FileSystemOptions, FileWriteGuardMode, FsNodeInfo, FsStr, Mount,
-        MountInfo, NamespaceNode, WeakFileHandle, WhatToMount, XattrOp, new_memfd,
+        MountInfo, NamespaceNode, WdNumber, WeakFileHandle, WhatToMount, XattrOp, new_memfd,
     };
     use fidl_fuchsia_hardware_inlineencryption::{
         DeviceMarker as InlineEncryptionDeviceMarker,
@@ -3215,10 +3917,12 @@ mod tests {
     };
     use starnix_syscalls::SUCCESS;
     use starnix_types::vfs::default_statfs;
+    use starnix_uapi::arc_key::WeakKey;
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW};
     use starnix_uapi::device_id::DeviceId;
     use starnix_uapi::errors::Errno;
     use starnix_uapi::file_mode::{FileMode, mode};
+    use starnix_uapi::inotify_mask::InotifyMask;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::personality::PersonalityFlags;
@@ -6870,7 +7574,7 @@ mod tests {
                 "pt_2hop_noexec_outer",
             );
             assert!(noexec_2hop_outer.can_map_executable());
-            tmpfs_mount.update_flags(MountpointFlags::NOEXEC);
+            tmpfs_mount.update_flags(MountpointFlags::NOEXEC).expect("update_flags NOEXEC");
             assert!(!noexec_2hop_outer.can_map_executable());
         })
         .await;
@@ -6917,7 +7621,7 @@ mod tests {
                     _length: Option<usize>,
                     _prot: ProtectionFlags,
                 ) -> Result<Arc<MemoryObject>, Errno> {
-                    self.mount.update_flags(MountpointFlags::NOEXEC);
+                    self.mount.update_flags(MountpointFlags::NOEXEC).expect("update_flags NOEXEC");
                     error!(EPERM)
                 }
             }
@@ -7050,7 +7754,9 @@ mod tests {
             let mount_for_open = outer_remount_mount.clone();
             let remount_on_open_node = outer_remount_fs.create_node_and_allocate_node_id(
                 SimpleFileNode::new(move |_| {
-                    mount_for_open.update_flags(MountpointFlags::NOEXEC);
+                    mount_for_open
+                        .update_flags(MountpointFlags::NOEXEC)
+                        .expect("update_flags NOEXEC");
                     Ok(PassthroughOps {
                         backing: backing_weak.clone(),
                         supports_write_upgrade: true,
@@ -7067,7 +7773,7 @@ mod tests {
             // Reset mount flags to executable before invoking `open_file_for_exec()` so
             // `name.open(OpenAccessCheck::for_exec())` passes its pre-open `MS_NOEXEC` check and
             // `create_file_ops` triggers the concurrent remount during open.
-            outer_remount_mount.update_flags(MountpointFlags::empty());
+            outer_remount_mount.update_flags(MountpointFlags::empty()).expect("update_flags empty");
             assert!(remount_on_open_file.can_exec());
             let remount_on_open_fd = current_task
                 .add_file(remount_on_open_file.clone(), FdFlags::empty())
@@ -7207,6 +7913,1129 @@ mod tests {
                 error!(EACCES)
             );
             unmap_page(current_task, non_exec_addr);
+        })
+        .await;
+    }
+
+    struct TestSeeklessAsyncIoFile {
+        read_completer: Mutex<Option<AsyncReadCompleter>>,
+        write_completer: Mutex<Option<AsyncWriteCompleter>>,
+        cancelled_count: Arc<AtomicUsize>,
+    }
+
+    impl TestSeeklessAsyncIoFile {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                read_completer: Mutex::new(None),
+                write_completer: Mutex::new(None),
+                cancelled_count: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+    }
+
+    impl CloseFreeSafe for TestSeeklessAsyncIoFile {}
+
+    impl FileOps for TestSeeklessAsyncIoFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn supports_async_io(&self) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            unreachable!("seekless FileObject::async_read dispatches to FileOps::async_read")
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            unreachable!("seekless FileObject::async_write dispatches to FileOps::async_write")
+        }
+
+        fn async_read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _max_len: usize,
+            completer: AsyncReadCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            *self.read_completer.lock() = Some(completer);
+            let cancelled = Arc::clone(&self.cancelled_count);
+            Ok(Some(AsyncIoCanceler::new(move || {
+                cancelled.fetch_add(1, Ordering::SeqCst);
+            })))
+        }
+
+        fn async_write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+            completer: AsyncWriteCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            let _ = data.drain();
+            *self.write_completer.lock() = Some(completer);
+            let cancelled = Arc::clone(&self.cancelled_count);
+            Ok(Some(AsyncIoCanceler::new(move || {
+                cancelled.fetch_add(1, Ordering::SeqCst);
+            })))
+        }
+    }
+
+    struct DelegatingAsyncWrapper {
+        inner: Arc<TestSeeklessAsyncIoFile>,
+    }
+
+    impl FileOps for DelegatingAsyncWrapper {
+        fileops_impl_delegate_read_write_and_seek!(self, self.inner);
+        fileops_impl_noop_sync!();
+    }
+
+    struct TestNonSeekableAsyncIoFile {
+        read_completer: Mutex<Option<AsyncReadCompleter>>,
+        write_completer: Mutex<Option<AsyncWriteCompleter>>,
+    }
+
+    impl CloseFreeSafe for TestNonSeekableAsyncIoFile {}
+
+    impl FileOps for TestNonSeekableAsyncIoFile {
+        fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+
+        fn supports_async_io(&self) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            error!(EINVAL)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            error!(EINVAL)
+        }
+
+        fn async_read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _max_len: usize,
+            completer: AsyncReadCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            *self.read_completer.lock() = Some(completer);
+            Ok(Some(AsyncIoCanceler::new(|| {})))
+        }
+
+        fn async_write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+            completer: AsyncWriteCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            let _ = data.drain();
+            *self.write_completer.lock() = Some(completer);
+            Ok(Some(AsyncIoCanceler::new(|| {})))
+        }
+    }
+
+    struct TestDynamicFallbackAsyncFile {
+        return_err: Option<Errno>,
+    }
+
+    impl FileOps for TestDynamicFallbackAsyncFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn supports_async_io(&self) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(0)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(data.drain())
+        }
+
+        fn async_read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _max_len: usize,
+            _completer: AsyncReadCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            match &self.return_err {
+                Some(err) => Err(err.clone()),
+                None => Ok(None),
+            }
+        }
+
+        fn async_write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+            _completer: AsyncWriteCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            match &self.return_err {
+                Some(err) => Err(err.clone()),
+                None => Ok(None),
+            }
+        }
+    }
+
+    struct TestInlineCompleteAsyncFile;
+
+    impl FileOps for TestInlineCompleteAsyncFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn supports_async_io(&self) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            unreachable!()
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            unreachable!()
+        }
+
+        fn async_read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _max_len: usize,
+            completer: AsyncReadCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            let owned = b"inline-read".to_vec();
+            completer.complete_with(move |out| out.write(&owned));
+            Ok(Some(AsyncIoCanceler::new(|| {})))
+        }
+
+        fn async_write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+            completer: AsyncWriteCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            let n = data.drain();
+            completer.complete(Ok(n));
+            Ok(Some(AsyncIoCanceler::new(|| {})))
+        }
+    }
+
+    struct RecordingNotifyHook {
+        events: Arc<Mutex<Vec<InotifyMask>>>,
+    }
+
+    impl NotifyHook for RecordingNotifyHook {
+        fn notify(
+            &self,
+            _watchers: &InotifyWatchers,
+            event_mask: InotifyMask,
+            _cookie: u32,
+            _name: &FsStr,
+            _mode: FileMode,
+            _is_dead: bool,
+        ) {
+            self.events.lock().push(event_mask);
+        }
+
+        fn get_next_cookie(&self) -> u32 {
+            1
+        }
+    }
+
+    fn submit_async_read(
+        file: &FileObject,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        max_len: usize,
+    ) -> (Result<Option<AsyncIoCanceler>, Errno>, Arc<Mutex<Option<Result<Vec<u8>, Errno>>>>) {
+        let read_res = Arc::new(Mutex::new(None));
+        let read_res_clone = Arc::clone(&read_res);
+        let res = file.async_read(
+            current_task,
+            offset,
+            max_len,
+            AsyncReadCompleter::new(move |outcome| {
+                let out_res = outcome.and_then(|writer| {
+                    let mut out = VecOutputBuffer::new(max_len.min(4096));
+                    let n = writer(&mut out)?;
+                    let mut bytes: Vec<u8> = out.into();
+                    bytes.truncate(n);
+                    Ok(bytes)
+                });
+                *read_res_clone.lock() = Some(out_res);
+            }),
+        );
+        (res, read_res)
+    }
+
+    fn submit_async_write(
+        file: &FileObject,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        payload: &[u8],
+    ) -> (Result<Option<AsyncIoCanceler>, Errno>, Arc<Mutex<Option<Result<usize, Errno>>>>) {
+        let write_res = Arc::new(Mutex::new(None));
+        let write_res_clone = Arc::clone(&write_res);
+        let mut buf = VecInputBuffer::new(payload);
+        let res = file.async_write(
+            current_task,
+            offset,
+            &mut buf,
+            AsyncWriteCompleter::new(move |outcome| {
+                *write_res_clone.lock() = Some(outcome);
+            }),
+        );
+        (res, write_res)
+    }
+
+    #[::fuchsia::test]
+    async fn test_async_read_and_write_completers_and_delegation() {
+        spawn_kernel_and_run(async |current_task| {
+            let ops = TestSeeklessAsyncIoFile::new();
+            let inner_file = Anon::new_private_file(
+                current_task,
+                Box::new(Arc::clone(&ops)),
+                OpenFlags::RDWR,
+                "[test-seekless-async-io]",
+            );
+            let proxy_file = Anon::new_private_file(
+                current_task,
+                Box::new(ProxyFileOps(inner_file)),
+                OpenFlags::RDWR,
+                "[test-proxy-async-io]",
+            );
+            assert!(proxy_file.supports_async_io());
+            assert!(!proxy_file.has_persistent_offsets());
+
+            // Verify Debug formatting on canceler and completers.
+            let dbg_canceler = AsyncIoCanceler::new(|| {});
+            assert!(format!("{dbg_canceler:?}").contains("AsyncIoCanceler"));
+            dbg_canceler.cancel();
+            let mut dbg_read = AsyncReadCompleter::new(|_| {});
+            assert!(format!("{dbg_read:?}").contains("AsyncReadCompleter"));
+            dbg_read.disarm();
+            let mut dbg_write = AsyncWriteCompleter::new(|_| {});
+            assert!(format!("{dbg_write:?}").contains("AsyncWriteCompleter"));
+            dbg_write.disarm();
+
+            // 1. Async read happy path (FnOnce moving owned Vec out of writer) + canceler.
+            let (read_submit, read_res) = submit_async_read(&proxy_file, current_task, Some(0), 16);
+            let read_canceler = read_submit.expect("async_read").expect("async_read supported");
+            assert!(read_res.lock().is_none());
+            let held_read = ops.read_completer.lock().take().expect("read completer captured");
+            let owned_rx = b"rx-data".to_vec();
+            held_read.complete_with(move |out| out.write(&owned_rx));
+            assert_eq!(*read_res.lock(), Some(Ok(b"rx-data".to_vec())));
+            read_canceler.cancel();
+            assert_eq!(ops.cancelled_count.load(Ordering::SeqCst), 1);
+
+            // 2. AsyncReadCompleter non-happy paths: fail(), writer Err, unhandled Drop, disarm().
+            let (r_fail, res_fail) = submit_async_read(&proxy_file, current_task, None, 16);
+            let _c = r_fail.expect("submit").expect("supported");
+            ops.read_completer.lock().take().unwrap().fail(errno!(EIO));
+            assert_eq!(*res_fail.lock(), Some(error!(EIO)));
+
+            let (r_werr, res_werr) = submit_async_read(&proxy_file, current_task, None, 16);
+            let _c = r_werr.expect("submit").expect("supported");
+            ops.read_completer.lock().take().unwrap().complete_with(|_out| error!(EFAULT));
+            assert_eq!(*res_werr.lock(), Some(error!(EFAULT)));
+
+            let (r_drop, res_drop) = submit_async_read(&proxy_file, current_task, None, 16);
+            let _c = r_drop.expect("submit").expect("supported");
+            drop(ops.read_completer.lock().take().unwrap());
+            assert_eq!(*res_drop.lock(), Some(error!(ECANCELED)));
+
+            let (r_disarm, res_disarm) = submit_async_read(&proxy_file, current_task, None, 16);
+            let canceler = r_disarm.expect("submit").expect("supported");
+            let mut held = ops.read_completer.lock().take().unwrap();
+            canceler.cancel();
+            held.disarm();
+            drop(held);
+            assert!(res_disarm.lock().is_none());
+
+            // 3. Async write happy path, Err completion, unhandled Drop, and disarm().
+            let (w_ok, res_w_ok) = submit_async_write(&proxy_file, current_task, Some(0), b"hello");
+            let _c = w_ok.expect("submit").expect("supported");
+            assert!(res_w_ok.lock().is_none());
+            ops.write_completer.lock().take().unwrap().complete(Ok(5));
+            assert_eq!(*res_w_ok.lock(), Some(Ok(5)));
+
+            let (w_err, res_w_err) = submit_async_write(&proxy_file, current_task, None, b"err");
+            let _c = w_err.expect("submit").expect("supported");
+            ops.write_completer.lock().take().unwrap().complete(error!(EPIPE));
+            assert_eq!(*res_w_err.lock(), Some(error!(EPIPE)));
+
+            let (w_drop, res_w_drop) =
+                submit_async_write(&proxy_file, current_task, None, b"dropped");
+            let _c = w_drop.expect("submit").expect("supported");
+            drop(ops.write_completer.lock().take().unwrap());
+            assert_eq!(*res_w_drop.lock(), Some(error!(ECANCELED)));
+
+            let (w_disarm, res_w_disarm) =
+                submit_async_write(&proxy_file, current_task, None, b"disarmed");
+            let canceler = w_disarm.expect("submit").expect("supported");
+            let mut held = ops.write_completer.lock().take().unwrap();
+            canceler.cancel();
+            held.disarm();
+            drop(held);
+            assert!(res_w_disarm.lock().is_none());
+
+            // 4. fileops_impl_delegate_read_write_and_seek! delegates seekless/async metadata
+            // and dispatches async_read / async_write through to the inner delegate.
+            let delegated_file = Anon::new_private_file(
+                current_task,
+                Box::new(DelegatingAsyncWrapper { inner: Arc::clone(&ops) }),
+                OpenFlags::RDWR,
+                "[test-delegate-async-io]",
+            );
+            assert!(delegated_file.is_seekable());
+            assert!(!delegated_file.has_persistent_offsets());
+            assert!(delegated_file.supports_async_io());
+            let (d_r, d_r_res) = submit_async_read(&delegated_file, current_task, None, 16);
+            let _c = d_r.expect("delegated async_read").expect("delegated supported");
+            ops.read_completer.lock().take().unwrap().complete_with(|out| out.write(b"del-rx"));
+            assert_eq!(*d_r_res.lock(), Some(Ok(b"del-rx".to_vec())));
+
+            let (d_w, d_w_res) = submit_async_write(&delegated_file, current_task, None, b"del-tx");
+            let _c = d_w.expect("delegated async_write").expect("delegated supported");
+            ops.write_completer.lock().take().unwrap().complete(Ok(6));
+            assert_eq!(*d_w_res.lock(), Some(Ok(6)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_async_io_fallback_validation_and_error_precedence() {
+        spawn_kernel_and_run(async |current_task| {
+            // 1. File with persistent offsets returns Ok(None) without ECANCELED or consuming data.
+            let reg_file = current_task
+                .fs()
+                .root()
+                .create_node(
+                    current_task,
+                    "async_persistent".into(),
+                    FileMode::IFREG | FileMode::from_bits(MODE_REGULAR_UNPRIVILEGED),
+                    DeviceId::NONE,
+                )
+                .expect("create_node")
+                .entry
+                .open_anonymous(current_task, OpenFlags::RDWR)
+                .expect("open");
+            assert!(reg_file.has_persistent_offsets());
+            assert!(!reg_file.supports_async_io());
+            let (r, r_res) = submit_async_read(&reg_file, current_task, Some(0), 16);
+            assert!(r.expect("ok").is_none());
+            assert!(r_res.lock().is_none());
+            let mut reg_buf = VecInputBuffer::new(b"unconsumed");
+            let w_res = Arc::new(Mutex::new(None));
+            let w_res_c = Arc::clone(&w_res);
+            assert!(
+                reg_file
+                    .async_write(
+                        current_task,
+                        Some(0),
+                        &mut reg_buf,
+                        AsyncWriteCompleter::new(move |res| *w_res_c.lock() = Some(res)),
+                    )
+                    .expect("ok")
+                    .is_none()
+            );
+            assert_eq!(reg_buf.bytes_read(), 0);
+            assert!(w_res.lock().is_none());
+
+            // 1b. FileOps with persistent offsets that opts into `supports_async_io()` still
+            // reports `FileObject::supports_async_io() == false` and falls back to Ok(None).
+            struct PersistentAsyncOptInOps;
+            impl FileOps for PersistentAsyncOptInOps {
+                fileops_impl_seekable!();
+                fileops_impl_noop_sync!();
+
+                fn supports_async_io(&self) -> bool {
+                    true
+                }
+
+                fn read(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn OutputBuffer,
+                ) -> Result<usize, Errno> {
+                    unreachable!("sync read not called")
+                }
+
+                fn write(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn InputBuffer,
+                ) -> Result<usize, Errno> {
+                    unreachable!("sync write not called")
+                }
+
+                fn async_read(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _max_len: usize,
+                    _completer: AsyncReadCompleter,
+                ) -> Result<Option<AsyncIoCanceler>, Errno> {
+                    unreachable!("async_read must not dispatch when has_persistent_offsets is true")
+                }
+
+                fn async_write(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn InputBuffer,
+                    _completer: AsyncWriteCompleter,
+                ) -> Result<Option<AsyncIoCanceler>, Errno> {
+                    unreachable!(
+                        "async_write must not dispatch when has_persistent_offsets is true"
+                    )
+                }
+            }
+            let persistent_opt_in_file = Anon::new_private_file(
+                current_task,
+                Box::new(PersistentAsyncOptInOps),
+                OpenFlags::RDWR,
+                "[test-persistent-async-opt-in]",
+            );
+            assert!(persistent_opt_in_file.has_persistent_offsets());
+            assert!(persistent_opt_in_file.ops().supports_async_io());
+            assert!(!persistent_opt_in_file.supports_async_io());
+            let (pr, pr_res) =
+                submit_async_read(&persistent_opt_in_file, current_task, Some(0), 16);
+            assert!(pr.expect("ok").is_none());
+            assert!(pr_res.lock().is_none());
+            let mut persistent_buf = VecInputBuffer::new(b"unconsumed");
+            let pw_res = Arc::new(Mutex::new(None));
+            let pw_res_c = Arc::clone(&pw_res);
+            assert!(
+                persistent_opt_in_file
+                    .async_write(
+                        current_task,
+                        Some(0),
+                        &mut persistent_buf,
+                        AsyncWriteCompleter::new(move |res| *pw_res_c.lock() = Some(res)),
+                    )
+                    .expect("ok")
+                    .is_none()
+            );
+            assert_eq!(persistent_buf.bytes_read(), 0);
+            assert!(pw_res.lock().is_none());
+
+            // 2. Seekless file using default FileOps (supports_async_io == false) returns Ok(None)
+            // without ECANCELED and leaves InputBuffer unconsumed; direct FileOps calls also do
+            // not fire ECANCELED.
+            let null_file = new_null_file(current_task, OpenFlags::RDWR);
+            assert!(!null_file.has_persistent_offsets());
+            assert!(!null_file.supports_async_io());
+            let (r, r_res) = submit_async_read(&null_file, current_task, None, 16);
+            assert!(r.expect("ok").is_none());
+            assert!(r_res.lock().is_none());
+            let mut null_buf = VecInputBuffer::new(b"keep-me");
+            let nw_res = Arc::new(Mutex::new(None));
+            let nw_res_c = Arc::clone(&nw_res);
+            assert!(
+                null_file
+                    .async_write(
+                        current_task,
+                        None,
+                        &mut null_buf,
+                        AsyncWriteCompleter::new(move |res| *nw_res_c.lock() = Some(res)),
+                    )
+                    .expect("ok")
+                    .is_none()
+            );
+            assert_eq!(null_buf.bytes_read(), 0);
+            assert!(nw_res.lock().is_none());
+
+            let direct_called = Arc::new(AtomicBool::new(false));
+            let dc = Arc::clone(&direct_called);
+            assert!(
+                null_file
+                    .ops()
+                    .async_read(
+                        &null_file,
+                        current_task,
+                        0,
+                        16,
+                        AsyncReadCompleter::new(move |_| dc.store(true, Ordering::SeqCst)),
+                    )
+                    .expect("direct default async_read")
+                    .is_none()
+            );
+            let dc = Arc::clone(&direct_called);
+            assert!(
+                null_file
+                    .ops()
+                    .async_write(
+                        &null_file,
+                        current_task,
+                        0,
+                        &mut null_buf,
+                        AsyncWriteCompleter::new(move |_| dc.store(true, Ordering::SeqCst)),
+                    )
+                    .expect("direct default async_write")
+                    .is_none()
+            );
+            assert!(!direct_called.load(Ordering::SeqCst));
+
+            // 3. Dynamic Ok(None) fallback and Err(errno) from FileOps::async_* do not fire
+            // ECANCELED and leave InputBuffer unconsumed.
+            let fallback_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestDynamicFallbackAsyncFile { return_err: None }),
+                OpenFlags::RDWR,
+                "[test-dynamic-fallback]",
+            );
+            let (r, r_res) = submit_async_read(&fallback_file, current_task, None, 16);
+            assert!(r.expect("ok").is_none());
+            assert!(r_res.lock().is_none());
+            let mut fb_buf = VecInputBuffer::new(b"still-here");
+            let fbw_res = Arc::new(Mutex::new(None));
+            let fbw_res_c = Arc::clone(&fbw_res);
+            assert!(
+                fallback_file
+                    .async_write(
+                        current_task,
+                        None,
+                        &mut fb_buf,
+                        AsyncWriteCompleter::new(move |res| *fbw_res_c.lock() = Some(res)),
+                    )
+                    .expect("ok")
+                    .is_none()
+            );
+            assert_eq!(fb_buf.bytes_read(), 0);
+            assert!(fbw_res.lock().is_none());
+
+            let err_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestDynamicFallbackAsyncFile { return_err: Some(errno!(ENODEV)) }),
+                OpenFlags::RDWR,
+                "[test-submit-err]",
+            );
+            let (r, r_res) = submit_async_read(&err_file, current_task, None, 16);
+            assert_eq!(r.unwrap_err(), errno!(ENODEV));
+            assert!(r_res.lock().is_none());
+            let (w, w_res) = submit_async_write(&err_file, current_task, None, b"fail");
+            assert_eq!(w.unwrap_err(), errno!(ENODEV));
+            assert!(w_res.lock().is_none());
+
+            // 4. Validation & error precedence: ESPIPE, EBADF (over EINVAL), and EINVAL.
+            let nonseek_ops = Arc::new(TestNonSeekableAsyncIoFile {
+                read_completer: Mutex::new(None),
+                write_completer: Mutex::new(None),
+            });
+            let nonseek_file = Anon::new_private_file(
+                current_task,
+                Box::new(nonseek_ops),
+                OpenFlags::RDWR,
+                "[test-nonseek-async]",
+            );
+            let (r, r_res) = submit_async_read(&nonseek_file, current_task, Some(0), 16);
+            assert_eq!(r.unwrap_err(), errno!(ESPIPE));
+            assert!(r_res.lock().is_none());
+            let (w, w_res) = submit_async_write(&nonseek_file, current_task, Some(0), b"x");
+            assert_eq!(w.unwrap_err(), errno!(ESPIPE));
+            assert!(w_res.lock().is_none());
+
+            let wronly_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestSeeklessAsyncIoFile::new()),
+                OpenFlags::WRONLY,
+                "[test-wronly-async]",
+            );
+            // Wrong open mode (EBADF) takes precedence over offset/length overflow (EINVAL).
+            let (r, r_res) =
+                submit_async_read(&wronly_file, current_task, Some(MAX_LFS_FILESIZE), 16);
+            assert_eq!(r.unwrap_err(), errno!(EBADF));
+            assert!(r_res.lock().is_none());
+
+            let rdonly_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestSeeklessAsyncIoFile::new()),
+                OpenFlags::RDONLY,
+                "[test-rdonly-async]",
+            );
+            let (w, w_res) =
+                submit_async_write(&rdonly_file, current_task, Some(MAX_LFS_FILESIZE), b"overflow");
+            assert_eq!(w.unwrap_err(), errno!(EBADF));
+            assert!(w_res.lock().is_none());
+
+            let rdwr_file = Anon::new_private_file(
+                current_task,
+                Box::new(TestSeeklessAsyncIoFile::new()),
+                OpenFlags::RDWR,
+                "[test-rdwr-async]",
+            );
+            let (r, r_res) = submit_async_read(&rdwr_file, current_task, Some(MAX_LFS_FILESIZE), 1);
+            assert_eq!(r.unwrap_err(), errno!(EINVAL));
+            assert!(r_res.lock().is_none());
+            let (r2, r2_res) =
+                submit_async_read(&rdwr_file, current_task, None, MAX_LFS_FILESIZE + 1);
+            assert_eq!(r2.unwrap_err(), errno!(EINVAL));
+            assert!(r2_res.lock().is_none());
+            let (w, w_res) =
+                submit_async_write(&rdwr_file, current_task, Some(MAX_LFS_FILESIZE), b"x");
+            assert_eq!(w.unwrap_err(), errno!(EINVAL));
+            assert!(w_res.lock().is_none());
+        })
+        .await;
+    }
+
+    fn new_mounted_test_file(
+        current_task: &CurrentTask,
+        ops: Box<dyn FileOps>,
+        name: &str,
+    ) -> super::FileHandle {
+        let node = current_task
+            .fs()
+            .root()
+            .create_node(
+                current_task,
+                name.into(),
+                FileMode::IFREG | FileMode::ALLOW_ALL,
+                DeviceId::NONE,
+            )
+            .expect("create mounted node");
+        let file =
+            FileObject::new(current_task, ops, node, OpenFlags::RDWR).expect("new FileObject");
+        file.node().ensure_watchers().add(
+            InotifyMask::ACCESS | InotifyMask::MODIFY,
+            WdNumber::from_raw(1),
+            WeakKey::from(&file),
+        );
+        file
+    }
+
+    #[::fuchsia::test]
+    async fn test_async_io_inline_completion_inotify_and_dropped_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let _ = current_task.kernel().expando.get_or_init(|| {
+                Arc::new(RecordingNotifyHook { events: Arc::clone(&events) }) as Arc<dyn NotifyHook>
+            });
+
+            // 1. Synchronous completion inside FileOps::async_* completes once with no ECANCELED.
+            let inline_file = new_mounted_test_file(
+                current_task,
+                Box::new(TestInlineCompleteAsyncFile),
+                "test-inline-async",
+            );
+            events.lock().clear();
+            let (r, r_res) = submit_async_read(&inline_file, current_task, None, 32);
+            let _c = r.expect("inline async_read").expect("supported");
+            assert_eq!(*r_res.lock(), Some(Ok(b"inline-read".to_vec())));
+
+            let (w, w_res) = submit_async_write(&inline_file, current_task, None, b"inline-write");
+            let _c = w.expect("inline async_write").expect("supported");
+            assert_eq!(*w_res.lock(), Some(Ok(b"inline-write".len())));
+            assert_eq!(*events.lock(), vec![InotifyMask::ACCESS, InotifyMask::MODIFY]);
+            events.lock().clear();
+
+            // 2. Inotify ACCESS / MODIFY fires on >0 bytes and is suppressed on 0 bytes.
+            let ops = TestSeeklessAsyncIoFile::new();
+            let file = new_mounted_test_file(
+                current_task,
+                Box::new(Arc::clone(&ops)),
+                "test-inotify-async",
+            );
+            events.lock().clear();
+
+            let (r0, r0_res) = submit_async_read(&file, current_task, None, 16);
+            let _c = r0.expect("submit").expect("supported");
+            ops.read_completer.lock().take().unwrap().complete_with(|_out| Ok(0));
+            assert_eq!(*r0_res.lock(), Some(Ok(Vec::new())));
+            assert!(events.lock().is_empty(), "0-byte async_read must not emit ACCESS");
+
+            let (w0, w0_res) = submit_async_write(&file, current_task, None, b"");
+            let _c = w0.expect("submit").expect("supported");
+            ops.write_completer.lock().take().unwrap().complete(Ok(0));
+            assert_eq!(*w0_res.lock(), Some(Ok(0)));
+            assert!(events.lock().is_empty(), "0-byte async_write must not emit MODIFY");
+
+            let (we, we_res) = submit_async_write(&file, current_task, None, b"err");
+            let _c = we.expect("submit").expect("supported");
+            ops.write_completer.lock().take().unwrap().complete(error!(EIO));
+            assert_eq!(*we_res.lock(), Some(error!(EIO)));
+            assert!(events.lock().is_empty(), "failed async_write must not emit MODIFY");
+
+            let (r1, r1_res) = submit_async_read(&file, current_task, None, 16);
+            let _c = r1.expect("submit").expect("supported");
+            ops.read_completer.lock().take().unwrap().complete_with(|out| out.write(b"abc"));
+            assert_eq!(*r1_res.lock(), Some(Ok(b"abc".to_vec())));
+            assert_eq!(*events.lock(), vec![InotifyMask::ACCESS]);
+            events.lock().clear();
+
+            let (w1, w1_res) = submit_async_write(&file, current_task, None, b"xyz");
+            let _c = w1.expect("submit").expect("supported");
+            ops.write_completer.lock().take().unwrap().complete(Ok(3));
+            assert_eq!(*w1_res.lock(), Some(Ok(3)));
+            assert_eq!(*events.lock(), vec![InotifyMask::MODIFY]);
+            events.lock().clear();
+
+            // 3. Dropping all strong FileHandle refs while I/O is in flight still completes cleanly.
+            let weak_file = Arc::downgrade(&file);
+            let (rf, rf_res) = submit_async_read(&file, current_task, None, 16);
+            let _cr = rf.expect("submit").expect("supported");
+            let (wf, wf_res) = submit_async_write(&file, current_task, None, b"tail");
+            let _cw = wf.expect("submit").expect("supported");
+            drop(file);
+            current_task.trigger_delayed_releaser();
+            assert!(weak_file.upgrade().is_none());
+            // Closing the mounted file emits CLOSE_WRITE; clear it so we verify late completions
+            // emit no ACCESS or MODIFY events after the FileObject is gone.
+            events.lock().clear();
+
+            ops.read_completer.lock().take().unwrap().complete_with(|out| out.write(b"late"));
+            assert_eq!(*rf_res.lock(), Some(Ok(b"late".to_vec())));
+            ops.write_completer.lock().take().unwrap().complete(Ok(4));
+            assert_eq!(*wf_res.lock(), Some(Ok(4)));
+            assert!(events.lock().is_empty());
+        })
+        .await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum ConcurrentCompleterAction {
+        Drop,
+        Disarm,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ConcurrentSubmitReturn {
+        Accepted,
+        FallbackNone,
+        Error,
+    }
+
+    struct TestConcurrentDropRaceFile {
+        action: ConcurrentCompleterAction,
+        submit_return: ConcurrentSubmitReturn,
+    }
+
+    impl FileOps for TestConcurrentDropRaceFile {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn supports_async_io(&self) -> bool {
+            true
+        }
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            unreachable!()
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            unreachable!()
+        }
+
+        fn async_read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _max_len: usize,
+            mut completer: AsyncReadCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            let action = self.action;
+            let done = Arc::new(zx::Event::create());
+            let done_clone = Arc::clone(&done);
+            std::thread::spawn(move || {
+                match action {
+                    ConcurrentCompleterAction::Drop => drop(completer),
+                    ConcurrentCompleterAction::Disarm => {
+                        completer.disarm();
+                        drop(completer);
+                    }
+                }
+                let _ = done_clone.signal(zx::Signals::NONE, zx::Signals::USER_0);
+            });
+            done.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE).expect("worker");
+            match self.submit_return {
+                ConcurrentSubmitReturn::Accepted => Ok(Some(AsyncIoCanceler::new(|| {}))),
+                ConcurrentSubmitReturn::FallbackNone => Ok(None),
+                ConcurrentSubmitReturn::Error => error!(EIO),
+            }
+        }
+
+        fn async_write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+            mut completer: AsyncWriteCompleter,
+        ) -> Result<Option<AsyncIoCanceler>, Errno> {
+            if matches!(self.submit_return, ConcurrentSubmitReturn::Accepted) {
+                let _ = data.drain();
+            }
+            let action = self.action;
+            let done = Arc::new(zx::Event::create());
+            let done_clone = Arc::clone(&done);
+            std::thread::spawn(move || {
+                match action {
+                    ConcurrentCompleterAction::Drop => drop(completer),
+                    ConcurrentCompleterAction::Disarm => {
+                        completer.disarm();
+                        drop(completer);
+                    }
+                }
+                let _ = done_clone.signal(zx::Signals::NONE, zx::Signals::USER_0);
+            });
+            done.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE).expect("worker");
+            match self.submit_return {
+                ConcurrentSubmitReturn::Accepted => Ok(Some(AsyncIoCanceler::new(|| {}))),
+                ConcurrentSubmitReturn::FallbackNone => Ok(None),
+                ConcurrentSubmitReturn::Error => error!(EIO),
+            }
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_async_io_concurrent_early_drop_and_disarm_races() {
+        spawn_kernel_and_run(async |current_task| {
+            // 1. Another thread drops inner_completer BEFORE ops().async_* returns Ok(Some):
+            // ECANCELED must be flushed once FileObject::async_* observes Ok(Some).
+            let file_drop_accepted = Anon::new_private_file(
+                current_task,
+                Box::new(TestConcurrentDropRaceFile {
+                    action: ConcurrentCompleterAction::Drop,
+                    submit_return: ConcurrentSubmitReturn::Accepted,
+                }),
+                OpenFlags::RDWR,
+                "[test-race-drop-accepted]",
+            );
+            let (r, r_res) = submit_async_read(&file_drop_accepted, current_task, None, 16);
+            let _c = r.expect("ok").expect("accepted");
+            assert_eq!(*r_res.lock(), Some(error!(ECANCELED)));
+
+            let (w, w_res) = submit_async_write(&file_drop_accepted, current_task, None, b"race");
+            let _c = w.expect("ok").expect("accepted");
+            assert_eq!(*w_res.lock(), Some(error!(ECANCELED)));
+
+            // 2. Another thread calls disarm() BEFORE ops().async_* returns Ok(Some):
+            // ECANCELED must NOT fire.
+            let file_disarm_accepted = Anon::new_private_file(
+                current_task,
+                Box::new(TestConcurrentDropRaceFile {
+                    action: ConcurrentCompleterAction::Disarm,
+                    submit_return: ConcurrentSubmitReturn::Accepted,
+                }),
+                OpenFlags::RDWR,
+                "[test-race-disarm-accepted]",
+            );
+            let (r, r_res) = submit_async_read(&file_disarm_accepted, current_task, None, 16);
+            let _c = r.expect("ok").expect("accepted");
+            assert!(r_res.lock().is_none());
+
+            let (w, w_res) = submit_async_write(&file_disarm_accepted, current_task, None, b"race");
+            let _c = w.expect("ok").expect("accepted");
+            assert!(w_res.lock().is_none());
+
+            // 3. Another thread drops inner_completer BEFORE ops().async_* returns Ok(None) or
+            // Err(EIO): ECANCELED must NOT fire.
+            for ret in [ConcurrentSubmitReturn::FallbackNone, ConcurrentSubmitReturn::Error] {
+                let file_rejected = Anon::new_private_file(
+                    current_task,
+                    Box::new(TestConcurrentDropRaceFile {
+                        action: ConcurrentCompleterAction::Drop,
+                        submit_return: ret,
+                    }),
+                    OpenFlags::RDWR,
+                    "[test-race-drop-rejected]",
+                );
+                let (r, r_res) = submit_async_read(&file_rejected, current_task, None, 16);
+                match ret {
+                    ConcurrentSubmitReturn::FallbackNone => assert!(r.expect("ok").is_none()),
+                    ConcurrentSubmitReturn::Error => assert_eq!(r.unwrap_err(), errno!(EIO)),
+                    ConcurrentSubmitReturn::Accepted => unreachable!(),
+                }
+                assert!(r_res.lock().is_none());
+
+                let (w, w_res) = submit_async_write(&file_rejected, current_task, None, b"race");
+                match ret {
+                    ConcurrentSubmitReturn::FallbackNone => assert!(w.expect("ok").is_none()),
+                    ConcurrentSubmitReturn::Error => assert_eq!(w.unwrap_err(), errno!(EIO)),
+                    ConcurrentSubmitReturn::Accepted => unreachable!(),
+                }
+                assert!(w_res.lock().is_none());
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_async_write_privilege_bits_handling() {
+        spawn_kernel_and_run(async |current_task| {
+            let ops = TestSeeklessAsyncIoFile::new();
+            let node = current_task
+                .fs()
+                .root()
+                .create_node(
+                    current_task,
+                    "async_priv_test".into(),
+                    FileMode::IFREG
+                        | FileMode::ISUID
+                        | FileMode::ISGID
+                        | FileMode::from_bits(MODE_REGULAR_EXECUTABLE),
+                    DeviceId::NONE,
+                )
+                .expect("create_node");
+            let file =
+                FileObject::new(current_task, Box::new(Arc::clone(&ops)), node, OpenFlags::RDWR)
+                    .expect("new FileObject");
+
+            let (permitted_low, permitted_high) = CAP_NET_RAW.as_abi_v3();
+            let cap_data = vfs_cap_data {
+                magic_etc: (VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE).to_le(),
+                data: [
+                    vfs_cap_data__bindgen_ty_1 { permitted: permitted_low.to_le(), inheritable: 0 },
+                    vfs_cap_data__bindgen_ty_1 {
+                        permitted: permitted_high.to_le(),
+                        inheritable: 0,
+                    },
+                ],
+            };
+            let mount = file.name.to_passive().mount;
+            let cap_xattr = XATTR_NAME_CAPS.to_bytes().into();
+            file.node()
+                .set_xattr(current_task, &mount, cap_xattr, cap_data.as_bytes(), XattrOp::Create)
+                .expect("set_xattr");
+
+            let mut creds = (*current_task.current_creds()).as_ref().clone();
+            creds.cap_effective &= !CAP_FSETID;
+            current_task.set_creds(creds);
+
+            let assert_privileges_present = || {
+                assert!(!file.node().has_no_privileges());
+                let mode = file.node().info().mode;
+                assert!(mode.contains(FileMode::ISUID));
+                assert!(mode.contains(FileMode::ISGID));
+                assert!(
+                    file.node()
+                        .get_xattr(
+                            current_task,
+                            &mount,
+                            cap_xattr,
+                            std::mem::size_of::<vfs_cap_data>(),
+                        )
+                        .is_ok()
+                );
+            };
+            assert_privileges_present();
+
+            // 0-byte async_write preserves SUID, SGID, and file capabilities.
+            let (w0, w0_res) = submit_async_write(&file, current_task, None, b"");
+            let _c0 = w0.expect("0-byte async_write").expect("accepted");
+            ops.write_completer.lock().take().unwrap().complete(Ok(0));
+            assert_eq!(*w0_res.lock(), Some(Ok(0)));
+            assert_privileges_present();
+
+            // Rejected EINVAL async_write preserves SUID, SGID, and file capabilities.
+            let (we, we_res) =
+                submit_async_write(&file, current_task, Some(MAX_LFS_FILESIZE), b"x");
+            assert_eq!(we.unwrap_err(), errno!(EINVAL));
+            assert!(we_res.lock().is_none());
+            assert_privileges_present();
+
+            // Non-empty async_write clears SUID, SGID, and file capabilities.
+            let (w1, w1_res) = submit_async_write(&file, current_task, None, TEST_PAYLOAD);
+            let _c1 = w1.expect("non-empty async_write").expect("accepted");
+            ops.write_completer.lock().take().unwrap().complete(Ok(TEST_PAYLOAD.len()));
+            assert_eq!(*w1_res.lock(), Some(Ok(TEST_PAYLOAD.len())));
+            assert!(!file.node().info().mode.contains(FileMode::ISUID));
+            assert!(!file.node().info().mode.contains(FileMode::ISGID));
+            assert_eq!(
+                file.node().get_xattr(
+                    current_task,
+                    &mount,
+                    cap_xattr,
+                    std::mem::size_of::<vfs_cap_data>(),
+                ),
+                Err(errno!(ENODATA)),
+            );
+            assert!(file.node().has_no_privileges());
         })
         .await;
     }

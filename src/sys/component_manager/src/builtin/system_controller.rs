@@ -6,6 +6,7 @@ use crate::model::actions::ShutdownType;
 use crate::model::component::ComponentInstance;
 use crate::model::component::manager::ComponentManagerInstance;
 use anyhow::{Context as _, Error, format_err};
+use cm_logger::klog;
 use fidl_fuchsia_sys2::*;
 use fuchsia_async::{self as fasync};
 
@@ -46,6 +47,8 @@ impl SystemController {
                 // exit. main.rs waits on the model to observe the root disappear.
                 SystemControllerRequest::Shutdown { responder } => {
                     let timeout = zx::MonotonicDuration::from(self.request_timeout);
+                    // Archivist stops during shutdown. Logs sent to it after that are lost.
+                    klog::use_debuglog_until_exit();
                     info!("Component manager is shutting down the system");
                     let root = self
                         .top_instance

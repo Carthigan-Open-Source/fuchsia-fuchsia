@@ -28,9 +28,10 @@ py_binary(
     # host-only.
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//src/starnix/build:__pkg__",
         "//src/starnix/tests/gvisor:__pkg__",
         "//src/starnix/tests/remotevol:__subpackages__",
-        "//src/starnix/tests/syscalls/cpp:__pkg__",
+        "//src/starnix/tests/syscalls/cpp:__subpackages__",
         "//src/storage/fshost/integration:__pkg__",
         "//src/storage/fshost/testing:__pkg__",
         "//vendor/google:__subpackages__",
@@ -46,9 +47,10 @@ py_binary(
     # host-only.
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//src/starnix/build:__pkg__",
         "//src/starnix/tests/gvisor:__pkg__",
         "//src/starnix/tests/remotevol:__subpackages__",
-        "//src/starnix/tests/syscalls/cpp:__pkg__",
+        "//src/starnix/tests/syscalls/cpp:__subpackages__",
         "//vendor/google:__subpackages__",
     ],
     deps = ["//third_party/pyjson5"],

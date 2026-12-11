@@ -5,7 +5,7 @@
 use crate::client::EstablishRsnaFailureReason;
 use fidl_fuchsia_wlan_mlme::{EapolResultCode, SaeFrame};
 use wlan_rsn::rsna::UpdateSink;
-use wlan_rsn::{Error, NegotiatedProtection, auth};
+use wlan_rsn::{Error, MichaelMicFailureOutcome, NegotiatedProtection, auth};
 
 #[derive(Debug)]
 pub struct Rsna {
@@ -41,6 +41,11 @@ pub trait Supplicant: std::fmt::Debug + std::marker::Send {
         update_sink: &mut UpdateSink,
         result: EapolResultCode,
     ) -> Result<(), Error>;
+    fn on_michael_mic_failure(
+        &mut self,
+        update_sink: &mut UpdateSink,
+        key_type: eapol::KeyType,
+    ) -> Result<MichaelMicFailureOutcome, Error>;
     fn on_rsna_retransmission_timeout(&mut self, update_sink: &mut UpdateSink)
     -> Result<(), Error>;
     fn on_rsna_response_timeout(&self) -> EstablishRsnaFailureReason;
@@ -92,6 +97,14 @@ impl Supplicant for wlan_rsn::Supplicant {
         result: EapolResultCode,
     ) -> Result<(), Error> {
         wlan_rsn::Supplicant::on_eapol_conf(self, update_sink, result)
+    }
+
+    fn on_michael_mic_failure(
+        &mut self,
+        update_sink: &mut UpdateSink,
+        key_type: eapol::KeyType,
+    ) -> Result<MichaelMicFailureOutcome, Error> {
+        wlan_rsn::Supplicant::on_michael_mic_failure(self, update_sink, key_type)
     }
 
     fn on_rsna_retransmission_timeout(

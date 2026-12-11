@@ -274,6 +274,484 @@ void ExampleUseOfErrorSyntax_CallWhichMayFail_Result::EnsureStorageInitialized(:
   }
 }
 
+extern "C" const fidl_type_t test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResponseTable;
+const fidl_type_t* ExampleUseOfErrorSyntax_CallWithParentStrictError_Response::FidlType = &test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResponseTable;
+
+::std::unique_ptr<ExampleUseOfErrorSyntax_CallWithParentStrictError_Response> ExampleUseOfErrorSyntax_CallWithParentStrictError_Response::New() { return ::std::make_unique<ExampleUseOfErrorSyntax_CallWithParentStrictError_Response>(); }
+
+void ExampleUseOfErrorSyntax_CallWithParentStrictError_Response::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                                                                        std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<ExampleUseOfErrorSyntax_CallWithParentStrictError_Response>::value) {
+    memcpy(_encoder->template GetPtr<ExampleUseOfErrorSyntax_CallWithParentStrictError_Response>(_offset), this, sizeof(ExampleUseOfErrorSyntax_CallWithParentStrictError_Response));
+  } else {
+    ::fidl::Encode(_encoder, &__reserved, _offset + 0);
+  }
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentStrictError_Response::Decode(::fidl::Decoder* _decoder, ExampleUseOfErrorSyntax_CallWithParentStrictError_Response* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<ExampleUseOfErrorSyntax_CallWithParentStrictError_Response>::value) {
+    memcpy(_value, _decoder->template GetPtr<ExampleUseOfErrorSyntax_CallWithParentStrictError_Response>(_offset), sizeof(ExampleUseOfErrorSyntax_CallWithParentStrictError_Response));
+  } else {
+    ::fidl::Decode(_decoder, &_value->__reserved, _offset + 0);
+  }
+}
+
+zx_status_t ExampleUseOfErrorSyntax_CallWithParentStrictError_Response::Clone(ExampleUseOfErrorSyntax_CallWithParentStrictError_Response* _result) const {
+  zx_status_t _status = ::fidl::Clone(__reserved, &_result->__reserved);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultTable;
+const fidl_type_t* ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::FidlType = &test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultTable;
+
+::std::unique_ptr<ExampleUseOfErrorSyntax_CallWithParentStrictError_Result> ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::New() { return ::std::make_unique<ExampleUseOfErrorSyntax_CallWithParentStrictError_Result>(); }
+
+ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result() {}
+
+ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::~ExampleUseOfErrorSyntax_CallWithParentStrictError_Result() {
+  Destroy();
+}
+
+ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result(ExampleUseOfErrorSyntax_CallWithParentStrictError_Result&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse:
+      new (&response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response();
+      response_ = std::move(other.response_);
+      break;
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr:
+      new (&err_)::test::errorsyntax::parent::ParentStrictError();
+      err_ = std::move(other.err_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::Invalid):
+      break;
+  }
+}
+
+ExampleUseOfErrorSyntax_CallWithParentStrictError_Result& ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::operator=(ExampleUseOfErrorSyntax_CallWithParentStrictError_Result&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse:
+        new (&response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response();
+        response_ = std::move(other.response_);
+        break;
+      case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr:
+        new (&err_)::test::errorsyntax::parent::ParentStrictError();
+        err_ = std::move(other.err_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+ExampleUseOfErrorSyntax_CallWithParentStrictError_Result ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::WithResponse(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response&& val) {
+  ExampleUseOfErrorSyntax_CallWithParentStrictError_Result result;
+  result.set_response(std::move(val));
+  return result;
+}
+ExampleUseOfErrorSyntax_CallWithParentStrictError_Result ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::WithErr(::test::errorsyntax::parent::ParentStrictError&& val) {
+  ExampleUseOfErrorSyntax_CallWithParentStrictError_Result result;
+  result.set_err(std::move(val));
+  return result;
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Encode(::fidl::Encoder* encoder, size_t offset,
+                                                                      std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse: {
+      if (::fidl::EncodingInlineSize<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &response_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &response_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr: {
+      if (::fidl::EncodingInlineSize<::test::errorsyntax::parent::ParentStrictError>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &err_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &err_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::test::errorsyntax::parent::ParentStrictError, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Decode(::fidl::Decoder* _decoder, ExampleUseOfErrorSyntax_CallWithParentStrictError_Result* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse: {
+      value->response_.~decltype(value->response_)();
+      new (&value->response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response();
+      ::fidl::Decode(_decoder, &value->response_, value_offset);
+      break;
+    }
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr: {
+      value->err_.~decltype(value->err_)();
+      new (&value->err_)::test::errorsyntax::parent::ParentStrictError();
+      ::fidl::Decode(_decoder, &value->err_, value_offset);
+      break;
+    }
+    default: {
+      break;
+    }
+  }
+}
+
+zx_status_t ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Clone(ExampleUseOfErrorSyntax_CallWithParentStrictError_Result* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::Invalid:
+      return ZX_OK;
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse:
+      new (&result->response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response();
+      return ::fidl::Clone(response_, &result->response_);
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr:
+      new (&result->err_)::test::errorsyntax::parent::ParentStrictError();
+      return ::fidl::Clone(err_, &result->err_);
+    default:
+      return ZX_OK;
+  }
+}
+
+ExampleUseOfErrorSyntax_CallWithParentStrictError_Result& ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::set_response(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response value) {
+  EnsureStorageInitialized(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse);
+  response_ = std::move(value);
+  return *this;
+}
+
+ExampleUseOfErrorSyntax_CallWithParentStrictError_Result& ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::set_err(::test::errorsyntax::parent::ParentStrictError value) {
+  EnsureStorageInitialized(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr);
+  err_ = std::move(value);
+  return *this;
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Destroy() {
+  switch (tag_) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse:
+      response_.~decltype(response_)();
+      break;
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr:
+      err_.~decltype(err_)();
+      break;
+
+    default:
+      break;
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::Invalid);
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::Invalid):
+        break;
+      case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse:
+        new (&response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response();
+        break;
+      case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr:
+        new (&err_)::test::errorsyntax::parent::ParentStrictError();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+extern "C" const fidl_type_t test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResponseTable;
+const fidl_type_t* ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response::FidlType = &test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResponseTable;
+
+::std::unique_ptr<ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response> ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response::New() { return ::std::make_unique<ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response>(); }
+
+void ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                                                                          std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response>::value) {
+    memcpy(_encoder->template GetPtr<ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response>(_offset), this, sizeof(ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response));
+  } else {
+    ::fidl::Encode(_encoder, &__reserved, _offset + 0);
+  }
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response::Decode(::fidl::Decoder* _decoder, ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response>::value) {
+    memcpy(_value, _decoder->template GetPtr<ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response>(_offset), sizeof(ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response));
+  } else {
+    ::fidl::Decode(_decoder, &_value->__reserved, _offset + 0);
+  }
+}
+
+zx_status_t ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response::Clone(ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response* _result) const {
+  zx_status_t _status = ::fidl::Clone(__reserved, &_result->__reserved);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultTable;
+const fidl_type_t* ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::FidlType = &test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultTable;
+
+::std::unique_ptr<ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result> ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::New() { return ::std::make_unique<ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result>(); }
+
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result() {}
+
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::~ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result() {
+  Destroy();
+}
+
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result(ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse:
+      new (&response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response();
+      response_ = std::move(other.response_);
+      break;
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr:
+      new (&err_)::test::errorsyntax::parent::ParentFlexibleError();
+      err_ = std::move(other.err_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::Invalid):
+      break;
+  }
+}
+
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result& ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::operator=(ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse:
+        new (&response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response();
+        response_ = std::move(other.response_);
+        break;
+      case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr:
+        new (&err_)::test::errorsyntax::parent::ParentFlexibleError();
+        err_ = std::move(other.err_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::WithResponse(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response&& val) {
+  ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result result;
+  result.set_response(std::move(val));
+  return result;
+}
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::WithErr(::test::errorsyntax::parent::ParentFlexibleError&& val) {
+  ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result result;
+  result.set_err(std::move(val));
+  return result;
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Encode(::fidl::Encoder* encoder, size_t offset,
+                                                                        std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse: {
+      if (::fidl::EncodingInlineSize<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &response_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &response_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr: {
+      if (::fidl::EncodingInlineSize<::test::errorsyntax::parent::ParentFlexibleError>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &err_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &err_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::test::errorsyntax::parent::ParentFlexibleError, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Decode(::fidl::Decoder* _decoder, ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse: {
+      value->response_.~decltype(value->response_)();
+      new (&value->response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response();
+      ::fidl::Decode(_decoder, &value->response_, value_offset);
+      break;
+    }
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr: {
+      value->err_.~decltype(value->err_)();
+      new (&value->err_)::test::errorsyntax::parent::ParentFlexibleError();
+      ::fidl::Decode(_decoder, &value->err_, value_offset);
+      break;
+    }
+    default: {
+      break;
+    }
+  }
+}
+
+zx_status_t ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Clone(ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::Invalid:
+      return ZX_OK;
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse:
+      new (&result->response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response();
+      return ::fidl::Clone(response_, &result->response_);
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr:
+      new (&result->err_)::test::errorsyntax::parent::ParentFlexibleError();
+      return ::fidl::Clone(err_, &result->err_);
+    default:
+      return ZX_OK;
+  }
+}
+
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result& ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::set_response(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response value) {
+  EnsureStorageInitialized(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse);
+  response_ = std::move(value);
+  return *this;
+}
+
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result& ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::set_err(::test::errorsyntax::parent::ParentFlexibleError value) {
+  EnsureStorageInitialized(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr);
+  err_ = std::move(value);
+  return *this;
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Destroy() {
+  switch (tag_) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse:
+      response_.~decltype(response_)();
+      break;
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr:
+      err_.~decltype(err_)();
+      break;
+
+    default:
+      break;
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::Invalid);
+}
+
+void ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::Invalid):
+        break;
+      case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse:
+        new (&response_)::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response();
+        break;
+      case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr:
+        new (&err_)::test::errorsyntax::parent::ParentFlexibleError();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 //
 // Proxies and stubs definitions
 //
@@ -288,6 +766,10 @@ __LOCAL extern "C" const fidl_type_t test_errorsyntax_parent_ParentUsesErrorSynt
 __LOCAL extern "C" const fidl_type_t test_errorsyntax_ExampleUseOfErrorSyntaxCallWhichMayFailRequestTable;
 
 __LOCAL extern "C" const fidl_type_t test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichMayFail_ResultTable;
+
+__LOCAL extern "C" const fidl_type_t test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultTable;
+
+__LOCAL extern "C" const fidl_type_t test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultTable;
 
 }  // namespace _internal
 
@@ -307,6 +789,16 @@ const fidl_type_t* ::test::errorsyntax::ExampleUseOfErrorSyntax_RequestDecoder::
       *out_needs_response = true;
       return &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntaxCallWhichMayFailRequestTable;
       ;
+    case ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_Ordinal:
+      *out_is_known = true;
+      *out_needs_response = true;
+      return nullptr;
+      ;
+    case ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_Ordinal:
+      *out_is_known = true;
+      *out_needs_response = true;
+      return nullptr;
+      ;
     default:
       return nullptr;
   }
@@ -319,6 +811,12 @@ const fidl_type_t* ExampleUseOfErrorSyntax_ResponseDecoder::GetType(uint64_t ord
       ;
     case ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWhichMayFail_Ordinal:
       return &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichMayFail_ResultTable;
+      ;
+    case ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_Ordinal:
+      return &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultTable;
+      ;
+    case ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_Ordinal:
+      return &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultTable;
       ;
     default:
       return nullptr;
@@ -389,6 +887,48 @@ void ExampleUseOfErrorSyntax_Proxy::CallWhichMayFail(::std::string s, CallWhichM
   const fidl_type_t* req_type = &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntaxCallWhichMayFailRequestTable;
   controller_->Send(req_type, ::test::errorsyntax::ExampleUseOfErrorSyntax_RequestEncoder::CallWhichMayFail(&_encoder, &s), ExampleUseOfErrorSyntax_CallWhichMayFail_ResponseHandler(std::move(callback)));
 }
+namespace {
+
+::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
+ExampleUseOfErrorSyntax_CallWithParentStrictError_ResponseHandler(ExampleUseOfErrorSyntax::CallWithParentStrictErrorCallback&& callback) {
+  ZX_DEBUG_ASSERT_MSG(callback,
+                      "Callback must not be empty for ExampleUseOfErrorSyntax::CallWithParentStrictError\n");
+  return ::std::make_unique<::fidl::internal::SingleUseMessageHandler>(
+      [callback_ = std::move(callback)](::fidl::HLCPPIncomingMessage&& message) {
+        ::fidl::Decoder decoder(std::move(message));
+        callback_(::fidl::DecodeAs<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result>(&decoder, 0 + sizeof(fidl_message_header_t)));
+        return ZX_OK;
+      },
+      &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultTable);
+}
+
+}  // namespace
+void ExampleUseOfErrorSyntax_Proxy::CallWithParentStrictError(CallWithParentStrictErrorCallback callback) {
+  ::fidl::MessageEncoder _encoder(::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_Ordinal, ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_DynamicFlags);
+  const fidl_type_t* req_type = nullptr;
+  controller_->Send(req_type, ::test::errorsyntax::ExampleUseOfErrorSyntax_RequestEncoder::CallWithParentStrictError(&_encoder), ExampleUseOfErrorSyntax_CallWithParentStrictError_ResponseHandler(std::move(callback)));
+}
+namespace {
+
+::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
+ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResponseHandler(ExampleUseOfErrorSyntax::CallWithParentFlexibleErrorCallback&& callback) {
+  ZX_DEBUG_ASSERT_MSG(callback,
+                      "Callback must not be empty for ExampleUseOfErrorSyntax::CallWithParentFlexibleError\n");
+  return ::std::make_unique<::fidl::internal::SingleUseMessageHandler>(
+      [callback_ = std::move(callback)](::fidl::HLCPPIncomingMessage&& message) {
+        ::fidl::Decoder decoder(std::move(message));
+        callback_(::fidl::DecodeAs<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result>(&decoder, 0 + sizeof(fidl_message_header_t)));
+        return ZX_OK;
+      },
+      &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultTable);
+}
+
+}  // namespace
+void ExampleUseOfErrorSyntax_Proxy::CallWithParentFlexibleError(CallWithParentFlexibleErrorCallback callback) {
+  ::fidl::MessageEncoder _encoder(::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_Ordinal, ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_DynamicFlags);
+  const fidl_type_t* req_type = nullptr;
+  controller_->Send(req_type, ::test::errorsyntax::ExampleUseOfErrorSyntax_RequestEncoder::CallWithParentFlexibleError(&_encoder), ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResponseHandler(std::move(callback)));
+}
 
 ExampleUseOfErrorSyntax_Stub::ExampleUseOfErrorSyntax_Stub(::test::errorsyntax::ExampleUseOfErrorSyntax_Stub::ExampleUseOfErrorSyntax_clazz* impl) : impl_(impl) {
   (void)impl_;
@@ -422,6 +962,36 @@ class ExampleUseOfErrorSyntax_CallWhichMayFail_Responder final {
     ::fidl::MessageEncoder _encoder(::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWhichMayFail_Ordinal, ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWhichMayFail_DynamicFlags);
     const fidl_type_t* resp_type = &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichMayFail_ResultTable;
     response_.Send(resp_type, ::test::errorsyntax::ExampleUseOfErrorSyntax_ResponseEncoder::CallWhichMayFail(&_encoder, &ExampleUseOfErrorSyntax_CallWhichMayFail_Result));
+  }
+
+ private:
+  ::fidl::internal::PendingResponse response_;
+};
+
+class ExampleUseOfErrorSyntax_CallWithParentStrictError_Responder final {
+ public:
+  ExampleUseOfErrorSyntax_CallWithParentStrictError_Responder(::fidl::internal::PendingResponse response)
+      : response_(std::move(response)) {}
+
+  void operator()(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result ExampleUseOfErrorSyntax_CallWithParentStrictError_Result) {
+    ::fidl::MessageEncoder _encoder(::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_Ordinal, ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_DynamicFlags);
+    const fidl_type_t* resp_type = &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultTable;
+    response_.Send(resp_type, ::test::errorsyntax::ExampleUseOfErrorSyntax_ResponseEncoder::CallWithParentStrictError(&_encoder, &ExampleUseOfErrorSyntax_CallWithParentStrictError_Result));
+  }
+
+ private:
+  ::fidl::internal::PendingResponse response_;
+};
+
+class ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Responder final {
+ public:
+  ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Responder(::fidl::internal::PendingResponse response)
+      : response_(std::move(response)) {}
+
+  void operator()(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result) {
+    ::fidl::MessageEncoder _encoder(::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_Ordinal, ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_DynamicFlags);
+    const fidl_type_t* resp_type = &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultTable;
+    response_.Send(resp_type, ::test::errorsyntax::ExampleUseOfErrorSyntax_ResponseEncoder::CallWithParentFlexibleError(&_encoder, &ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result));
   }
 
  private:
@@ -474,6 +1044,14 @@ zx_status_t ExampleUseOfErrorSyntax_Stub::Dispatch_(
       impl_->CallWhichMayFail(::fidl::DecodeAs<::std::string>(&decoder, 0 + sizeof(fidl_message_header_t)), ExampleUseOfErrorSyntax_CallWhichMayFail_Responder(std::move(response)));
       break;
     }
+    case ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_Ordinal: {
+      impl_->CallWithParentStrictError(ExampleUseOfErrorSyntax_CallWithParentStrictError_Responder(std::move(response)));
+      break;
+    }
+    case ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_Ordinal: {
+      impl_->CallWithParentFlexibleError(ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Responder(std::move(response)));
+      break;
+    }
     default: {
       // Unknown ordinals are handled at the beginning of dispatching, so this
       // should be unreachable.
@@ -513,6 +1091,34 @@ zx_status_t ExampleUseOfErrorSyntax_SyncProxy::CallWhichMayFail(::std::string s,
     return status_;
   ::fidl::Decoder decoder_(std::move(response_));
   *out_ExampleUseOfErrorSyntax_CallWhichMayFail_Result = ::fidl::DecodeAs<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
+  return ZX_OK;
+}
+
+zx_status_t ExampleUseOfErrorSyntax_SyncProxy::CallWithParentStrictError(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result* out_ExampleUseOfErrorSyntax_CallWithParentStrictError_Result) {
+  ::fidl::MessageEncoder _encoder(::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_Ordinal, ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentStrictError_DynamicFlags);
+  ::fidl::IncomingMessageBuffer buffer_;
+  ::fidl::HLCPPIncomingMessage response_ = buffer_.CreateEmptyIncomingMessage();
+  const fidl_type_t* req_type = nullptr;
+  const fidl_type_t* resp_type = &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultTable;
+  zx_status_t status_ = proxy_.Call(req_type, resp_type, ::test::errorsyntax::ExampleUseOfErrorSyntax_RequestEncoder::CallWithParentStrictError(&_encoder), &response_);
+  if (status_ != ZX_OK)
+    return status_;
+  ::fidl::Decoder decoder_(std::move(response_));
+  *out_ExampleUseOfErrorSyntax_CallWithParentStrictError_Result = ::fidl::DecodeAs<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
+  return ZX_OK;
+}
+
+zx_status_t ExampleUseOfErrorSyntax_SyncProxy::CallWithParentFlexibleError(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result* out_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result) {
+  ::fidl::MessageEncoder _encoder(::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_Ordinal, ::test::errorsyntax::internal::kExampleUseOfErrorSyntax_CallWithParentFlexibleError_DynamicFlags);
+  ::fidl::IncomingMessageBuffer buffer_;
+  ::fidl::HLCPPIncomingMessage response_ = buffer_.CreateEmptyIncomingMessage();
+  const fidl_type_t* req_type = nullptr;
+  const fidl_type_t* resp_type = &::test::errorsyntax::_internal::test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultTable;
+  zx_status_t status_ = proxy_.Call(req_type, resp_type, ::test::errorsyntax::ExampleUseOfErrorSyntax_RequestEncoder::CallWithParentFlexibleError(&_encoder), &response_);
+  if (status_ != ZX_OK)
+    return status_;
+  ::fidl::Decoder decoder_(std::move(response_));
+  *out_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result = ::fidl::DecodeAs<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
   return ZX_OK;
 }
 

@@ -2,15 +2,31 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Trusted Lean 4 little-endian byte codecs for VX."""
+"""Trusted Lean 4 Zircon byte codecs and ABI primitive types/constants for VX."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/testing:golden_test.bzl", "golden_test")
 load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:zx_curry_library.bzl", "zx_curry_lean")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
-# `formal_verification` Jiri attribute.
+# Regenerates `zx.lean` from `//zircon/vdso:zx` and `VX_SYSCALLS` via zither so
+# `:zx_golden_test` (covered by `//sdk:bazel_tests` and `fx check-goldens`)
+# ensures the checked-in `Zx.lean` TCB file never drifts from `//zircon/vdso:zx`.
+zx_curry_lean(
+    name = "zx_generated",
+)
+
+golden_test(
+    name = "zx_golden_test",
+    goldens = {
+        "Zx.lean": ":zx_generated",
+    },
+)
+
+# Lean targets remain tagged manual while `//build/prebuilt/third_party/lean` is
+# gated behind the optional `formal_verification` Jiri attribute.
 lean_library(
     name = "bytes",
     src = "Bytes.lean",
@@ -21,5 +37,27 @@ lean_library(
     deps = [
         "//sdk/vx/tcb/unicode:utf8",
         "//third_party/arm64-semantics:arm64_trusted_pure_bytes",
+    ],
+)
+
+lean_library(
+    name = "zx",
+    src = "Zx.lean",
+    role = "trusted",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx:__subpackages__"],
+)
+
+lean_library(
+    name = "types",
+    src = "Types.lean",
+    role = "trusted",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx:__subpackages__"],
+    deps = [
+        ":bytes",
+        ":zx",
     ],
 )

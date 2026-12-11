@@ -47,7 +47,7 @@ use fxfs::object_store::{
 use fxfs_macros::ToWeakNode;
 use fxfs_trace::{TraceFutureExt, trace_future_args};
 use refaults_vmo::PageFaultCounter;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry as HashEntry;
 use std::fmt;
 use std::future::Future;
@@ -64,6 +64,20 @@ static_assertions::const_assert_eq!(MAX_XATTR_VALUE_SIZE, ffxfs::MAX_ATTRIBUTE_V
 static_assertions::const_assert!(
     fxfs_crypto::MAX_SYMLINK_LEN <= ffxfs::MAX_ATTRIBUTE_VALUE_SIZE as usize
 );
+
+/// Maximum number of object IDs leased to a remote volume at once (across active leases and
+/// in-flight `AllocateObjectIds` RPCs).
+const MAX_OUTSTANDING_LEASED_IDS: usize = 4096;
+static_assertions::const_assert!(
+    MAX_OUTSTANDING_LEASED_IDS >= ffxfs::MAX_ALLOCATE_OBJECT_IDS as usize
+);
+
+#[derive(Default)]
+struct ObjectIdLeaseState {
+    closed: bool,
+    leased_object_ids: FxHashSet<u64>,
+    in_flight_object_id_allocations: usize,
+}
 
 async fn object_has_fscrypt_key(store: &ObjectStore, object_id: u64) -> Result<bool, Error> {
     Ok(matches!(
@@ -548,6 +562,7 @@ pub struct FxRemoteVolume {
     request_scope: fasync::Scope,
     node_cache: RemoteNodeCache,
     closing: AtomicBool,
+    object_id_leases: Mutex<ObjectIdLeaseState>,
 }
 
 impl fmt::Debug for FxRemoteVolume {
@@ -598,6 +613,7 @@ impl FxRemoteVolume {
             scope: fasync::Scope::new_with_name("fxfs-remote-vol"),
             request_scope: fasync::Scope::new_with_name("fxfs-remote-vol-requests"),
             closing: AtomicBool::new(false),
+            object_id_leases: Mutex::new(ObjectIdLeaseState::default()),
         }))
     }
 
@@ -787,6 +803,7 @@ impl FxRemoteVolume {
         self.pager_scope.shutdown();
         self.pager_scope.wait().await;
         self.node_cache.terminate();
+        self.release_object_id_leases();
 
         Epoch::global().barrier().await;
 
@@ -950,6 +967,72 @@ impl FxRemoteVolume {
             .await;
         let vmo = self.get_or_load_vmo_locked(object_id).await?;
         Ok((scope_guard, vmo))
+    }
+
+    fn release_object_id_leases(&self) {
+        let dropped_leases = {
+            let mut leases = self.object_id_leases.lock();
+            leases.closed = true;
+            std::mem::take(&mut leases.leased_object_ids)
+        };
+        // Release unconsumed leases outside `self.object_id_leases.lock()` since
+        // `unreserve_object_ids` acquires `self.store.last_object_id.lock()`.
+        if !dropped_leases.is_empty() {
+            self.store.unreserve_object_ids(dropped_leases);
+        }
+    }
+
+    async fn handle_allocate_object_ids(&self, count: u32) -> Result<Vec<u64>, zx::Status> {
+        if count == 0 || count > ffxfs::MAX_ALLOCATE_OBJECT_IDS {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        if self.store.filesystem().options().read_only {
+            return Err(zx::Status::ACCESS_DENIED);
+        }
+        if self.store.filesystem().ensure_local().journal().is_terminated() {
+            return Err(zx::Status::BAD_STATE);
+        }
+        let _scope_guard = self.pager_scope.try_active_guard().ok_or(zx::Status::BAD_STATE)?;
+
+        let to_allocate = {
+            let mut leases = self.object_id_leases.lock();
+            if leases.closed || self.closing.load(Ordering::Acquire) {
+                return Err(zx::Status::BAD_STATE);
+            }
+            let reserved = leases
+                .leased_object_ids
+                .len()
+                .saturating_add(leases.in_flight_object_id_allocations);
+            let available = MAX_OUTSTANDING_LEASED_IDS.saturating_sub(reserved);
+            if available == 0 {
+                return Err(zx::Status::NO_RESOURCES);
+            }
+            let to_allocate = (count as usize).min(available);
+            leases.in_flight_object_id_allocations += to_allocate;
+            to_allocate
+        };
+        let in_flight_guard = scopeguard::guard((), |_| {
+            self.object_id_leases.lock().in_flight_object_id_allocations -= to_allocate;
+        });
+
+        let allocated = self.store.allocate_object_ids(to_allocate).await.map_err(map_to_status)?;
+
+        let mut leases = self.object_id_leases.lock();
+        scopeguard::ScopeGuard::into_inner(in_flight_guard);
+        leases.in_flight_object_id_allocations -= to_allocate;
+        if leases.closed || self.closing.load(Ordering::Acquire) {
+            // Drop `ReservedIds` outside `self.object_id_leases.lock()` since `ReservedIds::drop`
+            // acquires `self.store.last_object_id.lock()`.
+            drop(leases);
+            drop(allocated);
+            return Err(zx::Status::BAD_STATE);
+        }
+
+        let raw_ids = allocated.release();
+        for &oid in &raw_ids {
+            assert!(leases.leased_object_ids.insert(oid));
+        }
+        Ok(raw_ids)
     }
 
     #[trace("oid" => object_id)]
@@ -1340,6 +1423,14 @@ impl FxRemoteVolume {
         let mut unmounted = false;
         while let Some(request) = stream.next().await {
             match request {
+                Ok(ffxfs::RemoteVolumeRequest::AllocateObjectIds { count, responder }) => {
+                    self.spawn_rpc(
+                        move |res: Result<Vec<u64>, i32>| {
+                            let _ = responder.send(res.as_deref().map_err(|&e| e));
+                        },
+                        move |this| async move { this.handle_allocate_object_ids(count).await },
+                    );
+                }
                 Ok(ffxfs::RemoteVolumeRequest::GetBackingMemory {
                     object_id,
                     flags,
@@ -1456,6 +1547,12 @@ impl FxRemoteVolume {
             }
             self.shutdown();
         }
+    }
+}
+
+impl Drop for FxRemoteVolume {
+    fn drop(&mut self) {
+        self.release_object_id_leases();
     }
 }
 
@@ -3921,5 +4018,108 @@ mod tests {
         proxy.close().await.unwrap().unwrap();
         remote_volume.wait().await;
         fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_allocate_object_ids_fidl() {
+        // 1. Unencrypted store: arg bounds, sequential batching, partial cap, NO_RESOURCES, and
+        //    teardown release.
+        let env = StatelessTestEnv::new().await;
+        assert_eq!(
+            env.proxy.allocate_object_ids(0).await.unwrap(),
+            Err(zx::Status::INVALID_ARGS.into_raw())
+        );
+        assert_eq!(
+            env.proxy.allocate_object_ids(ffxfs::MAX_ALLOCATE_OBJECT_IDS + 1).await.unwrap(),
+            Err(zx::Status::INVALID_ARGS.into_raw())
+        );
+
+        let base_id = env.store.last_object_id();
+        let first_batch = env.proxy.allocate_object_ids(3).await.unwrap().unwrap();
+        assert_eq!(first_batch, vec![base_id + 1, base_id + 2, base_id + 3]);
+
+        let mut total_leased = first_batch.len();
+        while total_leased < MAX_OUTSTANDING_LEASED_IDS {
+            let batch = env
+                .proxy
+                .allocate_object_ids(ffxfs::MAX_ALLOCATE_OBJECT_IDS)
+                .await
+                .unwrap()
+                .unwrap();
+            let expected_len = (ffxfs::MAX_ALLOCATE_OBJECT_IDS as usize)
+                .min(MAX_OUTSTANDING_LEASED_IDS - total_leased);
+            assert_eq!(batch.len(), expected_len);
+            total_leased += batch.len();
+        }
+        assert_eq!(total_leased, MAX_OUTSTANDING_LEASED_IDS);
+        assert_eq!(
+            env.proxy.allocate_object_ids(1).await.unwrap(),
+            Err(zx::Status::NO_RESOURCES.into_raw())
+        );
+        assert_eq!(env.remote_vol.object_id_leases.lock().leased_object_ids.len(), total_leased);
+
+        env.proxy.close().await.unwrap().unwrap();
+        env.remote_vol.wait().await;
+        assert!(env.remote_vol.object_id_leases.lock().leased_object_ids.is_empty());
+        assert_eq!(env.remote_vol.handle_allocate_object_ids(1).await, Err(zx::Status::BAD_STATE));
+        let StatelessTestEnv { fs, store, root_dir, remote_vol, proxy, .. } = env;
+        drop((proxy, remote_vol, root_dir, store));
+        fs.close().await.unwrap();
+        let device = fs.take_device().await;
+
+        // 2. Read-only mount rejects AllocateObjectIds with ACCESS_DENIED.
+        device.reopen(true);
+        let ro_fs = new_test_fs_builder().read_only(true).open(device).await.unwrap();
+        let ro_store = {
+            let ro_root = root_volume(ro_fs.clone()).await.unwrap();
+            ro_root.volume("remote_test_vol", StoreOptions::default()).await.unwrap()
+        };
+        let ro_env = StatelessTestEnv::from_store(ro_fs, ro_store, None).await;
+        assert_eq!(
+            ro_env.proxy.allocate_object_ids(1).await.unwrap(),
+            Err(zx::Status::ACCESS_DENIED.into_raw())
+        );
+        ro_env.close().await;
+
+        // 3. Encrypted store allocates distinct valid IDs.
+        let enc_env = StatelessTestEnv::new_encrypted().await;
+        let enc_ids = enc_env.proxy.allocate_object_ids(4).await.unwrap().unwrap();
+        assert_eq!(enc_ids.len(), 4);
+        assert!(enc_ids.iter().all(|&oid| oid != INVALID_OBJECT_ID));
+        assert_eq!(enc_ids.iter().copied().collect::<FxHashSet<_>>().len(), 4);
+        enc_env.close_and_fsck().await;
+
+        // 4. Low32Bit store allocates <= u32::MAX IDs and unreserves on terminate() and Drop.
+        let low32_device = DeviceHolder::new(FakeDevice::new(32768, 512));
+        let low32_fs = new_test_fs_builder().format(low32_device).await.unwrap();
+        let low32_root = root_volume(low32_fs.clone()).await.unwrap();
+        let low32_store = low32_root
+            .new_volume(
+                "low32_remote_vol",
+                NewChildStoreOptions { low_32_bit_object_ids: true, ..Default::default() },
+            )
+            .await
+            .unwrap();
+        let low32_env = StatelessTestEnv::from_store(low32_fs, low32_store, None).await;
+        let low32_ids = low32_env.proxy.allocate_object_ids(4).await.unwrap().unwrap();
+        assert_eq!(low32_ids.len(), 4);
+        assert!(low32_ids.iter().all(|&oid| oid != INVALID_OBJECT_ID && oid <= u32::MAX as u64));
+        assert_eq!(low32_ids.iter().copied().collect::<FxHashSet<_>>().len(), 4);
+
+        low32_env.remote_vol.terminate().await;
+        assert!(low32_env.remote_vol.object_id_leases.lock().leased_object_ids.is_empty());
+        let extra = low32_env.store.allocate_object_ids(1).await.unwrap();
+        assert_eq!(extra.len(), 1);
+        drop(extra);
+
+        let drop_vol = FxRemoteVolume::new(low32_env.store.clone(), None).unwrap();
+        let drop_ids = drop_vol.handle_allocate_object_ids(4).await.unwrap();
+        assert_eq!(drop_ids.len(), 4);
+        assert_eq!(drop_vol.object_id_leases.lock().leased_object_ids.len(), 4);
+        drop(drop_vol);
+        let extra = low32_env.store.allocate_object_ids(1).await.unwrap();
+        assert_eq!(extra.len(), 1);
+        drop(extra);
+        low32_env.close_and_fsck().await;
     }
 }

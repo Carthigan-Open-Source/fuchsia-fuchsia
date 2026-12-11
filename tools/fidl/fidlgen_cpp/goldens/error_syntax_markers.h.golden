@@ -50,6 +50,38 @@ class ExampleUseOfErrorSyntax final {
 
     static constexpr uint64_t kOrdinal = 3757408930698888354;
   };
+  class CallWithParentStrictError final {
+    CallWithParentStrictError() = delete;
+
+   public:
+    using Protocol = ::test_errorsyntax::ExampleUseOfErrorSyntax;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = true;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 3398785530965869816;
+  };
+  class CallWithParentFlexibleError final {
+    CallWithParentFlexibleError() = delete;
+
+   public:
+    using Protocol = ::test_errorsyntax::ExampleUseOfErrorSyntax;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = true;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 3682426081548589097;
+  };
 };
 
 }  // namespace test_errorsyntax

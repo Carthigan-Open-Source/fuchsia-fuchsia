@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -35,4 +37,27 @@ fx_cc_library(
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "mock-ddk-test-bin",
+    srcs = ["mock-ddk-test.cc"],
+    gn_output_name = "mock-ddk-test",
+    deps = [
+        ":mock-ddk",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/tests/fidl-service:echo_cpp",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "mock-ddk-test",
+    unit_tests = [":mock-ddk-test-bin"],
 )

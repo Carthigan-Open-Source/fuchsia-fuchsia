@@ -1136,6 +1136,7 @@ def is_ignored_rustc_env_var(varname: str) -> bool:
 def normalize_rustc_arg(
     arg: str,
     normalizer: path_normalizer.PathNormalizer,
+    pgo_profile_path: str | None = None,
 ) -> str:
     """Normalize a single rustc argument."""
     normalized = _normalize_codegen_flag(arg)
@@ -1183,7 +1184,7 @@ def normalize_rustc_arg(
     if normalized.startswith("-Cprofile-use="):
         val = normalized[len("-Cprofile-use=") :]
         if val:
-            return "-Cprofile-use=<GENERATED>/pgo.profdata"
+            return f"-Cprofile-use={path_normalizer.normalize_pgo_profile_path(val, normalizer, normalize_fn=_normalize_path, pgo_profile_path=pgo_profile_path)}"
 
     if not normalized.startswith("-"):
         if os.path.basename(normalized) == "rustc":
@@ -1201,6 +1202,7 @@ def normalize_rustc_arg(
 def normalize_rustc_cmd(
     cmd: str,
     normalizer: path_normalizer.PathNormalizer,
+    pgo_profile_path: str | None = None,
 ) -> list[str]:
     """Normalize a full rustc command.
 
@@ -1381,7 +1383,9 @@ def normalize_rustc_cmd(
     positional_args: set[str] = set()
 
     for t in non_link_tokens:
-        norm = normalize_rustc_arg(t, normalizer=normalizer)
+        norm = normalize_rustc_arg(
+            t, normalizer=normalizer, pgo_profile_path=pgo_profile_path
+        )
         if not norm:
             continue
 

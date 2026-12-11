@@ -6,10 +6,8 @@
 
 use sysmem_server::{CreateArgs, SysmemServer};
 
-#[fuchsia::main(logging_tags = ["sysmem"])]
+#[fuchsia::main(logging_tags = ["sysmem"], tracing = true)]
 async fn main() {
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-
     let create_args = CreateArgs {
         create_bti: true,
         expect_structured_config: true,

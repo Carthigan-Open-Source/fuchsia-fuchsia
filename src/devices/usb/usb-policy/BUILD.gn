@@ -56,6 +56,7 @@ rustc_binary("bin") {
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   deps = [
+    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
     "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
     "//sdk/fidl/fuchsia.hardware.power.usb:fuchsia.hardware.power.usb_rust",
     "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust",
@@ -70,6 +71,7 @@ rustc_binary("bin") {
     "//src/lib/diagnostics/inspect/contrib/rust",
     "//src/lib/diagnostics/inspect/runtime/rust",
     "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/diagnostics/reader/rust",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
@@ -87,6 +89,7 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
+             "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
              "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_rust",
              "//sdk/fidl/fuchsia.hardware.power.usb:fuchsia.hardware.power.usb_rust",
              "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust",
@@ -101,6 +104,7 @@ if (is_fuchsia) {
              "//src/lib/diagnostics/inspect/contrib/rust",
              "//src/lib/diagnostics/inspect/runtime/rust",
              "//src/lib/diagnostics/inspect/rust",
+             "//src/lib/diagnostics/reader/rust",
              "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia",
              "//src/lib/fuchsia-async",
@@ -111,6 +115,9 @@ if (is_fuchsia) {
            ] + [
              "//sdk/fidl/fuchsia.hardware.power.source:fuchsia.hardware.power.source_rust",
              "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+             "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
+             "//src/lib/diagnostics/data/rust",
+             "//src/lib/diagnostics/selectors",
              "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
            ]
     source_root = "src/main.rs"

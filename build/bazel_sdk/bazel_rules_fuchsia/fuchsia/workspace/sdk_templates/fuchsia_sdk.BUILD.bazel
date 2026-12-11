@@ -70,7 +70,6 @@ fuchsia_toolchain_info(
     fidlc = "//tools:{{HOST_CPU}}/fidlc",
     fidlgen_cpp = "//tools:{{HOST_CPU}}/fidlgen_cpp",
     fidlgen_hlcpp = "//tools:{{HOST_CPU}}/fidlgen_hlcpp",
-    funnel = "//tools:{{HOST_CPU}}/funnel",
     fvm = "//tools:{{HOST_CPU}}/fvm",
     fvm_manifest = "//tools:{{HOST_CPU}}/fvm-meta.json",
     gen_android_starnix_container = "//tools:{{HOST_CPU}}/gen-android-starnix-container",
@@ -95,5 +94,3 @@ fuchsia_toolchain_info(
 sdk_host_tool(name = "ffx")
 
 sdk_host_tool(name = "cmc")
-
-sdk_host_tool(name = "funnel")

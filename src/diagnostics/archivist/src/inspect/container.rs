@@ -5,8 +5,9 @@
 use crate::diagnostics::{GlobalConnectionStats, TRACE_CATEGORY};
 use crate::identity::ComponentIdentity;
 use crate::inspect::collector::{self as collector, InspectData};
-use crate::pipeline::ComponentAllowlist;
+use crate::pipeline::{ComponentAllowlist, PrivacyExplicitOption};
 use diagnostics_data::{self as schema, InspectHandleName};
+use diagnostics_hierarchy::HierarchyMatcher;
 use fidl::endpoints::Proxy;
 use fidl_fuchsia_diagnostics as fdiagnostics;
 use fidl_fuchsia_inspect as finspect;
@@ -14,6 +15,7 @@ use flyweights::FlyStr;
 use fuchsia_async as fasync;
 use fuchsia_inspect::UintProperty;
 use fuchsia_inspect::reader::snapshot::{Snapshot, SnapshotTree};
+use fuchsia_inspect::reader::{BlobFilter, BlobMatcher};
 use fuchsia_trace as ftrace;
 use futures::Stream;
 use futures::channel::oneshot;
@@ -146,32 +148,67 @@ impl InspectArtifactsContainer {
             return None;
         }
 
-        // Verify that dynamic selectors contain an entry that applies to this moniker
-        let mut dynamic_selectors = dynamic_selectors.as_ref().map(|all_components| {
-            all_components
-                .as_ref()
-                .iter()
-                .filter(|s| matches!(identity.moniker.matches_selector(s), Ok(true)))
-                .peekable()
-        });
+        // Dynamic selectors that match this component's moniker and will be evaluated against its
+        // tree names and Inspect hierarchy. If dynamic selectors were provided and none match this
+        // moniker, skip the component.
+        let selectors_matching_moniker = match dynamic_selectors {
+            Some(all_components) => {
+                let matched: Vec<&fdiagnostics::Selector> = identity
+                    .moniker
+                    .match_against_selectors(all_components.as_ref())
+                    .filter_map(|result| match result {
+                        Ok(selector) => Some(selector),
+                        Err(err) => {
+                            log::error!(
+                                moniker:? = identity.moniker, err:?;
+                                "Failed to evaluate client selectors",
+                            );
+                            None
+                        }
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    return None;
+                }
+                Some(matched)
+            }
+            None => None,
+        };
 
-        if let Some(None) = dynamic_selectors.as_mut().map(|s| s.peek()) {
-            return None;
-        }
+        let inspect_handles = self
+            .inspect_handles
+            .values()
+            .filter(|s| {
+                Self::name_filters_satisfied(
+                    s.handle.as_ref(),
+                    selectors_matching_moniker.as_ref().map(|m| m.iter().copied()),
+                )
+            })
+            .map(|s| Arc::downgrade(&s.handle))
+            .collect::<Vec<_>>();
+
+        // TODO(https://fxbug.dev/587988117): Bucket dynamic client selectors by `Selector.tree_names`
+        // (matching `ComponentAllowlist`) instead of merging all moniker-matching selectors into a
+        // single component-wide `HierarchyMatcher`.
+        let dynamic_matcher = match (&selectors_matching_moniker, inspect_handles.is_empty()) {
+            (Some(matched), false) => match HierarchyMatcher::try_from(matched.as_slice()) {
+                Ok(matcher) => Some(Arc::new(matcher)),
+                Err(err) => {
+                    log::error!(
+                        moniker:? = identity.moniker, err:?;
+                        "Failed to create hierarchy matcher",
+                    );
+                    return None;
+                }
+            },
+            _ => None,
+        };
 
         Some(UnpopulatedInspectDataContainer {
             identity: Arc::clone(identity),
             component_allowlist: allowlist,
-            inspect_handles: self
-                .inspect_handles
-                .values()
-                .filter(|s| {
-                    // dynamic_selectors.clone() should just be a clone of the iterator, so as to
-                    // always start at the beginning
-                    Self::name_filters_satisfied(s.handle.as_ref(), dynamic_selectors.clone())
-                })
-                .map(|s| Arc::downgrade(&s.handle))
-                .collect::<Vec<_>>(),
+            dynamic_matcher,
+            inspect_handles,
         })
     }
 
@@ -228,7 +265,7 @@ impl SnapshotData {
         name: Option<InspectHandleName>,
         data: InspectData,
         lazy_child_timeout: Duration,
-        identity: &ComponentIdentity,
+        unpopulated: &UnpopulatedInspectDataContainer,
         parent_trace_id: ftrace::Id,
         timeout_counter: &UintProperty,
     ) -> SnapshotData {
@@ -241,7 +278,7 @@ impl SnapshotData {
             // so we include the nonce as metadata to manually determine relationship.
             "parent_trace_id" => u64::from(parent_trace_id),
             "trace_id" => u64::from(trace_id),
-            "moniker" => identity.to_string().as_ref(),
+            "moniker" => unpopulated.identity.to_string().as_ref(),
             "filename" => name
                     .as_ref()
                     .and_then(InspectHandleName::as_filename)
@@ -253,10 +290,35 @@ impl SnapshotData {
         );
         match data {
             InspectData::Tree(tree) => {
-                match SnapshotTree::try_from_with_timeout(
+                let handle_name =
+                    name.as_ref().map(|name| name.as_ref()).unwrap_or(finspect::DEFAULT_TREE_NAME);
+                let both_matchers;
+                let single_matcher;
+                let blob_filter = match (
+                    unpopulated.component_allowlist.matcher(handle_name),
+                    unpopulated.dynamic_matcher.as_deref(),
+                ) {
+                    // TODO(https://fxbug.dev/596007086): Skip statically `NotFound` handles in
+                    // `InspectArtifactsContainer::create_unpopulated` alongside dynamic name
+                    // filtering so we avoid snapshotting the root VMO and lazy subtrees before
+                    // `reader::filter_single_components_snapshot` discards them.
+                    (PrivacyExplicitOption::NotFound, _) => BlobFilter::DenyAll,
+                    (PrivacyExplicitOption::FilteringDisabled, None) => BlobFilter::AllowAll,
+                    (PrivacyExplicitOption::Found(static_m), Some(dynamic_m)) => {
+                        both_matchers = [BlobMatcher(static_m), BlobMatcher(dynamic_m)];
+                        BlobFilter::IntersectAllowLists(&both_matchers)
+                    }
+                    (PrivacyExplicitOption::Found(matcher), None)
+                    | (PrivacyExplicitOption::FilteringDisabled, Some(matcher)) => {
+                        single_matcher = [BlobMatcher(matcher)];
+                        BlobFilter::IntersectAllowLists(&single_matcher)
+                    }
+                };
+                match SnapshotTree::try_from_with_timeout_and_blob_filter(
                     &tree,
                     lazy_child_timeout,
                     timeout_counter,
+                    blob_filter,
                 )
                 .await
                 {
@@ -326,6 +388,7 @@ pub struct PopulatedInspectDataContainer {
     /// this snapshot's diagnostics schema.
     pub snapshot: SnapshotData,
     pub component_allowlist: ComponentAllowlist,
+    pub dynamic_matcher: Option<Arc<HierarchyMatcher>>,
 }
 
 enum Status {
@@ -388,7 +451,7 @@ impl State {
                             name,
                             data,
                             timeout,
-                            &self.unpopulated.identity,
+                            &self.unpopulated,
                             self.trace_id,
                             self.global_stats.timeout_counter(),
                         )
@@ -397,6 +460,7 @@ impl State {
                             identity: Arc::clone(&self.unpopulated.identity),
                             snapshot,
                             component_allowlist: self.unpopulated.component_allowlist.clone(),
+                            dynamic_matcher: self.unpopulated.dynamic_matcher.clone(),
                         };
                         self.add_elapsed_time(start_time);
                         return Some((result, self));
@@ -418,6 +482,8 @@ pub struct UnpopulatedInspectDataContainer {
     /// Optional hierarchy matcher. If unset, the reader is running
     /// in all-access mode, meaning no matching or filtering is required.
     pub component_allowlist: ComponentAllowlist,
+    /// Dynamic hierarchy matcher built from client-provided selectors matching `identity`.
+    pub dynamic_matcher: Option<Arc<HierarchyMatcher>>,
 }
 
 impl UnpopulatedInspectDataContainer {
@@ -433,7 +499,7 @@ impl UnpopulatedInspectDataContainer {
         let trace_guard = ftrace::async_enter!(
             trace_id,
             TRACE_CATEGORY,
-            c"ReaderServer::stream.populate",
+            c"UnpopulatedInspectDataContainer::populate",
             // An async duration cannot have multiple concurrent child async durations
             // so we include the nonce as metadata to manually determine relationship.
             "parent_trace_id" => u64::from(parent_trace_id),
@@ -506,6 +572,7 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(0, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_none());
     }
 
     #[fuchsia::test]
@@ -521,6 +588,7 @@ mod test {
             )
             .unwrap();
         assert_eq!(2, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_none());
 
         let all_selector = fdiagnostics::Selector {
             tree_names: Some(fdiagnostics::TreeNames::All(fdiagnostics::All {})),
@@ -545,6 +613,7 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(2, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_some());
     }
 
     #[fuchsia::test]
@@ -574,6 +643,7 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(1, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_some());
     }
 
     #[fuchsia::test]
@@ -603,6 +673,7 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(1, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_some());
 
         match container.inspect_handles[0].upgrade().unwrap().as_ref() {
             InspectHandle::Tree { name: Some(n), .. } => assert_eq!(n.as_str(), "a"),
@@ -639,5 +710,25 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(0, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_none());
+    }
+
+    #[fuchsia::test]
+    fn dynamic_matcher_populates_property_filter() {
+        let _executor = fuchsia_async::LocalExecutor::default();
+
+        let selector =
+            selectors::parse_selector::<selectors::VerboseError>("o/k:[name=a]root/child:wanted")
+                .unwrap();
+        let selectors = Some(vec![selector]);
+
+        let iac = inspect_artifacts_container_with_n_trees(["a"]);
+        let container = iac
+            .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
+            .unwrap();
+        assert_eq!(1, container.inspect_handles.len());
+        let matcher = container.dynamic_matcher.expect("dynamic matcher populated");
+        assert!(matcher.matches_property(&["root", "child"], "wanted"));
+        assert!(!matcher.matches_property(&["root", "child"], "unwanted"));
     }
 }

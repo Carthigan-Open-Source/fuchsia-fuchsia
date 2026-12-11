@@ -67,6 +67,12 @@ architectural layer:
   Build with `fx bazel build --config=fuchsia_platform
   //src/developer/debug/zxdump_collector:package` and run `fx test
   zxdump_collector_integration_tests`.
+- **`zxdump_collector/lib/`** ([README.md](./zxdump_collector/lib/README.md)):
+  Standalone Fuchsia zstd core/job archive collector (`StreamZxdump`,
+  `ZxdumpSuspender`). Reuses `//src/developer/debug/debug_agent:zircon_utils`
+  but must not depend on `debug_agent:lib`, `shared`, `ipc`, or Crashpad. Build
+  `//src/developer/debug/zxdump_collector/lib` and run `fx test
+  zxdump_collector_lib_unit_tests`.
 
 Enforce this upward dependency rule across `zxdb/`:
 

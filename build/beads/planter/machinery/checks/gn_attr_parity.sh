@@ -59,10 +59,27 @@ except ImportError:
     rdeps_lib = None
 
 workdir = os.path.abspath(sys.argv[2])
-target_dir = sys.argv[3].strip().strip("/")
+target_dir = (
+    pcl.normalize_target_dir(sys.argv[3], workdir=workdir)
+    if pcl is not None
+    else sys.argv[3].strip().strip("/")
+)
+git_root, repo_prefix = (
+    pcl.resolve_git_context(
+        workdir, target_dirs=[target_dir] if target_dir else None
+    )
+    if pcl is not None
+    else (workdir, "")
+)
 change_base = (
     os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-    or (pcl.resolve_change_base(workdir) if pcl is not None else "")
+    or (
+        pcl.resolve_change_base(
+            workdir, target_dirs=[target_dir] if target_dir else None
+        )
+        if pcl is not None
+        else ""
+    )
     or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
     or "HEAD"
 )
@@ -104,10 +121,37 @@ WITH_UNIT_TESTS = re.compile(r"(?<![\w.])with_unit_tests\s*=\s*true\b")
 
 
 def git(args):
+    if pcl is not None:
+        return pcl.git_output(git_root, args, default=None)
     try:
-        return subprocess.run(["git", "-C", workdir] + args, capture_output=True, text=True, check=True).stdout
+        return subprocess.run(
+            ["git", "-C", git_root] + args,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
     except Exception:
         return None
+
+
+def git_ws_lines(args):
+    if pcl is not None:
+        return pcl.git_ws_lines(git_root, args, repo_prefix=repo_prefix)
+    return [l.strip() for l in (git(args) or "").splitlines() if l.strip()]
+
+
+def git_show(ref, ws_path):
+    if pcl is not None:
+        return pcl.git_show(
+            git_root, ref, ws_path, repo_prefix=repo_prefix, default=None
+        )
+    return git(["show", f"{ref}:{ws_path}"])
+
+
+def to_repo_pathspecs(ws_paths):
+    if pcl is not None:
+        return pcl.to_repo_pathspecs(ws_paths, repo_prefix)
+    return [p for p in ws_paths if p]
 
 
 # Extract same-file GN `template("<name>")` inner target bodies so invocations of local
@@ -617,17 +661,23 @@ def check_unrequested_gn_conditions(gn_rel, pkg, before, after):
             pass
         head_sha = (git(["rev-parse", "HEAD"]) or "").strip()
         base_sha = (git(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or "").strip()
-        head_touched = set(
-            (
-                git(["diff", "--name-only", "HEAD~1", "HEAD", "--", bz_rel, gn_rel])
-                or ""
-            ).splitlines()
+        pair_specs = to_repo_pathspecs([bz_rel, gn_rel])
+        head_touched = (
+            set(
+                git_ws_lines(
+                    ["diff", "--name-only", "HEAD~1", "HEAD", "--"] + pair_specs
+                )
+            )
+            if pair_specs
+            else set()
         )
+        bz_specs = to_repo_pathspecs([bz_rel])
         bz_untracked = bool(
-            (
-                git(["ls-files", "--others", "--exclude-standard", "--", bz_rel])
-                or ""
-            ).strip()
+            git_ws_lines(
+                ["ls-files", "--others", "--exclude-standard", "--"] + bz_specs
+            )
+            if bz_specs
+            else []
         )
         has_task_commit = bool(
             head_sha
@@ -1150,11 +1200,9 @@ def check_testonly_dropped_from_gn(
             f'Restore `testonly = True` on `{bt_rule}(name = "{bt_name}")` in '
             f"'{bazel_rel}' and re-run `fx bazel2gn -d {pkg}` so `{gn_rel}` "
             "preserves `testonly = true` from the change base. If `testonly` was "
-            "dropped for an `fx_package` assembly cutover that cannot proceed "
-            "(for example, because a packaged binary links a dual-built "
-            "`rustc_dylib` that would duplicate the shared library in BlobFS and "
-            "exceed release size creep budgets), keep the `fuchsia_package` in "
-            "`BUILD.gn` bridged via `//bundles/assembly/bazel_inputs/...`, keep "
+            "dropped for an `fx_package` assembly cutover that cannot proceed, "
+            "keep the `fuchsia_package` in `BUILD.gn` bridged via "
+            "`//bundles/assembly/bazel_inputs/...`, keep "
             f"`testonly = True` on `{bt_name}`, and set `disputed_findings: []`."
         ),
     }
@@ -1999,11 +2047,20 @@ def check_undeclared_cc_local_headers(pkg):
 
 env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
 if env_changed:
-    changed = [p.strip() for p in env_changed.splitlines() if p.strip()]
+    changed = (
+        pcl.normalize_workspace_paths(
+            env_changed.splitlines(),
+            workdir,
+            git_root=git_root,
+            repo_prefix=repo_prefix,
+        )
+        if pcl is not None
+        else [p.strip() for p in env_changed.splitlines() if p.strip()]
+    )
 else:
-    changed = (git(["diff", "--name-only", change_base]) or "").split() + (
-        git(["ls-files", "--others", "--exclude-standard"]) or ""
-    ).split()
+    changed = git_ws_lines(["diff", "--name-only", change_base]) + git_ws_lines(
+        ["ls-files", "--others", "--exclude-standard"]
+    )
 head_subj = (git(["log", "-1", "--format=%s", "HEAD"]) or "").strip()
 # Commit subject tags identifying the task's own migration commit at HEAD.
 MIGRATION_SUBJECT_PREFIXES = ("[bazel_migration]", "[bazel2gn]", "[bazel]")
@@ -2014,11 +2071,13 @@ parent_sha = (git(["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]) or ""
 
 # Check whether `anc` is a git ancestor of `desc` in the checkout.
 def _is_git_ancestor(anc, desc):
+    if pcl is not None:
+        return pcl.git_is_ancestor(git_root, anc, desc)
     if not anc or not desc:
         return False
     return (
         subprocess.run(
-            ["git", "-C", workdir, "merge-base", "--is-ancestor", anc, desc],
+            ["git", "-C", git_root, "merge-base", "--is-ancestor", anc, desc],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ).returncode
@@ -2038,12 +2097,12 @@ if head_subj.startswith(MIGRATION_SUBJECT_PREFIXES) and (
         and _is_git_ancestor(base_sha, parent_sha)
     )
 ):
-    head_files = (git(["diff", "--name-only", "HEAD~1", "HEAD"]) or "").split()
+    head_files = git_ws_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
     if not target_dir or any(p.startswith(target_dir + "/") for p in head_files):
         change_base = "HEAD~1"
-        changed = head_files + (
-            git(["ls-files", "--others", "--exclude-standard"]) or ""
-        ).split()
+        changed = head_files + git_ws_lines(
+            ["ls-files", "--others", "--exclude-standard"]
+        )
 dirs = {target_dir} if target_dir else set()
 for p in changed:
     if os.path.basename(p) in ("BUILD.gn", "BUILD.bazel") and os.path.dirname(p):
@@ -2674,11 +2733,11 @@ findings = []
 for pkg in sorted(d for d in dirs if d):
     findings.extend(check_undeclared_cc_local_headers(pkg))
     gn_rel = f"{pkg}/BUILD.gn"
-    before = git(["show", f"{change_base}:{gn_rel}"])
+    before = git_show(change_base, gn_rel)
     now_path = os.path.join(workdir, gn_rel)
     after = open(now_path, encoding="utf-8").read() if os.path.isfile(now_path) else None
     if head_subj.startswith(MIGRATION_SUBJECT_PREFIXES):
-        prev_gn = git(["show", f"HEAD~1:{gn_rel}"])
+        prev_gn = git_show("HEAD~1", gn_rel)
         if prev_gn and prev_gn != after and (
             not before
             or before == after
@@ -2823,7 +2882,7 @@ for pkg in sorted(d for d in dirs if d):
         if bazel_tree is not None:
             after_top_lists = parse_gn_top_list_vars(after) if after else {}
             pkg_def_testonly = bazel_has_default_testonly(bazel_tree)
-            before_bazel_src = git(["show", f"{change_base}:{bazel_rel}"])
+            before_bazel_src = git_show(change_base, bazel_rel)
             if (
                 before_bazel_src is not None
                 and os.path.isfile(bazel_path)
@@ -2834,7 +2893,7 @@ for pkg in sorted(d for d in dirs if d):
                 except OSError:
                     cur_bz_src = None
                 if before_bazel_src == cur_bz_src:
-                    prev_bz = git(["show", f"HEAD~1:{bazel_rel}"])
+                    prev_bz = git_show("HEAD~1", bazel_rel)
                     if prev_bz is not None and prev_bz != cur_bz_src:
                         before_bazel_src = prev_bz
             before_bazel_targets = {}
@@ -2993,29 +3052,39 @@ def check_rust_test_output_name_collision():
             out_name = out_m.group(1) if out_m else t_name.replace("-", "_")
 
             # Search other BUILD.gn files for targets producing the same root_out_dir binary
-            try:
-                res = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        workdir,
-                        "grep",
-                        "-l",
-                        f'"{out_name}"',
-                        "--",
-                        ":(glob)**/BUILD.gn",
-                    ],
-                    capture_output=True,
-                    text=True,
+            if pcl is not None:
+                grep_hits = pcl.git_grep_ws_files(
+                    workdir,
+                    ["-l", f'"{out_name}"', "--", ":(glob)**/BUILD.gn"],
+                    git_root=git_root,
+                    repo_prefix=repo_prefix,
                     timeout=15,
                 )
-                candidate_files = [
-                    p.strip()
-                    for p in res.stdout.splitlines()
-                    if p.strip() and p.strip() != gn_rel
-                ]
-            except Exception:
-                candidate_files = []
+                candidate_files = [p for p in grep_hits if p != gn_rel]
+            else:
+                try:
+                    res = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            git_root,
+                            "grep",
+                            "-l",
+                            f'"{out_name}"',
+                            "--",
+                            ":(glob)**/BUILD.gn",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    candidate_files = [
+                        p.strip()
+                        for p in res.stdout.splitlines()
+                        if p.strip() and p.strip() != gn_rel
+                    ]
+                except Exception:
+                    candidate_files = []
 
             colliding_file = None
             target_pat = re.compile(
@@ -3045,28 +3114,41 @@ def check_rust_test_output_name_collision():
                 if cm and cm.group(1).replace("-", "_") != stem.replace("-", "_"):
                     lib_crate = cm.group(1).replace("-", "_")
             if not colliding_file and lib_crate:
-                try:
-                    lres = subprocess.run(
-                        [
-                            "git",
-                            "-C",
-                            workdir,
-                            "grep",
-                            "-l",
-                            f'rustc_library("{stem}")',
-                            "--",
-                            ":(glob)**/BUILD.gn",
-                        ],
-                        capture_output=True,
-                        text=True,
+                if pcl is not None:
+                    lib_hits = pcl.git_grep_ws_files(
+                        workdir,
+                        ["-l", f'rustc_library("{stem}")', "--", ":(glob)**/BUILD.gn"],
+                        git_root=git_root,
+                        repo_prefix=repo_prefix,
                         timeout=15,
                     )
-                    for p in lres.stdout.splitlines():
-                        if p.strip() and p.strip() != gn_rel:
-                            colliding_file = p.strip()
+                    for p in lib_hits:
+                        if p != gn_rel:
+                            colliding_file = p
                             break
-                except Exception:
-                    pass
+                else:
+                    try:
+                        lres = subprocess.run(
+                            [
+                                "git",
+                                "-C",
+                                git_root,
+                                "grep",
+                                "-l",
+                                f'rustc_library("{stem}")',
+                                "--",
+                                ":(glob)**/BUILD.gn",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        for p in lres.stdout.splitlines():
+                            if p.strip() and p.strip() != gn_rel:
+                                colliding_file = p.strip()
+                                break
+                    except Exception:
+                        pass
 
             if colliding_file:
                 suggested_out = (
@@ -3117,16 +3199,16 @@ DISABLE_RUSTDOC_TRUE_RE = re.compile(r"(?<![\w.])disable_rustdoc\s*=\s*true\b")
 
 def _collect_changed_gn_files_for_rustdoc():
     paths = set()
-    diff_out = git(["diff", "--name-only", change_base]) or ""
-    for rel in diff_out.splitlines():
-        rel = rel.strip()
+    for rel in git_ws_lines(["diff", "--name-only", change_base]):
         if rel == "BUILD.gn" or rel.endswith("/BUILD.gn"):
             paths.add(rel)
     raw_tdirs = os.environ.get("PLANTER_TARGET_DIRS", "") or target_dir
-    for td in re.split(r"[\s,]+", raw_tdirs):
-        td = td.strip().strip("/")
-        if td:
-            paths.add(f"{td}/BUILD.gn")
+    for td in (
+        pcl.parse_target_dirs(raw_tdirs, workdir)
+        if pcl is not None
+        else [d.strip().strip("/") for d in re.split(r"[\s,]+", raw_tdirs) if d.strip().strip("/")]
+    ):
+        paths.add(f"{td}/BUILD.gn")
     return sorted(paths)
 
 
@@ -3135,7 +3217,7 @@ def check_retained_gn_disable_rustdoc():
         gn_abs = os.path.join(workdir, gn_rel)
         if not os.path.isfile(gn_abs):
             continue
-        before_txt = git(["show", f"{change_base}:{gn_rel}"])
+        before_txt = git_show(change_base, gn_rel)
         if not before_txt or "disable_rustdoc" not in before_txt:
             continue
         try:

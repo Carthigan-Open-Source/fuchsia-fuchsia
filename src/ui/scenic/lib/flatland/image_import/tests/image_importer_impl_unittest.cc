@@ -806,6 +806,27 @@ class ImageImporterImplTest : public gtest::RealLoopFixture {
         inspector_.GetRoot().CreateChild("image_import"), raw_policy);
   }
 
+  void RunWhileHoldingAllImporterMutexes(fit::closure fn) {
+    libsync::Completion helper_locked;
+    libsync::Completion main_done;
+    std::atomic<bool> timed_out{false};
+    std::thread helper([&] {
+      auto coll_lock = ImageImporterImplTestPeer::LockCollectionsMutex(*importer_);
+      auto qlock = ImageImporterImplTestPeer::LockQueueMutex(*importer_);
+      auto plock = ImageImporterImplTestPeer::LockPendingSignalMutex(*importer_);
+      auto glock = ImageImporterImplTestPeer::LockMainDispatcherGateMutex(*importer_);
+      helper_locked.Signal();
+      if (main_done.Wait(zx::sec(5)) != ZX_OK) {
+        timed_out.store(true, std::memory_order_relaxed);
+      }
+    });
+    helper_locked.Wait();
+    fn();
+    main_done.Signal();
+    helper.join();
+    EXPECT_FALSE(timed_out.load(std::memory_order_relaxed));
+  }
+
   struct RegisteredCollection {
     allocation::GlobalBufferCollectionId id = 0;
     uint64_t sysmem_index = 0;
@@ -4589,63 +4610,300 @@ TEST_F(ImageImporterImplTest, SteadySceneTakesNoImporterMutexesOnMain) {
   ASSERT_EQ(gpu_img->display_state(), ImportState::kUnsupported);
   ASSERT_EQ(gpu_img->gpu_state(), ImportState::kReady);
 
-  libsync::Completion helper_locked;
-  libsync::Completion main_done;
-  std::atomic<bool> timed_out{false};
-  std::thread helper([&] {
-    auto coll_lock = ImageImporterImplTestPeer::LockCollectionsMutex(*importer_);
-    auto qlock = ImageImporterImplTestPeer::LockQueueMutex(*importer_);
-    auto plock = ImageImporterImplTestPeer::LockPendingSignalMutex(*importer_);
-    auto glock = ImageImporterImplTestPeer::LockMainDispatcherGateMutex(*importer_);
-    helper_locked.Signal();
-    if (main_done.Wait(zx::sec(5)) != ZX_OK) {
-      timed_out.store(true, std::memory_order_relaxed);
-    }
-  });
-  helper_locked.Wait();
-
-  // Direct-to-display steady cycle (including `PrepareForGpuComposition()`).
-  ImportedImage* disp_arr[] = {disp_img.get()};
-  EXPECT_FALSE(importer_->SignalWhenReady(disp_arr).is_valid());
-  importer_->BeginFrame();
-  EXPECT_EQ(importer_->CheckDisplayStates(disp_arr), FrameOutcome::kDirect);
-  EXPECT_EQ(importer_->PrepareForDirectToDisplay(disp_arr), FrameOutcome::kDirect);
-  importer_->PrepareForGpuComposition(disp_arr);
-  const zx::time frame_now = async::Now(dispatcher());
-  importer_->OnFrameCommitted(FrameReport{
-      .outcome = FrameOutcome::kDirect,
-      .images = disp_arr,
-      .config_stamp = display::WireConfigStamp{10},
-      .target_presentation_time = frame_now + zx::msec(8),
-      .vsync_interval = zx::msec(8),
-  });
-  importer_->OnVsync(display::WireConfigStamp{10}, frame_now + zx::sec(1));
-  importer_->OnCpuWorkDone();
-  RunLoopUntilIdle();
-
-  // Steady GPU-only scene across repeated `OnFrameCommitted()` -> `SignalWhenReady()` cycles must
-  // also take none of the importer's mutexes when `queued_jobs_ == 0`.
-  ImportedImage* gpu_arr[] = {gpu_img.get()};
-  for (uint64_t stamp = 11; stamp <= 13; ++stamp) {
-    EXPECT_FALSE(importer_->SignalWhenReady(gpu_arr).is_valid());
+  RunWhileHoldingAllImporterMutexes([&] {
+    // Direct-to-display steady cycle (including `PrepareForGpuComposition()`).
+    ImportedImage* disp_arr[] = {disp_img.get()};
+    EXPECT_FALSE(importer_->SignalWhenReady(disp_arr).is_valid());
     importer_->BeginFrame();
-    EXPECT_EQ(importer_->CheckDisplayStates(gpu_arr), FrameOutcome::kGpuOnlyImage);
-    importer_->PrepareForGpuComposition(gpu_arr);
+    EXPECT_EQ(importer_->CheckDisplayStates(disp_arr), FrameOutcome::kDirect);
+    EXPECT_EQ(importer_->PrepareForDirectToDisplay(disp_arr), FrameOutcome::kDirect);
+    importer_->PrepareForGpuComposition(disp_arr);
+    const zx::time frame_now = async::Now(dispatcher());
     importer_->OnFrameCommitted(FrameReport{
-        .outcome = FrameOutcome::kGpuOnlyImage,
-        .images = gpu_arr,
-        .config_stamp = display::WireConfigStamp{stamp},
+        .outcome = FrameOutcome::kDirect,
+        .images = disp_arr,
+        .config_stamp = display::WireConfigStamp{10},
         .target_presentation_time = frame_now + zx::msec(8),
         .vsync_interval = zx::msec(8),
     });
-    importer_->OnVsync(display::WireConfigStamp{stamp}, frame_now + zx::msec(16));
+    importer_->OnVsync(display::WireConfigStamp{10}, frame_now + zx::sec(1));
     importer_->OnCpuWorkDone();
     RunLoopUntilIdle();
-  }
 
-  main_done.Signal();
-  helper.join();
-  EXPECT_FALSE(timed_out.load(std::memory_order_relaxed));
+    // Steady GPU-only scene across repeated `OnFrameCommitted()` -> `SignalWhenReady()` cycles must
+    // also take none of the importer's mutexes when `queued_jobs_ == 0`.
+    ImportedImage* gpu_arr[] = {gpu_img.get()};
+    for (uint64_t stamp = 11; stamp <= 13; ++stamp) {
+      EXPECT_FALSE(importer_->SignalWhenReady(gpu_arr).is_valid());
+      importer_->BeginFrame();
+      EXPECT_EQ(importer_->CheckDisplayStates(gpu_arr), FrameOutcome::kGpuOnlyImage);
+      importer_->PrepareForGpuComposition(gpu_arr);
+      importer_->OnFrameCommitted(FrameReport{
+          .outcome = FrameOutcome::kGpuOnlyImage,
+          .images = gpu_arr,
+          .config_stamp = display::WireConfigStamp{stamp},
+          .target_presentation_time = frame_now + zx::msec(8),
+          .vsync_interval = zx::msec(8),
+      });
+      importer_->OnVsync(display::WireConfigStamp{stamp}, frame_now + zx::msec(16));
+      importer_->OnCpuWorkDone();
+      RunLoopUntilIdle();
+    }
+  });
+}
+
+TEST_F(ImageImporterImplTest, UnpresentedSpareImageTakesNoMutexOnActiveFrames) {
+  for (const NeverShownImports mode : {NeverShownImports::kWhenIdle, NeverShownImports::kNever}) {
+    SCOPED_TRACE(::testing::Message() << "never_shown_imports=" << static_cast<uint32_t>(mode));
+    ImageImporterImpl::Config cfg;
+    cfg.never_shown_imports = mode;
+    cfg.idle_after = zx::msec(50);
+    CreateImporter(cfg);
+
+    auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+    auto gpu_coll =
+        RegisterCollection(CollectionSpec{.display_branch_succeeds = false, .buffer_count = 1});
+    ASSERT_TRUE(disp_coll.registered_ok);
+    ASSERT_TRUE(gpu_coll.registered_ok);
+
+    auto disp_img =
+        importer_->ImportImage(MakeMetadata(disp_coll.id, 0), ImageReadinessPolicy::kWaitForImports,
+                               reply_holder_, nullptr);
+    auto gpu_img =
+        importer_->ImportImage(MakeMetadata(gpu_coll.id, 0), ImageReadinessPolicy::kWaitForImports,
+                               reply_holder_, nullptr);
+    ImportedImage* init_arr[] = {disp_img.get(), gpu_img.get()};
+    zx::event ev = importer_->SignalWhenReady(init_arr);
+    if (ev.is_valid()) {
+      RunLoopUntil([&] {
+        return ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK;
+      });
+    }
+    RunLoopUntilIdle();
+    ASSERT_EQ(disp_img->display_state(), ImportState::kReady);
+    ASSERT_EQ(disp_img->gpu_state(), ImportState::kReady);
+    ASSERT_EQ(gpu_img->display_state(), ImportState::kUnsupported);
+    ASSERT_EQ(gpu_img->gpu_state(), ImportState::kReady);
+
+    // Import a spare swapchain buffer (`frame_stamp == 0`) while active (`idle_ == false`).
+    // Both display and GPU jobs remain queued, keeping `queued_jobs_ > 0` while
+    // `named_queued_jobs_ == 0`.
+    auto spare_img =
+        importer_->ImportImage(MakeMetadata(disp_coll.id, 1), ImageReadinessPolicy::kWaitForImports,
+                               reply_holder_, nullptr);
+    ASSERT_EQ(spare_img->display_state(), ImportState::kQueued);
+    ASSERT_EQ(spare_img->gpu_state(), ImportState::kQueued);
+    ASSERT_EQ(spare_img->frame_stamp(), 0u);
+
+    RunWhileHoldingAllImporterMutexes([&] {
+      // Active direct-to-display and GPU-only frames + vsyncs (`< idle_after`) + `OnCpuWorkDone()`
+      // must take none of the importer's mutexes even while `spare_img` sits queued.
+      ImportedImage* disp_arr[] = {disp_img.get()};
+      ImportedImage* gpu_arr[] = {gpu_img.get()};
+      for (uint64_t stamp = 1; stamp <= 3; ++stamp) {
+        const zx::time frame_now = async::Now(dispatcher());
+        EXPECT_FALSE(importer_->SignalWhenReady(disp_arr).is_valid());
+        importer_->BeginFrame();
+        EXPECT_EQ(importer_->CheckDisplayStates(disp_arr), FrameOutcome::kDirect);
+        EXPECT_EQ(importer_->PrepareForDirectToDisplay(disp_arr), FrameOutcome::kDirect);
+        importer_->OnFrameCommitted(FrameReport{
+            .outcome = FrameOutcome::kDirect,
+            .images = disp_arr,
+            .config_stamp = display::WireConfigStamp{stamp},
+            .target_presentation_time = frame_now + zx::msec(8),
+            .vsync_interval = zx::msec(8),
+        });
+        importer_->OnCpuWorkDone();
+        importer_->OnVsync(display::WireConfigStamp{stamp}, frame_now + zx::msec(8));
+        RunLoopUntilIdle();
+
+        EXPECT_FALSE(importer_->SignalWhenReady(gpu_arr).is_valid());
+        importer_->BeginFrame();
+        EXPECT_EQ(importer_->CheckDisplayStates(gpu_arr), FrameOutcome::kGpuOnlyImage);
+        importer_->PrepareForGpuComposition(gpu_arr);
+        importer_->OnFrameCommitted(FrameReport{
+            .outcome = FrameOutcome::kGpuOnlyImage,
+            .images = gpu_arr,
+            .config_stamp = display::WireConfigStamp{stamp + 10},
+            .target_presentation_time = frame_now + zx::msec(16),
+            .vsync_interval = zx::msec(8),
+        });
+        importer_->OnCpuWorkDone();
+        importer_->OnVsync(display::WireConfigStamp{stamp + 10}, frame_now + zx::msec(16));
+        RunLoopUntilIdle();
+      }
+
+      if (mode == NeverShownImports::kNever) {
+        // Under `kNever`, even a vsync past `idle_after` must stay lock-free and leave `spare_img`
+        // queued on both sides.
+        importer_->OnVsync(display::WireConfigStamp{13}, async::Now(dispatcher()) + zx::sec(1));
+        RunLoopUntilIdle();
+      }
+    });
+    EXPECT_EQ(spare_img->display_state(), ImportState::kQueued);
+    EXPECT_EQ(spare_img->gpu_state(), ImportState::kQueued);
+
+    if (mode == NeverShownImports::kWhenIdle) {
+      // Once `idle_after` elapses on a vsync, `spare_img` becomes eligible and pre-imports cleanly.
+      importer_->OnVsync(display::WireConfigStamp{13}, async::Now(dispatcher()) + zx::sec(1));
+      RunLoopUntil([&] {
+        return spare_img->display_state() == ImportState::kReady &&
+               spare_img->gpu_state() == ImportState::kReady;
+      });
+    }
+  }
+}
+
+TEST_F(ImageImporterImplTest, OnGpuOnlyImagePresentedTakesNoMutexWithOnlySpareQueued) {
+  ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kWhenIdle;
+  cfg.idle_after = zx::msec(50);
+  CreateImporter(cfg);
+
+  auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
+  ASSERT_TRUE(disp_coll.registered_ok);
+
+  // Queue a never-presented spare image (`frame_stamp == 0`) while active (`idle_ == false`),
+  // so `queued_jobs_ > 0` while `named_queued_jobs_ == 0`.
+  auto spare_img = importer_->ImportImage(
+      MakeMetadata(disp_coll.id, 0), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  ASSERT_EQ(spare_img->display_state(), ImportState::kQueued);
+  ASSERT_EQ(spare_img->gpu_state(), ImportState::kQueued);
+
+  RunWhileHoldingAllImporterMutexes([&] {
+    // `OnGpuOnlyImagePresented()` must see `!HasEligibleQueuedJobs()` and return without
+    // acquiring any importer mutex.
+    ImageImporterImplTestPeer::OnGpuOnlyImagePresented(*importer_);
+  });
+  EXPECT_EQ(spare_img->display_state(), ImportState::kQueued);
+  EXPECT_EQ(spare_img->gpu_state(), ImportState::kQueued);
+}
+
+TEST_F(ImageImporterImplTest, OnVsyncDispatchesDeferredNamedDisplayJobWhenGpuQueueEmpty) {
+  for (const NeverShownImports mode : {NeverShownImports::kNever, NeverShownImports::kWhenIdle}) {
+    SCOPED_TRACE(::testing::Message() << "never_shown_imports=" << static_cast<uint32_t>(mode));
+    ImageImporterImpl::Config cfg;
+    cfg.never_shown_imports = mode;
+    cfg.import_kinds = ImportKinds::kConcurrent;
+    cfg.idle_after = zx::sec(10);
+    cfg.worker_pool_size = 1;
+    CreateImporter(cfg);
+
+    auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 2});
+    ASSERT_TRUE(disp_coll.registered_ok);
+
+    // Prepare one ready image so we can commit a frame and activate post-commit display deferral.
+    auto committed_img =
+        importer_->ImportImage(MakeMetadata(disp_coll.id, 0), ImageReadinessPolicy::kWaitForImports,
+                               reply_holder_, nullptr);
+    ImportedImage* committed_arr[] = {committed_img.get()};
+    zx::event init_ev = importer_->SignalWhenReady(committed_arr);
+    if (init_ev.is_valid()) {
+      RunLoopUntil([&] {
+        return init_ev.wait_one(ZX_EVENT_SIGNALED, zx::time::infinite_past(), nullptr) == ZX_OK;
+      });
+    }
+    RunLoopUntilIdle();
+
+    const zx::time frame_now = async::Now(dispatcher());
+    importer_->BeginFrame();
+    importer_->OnFrameCommitted(FrameReport{
+        .outcome = FrameOutcome::kDirect,
+        .images = committed_arr,
+        .config_stamp = display::WireConfigStamp{1},
+        .target_presentation_time = frame_now + zx::sec(10),
+        .vsync_interval = zx::sec(10),
+    });
+
+    // Stamp a second image while display imports are deferred. Its GPU job completes on the worker,
+    // leaving only `display_queue_` with a named job (`gpu_queue_` empty).
+    auto named_img = importer_->ImportImage(
+        MakeMetadata(disp_coll.id, 1), ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+    ImportedImage* named_arr[] = {named_img.get()};
+    EXPECT_FALSE(importer_->SignalWhenReady(named_arr).is_valid());
+    RunLoopUntil([&] { return named_img->gpu_state() == ImportState::kReady; });
+    RunLoopUntilIdle();
+    ASSERT_EQ(named_img->display_state(), ImportState::kQueued);
+    ASSERT_NE(named_img->frame_stamp(), 0u);
+
+    // Delivering vsync for the committed stamp (well before `idle_after` so `kWhenIdle` stays
+    // active) must see the named job in `display_queue_` and dispatch it to `kReady`.
+    importer_->OnVsync(display::WireConfigStamp{1}, frame_now + zx::msec(8));
+    RunLoopUntil([&] { return named_img->display_state() == ImportState::kReady; });
+  }
+}
+
+TEST_F(ImageImporterImplTest, RunDispatcherTakesNoMutexWhenIdleClearedBeforePostedTaskRuns) {
+  ImageImporterImpl::Config cfg;
+  cfg.enable_direct_to_display = false;
+  cfg.never_shown_imports = NeverShownImports::kWhenIdle;
+  cfg.idle_after = zx::msec(50);
+  cfg.worker_pool_size = 0;
+  CreateImporter(cfg);
+
+  auto coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
+  ASSERT_TRUE(coll.registered_ok);
+
+  auto spare_img = importer_->ImportImage(
+      MakeMetadata(coll.id, 0), ImageReadinessPolicy::kWaitForImports, reply_holder_, nullptr);
+  ASSERT_EQ(spare_img->gpu_state(), ImportState::kQueued);
+  ASSERT_EQ(spare_img->frame_stamp(), 0u);
+
+  // An idle vsync sets `idle_ = true` and posts `RunDispatcher()`, without pumping the loop.
+  importer_->OnVsync(display::WireConfigStamp{1}, async::Now(dispatcher()) + zx::sec(1));
+  ASSERT_TRUE(ImageImporterImplTestPeer::DispatchPosted(*importer_));
+
+  // A committed frame clears `idle_` back to `false` before the posted `RunDispatcher()` runs.
+  const zx::time frame_now = async::Now(dispatcher());
+  importer_->OnFrameCommitted(FrameReport{
+      .outcome = FrameOutcome::kGpuForced,
+      .images = {},
+      .config_stamp = display::WireConfigStamp{2},
+      .target_presentation_time = frame_now + zx::msec(8),
+      .vsync_interval = zx::msec(8),
+  });
+
+  // Pumping the already-posted `RunDispatcher()` task must hit `!HasEligibleQueuedJobs()` and
+  // return without taking any importer mutex or claiming `spare_img`.
+  RunWhileHoldingAllImporterMutexes([&] { RunLoopUntilIdle(); });
+  EXPECT_EQ(spare_img->gpu_state(), ImportState::kQueued);
+}
+
+TEST_F(ImageImporterImplTest,
+       OnFrameCommittedTakesNoMutexForAlreadyStampedOptimisticImageWithGpuQueued) {
+  ImageImporterImpl::Config cfg;
+  cfg.never_shown_imports = NeverShownImports::kNever;
+  cfg.worker_pool_size = 0;
+  CreateImporter(cfg);
+
+  auto disp_coll = RegisterCollection(CollectionSpec{.buffer_count = 1});
+  ASSERT_TRUE(disp_coll.registered_ok);
+
+  auto img = importer_->ImportImage(MakeMetadata(disp_coll.id, 0),
+                                    ImageReadinessPolicy::kOptimistic, reply_holder_, nullptr);
+  ImportedImage* arr[] = {img.get()};
+  EXPECT_FALSE(importer_->SignalWhenReady(arr).is_valid());
+  ASSERT_NE(img->frame_stamp(), 0u);
+
+  // Complete only the display import on the frame path, leaving the GPU job `kQueued`.
+  importer_->BeginFrame();
+  ASSERT_EQ(importer_->PrepareForDirectToDisplay(arr), FrameOutcome::kDirect);
+  ASSERT_EQ(img->display_state(), ImportState::kReady);
+  ASSERT_EQ(img->gpu_state(), ImportState::kQueued);
+
+  // Because `img` is already stamped (`frame_stamp() != 0`), `OnFrameCommitted()` must skip
+  // locking `queue_mutex_` even though `img`'s GPU job is still queued.
+  const zx::time frame_now = async::Now(dispatcher());
+  RunWhileHoldingAllImporterMutexes([&] {
+    importer_->OnFrameCommitted(FrameReport{
+        .outcome = FrameOutcome::kDirect,
+        .images = arr,
+        .config_stamp = display::WireConfigStamp{1},
+        .target_presentation_time = frame_now + zx::msec(8),
+        .vsync_interval = zx::msec(8),
+    });
+  });
+  EXPECT_EQ(img->gpu_state(), ImportState::kQueued);
 }
 
 TEST_F(ImageImporterImplTest,

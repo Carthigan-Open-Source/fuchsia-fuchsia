@@ -26,7 +26,7 @@ int main() {
 
   // Create and serve the InteractiveGuest
   bool already_bound = false;
-  interactive_guest::InteractiveGuestImpl interactive_guest_impl(loop);
+  interactive_guest::InteractiveGuestImpl interactive_guest_impl;
   const auto incoming_request_handler = [dispatcher, &interactive_guest_impl, &already_bound](
                                             fidl::ServerEnd<InteractiveGuest> server_end) {
     FX_LOGS(INFO) << "Incoming connection for " << fidl::DiscoverableProtocolName<InteractiveGuest>;

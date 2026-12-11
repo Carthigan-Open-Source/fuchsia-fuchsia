@@ -32,6 +32,36 @@ namespace internal {
   };
 }
 
+::test_drivertwoway::ChannelBaseEchoRequest WireNaturalConversionTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::test_drivertwoway::ChannelBaseEchoRequest>::ToNatural(::test_drivertwoway::wire::ChannelBaseEchoRequest src) {
+  return ::test_drivertwoway::ChannelBaseEchoRequest(WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.val)));
+}
+::test_drivertwoway::wire::ChannelBaseEchoRequest WireNaturalConversionTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::test_drivertwoway::ChannelBaseEchoRequest>::ToWire(fidl::AnyArena& arena, ::test_drivertwoway::ChannelBaseEchoRequest src) {
+  return ::test_drivertwoway::wire::ChannelBaseEchoRequest{
+      .val = WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.val())),
+  };
+}
+
+::test_drivertwoway::ChannelBaseEchoResponse WireNaturalConversionTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::test_drivertwoway::ChannelBaseEchoResponse>::ToNatural(::test_drivertwoway::wire::ChannelBaseEchoResponse src) {
+  return ::test_drivertwoway::ChannelBaseEchoResponse(WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.val)));
+}
+::test_drivertwoway::wire::ChannelBaseEchoResponse WireNaturalConversionTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::test_drivertwoway::ChannelBaseEchoResponse>::ToWire(fidl::AnyArena& arena, ::test_drivertwoway::ChannelBaseEchoResponse src) {
+  return ::test_drivertwoway::wire::ChannelBaseEchoResponse{
+      .val = WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.val())),
+  };
+}
+
+#if __FIDL_SUPPORT_HANDLES
+
+::fidl::Response<::test_drivertwoway::ChannelBase::Echo> WireNaturalConversionTraits<::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo>, ::fidl::Response<::test_drivertwoway::ChannelBase::Echo>>::ToNatural(::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo> src) {
+  return ::fidl::Response<::test_drivertwoway::ChannelBase::Echo>(
+      WireNaturalConversionTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::test_drivertwoway::ChannelBaseEchoResponse>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo> WireNaturalConversionTraits<::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo>, ::fidl::Response<::test_drivertwoway::ChannelBase::Echo>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_drivertwoway::ChannelBase::Echo> src) {
+  return ::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo>(
+      WireNaturalConversionTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::test_drivertwoway::ChannelBaseEchoResponse>::ToWire(arena, std::move(src)));
+}
+
+#endif  // __FIDL_SUPPORT_HANDLES
 #pragma clang diagnostic pop
 
 }  // namespace internal

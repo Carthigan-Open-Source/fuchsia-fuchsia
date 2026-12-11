@@ -133,7 +133,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             ),
             (
                 "-Cprofile-use=../../some/custom/profile.data",
-                "-Cprofile-use=<GENERATED>/pgo.profdata",
+                "-Cprofile-use=../../some/custom/profile.data",
             ),
             ("-ldylib=heapdump_instrumentation", ""),
             # Linker args normalization
@@ -146,6 +146,14 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 expected,
                 msg=f"For input '{arg}'",
             )
+        self.assertEqual(
+            normalize_rustc_args.normalize_rustc_arg(
+                "-Cprofile-use=../../some/custom/profile.data",
+                mock_normalizer,
+                pgo_profile_path="../../some/custom/profile.data",
+            ),
+            "-Cprofile-use=<GENERATED>/pgo.profdata",
+        )
 
     def test_codegen_deduplication_and_multi_value(self) -> None:
         mock_normalizer = MockPathNormalizer()

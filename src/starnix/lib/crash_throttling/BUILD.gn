@@ -38,7 +38,7 @@ rustc_library("crash_throttling") {
   lint_config = "//src/starnix/build:kernel_library_config"
   visibility = [
     ":*",
-    "//src/starnix/kernel/core:*",
+    "//src/starnix/kernel/syscall_loop:*",
   ]
   with_unit_tests = true
   deps = [

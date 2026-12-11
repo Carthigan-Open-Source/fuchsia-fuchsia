@@ -19,6 +19,44 @@
   "structs": [
     {
       "is_anonymous": true,
+      "identifier": "test.drivertwoway/ChannelBaseEchoRequest",
+      "members": [
+        {
+          "name": "val",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+            "data": "val",
+            "start_offset": 530,
+            "end_offset": 533
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.drivertwoway/ChannelBaseEchoResponse",
+      "members": [
+        {
+          "name": "val",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+            "data": "val",
+            "start_offset": 570,
+            "end_offset": 573
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
       "identifier": "test.drivertwoway/TwoWayAddRequest",
       "members": [
         {
@@ -70,6 +108,121 @@
     }
   ],
   "protocols": [
+    {
+      "identifier": "test.drivertwoway/ChannelBase",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+        "data": "ChannelBase",
+        "start_offset": 483,
+        "end_offset": 494
+      },
+      "methods": [
+        {
+          "identifier": "Echo",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+            "data": "Echo",
+            "start_offset": 508,
+            "end_offset": 512
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ],
+      "composed_protocols": []
+    },
+    {
+      "identifier": "test.drivertwoway/DiscoverableDriverProtocol",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+        "data": "DiscoverableDriverProtocol",
+        "start_offset": 414,
+        "end_offset": 440
+      },
+      "methods": [
+        {
+          "identifier": "Add",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+            "data": "Add",
+            "start_offset": 250,
+            "end_offset": 253
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ],
+      "composed_protocols": [
+        {
+          "identifier": "test.drivertwoway/TwoWay",
+          "referenced_at": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+            "data": "TwoWay",
+            "start_offset": 455,
+            "end_offset": 461
+          }
+        }
+      ]
+    },
+    {
+      "identifier": "test.drivertwoway/DriverComposesChannel",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+        "data": "DriverComposesChannel",
+        "start_offset": 631,
+        "end_offset": 652
+      },
+      "methods": [
+        {
+          "identifier": "Echo",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+            "data": "Echo",
+            "start_offset": 508,
+            "end_offset": 512
+          },
+          "request_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ],
+      "composed_protocols": [
+        {
+          "identifier": "test.drivertwoway/ChannelBase",
+          "referenced_at": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/driver_two_way.test.fidl",
+            "data": "ChannelBase",
+            "start_offset": 667,
+            "end_offset": 678
+          }
+        }
+      ]
+    },
     {
       "identifier": "test.drivertwoway/TwoWay",
       "location": {

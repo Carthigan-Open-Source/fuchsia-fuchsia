@@ -427,11 +427,18 @@ class BazelTestsUtilsTest(unittest.TestCase):
             "expects_ssh": True,
             "product_bundle": "core.x64",
         }
+        tests = (host_only, e2e, e2e_with_product_bundle)
+        # Ungrouped, since E2E host tests are only ungrouped if they're found
+        # outside every `tests_barrier`.
+        self._set_tests(
+            host=[
+                "//src/host:host_only_test",
+                "//src/e2e:e2e_test",
+                "//src/e2e:e2e_pb_test",
+            ]
+        )
         mock_runner.push_result(
-            stdout="\n".join(
-                json.dumps(test)
-                for test in (host_only, e2e, e2e_with_product_bundle)
-            )
+            stdout="\n".join(json.dumps(test) for test in tests)
         )
         return bazel_tests_utils.generate_tests_json(
             self.bazel_paths, command_runner=mock_runner
@@ -3115,6 +3122,90 @@ class BazelTestDiscoveryTest(unittest.TestCase):
         self.assertSequenceEqual(
             [t["test"]["label"] for t in result.product_bundle_tests[0]],
             ["//area:alias"],
+        )
+
+    def test_e2e_host_tests_are_routed_like_device_tests(self) -> None:
+        ungrouped = ("//u:bazel_tests", ["//u/..."])
+        # In a group's `target_tests`.
+        target = ("//t:bazel_tests", ["//t/..."])
+        # In a group's `target_tests`, but not in bazel_tests_to_build.json,
+        # e.g. if GN reaches the group outside the Bazel test suite roots.
+        target_only = ("//o:bazel_tests", ["//o/..."])
+        # In a group's `host_tests`.
+        host = ("//h:bazel_tests", ["//h/..."])
+        # Only behind a `tests_barrier`, e.g. in
+        # //bundles/buildbot/fuchsia:additional_build_targets.
+        barriered = ("//b:bazel_tests", ["//b/..."])
+        self._write_suites(
+            ungrouped=[ungrouped],
+            built=[ungrouped, target, host, barriered],
+        )
+        # Also in a group's `target_tests`, so it's grouped and ungrouped.
+        for name, suites in (
+            ("target", (target, target_only, ungrouped)),
+            ("host", (host,)),
+        ):
+            (self.build_dir / f"{name}.json").write_text(
+                json.dumps(
+                    [
+                        {"gn_label": gn_label, "tests": tests}
+                        for gn_label, tests in suites
+                    ]
+                )
+            )
+        labels = [
+            f"//{pkg}:{name}" for pkg in "bhotu" for name in ("e2e", "host")
+        ]
+        runner = MockCommandRunner()
+        runner.push_result(
+            stdout=_query_output(*(f"host_test {label}" for label in labels))
+        )
+        runner.push_result(
+            stdout="\n".join(
+                json.dumps(
+                    {
+                        **json.loads(_host_cquery_line(label)),
+                        "environments": [
+                            {"dimensions": {"device_type": "QEMU"}}
+                        ],
+                        "expects_ssh": True,
+                    }
+                )
+                if label.endswith(":e2e")
+                else _host_cquery_line(label)
+                for label in labels
+            )
+        )
+
+        result = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths,
+            command_runner=runner,
+            product_bundle_groups=(
+                bazel_tests_utils.ProductBundleGroupBazelInputs(
+                    target_tests_file=self.build_dir / "target.json",
+                    host_tests_file=self.build_dir / "host.json",
+                ),
+            ),
+        )
+
+        # E2E host tests are only ungrouped if they're found outside every
+        # `tests_barrier`, but other host tests run if they're built, unless
+        # a group's `host_tests` claims them.
+        self.assertCountEqual(
+            [t["test"]["label"] for t in result.tests],
+            ["//b:host", "//t:host", "//u:e2e", "//u:host"],
+        )
+        # A group's `target_tests` claims E2E host tests, like device tests,
+        # and its `host_tests` claims all host tests.
+        self.assertCountEqual(
+            [t["test"]["label"] for t in result.product_bundle_tests[0]],
+            ["//h:e2e", "//h:host", "//o:e2e", "//t:e2e", "//u:e2e"],
+        )
+        # The host cquery tells E2E host tests apart, so every host test in a
+        # group's `target_tests` is built.
+        self.assertEqual(
+            (self.build_dir / "bazel_host_test_targets.txt").read_text(),
+            "".join(f"{label}\n" for label in labels),
         )
 
     def test_patterns_skip_manual_tests(self) -> None:

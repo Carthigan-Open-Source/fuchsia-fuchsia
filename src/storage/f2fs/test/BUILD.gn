@@ -67,7 +67,10 @@ test("f2fs_unit") {
     "unit/vnode.cc",
     "unit/vnode_cache.cc",
   ]
-  public = [ "unit/unit_lib.h" ]
+  public = [
+    "unit/test_env.h",
+    "unit/unit_lib.h",
+  ]
   deps = test_deps
 }
 
@@ -82,7 +85,10 @@ test("f2fs_gc_unit") {
     "unit/test_env.cc",
     "unit/unit_lib.cc",
   ]
-  public = [ "unit/unit_lib.h" ]
+  public = [
+    "unit/test_env.h",
+    "unit/unit_lib.h",
+  ]
   deps = test_deps
 }
 
@@ -94,9 +100,13 @@ fuchsia_unittest_component("f2fs-gc-unittest") {
 test("f2fs_large_volume_unit") {
   sources = [
     "unit/large_volume.cc",
+    "unit/test_env.cc",
     "unit/unit_lib.cc",
   ]
-  public = [ "unit/unit_lib.h" ]
+  public = [
+    "unit/test_env.h",
+    "unit/unit_lib.h",
+  ]
   deps = test_deps
 }
 
@@ -111,7 +121,10 @@ test("f2fs_slow_unit") {
     "unit/test_env.cc",
     "unit/unit_lib.cc",
   ]
-  public = [ "unit/unit_lib.h" ]
+  public = [
+    "unit/test_env.h",
+    "unit/unit_lib.h",
+  ]
   deps = test_deps
 }
 
@@ -148,6 +161,8 @@ test("f2fs_compatibility_test") {
   output_name = "f2fs_compatibility_test"
   sources = [
     "unit/compatibility/compatibility.cc",
+    "unit/test_env.cc",
+    "unit/test_env.h",
     "unit/unit_lib.cc",
     "unit/unit_lib.h",
   ]

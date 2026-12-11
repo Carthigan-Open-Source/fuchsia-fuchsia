@@ -123,8 +123,16 @@ def _parse_target_dirs(raw_dirs, wdir):
 
 workdir = os.path.abspath(sys.argv[1])
 target_dirs = _parse_target_dirs(sys.argv[2], workdir)
+if _pcl is not None and hasattr(_pcl, "resolve_git_context"):
+    git_root, repo_prefix = _pcl.resolve_git_context(
+        workdir, target_dirs=target_dirs or None
+    )
+else:
+    git_root, repo_prefix = workdir, ""
 if _pcl is not None and hasattr(_pcl, "resolve_change_base"):
-    change_base = _pcl.resolve_change_base(workdir)
+    change_base = _pcl.resolve_change_base(
+        workdir, target_dirs=target_dirs or None
+    )
 else:
     change_base = (
         os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
@@ -137,12 +145,107 @@ skip_build = os.environ.get("PLANTER_SKIP_BUILD", "").strip() not in ("", "0")
 dependent_limit = int(os.environ.get("PLANTER_DEPENDENT_BUILD_LIMIT", "40"))
 
 
+def _to_workspace_path(rel_path):
+    if _pcl is not None and hasattr(_pcl, "to_workspace_path"):
+        return _pcl.to_workspace_path(rel_path, repo_prefix)
+    norm = (rel_path or "").strip().lstrip("/")
+    return f"{repo_prefix}/{norm}" if (repo_prefix and norm) else (norm or repo_prefix)
+
+
+def _to_repo_path(ws_path):
+    if _pcl is not None and hasattr(_pcl, "to_repo_path"):
+        return _pcl.to_repo_path(ws_path, repo_prefix)
+    norm = (ws_path or "").strip().lstrip("/")
+    if not repo_prefix:
+        return norm
+    if norm == repo_prefix:
+        return ""
+    if norm.startswith(repo_prefix + "/"):
+        return norm[len(repo_prefix) + 1 :]
+    return None
+
+
+def _to_repo_pathspec(ws_path):
+    if _pcl is not None and hasattr(_pcl, "to_repo_pathspec"):
+        return _pcl.to_repo_pathspec(ws_path, repo_prefix)
+    rel = _to_repo_path(ws_path)
+    return None if rel is None else (rel or ".")
+
+
+def _normalize_workspace_path(raw_path):
+    if _pcl is not None and hasattr(_pcl, "normalize_workspace_path"):
+        return _pcl.normalize_workspace_path(
+            raw_path, workdir, git_root=git_root, repo_prefix=repo_prefix
+        )
+    return (raw_path or "").strip().lstrip("/")
+
+
+def _shac_output_path_to_workspace(raw_path):
+    cand = (raw_path or "").strip()
+    if not cand:
+        return ""
+    if cand.startswith("../../"):
+        return os.path.normpath(cand.replace("../../", "", 1))
+    if cand.startswith(workdir + "/"):
+        return os.path.normpath(cand[len(workdir) + 1 :])
+    real_wdir = os.path.realpath(workdir)
+    if cand.startswith(real_wdir + "/"):
+        return os.path.normpath(cand[len(real_wdir) + 1 :])
+    if repo_prefix:
+        if cand.startswith(git_root + "/"):
+            cand = cand[len(git_root) + 1 :]
+        else:
+            real_groot = os.path.realpath(git_root)
+            if cand.startswith(real_groot + "/"):
+                cand = cand[len(real_groot) + 1 :]
+        norm = os.path.normpath(cand).lstrip("/")
+        if norm == repo_prefix or norm.startswith(repo_prefix + "/"):
+            if os.path.exists(os.path.join(workdir, norm)) and not os.path.exists(
+                os.path.join(git_root, norm)
+            ):
+                return norm
+        return _to_workspace_path(norm)
+    return os.path.normpath(cand)
+
+
 def git_lines(args):
     try:
-        out = subprocess.check_output(["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True)
+        out = subprocess.check_output(["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True)
     except Exception:
         return []
     return [l.strip() for l in out.splitlines() if l.strip()]
+
+
+def git_ws_lines(args):
+    return [_to_workspace_path(l) for l in git_lines(args) if l]
+
+
+def git_show_text(ref, ws_path):
+    repo_rel = _to_repo_path(ws_path)
+    if not repo_rel:
+        return None
+    try:
+        return subprocess.check_output(
+            ["git", "-C", git_root, "show", f"{ref}:{repo_rel}"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception:
+        return None
+
+
+def git_diff_path_lines(ws_path, *diff_args):
+    repo_rel = _to_repo_path(ws_path)
+    if not repo_rel:
+        return []
+    return git_lines(["diff"] + list(diff_args) + ["--", repo_rel])
+
+
+def git_pathspec_lines(prefix_args, ws_path):
+    spec = _to_repo_pathspec(ws_path)
+    if spec is None:
+        return []
+    return git_lines(list(prefix_args) + ["--", spec])
 
 
 # Probe that .git, the build output directory, and the checkout accept non-empty
@@ -158,7 +261,7 @@ def workspace_write_probe_error():
     probe_dirs = []
     try:
         gdir = subprocess.check_output(
-            ["git", "-C", workdir, "rev-parse", "--absolute-git-dir"],
+            ["git", "-C", git_root, "rev-parse", "--absolute-git-dir"],
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
@@ -186,8 +289,9 @@ def workspace_write_probe_error():
         out_abs = os.path.join(workdir, "out")
         if os.path.isdir(out_abs) and out_abs not in probe_dirs:
             probe_dirs.append(out_abs)
-    if os.path.isdir(workdir) and workdir not in probe_dirs:
-        probe_dirs.append(workdir)
+    for cand_root in (git_root, workdir):
+        if os.path.isdir(cand_root) and cand_root not in probe_dirs:
+            probe_dirs.append(cand_root)
     for pdir in probe_dirs:
         fd = None
         probe_path = None
@@ -298,9 +402,9 @@ EXCLUDED_GLOBAL_DIRS = (
 dirs = list(target_dirs)
 env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
 changed = (
-    [l.strip() for l in env_changed.splitlines() if l.strip()]
+    [_normalize_workspace_path(l) for l in env_changed.splitlines() if l.strip()]
     if env_changed
-    else git_lines(["diff", "--name-only", change_base]) + git_lines(["ls-files", "--others", "--exclude-standard"])
+    else git_ws_lines(["diff", "--name-only", change_base]) + git_ws_lines(["ls-files", "--others", "--exclude-standard"])
 )
 # Check whether a commit is already merged upstream (on origin/main, origin/master,
 # jiri/head, or carrying a Gerrit Reviewed-on: footer).
@@ -329,7 +433,7 @@ if not changed:
     head_c = (git_lines(["rev-parse", "--verify", "HEAD^{commit}"]) or [""])[0]
     base_c = (git_lines(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or [""])[0]
     head_on_origin = _is_upstream_commit(head_c)
-    head_files = git_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
+    head_files = git_ws_lines(["diff", "--name-only", "HEAD~1", "HEAD"])
     head_touches_td = not target_dirs or any(
         any(p == td or p.startswith(td + "/") for td in target_dirs)
         for p in head_files
@@ -341,7 +445,7 @@ if not changed:
         and head_subj.startswith(("[bazel_migration]", "[bazel2gn]", "[bazel]"))
     ):
         change_base = "HEAD~1"
-        changed = head_files + git_lines(
+        changed = head_files + git_ws_lines(
             ["ls-files", "--others", "--exclude-standard"]
         )
 changed_set = set(changed)
@@ -367,7 +471,7 @@ def _requires_full_product_assembly_build(changed_files, base_ref):
         ):
             return True
         if os.path.basename(rel_path) in ("BUILD.bazel", "BUILD.gn"):
-            diff_out = "\n".join(git_lines(["diff", "-U0", base_ref, "--", rel_path]))
+            diff_out = "\n".join(git_diff_path_lines(rel_path, "-U0", base_ref))
             if any(tok in diff_out for tok in assembly_tokens):
                 return True
     return False
@@ -396,7 +500,7 @@ def _is_ancestor_test_wiring_only(d):
         rel_f = f"{d}/{fn}"
         if rel_f not in changed_set:
             continue
-        diff_txt = "\n".join(git_lines(["diff", "-U0", change_base, "--", rel_f]))
+        diff_txt = "\n".join(git_diff_path_lines(rel_f, "-U0", change_base))
         for raw_ln in diff_txt.splitlines():
             if not raw_ln.startswith(("+", "-")) or raw_ln.startswith(("+++", "---")):
                 continue
@@ -465,13 +569,8 @@ def _canon_bazel_non_collateral(src):
 def _has_substantive_bazel_target_change(d):
     if d in target_dirs:
         return True
-    try:
-        base_src = subprocess.check_output(
-            ["git", "-C", workdir, "show", f"{change_base}:{d}/BUILD.bazel"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
+    base_src = git_show_text(change_base, f"{d}/BUILD.bazel")
+    if base_src is None:
         return True
     try:
         with open(
@@ -492,10 +591,13 @@ _stacked_parent_cache = {}
 
 
 def _existed_at_change_base(p):
+    repo_rel = _to_repo_path(p)
+    if not repo_rel:
+        return False
     try:
         return (
             subprocess.run(
-                ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{p}"],
+                ["git", "-C", git_root, "cat-file", "-e", f"{change_base}:{repo_rel}"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             ).returncode
@@ -544,7 +646,7 @@ def _path_in_pkg_dirs(p, pkg_dirs):
 
 
 def _commit_touches_target_dirs(sha):
-    files = git_lines(["diff-tree", "--no-commit-id", "--name-only", "-r", sha])
+    files = git_ws_lines(["diff-tree", "--no-commit-id", "--name-only", "-r", sha])
     return any(_path_in_pkg_dirs(f, target_dirs) for f in files)
 
 
@@ -554,9 +656,9 @@ def _owned_by_stacked_parent_commit(p):
     owned = False
     in_target = _path_in_pkg_dirs(p, target_dirs)
     if target_dirs and change_base != "HEAD" and not in_target:
-        dirty = git_lines(["diff", "--name-only", "HEAD", "--", p])
-        untracked = git_lines(["ls-files", "--others", "--exclude-standard", "--", p])
-        commits = git_lines(["log", "--format=%H", f"{change_base}..HEAD", "--", p])
+        dirty = git_pathspec_lines(["diff", "--name-only", "HEAD"], p)
+        untracked = git_pathspec_lines(["ls-files", "--others", "--exclude-standard"], p)
+        commits = git_pathspec_lines(["log", "--format=%H", f"{change_base}..HEAD"], p)
         owned = (
             not dirty
             and not untracked
@@ -821,11 +923,20 @@ def rdep_build_files():
         if rg
         else ["git", "grep", "-l", "--fixed-strings"] + patterns + ["--", "BUILD.gn", "*/BUILD.gn"]
     )
-    try:
-        out = subprocess.run(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=600).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    files = {os.path.normpath(l.strip()) for l in out.splitlines() if l.strip()}
+    search_roots = [(workdir, "")]
+    if os.path.realpath(git_root) != os.path.realpath(workdir):
+        search_roots.append((git_root, repo_prefix))
+    files = set()
+    for s_root, s_pref in search_roots:
+        try:
+            out = subprocess.run(cmd, cwd=s_root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=600).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for l in out.splitlines():
+            norm = os.path.normpath(l.strip()) if l.strip() else ""
+            if norm:
+                ws = f"{s_pref}/{norm}" if s_pref else norm
+                files.add(os.path.normpath(ws))
     return sorted(f for f in files if os.path.dirname(f) not in dirs and not f.startswith("out/"))
 
 
@@ -1359,14 +1470,7 @@ def _gn_export_still_declared(gn_pkg, gn_tgt, raw_ref, base_bazel_text, same_pkg
     # exists in `BUILD.gn` and `export_to_bazel = true` was not removed from it.
     if not re.search(r'\b[A-Za-z_]\w*\(\s*"%s"\s*\)\s*\{' % re.escape(base_tgt), code):
         return False
-    try:
-        base_gn = subprocess.check_output(
-            ["git", "-C", workdir, "show", f"{change_base}:{gn_pkg}/BUILD.gn"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
-        base_gn = ""
+    base_gn = git_show_text(change_base, f"{gn_pkg}/BUILD.gn") or ""
     if base_gn and re.search(r"\bexport_to_bazel\s*=\s*true\b", gn_code(base_gn)):
         return bool(re.search(r"\bexport_to_bazel\s*=\s*true\b", code))
     return True
@@ -1402,14 +1506,7 @@ def unexported_prebuilt_package_exclusions(d, config):
     text = read(f"{d}/BUILD.bazel")
     if not text or "fuchsia_prebuilt_" not in text or "gn_targets" not in text:
         return []
-    try:
-        base_text = subprocess.check_output(
-            ["git", "-C", workdir, "show", f"{change_base}:{d}/BUILD.bazel"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
-        base_text = ""
+    base_text = git_show_text(change_base, f"{d}/BUILD.bazel") or ""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -1625,9 +1722,7 @@ def summarize(output, location=LOCATION):
                 is_rel = is_task_head and cur_head.startswith(c_sha)
                 cand_f, cand_ln = ("COMMIT_MSG" if is_rel else ""), int(ln_str or 0)
             else:
-                cand_f = f_raw.replace("../../", "", 1)
-                if cand_f.startswith(workdir + "/"):
-                    cand_f = cand_f[len(workdir) + 1:]
+                cand_f = _shac_output_path_to_workspace(f_raw)
                 cand_ln = int(ln_str or 0)
                 norm_f = os.path.normpath(cand_f)
                 in_chg = _shac_finding_in_change(norm_f, msg_text)
@@ -1710,8 +1805,8 @@ base_sha = (git_lines(["rev-parse", "--verify", f"{change_base}^{{commit}}"]) or
 head_is_upstream = _is_upstream_commit(head_sha)
 uploaded_commit_env = os.environ.get("PLANTER_UPLOADED_COMMIT", "").strip()
 worktree_dirty_vs_head = bool(
-    git_lines(["diff", "--name-only", "HEAD", "--"])
-    or [u for u in git_lines(["ls-files", "--others", "--exclude-standard"]) if any(u == d or u.startswith(d + "/") for d in dirs)]
+    git_ws_lines(["diff", "--name-only", "HEAD", "--"])
+    or [u for u in git_ws_lines(["ls-files", "--others", "--exclude-standard"]) if any(u == d or u.startswith(d + "/") for d in dirs)]
 )
 # Verify HEAD belongs to this task (not a stacked prerequisite commit for another
 # package) before validating HEAD's commit message `Test:` footers.
@@ -1733,7 +1828,7 @@ def _is_task_local_head_commit(h_sha, uploaded_env):
             sec = td[len("build/secondary/") :].strip("/")
             if sec and sec not in eff_tdirs:
                 eff_tdirs.append(sec)
-    head_files = git_lines(["diff-tree", "--no-commit-id", "--name-only", "-r", h_sha])
+    head_files = git_ws_lines(["diff-tree", "--no-commit-id", "--name-only", "-r", h_sha])
     return any(
         f == td or f.startswith(td + "/") for td in eff_tdirs for f in head_files
     )
@@ -2086,9 +2181,14 @@ BUILD_FILE_EXTS = (".bazel", ".bzl", ".gn", ".gni")
 
 def _subrepo_dirs():
     subrepos = []
+    seen_real = {os.path.realpath(workdir)}
+    if os.path.realpath(git_root) not in seen_real and os.path.exists(os.path.join(git_root, ".git")):
+        subrepos.append(git_root)
+        seen_real.add(os.path.realpath(git_root))
     vg = os.path.join(workdir, "vendor", "google")
-    if os.path.exists(os.path.join(vg, ".git")):
+    if os.path.exists(os.path.join(vg, ".git")) and os.path.realpath(vg) not in seen_real:
         subrepos.append(vg)
+        seen_real.add(os.path.realpath(vg))
     for d in dirs:
         abs_d = os.path.join(workdir, d)
         if not os.path.isdir(abs_d):
@@ -2098,15 +2198,19 @@ def _subrepo_dirs():
                 ["git", "-C", abs_d, "rev-parse", "--show-toplevel"],
                 stderr=subprocess.DEVNULL, text=True,
             ).strip()
-            if top and os.path.realpath(top) != os.path.realpath(workdir) and top not in subrepos:
+            if top and os.path.realpath(top) not in seen_real:
                 subrepos.append(top)
+                seen_real.add(os.path.realpath(top))
         except Exception:
             pass
     return subrepos
 
 
 def _subrepos_clean_since_upload():
-    for sr in _subrepo_dirs():
+    repos_to_check = list(_subrepo_dirs())
+    if os.path.realpath(git_root) != os.path.realpath(workdir) and os.path.exists(os.path.join(workdir, ".git")):
+        repos_to_check.append(workdir)
+    for sr in repos_to_check:
         try:
             diff_sr = subprocess.check_output(
                 ["git", "-C", sr, "diff", "--name-only", "HEAD", "--"],
@@ -2180,18 +2284,18 @@ uploaded_commit = os.environ.get("PLANTER_UPLOADED_COMMIT", "").strip()
 if uploaded_commit and not dry_run and os.environ.get("PLANTER_BUILD_NO_REUSE", "").strip() in ("", "0"):
     try:
         up_tree = subprocess.check_output(
-            ["git", "-C", workdir, "rev-parse", f"{uploaded_commit}^{{tree}}"],
+            ["git", "-C", git_root, "rev-parse", f"{uploaded_commit}^{{tree}}"],
             stderr=subprocess.DEVNULL, text=True,
         ).strip()
         head_tree = subprocess.check_output(
-            ["git", "-C", workdir, "rev-parse", "HEAD^{tree}"],
+            ["git", "-C", git_root, "rev-parse", "HEAD^{tree}"],
             stderr=subprocess.DEVNULL, text=True,
         ).strip()
     except Exception:
         up_tree, head_tree = "", ""
-    diff_worktree = git_lines(["diff", "--name-only", "HEAD", "--"])
+    diff_worktree = git_ws_lines(["diff", "--name-only", "HEAD", "--"])
     untracked_in_dirs = [
-        u for u in git_lines(["ls-files", "--others", "--exclude-standard"])
+        u for u in git_ws_lines(["ls-files", "--others", "--exclude-standard"])
         if any(u == d or u.startswith(d + "/") for d in dirs)
         or os.path.basename(u) in BUILD_FILE_NAMES
         or u.endswith(BUILD_FILE_EXTS)
@@ -2241,11 +2345,18 @@ def _read_pinned_shac_cipd_version(cipd_pkg):
 
 
 def _refresh_stale_shac_prebuilt():
-    shac_cfg = read("shac.textproto") or ""
-    m_req = re.search(r'(?m)^\s*min_shac_version\s*:\s*"([^"]+)"', shac_cfg)
-    if not m_req:
-        return
-    req_tuple = _parse_semver_tuple(m_req.group(1))
+    req_tuple = None
+    for cfg_rel in (
+        [_to_workspace_path("shac.textproto"), "shac.textproto"]
+        if repo_prefix
+        else ["shac.textproto"]
+    ):
+        shac_cfg = read(cfg_rel) or ""
+        m_req = re.search(r'(?m)^\s*min_shac_version\s*:\s*"([^"]+)"', shac_cfg)
+        if m_req:
+            cand_tuple = _parse_semver_tuple(m_req.group(1))
+            if cand_tuple and (req_tuple is None or cand_tuple > req_tuple):
+                req_tuple = cand_tuple
     if not req_tuple:
         return
     shac_dir = os.path.join(workdir, "prebuilt", "tools", "shac")
@@ -2383,7 +2494,10 @@ if (
                 data = data.encode()
             h.update(label.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
 
-        _add("tree", _worktree_tree(workdir))
+        if os.path.exists(os.path.join(workdir, ".git")):
+            _add("tree", _worktree_tree(workdir))
+        else:
+            _add("tree", _worktree_tree(git_root))
         head_msg = "\n".join(git_lines(["log", "-1", "--format=%B", "HEAD"]))
         _add(
             "head_submitted",
@@ -2430,7 +2544,7 @@ if (
         return h.hexdigest()
 
     try:
-        git_dir = _git_bytes(["rev-parse", "--absolute-git-dir"]).decode().strip()
+        git_dir = _git_bytes(["rev-parse", "--absolute-git-dir"], repo_dir=git_root).decode().strip()
         reuse_path = os.path.join(git_dir, "planter-build-verification.json")
         reuse_key = _fingerprint()
         ttl = int(os.environ.get("PLANTER_BUILD_REUSE_TTL", "21600"))
@@ -2639,7 +2753,7 @@ def unrelated_ninja_missing_include_dir(lines):
                 for d in dirs
             ):
                 return None
-            if git_lines(["diff", "--name-only", change_base, "--", rel_dir]):
+            if git_pathspec_lines(["diff", "--name-only", change_base], rel_dir):
                 return None
             if rel_dir not in step_missing:
                 step_missing.append(rel_dir)
@@ -2854,7 +2968,7 @@ def unrelated_ninja_step_target(lines, idx, build_dir, rdep_pkgs):
     if any(pkg == d or pkg.startswith(d + "/") or d.startswith(pkg + "/") for d in dirs):
         return None
     changed_pkgs = {_owning_pkg_dir(f) for f in changed_set if _owning_pkg_dir(f)}
-    if pkg in rdep_pkgs or pkg in changed_pkgs or git_lines(["diff", "--name-only", change_base, "--", pkg]):
+    if pkg in rdep_pkgs or pkg in changed_pkgs or git_pathspec_lines(["diff", "--name-only", change_base], pkg):
         return None
     if cm:
         if any(f"/{d}/" in cmd_line for d in dirs):
@@ -2916,7 +3030,7 @@ def unrelated_ninja_missing_source(lines, rdep_pkgs):
             return None
         if any(rel_src == p or rel_src.startswith(p + "/") for p in rdep_pkgs):
             return None
-        if git_lines(["diff", "--name-only", change_base, "--", rel_src]):
+        if git_pathspec_lines(["diff", "--name-only", change_base], rel_src):
             return None
         if rel_src not in missing_srcs:
             missing_srcs.append(rel_src)
@@ -3057,8 +3171,9 @@ def _record_preexisting_gn_failure_pkgs(pkg_list):
     if not base_sha or not pkg_list:
         return
     try:
+        repo_root = globals().get("git_root", workdir)
         gdir = subprocess.check_output(
-            ["git", "-C", workdir, "rev-parse", "--absolute-git-dir"],
+            ["git", "-C", repo_root, "rev-parse", "--absolute-git-dir"],
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
@@ -3304,7 +3419,7 @@ def _migrated_bazel_tests_selected():
         base_f = os.path.basename(rel_f)
         if base_f not in ("BUILD.bazel", "BUILD.gn"):
             continue
-        diff_txt = "\n".join(git_lines(["diff", "-U0", change_base, "--", rel_f]))
+        diff_txt = "\n".join(git_diff_path_lines(rel_f, "-U0", change_base))
         for raw_ln in diff_txt.splitlines():
             if not raw_ln.startswith("+") or raw_ln.startswith("+++"):
                 continue
@@ -3447,7 +3562,7 @@ def _is_untouched_unrelated_bazel_build_file(raw_bf, changed_pkgs):
         return False
     if bf_pkg and any(bf_pkg == d or bf_pkg.startswith(d + "/") for d in dirs):
         return False
-    if git_lines(["diff", "--name-only", change_base, "--", norm_bf]):
+    if git_pathspec_lines(["diff", "--name-only", change_base], norm_bf):
         return False
     if _existed_at_change_base(norm_bf):
         return True
@@ -3501,7 +3616,7 @@ def _resolve_unrelated_missing_input(raw_label, changed_pkgs):
         for d in dirs
     ):
         return None
-    if git_lines(["diff", "--name-only", change_base, "--", rel_file]):
+    if git_pathspec_lines(["diff", "--name-only", change_base], rel_file):
         return None
     return rel_file
 
@@ -3611,7 +3726,7 @@ def unrelated_bazel_failure(output):
                                           stderr=subprocess.DEVNULL, text=True).strip()
         except Exception:
             return None
-        if not top or top == main_top:
+        if not top or os.path.realpath(top) == os.path.realpath(main_top):
             return None
     expr = "somepath(set({}), set({}))".format(" ".join(targets), " ".join(f"//{d}:*" for d in bazel_dirs))
     try:
@@ -3726,9 +3841,12 @@ def unrelated_upstream_bazel_compile_failure(step_name, output):
 
 def _modified_lines_since_base(p):
     lines = set()
+    repo_rel = _to_repo_path(p)
+    if not repo_rel:
+        return lines
     try:
         diff_out = subprocess.check_output(
-            ["git", "-C", workdir, "diff", "-U0", change_base, "--", p],
+            ["git", "-C", git_root, "diff", "-U0", change_base, "--", repo_rel],
             stderr=subprocess.DEVNULL,
             text=True,
         )
@@ -3775,7 +3893,7 @@ def _is_collateral_stacked_parent_file(p):
     if os.path.basename(p) == "BUILD.bazel" and _has_substantive_bazel_target_change(pkg_d):
         return False
     mb = (git_lines(["merge-base", "origin/main", "HEAD"]) or [""])[0]
-    if mb and git_lines(["log", "--format=%H", f"{mb}..HEAD~1", "--", p]):
+    if mb and git_pathspec_lines(["log", "--format=%H", f"{mb}..HEAD~1"], p):
         return True
     return False
 
@@ -3862,13 +3980,8 @@ def unrelated_stacked_parent_bazel_load_failure(step_name, output):
         bz_rel = f"{pkg_d}/BUILD.bazel"
         if not _is_collateral_stacked_parent_file(bz_rel):
             return None
-        try:
-            base_src = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{bz_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
+        base_src = git_show_text(change_base, bz_rel)
+        if base_src is None:
             return None
         if bzl_lbl not in base_src:
             return None
@@ -3917,18 +4030,22 @@ _GLOB_ALLOWLIST_STALE_ENTRY = re.compile(
 def _shac_finding_in_change(p, msg):
     if _path_in_change(p):
         return True
-    if p in ("build/bazel/shac/glob_allowlist.json", "build/bazel/shac/recursive_glob_allowlist.json"):
+    repo_p = _to_repo_path(p)
+    if (
+        p in ("build/bazel/shac/glob_allowlist.json", "build/bazel/shac/recursive_glob_allowlist.json")
+        or repo_p in ("build/bazel/shac/glob_allowlist.json", "build/bazel/shac/recursive_glob_allowlist.json")
+    ):
         m_entry = _GLOB_ALLOWLIST_STALE_ENTRY.match(msg or "")
         if not m_entry:
             return True
         entry = m_entry.group(1)
         if entry.endswith("/"):
-            entry_dir = os.path.normpath(entry.rstrip("/"))
+            entry_dir = _to_workspace_path(os.path.normpath(entry.rstrip("/")))
             return any(f == entry_dir or f.startswith(entry_dir + "/") for f in changed_set) or any(
                 d == entry_dir or d.startswith(entry_dir + "/") or entry_dir.startswith(d + "/")
                 for d in dirs
             )
-        return _path_in_change(os.path.normpath(entry))
+        return _path_in_change(_to_workspace_path(os.path.normpath(entry)))
     return False
 
 
@@ -3983,7 +4100,11 @@ def unrelated_shac_failure(output):
         r'shac:\s*min_shac_version specifies unsupported version\s*"([^"]+)",\s*running\s*(\S+)',
         output,
     )
-    if m_ver and "shac.textproto" not in changed_set:
+    if (
+        m_ver
+        and "shac.textproto" not in changed_set
+        and _to_workspace_path("shac.textproto") not in changed_set
+    ):
         req_v, cur_v = m_ver.group(1), m_ver.group(2)
         return (
             f"the checkout's local `shac` prebuilt binary ({cur_v}) is older "
@@ -4044,7 +4165,7 @@ def unrelated_shac_failure(output):
             if item not in unrelated_items:
                 unrelated_items.append(item)
             continue
-        p = os.path.normpath((raw_path or "").replace("../../", "", 1))
+        p = _shac_output_path_to_workspace(raw_path or "")
         if not p or p.startswith("out/"):
             return None
         in_change = _shac_finding_in_change(p, msg_text)
@@ -4110,7 +4231,7 @@ def planter_banner_only_shac_failure(output):
         return None
     try:
         raw_msg = subprocess.check_output(
-            ["git", "-C", workdir, "log", "-1", "--format=%B", "HEAD"],
+            ["git", "-C", git_root, "log", "-1", "--format=%B", "HEAD"],
             stderr=subprocess.DEVNULL, text=True,
         )
     except Exception:
@@ -4757,7 +4878,7 @@ def _is_untouched_outside_change_path(fail_file):
         or any(fail_pkg == d or fail_pkg.startswith(d + "/") for d in dirs)
     ):
         return False
-    if git_lines(["diff", "--name-only", change_base, "--", norm_f]):
+    if git_pathspec_lines(["diff", "--name-only", change_base], norm_f):
         return False
     return True
 
@@ -4856,12 +4977,18 @@ for name, cmd in steps:
     refreshed_cmd = build_bazel_step_cmd(name)
     if refreshed_cmd is not None:
         cmd = refreshed_cmd
+    step_cwd = git_root if name == "shac_check" else workdir
     if dry_run:
+        cwd_note = (
+            f" in `{repo_prefix}`"
+            if (name == "shac_check" and repo_prefix)
+            else ""
+        )
         findings.append({
             "source": "build_verification",
             "category": "build_dry_run",
             "severity": "INFO",
-            "message": f"PLANTER_BUILD_DRY_RUN: {name} would run `{fmt_cmd(cmd)}`",
+            "message": f"PLANTER_BUILD_DRY_RUN: {name} would run `{fmt_cmd(cmd)}`{cwd_note}",
         })
         continue
     # Skip remaining RBE-backed steps once RBE authentication has failed, while
@@ -4887,7 +5014,7 @@ for name, cmd in steps:
         except subprocess.TimeoutExpired:
             pass
     try:
-        proc = subprocess.run(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, cwd=step_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
         code, output = proc.returncode, proc.stdout
     except subprocess.TimeoutExpired as e:
         code = "timeout"
@@ -5102,7 +5229,7 @@ if reuse_key and not any(f.get("severity") in STEP_BLOCKING for f in step_findin
         except (OSError, ValueError):
             pass
         now = time.time()
-        tree_sha = _worktree_tree(workdir).decode("ascii", "ignore").strip()
+        tree_sha = _worktree_tree(git_root).decode("ascii", "ignore").strip()
         jiri_digest = _file_digest(
             os.path.join(workdir, ".jiri_root", "update_history", "latest")
         )

@@ -9,14 +9,14 @@
 mod font_service;
 
 use self::font_service::{FontServiceBuilder, ProviderRequestStream};
-use anyhow::{format_err, Context, Result};
+use anyhow::{Context, Result, format_err};
 use argh::FromArgs;
 use config::Config;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_inspect::component::inspector;
+use fuchsia_trace as trace;
 use log::{debug, error, info, warn};
 use std::path::PathBuf;
-use {fuchsia_trace as trace, fuchsia_trace_provider as trace_provider};
 
 const FONT_MANIFEST_PATH: &str = "/config/data/all.font_manifest.json";
 /// TODO(https://fxbug.dev/42120295): Remove after Chromium tests are made hermetic.
@@ -41,9 +41,8 @@ struct Args {
     no_default_fonts: bool,
 }
 
-#[fuchsia::main(logging_tags = ["fonts"])]
+#[fuchsia::main(logging_tags = ["fonts"], tracing = true)]
 async fn main() -> Result<()> {
-    trace_provider::trace_provider_create_with_fdio();
     trace::instant!(c"fonts", c"startup", trace::Scope::Process);
 
     // We have to convert legacy uses of "--font-manifest=<PATH>" to "--font-manifest <PATH>".

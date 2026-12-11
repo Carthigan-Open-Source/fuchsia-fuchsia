@@ -32,10 +32,10 @@ TEST(OrphanInode, RecoverOrphanInode) {
   ASSERT_EQ(superblock_info.GetValidBlockCount(), 2U);
 
   // 1. Create files
-  std::vector<OpenVnode<File>> files;
+  std::vector<TestFile> files;
   std::vector<nid_t> inos;
   for (uint32_t i = 0; i < kOrphanCnt; ++i) {
-    files.push_back(env.CreateFile(env.root(), "orphan_" + std::to_string(i)));
+    files.push_back(env.root().CreateFile("orphan_" + std::to_string(i)));
     ASSERT_TRUE(files.back());
     ASSERT_EQ(files.back()->GetLinkCount(), 1U);
     inos.push_back(files.back()->Ino());
@@ -47,7 +47,7 @@ TEST(OrphanInode, RecoverOrphanInode) {
   // 2. Make orphan inodes
   ASSERT_EQ(env.fs().GetVnodeSetSize(VnodeSet::kOrphan), 0U);
   for (const auto &file : files) {
-    ASSERT_EQ(env.root().Unlink(file->GetNameView(), false), ZX_OK);
+    ASSERT_EQ(env.root()->Unlink(file->GetNameView(), false), ZX_OK);
     ASSERT_EQ(file->GetLinkCount(), 0U);
   }
   ASSERT_EQ(env.fs().GetVnodeSetSize(VnodeSet::kOrphan), kOrphanCnt);

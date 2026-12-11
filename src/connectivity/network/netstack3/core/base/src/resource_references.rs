@@ -110,19 +110,23 @@ pub trait ReferenceNotifiersExt: ReferenceNotifiers {
     fn unwrap_or_notify_with_new_reference_notifier<
         S: Send + Sync + 'static,
         O: Send,
-        F: Send + Clone + 'static + FnOnce(S) -> O,
+        F: Send + 'static + FnOnce(S) -> O,
     >(
         primary: PrimaryRc<S>,
         map: F,
     ) -> RemoveResourceResultWithContext<O, Self> {
         let debug_references = PrimaryRc::debug_references(&primary).into_dyn();
-        let map_clone = map.clone();
-        match PrimaryRc::unwrap_or_notify_with(primary, move || {
+        let mut map = Some(map);
+        match PrimaryRc::unwrap_or_notify_with(primary, || {
             let (notifier, receiver) = Self::new_reference_notifier::<O>(debug_references);
-            let notifier = MapRcNotifier::new(notifier, map_clone);
+            let map = map.take().expect("map is only consumed once");
+            let notifier = MapRcNotifier::new(notifier, map);
             (notifier, receiver)
         }) {
-            Ok(state) => RemoveResourceResult::Removed(map(state)),
+            Ok(state) => {
+                let map = map.take().expect("map is only consumed once");
+                RemoveResourceResult::Removed(map(state))
+            }
             Err(receiver) => RemoveResourceResult::Deferred(receiver),
         }
     }

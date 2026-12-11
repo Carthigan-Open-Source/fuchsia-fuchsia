@@ -1600,6 +1600,12 @@ impl StartedRuntimePm<'_> {
             .await
     }
 
+    async fn set_fifo_depth(&self, depth: usize) {
+        self.started_driver
+            .run_on_driver(async move |driver| driver.device.set_fifo_depth(depth).await)
+            .await
+    }
+
     async fn force_runtime_suspend(&self) {
         self.started_driver
             .run_on_driver(async |driver| force_runtime_suspend(&driver.device).await)
@@ -2595,6 +2601,162 @@ async fn test_power_up_latency_stats() {
     expect_diag_uint(&resp, DIAG_LAST_POWER_UP_NS, last_2);
     expect_diag_uint(&resp, DIAG_MAX_POWER_UP_NS, max_2);
     expect_diag_uint(&resp, DIAG_TOTAL_POWER_UP_NS, total_2);
+
+    drv.stop().await;
+}
+
+#[fuchsia::test]
+async fn test_overflow_interrupt_recovers_controller() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
+    let drv = env.start().await;
+
+    // Start a transfer so IMR is unmasked and the driver waits for the follow-up interrupt.
+    write_reg(&drv.mapping, 0x20, 0x0); // TXFLR
+    write_reg(&drv.mapping, 0x24, 0x0); // RXFLR
+    write_reg(&drv.mapping, 0x30, 0x01); // ISR.TXEIS
+    drv.env.irq.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger initial IRQ");
+
+    let result = {
+        let recv_future = std::pin::pin!(drv.client.receive_vector(0, 16));
+        let untriggered = std::pin::pin!(fasync::OnSignals::new(
+            &drv.env.irq,
+            zx::Signals::VIRTUAL_INTERRUPT_UNTRIGGERED,
+        ));
+        let recv_future = match future::select(recv_future, untriggered).await {
+            Either::Left((res, _)) => panic!("receive_vector completed prematurely: {:?}", res),
+            Either::Right((res, rem)) => {
+                res.expect("Failed to wait for untriggered signal");
+                rem
+            }
+        };
+
+        // Deliver a latched TXOIS | RXOIS | RXFIS (0x1a) overflow interrupt mid-transfer.
+        write_reg(&drv.mapping, 0x30, 0x1a); // ISR
+        drv.env
+            .irq
+            .trigger(zx::BootInstant::from_nanos(2))
+            .expect("Failed to trigger overflow IRQ");
+
+        recv_future.await.expect("FIDL call failed")
+    };
+    assert_eq!(result.unwrap_err(), zx::Status::IO);
+
+    // Recovery masked interrupts, re-enabled the controller (flushing FIFOs), cleared SER,
+    // drained the pending interrupt, and deasserted chip select.
+    assert_eq!(read_reg(&drv.mapping, 0x2c), 0x0); // IMR
+    assert_eq!(read_reg(&drv.mapping, 0x08), 0x1); // SSIENR
+    assert_eq!(read_reg(&drv.mapping, 0x10), 0x0); // SER
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
+    assert!(drv.is_powered().await);
+    fasync::OnSignals::new(&drv.env.irq, zx::Signals::VIRTUAL_INTERRUPT_UNTRIGGERED)
+        .on_timeout(zx::MonotonicDuration::from_seconds(1), || {
+            panic!("overflow interrupt was not drained on recovery")
+        })
+        .await
+        .expect("Failed to observe untriggered signal");
+
+    // A subsequent normal transfer succeeds.
+    drv.transfer().await;
+
+    // The controller still runtime suspends once the bus is idle.
+    drv.force_runtime_suspend().await;
+    assert!(!drv.powerdomain.enabled());
+
+    drv.stop().await;
+}
+
+#[fuchsia::test]
+async fn test_multi_fifo_transfer_respects_probed_fifo_depth() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
+    let drv = env.start().await;
+    drv.set_fifo_depth(64).await;
+    assert_eq!(read_reg(&drv.mapping, 0x18), 32); // TXFTLR = fifo_depth / 2
+
+    // Complete a small transfer first so the virtual interrupt is in NEEDACK (`irq_needs_ack =
+    // true`) and `VIRTUAL_INTERRUPT_UNTRIGGERED` stays clear until the driver reaches
+    // `wait_for_interrupt()` at the end of the first PIO iteration.
+    drv.transfer().await;
+
+    // Issue a 100-byte exchange (> 64-entry FIFO). Do not pre-trigger the interrupt so the driver
+    // acks the previous interrupt and pauses right after the first TX fill.
+    let txdata: Vec<u8> = (0u8..100).collect();
+    write_reg(&drv.mapping, 0x20, 0); // TXFLR
+    write_reg(&drv.mapping, 0x24, 0); // RXFLR
+    write_reg(&drv.mapping, 0x30, 0x01); // ISR.TXEIS
+
+    let mut irq_count = 0usize;
+    let mut saw_rxftlr_half_fifo = false;
+    let mut saw_final_rxftlr = false;
+
+    let response = {
+        let mut exchange_future = std::pin::pin!(drv.client.exchange_vector(0, &txdata));
+        loop {
+            let untriggered = std::pin::pin!(fasync::OnSignals::new(
+                &drv.env.irq,
+                zx::Signals::VIRTUAL_INTERRUPT_UNTRIGGERED,
+            ));
+            match future::select(exchange_future, untriggered).await {
+                Either::Left((res, _)) => break res,
+                Either::Right((res, rem)) => {
+                    res.expect("Failed to wait for untriggered signal");
+                    exchange_future = rem;
+                    irq_count += 1;
+
+                    let imr = read_reg(&drv.mapping, 0x2c);
+                    let rxftlr = read_reg(&drv.mapping, 0x1c);
+                    // RXFTLR must never exceed fifo_depth - 1 (63).
+                    assert!(rxftlr < 64, "RXFTLR {rxftlr} exceeded 64-entry FIFO");
+                    if irq_count == 1 {
+                        // First fill is capped at fifo_depth - 1 (63 bytes, last byte 62), so
+                        // TXEIM must remain unmasked for the remaining 37 TX bytes.
+                        assert_eq!(read_reg(&drv.mapping, 0x60), 62); // DR0
+                        assert_ne!(imr & 0x01, 0, "expected TXEIM set after 63-byte first fill");
+                        assert_eq!(rxftlr, 31);
+                    } else if irq_count == 2 {
+                        // Second fill writes the remaining 37 TX bytes (last byte 99) and masks
+                        // TXEIM.
+                        assert_eq!(read_reg(&drv.mapping, 0x60), 99); // DR0
+                        assert_eq!(imr & 0x01, 0, "expected TXEIM cleared after final TX fill");
+                    }
+                    if rxftlr == 31 {
+                        saw_rxftlr_half_fifo = true;
+                    } else if rxftlr == 35 {
+                        saw_final_rxftlr = true;
+                    }
+
+                    // Report (rxftlr + 1) RX words ready and TX FIFO empty so multi-FIFO PIO
+                    // advances one chunk per interrupt until both TX and RX complete.
+                    let rx_ready = if (imr & 0x10) != 0 { rxftlr + 1 } else { 0 };
+                    write_reg(&drv.mapping, 0x60, 0xab); // DR0 for next RX drain
+                    write_reg(&drv.mapping, 0x20, 0); // TXFLR
+                    write_reg(&drv.mapping, 0x24, rx_ready); // RXFLR
+                    let isr_bits = (if (imr & 0x01) != 0 { 0x01 } else { 0 })
+                        | (if rx_ready > 0 { 0x10 } else { 0 });
+                    assert_ne!(isr_bits, 0, "expected TXEIM or RXFIM to remain unmasked");
+                    write_reg(&drv.mapping, 0x30, isr_bits);
+                    drv.env
+                        .irq
+                        .trigger(zx::BootInstant::from_nanos(irq_count as i64 + 1))
+                        .expect("Failed to trigger follow-up IRQ");
+                }
+            }
+        }
+    };
+
+    let data = response.expect("FIDL call failed").expect("exchange_vector failed").rxdata;
+    assert_eq!(data, vec![0xab; 100]);
+    assert_eq!(irq_count, 3);
+    assert!(saw_rxftlr_half_fifo, "expected half-FIFO RXFTLR=31 during multi-FIFO exchange");
+    assert!(saw_final_rxftlr, "expected final chunk RXFTLR=35 for remaining 36 bytes");
+    assert_eq!(read_reg(&drv.mapping, 0x2c), 0); // IMR masked on completion
+
+    // Probed FIFO depth is preserved across runtime suspend and resume.
+    drv.force_runtime_suspend().await;
+    assert!(!drv.powerdomain.enabled());
+    // Clear TXFTLR while suspended so the check below proves init_registers() rewrites it.
+    write_reg(&drv.mapping, 0x18, 0);
+    drv.transfer().await;
+    assert_eq!(read_reg(&drv.mapping, 0x18), 32); // TXFTLR = fifo_depth / 2
 
     drv.stop().await;
 }

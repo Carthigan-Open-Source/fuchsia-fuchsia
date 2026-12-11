@@ -18,6 +18,7 @@ exports_files(
         "//build/bazel/rules/packages/tests:__pkg__",
         "//build/bazel/rules/testing:__pkg__",
         "//src:__subpackages__",
+        "//tools/cmc:__pkg__",
     ],
 )
 

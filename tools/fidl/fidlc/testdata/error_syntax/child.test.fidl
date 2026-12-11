@@ -13,4 +13,6 @@ closed protocol ExampleUseOfErrorSyntax {
     }) -> (struct {
         value int64;
     }) error uint32;
+    strict CallWithParentStrictError() -> () error test.errorsyntax.parent.ParentStrictError;
+    strict CallWithParentFlexibleError() -> () error test.errorsyntax.parent.ParentFlexibleError;
 };

@@ -163,5 +163,5 @@ When `stack-trace` stops early or elides runtime frames, pass unwind flags:
 fx debug cli stack-trace -p <pid> --force-remote-unwind
 ```
 
-Note: Only pass `--unwinder <name>` (`cfi`, `fp`, `scs`, `plt`, `armehabi`, or
-`sigreturn`) to force a specific unwinder when explicitly asked for.
+Note: Only pass `--unwinder <name>` (`cfi`, `fp`, `scs`, `plt`, or `sigreturn`)
+to force a specific unwinder when explicitly asked for.

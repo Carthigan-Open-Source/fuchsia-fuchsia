@@ -1,0 +1,17 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_package(
+    name = "usb-vsock-package",
+    package_name = "usb-vsock",
+    components = [
+        "//src/developer/remote-control/usb/usb-vsock-service",
+        "//src/developer/remote-control/usb/vsock-usb",
+    ],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

@@ -229,6 +229,7 @@ pub mod testutil {
     };
     pub use misc::{assert_empty, set_logger_for_test};
     pub use monotonic_id::MonotonicIdentifier;
+    pub use netstack3_sync::rc::ArcNotifier;
     pub use send_token::{FakeSendToken, FakeSendTokenTracker};
 }
 

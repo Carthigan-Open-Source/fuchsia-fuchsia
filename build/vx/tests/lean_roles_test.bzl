@@ -18,6 +18,8 @@ visibility(["//build/vx/tests"])
 _VALID_PACKAGE_ROLE_CASES = [
     ("//sdk/vx/tcb/unicode:utf8", "sdk/vx/tcb/unicode", "", "Utf8.lean", "trusted"),
     ("//sdk/vx/tcb/unicode:utf8", "sdk/vx/tcb/unicode", "trusted", "Utf8.lean", "trusted"),
+    ("//sdk/vx/tcb/zircon/types:zx", "sdk/vx/tcb/zircon/types", "trusted", "Zx.lean", "trusted"),
+    ("//sdk/vx/tcb/zircon/types:types", "sdk/vx/tcb/zircon/types", "trusted", "Types.lean", "trusted"),
     ("//sdk/vx/tcb/unicode/tests:utf8_test", "sdk/vx/tcb/unicode/tests", "", "Utf8Test.lean", "test"),
     ("//sdk/vx/tcb/unicode/tests:utf8_test", "sdk/vx/tcb/unicode/tests", "test", "Utf8Test.lean", "test"),
     ("//sdk/vx/tcb/tests:tcb_test", "sdk/vx/tcb/tests", "", "TcbTest.lean", "test"),

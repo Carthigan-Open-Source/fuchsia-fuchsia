@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::Context as _;
+use chrono::{DateTime, Utc};
 use fdomain_client::fidl::{DiscoverableProtocolMarker, Proxy as _};
 use fdomain_fuchsia_diagnostics::{
     ClientSelectorConfiguration, DataType, Format, StreamMode, StreamParameters,
@@ -15,11 +16,12 @@ use futures::AsyncReadExt as _;
 use safe_string::TermSafe;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::fmt::Write as _;
+use std::collections::HashSet;
 use std::time::Duration;
 use target_holders::RemoteControlProxyHolder;
+use usb_diagnostics::UsbHealthReport;
 
-use crate::{DiagnosticsCommand, device_state_to_str};
+use crate::DiagnosticsCommand;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -41,37 +43,7 @@ impl fho::FfxMain for DiagnosticsTool {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SubsystemHealthReport {
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mac_address: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub online: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub driver_state: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_channels: Option<u32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct UsbHealthReport {
-    pub controller_state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub address: Option<u8>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cable_status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adb: Option<SubsystemHealthReport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cdc_ethernet: Option<SubsystemHealthReport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vsock: Option<SubsystemHealthReport>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct DiagnosticsOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<UsbHealthReport>,
@@ -81,154 +53,11 @@ pub struct DiagnosticsOutput {
     pub errors: Vec<String>,
 }
 
-fn print_dashboard_report(
-    report: &UsbHealthReport,
-    writer: &mut MachineWriter<DiagnosticsOutput>,
-) -> Result<()> {
-    writer
-        .line("\n=========================== USB HEALTH DASHBOARD ===========================")?;
-    let cable_tag = match report.cable_status.as_deref() {
-        Some("Connected") => "[CONNECTED] ",
-        Some("Disconnected") => "[DISCONN]   ",
-        _ => "[UNKNOWN]   ",
-    };
-    let cable_desc = match report.cable_status.as_deref() {
-        Some("Connected") => "Connected (VBUS present)",
-        Some("Disconnected") => "Disconnected",
-        _ => "Unknown",
-    };
-    writer.line(format!("  {}  Cable:          {}", cable_tag, cable_desc))?;
-
-    let ctrl_tag = match report.controller_state.as_str() {
-        "Configured" => "[CONNECTED] ",
-        "Address" => "[ADDRESS]   ",
-        "Attached" | "Powered" | "Default" => "[ENUMERATING]",
-        "Suspended" => "[SUSPENDED] ",
-        "Not Attached" => "[NOT ATTACH]",
-        _ => "[UNKNOWN]   ",
-    };
-    let addr_str = report.address.map(|a| a.to_string()).unwrap_or_else(|| "None".to_string());
-    writer.line(format!(
-        "  {}  USB Controller: State: {}, Address: {}",
-        ctrl_tag,
-        TermSafe::from_str_escaped(&report.controller_state),
-        addr_str
-    ))?;
-
-    let format_subsystem_line = |name: &str, sub: Option<&SubsystemHealthReport>| -> String {
-        let tag = match sub.map(|s| s.status.as_str()) {
-            Some("Connected") => "[CONNECTED] ",
-            Some("Disconnected") => "[DISCONN]   ",
-            Some("Disabled") => "[DISABLED]  ",
-            Some("Error") => "[ERROR]     ",
-            _ => "[UNKNOWN]   ",
-        };
-        let mut desc = sub
-            .and_then(|s| s.details.as_deref())
-            .map(|d| TermSafe::from_str_escaped(d).into_inner())
-            .unwrap_or_else(|| "Unknown".to_string());
-        if let Some(sub) = sub {
-            if let Some(mac) = &sub.mac_address {
-                desc = format!("{} (MAC: {})", desc, TermSafe::from_str_escaped(mac));
-            } else if let Some(channels) = sub.active_channels {
-                desc = format!("{} (Channels: {})", desc, channels);
-            } else if let Some(driver_state) = &sub.driver_state {
-                desc = format!("{} (State: {})", desc, TermSafe::from_str_escaped(driver_state));
-            }
-        }
-
-        format!("  {}  {:14}  {}", tag, name, desc)
-    };
-
-    writer.line(format_subsystem_line("ADB:", report.adb.as_ref()))?;
-    writer.line(format_subsystem_line("CDC Ethernet:", report.cdc_ethernet.as_ref()))?;
-    writer.line(format_subsystem_line("VSOCK:", report.vsock.as_ref()))?;
-    writer.line("============================================================================")?;
-    Ok(())
-}
-
-fn print_verbose_report(
-    report: &UsbHealthReport,
-    writer: &mut MachineWriter<DiagnosticsOutput>,
-) -> Result<()> {
-    writer.line("\n======================= USB HEALTH REPORT (VERBOSE) =======================")?;
-    writer.line("► Cable & Physical Layer")?;
-    let cable_str = match report.cable_status.as_deref() {
-        Some("Connected") => "Connected (VBUS present)",
-        Some("Disconnected") => "Disconnected",
-        _ => "Unknown",
-    };
-    writer.line(format!("  • Connection:        {}", cable_str))?;
-
-    writer.line("\n► USB Controller Subsystem")?;
-    writer.line(format!(
-        "  • Device State:      {}",
-        TermSafe::from_str_escaped(&report.controller_state)
-    ))?;
-    let addr_str =
-        report.address.map(|a| a.to_string()).unwrap_or_else(|| "None / Unassigned".to_string());
-    writer.line(format!("  • Device Address:    {}", addr_str))?;
-
-    print_subsystem_verbose("ADB Subsystem", report.adb.as_ref(), writer)?;
-    print_subsystem_verbose("CDC Ethernet Subsystem", report.cdc_ethernet.as_ref(), writer)?;
-    print_subsystem_verbose("VSOCK Subsystem", report.vsock.as_ref(), writer)?;
-    writer.line("")?;
-    Ok(())
-}
-
-fn print_subsystem_verbose(
-    heading: &str,
-    sub: Option<&SubsystemHealthReport>,
-    writer: &mut MachineWriter<DiagnosticsOutput>,
-) -> Result<()> {
-    writer.line(format!("\n► {heading}"))?;
-    let status = sub.map(|s| TermSafe::from_str_escaped(&s.status));
-    writer.line(format!("  • Status:            {}", status.as_deref().unwrap_or("Unknown")))?;
-    if let Some(sub) = sub {
-        if let Some(mac) = sub.mac_address.as_deref() {
-            writer.line(format!("  • MAC Address:       {}", TermSafe::from_str_escaped(mac)))?;
-        }
-        if let Some(state) = sub.driver_state.as_deref() {
-            writer.line(format!("  • Driver State:      {}", TermSafe::from_str_escaped(state)))?;
-        }
-        if let Some(online) = sub.online {
-            writer.line(format!("  • Online:            {}", online))?;
-        }
-        if let Some(channels) = sub.active_channels {
-            writer.line(format!("  • Active Channels:   {}", channels))?;
-        }
-        if let Some(details) = sub.details.as_deref() {
-            writer
-                .line(format!("  • Details:           {}", TermSafe::from_str_escaped(details)))?;
-        }
+fn escape_term_safe(s: &str) -> Cow<'_, str> {
+    if !safe_string::contains_control_characters(s) {
+        return Cow::Borrowed(s);
     }
-    Ok(())
-}
-
-/// Escapes any remaining Unicode control characters (such as DEL `U+007F` and C1 `U+0080..=U+009F`,
-/// which `serde_json` leaves unescaped per RFC 8259) using valid JSON `\uXXXX` syntax (emitting
-/// UTF-16 surrogate pairs for any non-BMP code points).
-///
-/// Precondition: `line` must be a single line produced by `serde_json::to_string_pretty` (so all
-/// C0 controls inside JSON strings are already escaped, structural indentation uses ASCII spaces,
-/// and line breaks have been stripped). Passing raw multi-line or tab-indented JSON would escape
-/// structural whitespace outside quotes.
-fn escape_json_control_chars(line: &str) -> Cow<'_, str> {
-    if !safe_string::contains_control_characters(line) {
-        return Cow::Borrowed(line);
-    }
-    let mut out = String::with_capacity(line.len() + 5);
-    let mut utf16_buf = [0u16; 2];
-    for c in line.chars() {
-        if safe_string::is_control_character(c) {
-            for unit in c.encode_utf16(&mut utf16_buf) {
-                let _ = write!(out, "\\u{unit:04x}");
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
+    Cow::Owned(TermSafe::from_str_escaped(s).into_inner())
 }
 
 /// Escapes terminal control characters other than `'\n'` so multi-line host guidance (such as
@@ -240,7 +69,7 @@ fn escape_error_lines(s: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(s.len() + 5);
     for c in s.chars() {
         if c != '\n' && safe_string::is_control_character(c) {
-            let _ = write!(out, "{}", c.escape_default());
+            out.extend(c.escape_default());
         } else {
             out.push(c);
         }
@@ -248,155 +77,63 @@ fn escape_error_lines(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn print_inspect_report(
-    inspect_items: &[serde_json::Value],
+fn print_dashboard_report(
+    report: &UsbHealthReport,
     writer: &mut MachineWriter<DiagnosticsOutput>,
 ) -> Result<()> {
-    if inspect_items.is_empty() {
-        writer.line("  No USB-related Inspect monikers found.")?;
-    } else {
-        for item in inspect_items {
-            if let Some(moniker) = item.pointer("/moniker").and_then(|m| m.as_str()) {
-                writer
-                    .line(format!("\n--- Moniker: {} ---", TermSafe::from_str_escaped(moniker)))?;
-                if let Some(payload) = item.get("payload") {
-                    let pretty =
-                        serde_json::to_string_pretty(payload).unwrap_or_else(|_| "[]".to_string());
-                    for line in pretty.lines() {
-                        writer.line(format!("  {}", escape_json_control_chars(line)))?;
-                    }
-                }
-            }
-        }
+    writer.line("")?;
+    for line in usb_diagnostics::format_dashboard_with(report, escape_term_safe).lines() {
+        writer.line(line)?;
     }
     Ok(())
 }
 
-fn map_function_status(status: Option<usb_policy::FunctionStatus>) -> String {
-    match status {
-        Some(usb_policy::FunctionStatus::Connected) => "Connected".to_string(),
-        Some(usb_policy::FunctionStatus::Disconnected) => "Disconnected".to_string(),
-        Some(usb_policy::FunctionStatus::Disabled) => "Disabled".to_string(),
-        Some(usb_policy::FunctionStatus::Error) => "Error".to_string(),
-        _ => "Unknown".to_string(),
+fn print_verbose_report(
+    report: &UsbHealthReport,
+    writer: &mut MachineWriter<DiagnosticsOutput>,
+) -> Result<()> {
+    writer.line("")?;
+    for line in usb_diagnostics::format_verbose_with(report, escape_term_safe).lines() {
+        writer.line(line)?;
     }
+    Ok(())
 }
 
-fn find_inspect_property_recursive<T, F>(node: &serde_json::Value, predicate: &F) -> Option<T>
-where
-    F: Fn(&str, &serde_json::Value) -> Option<T>,
-{
-    match node {
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                if let Some(res) = predicate(k, v) {
-                    return Some(res);
-                }
-                if let Some(res) = find_inspect_property_recursive(v, predicate) {
-                    return Some(res);
-                }
-            }
-            None
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                if let Some(res) = find_inspect_property_recursive(item, predicate) {
-                    return Some(res);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn enrich_report_with_inspect(
-    report: &mut UsbHealthReport,
+fn print_inspect_items(
     inspect_items: &[serde_json::Value],
-) {
-    for item in inspect_items {
-        let moniker = item.pointer("/moniker").and_then(|m| m.as_str()).unwrap_or("");
-        let payload = item.pointer("/payload").unwrap_or(item);
+    snapshot_utc: DateTime<Utc>,
+    writer: &mut MachineWriter<DiagnosticsOutput>,
+) -> Result<()> {
+    let mut sorted_items: Vec<&serde_json::Value> = inspect_items.iter().collect();
+    sorted_items
+        .sort_by_key(|item| item.pointer("/moniker").and_then(|m| m.as_str()).unwrap_or_default());
 
-        // Extract CDC Ethernet telemetry
-        if moniker.contains("cdc") || moniker.contains("ethernet") {
-            if let Some(cdc) = report.cdc_ethernet.as_mut() {
-                if cdc.mac_address.is_none() {
-                    if let Some(mac) = find_inspect_property_recursive(payload, &|k, v| {
-                        if k == "mac_address" { v.as_str().map(|s| s.to_string()) } else { None }
-                    }) {
-                        cdc.mac_address = Some(mac);
-                    }
-                }
-                if cdc.online.is_none() {
-                    if let Some(online) = find_inspect_property_recursive(payload, &|k, v| {
-                        if k == "online" { v.as_bool() } else { None }
-                    }) {
-                        cdc.online = Some(online);
-                    }
-                }
-            }
+    let mut printed_monikers = HashSet::new();
+    let mut found = false;
+    for item in sorted_items {
+        let Some(moniker) = item.pointer("/moniker").and_then(|m| m.as_str()) else {
+            continue;
+        };
+        if printed_monikers.contains(moniker) {
+            continue;
         }
-
-        // Extract ADB telemetry
-        if moniker.contains("adb") {
-            if let Some(adb) = report.adb.as_mut() {
-                if adb.online.is_none() {
-                    if let Some(online) = find_inspect_property_recursive(payload, &|k, v| {
-                        if k == "online" { v.as_bool() } else { None }
-                    }) {
-                        adb.online = Some(online);
-                    }
-                }
-                if adb.driver_state.is_none() {
-                    if let Some(state) = find_inspect_property_recursive(payload, &|k, v| {
-                        if k == "state" || k == "driver_state" {
-                            v.as_str().map(|s| s.to_string())
-                        } else {
-                            None
-                        }
-                    }) {
-                        adb.driver_state = Some(state);
-                    }
-                }
+        if let Some(section) =
+            usb_diagnostics::format_inspect_json_item_with(item, snapshot_utc, escape_term_safe)
+        {
+            writer.line("")?;
+            for line in section.lines() {
+                writer.line(line)?;
             }
-        }
-
-        // Extract VSOCK telemetry
-        if moniker.contains("vsock") {
-            if let Some(vsock) = report.vsock.as_mut() {
-                if vsock.online.is_none() {
-                    if let Some(online) = find_inspect_property_recursive(payload, &|k, v| {
-                        if k == "online" { v.as_bool() } else { None }
-                    }) {
-                        vsock.online = Some(online);
-                    }
-                }
-                if vsock.driver_state.is_none() {
-                    if let Some(state) = find_inspect_property_recursive(payload, &|k, v| {
-                        if k == "state" || k == "driver_state" {
-                            v.as_str().map(|s| s.to_string())
-                        } else {
-                            None
-                        }
-                    }) {
-                        vsock.driver_state = Some(state);
-                    }
-                }
-                if vsock.active_channels.is_none() {
-                    if let Some(channels) = find_inspect_property_recursive(payload, &|k, v| {
-                        if k == "active_channels" || k == "channels" {
-                            v.as_u64().map(|n| n as u32)
-                        } else {
-                            None
-                        }
-                    }) {
-                        vsock.active_channels = Some(channels);
-                    }
-                }
-            }
+            printed_monikers.insert(moniker);
+            found = true;
         }
     }
+
+    if !found {
+        writer.line("  No USB-related Inspect monikers found.")?;
+    }
+    writer.line("=== End of Device-Side USB Inspect Diagnostics ===")?;
+    Ok(())
 }
 
 impl DiagnosticsTool {
@@ -411,20 +148,30 @@ impl DiagnosticsTool {
         let run_inspect = self.cmd.inspect || self.cmd.all;
 
         let rcs = self.rcs_holder.as_ref().map_err(|e| {
-            fho::Error::User(anyhow::anyhow!(
-                "Could not connect to target for USB diagnostics: {e}\n\n\
+            let safe_err = TermSafe::from_str_escaped(e.to_string());
+            fho::user_error!(
+                "Could not connect to target for USB diagnostics: {safe_err}\n\n\
                  Tip: If the target is unreachable over the network, you can run `usb-cli health` directly in a serial console."
-            ))
+            )
         })?;
 
-        let inspect_res =
-            if run_inspect || run_health { query_usb_inspect(rcs).await.ok() } else { None };
+        let (inspect_res, health_res) = if run_health {
+            let health = query_usb_health(rcs).await;
+            let needs_inspect = run_inspect
+                || health.as_ref().is_ok_and(usb_diagnostics::report_needs_inspect_enrichment);
+            let inspect = if needs_inspect { Some(query_usb_inspect(rcs).await) } else { None };
+            (inspect, Some(health))
+        } else {
+            debug_assert!(run_inspect);
+            (Some(query_usb_inspect(rcs).await), None)
+        };
+        let snapshot_utc = Utc::now();
 
-        if run_health {
-            match query_usb_health(rcs).await {
+        if let Some(health_res) = health_res {
+            match health_res {
                 Ok(mut report) => {
-                    if let Some((inspect_items, _)) = inspect_res.as_ref() {
-                        enrich_report_with_inspect(&mut report, inspect_items);
+                    if let Some(Ok((inspect_items, _))) = inspect_res.as_ref() {
+                        usb_diagnostics::enrich_report_with_inspect(&mut report, inspect_items);
                     }
                     if !writer.is_machine() {
                         if self.cmd.verbose {
@@ -450,41 +197,26 @@ impl DiagnosticsTool {
                 writer.line("\n=== Device-Side USB Inspect Diagnostics ===")?;
             }
             let (inspect_items, parse_errors) = match inspect_res {
-                Some(res) => res,
-                None => match query_usb_inspect(rcs).await {
-                    Ok(res) => res,
-                    Err(e) => {
-                        let err_str = format!("Could not retrieve USB Inspect Diagnostics: {e:#}");
-                        if !writer.is_machine() {
-                            writer.line(escape_error_lines(&err_str))?;
-                        }
-                        out.errors.push(err_str);
-                        (Vec::new(), Vec::new())
+                Some(Ok(res)) => res,
+                Some(Err(e)) => {
+                    let err_str = format!("Could not retrieve USB Inspect Diagnostics: {e:#}");
+                    if !writer.is_machine() {
+                        writer.line(escape_error_lines(&err_str))?;
                     }
-                },
+                    out.errors.push(err_str);
+                    (Vec::new(), Vec::new())
+                }
+                None => unreachable!("inspect_res is always populated when run_inspect is true"),
             };
-            for err in parse_errors {
-                out.errors.push(err);
-            }
+            out.errors.extend(parse_errors);
             if !writer.is_machine() {
-                print_inspect_report(&inspect_items, writer)?;
+                print_inspect_items(&inspect_items, snapshot_utc, writer)?;
             }
             out.inspect = Some(inspect_items);
         }
 
         Ok(out)
     }
-}
-
-fn is_usb_moniker(moniker: &str) -> bool {
-    let m = moniker.to_lowercase();
-    m.contains("usb")
-        || m.contains("dwc")
-        || m.contains("xhci")
-        || m.contains("ehci")
-        || m.contains("ohci")
-        || m.contains("cdc")
-        || m.contains("rndis")
 }
 
 pub(crate) fn parse_json_diagnostics_stream(
@@ -547,47 +279,7 @@ pub(crate) async fn query_usb_health(
         .context("Calling get_report on HealthProxy")?
         .map_err(|status| anyhow::anyhow!("get_report returned ZX_STATUS {status}"))?;
 
-    let cable_status = match report_res.cable_status {
-        Some(usb_policy::CableStatus::Connected) => Some("Connected".to_string()),
-        Some(usb_policy::CableStatus::Disconnected) => Some("Disconnected".to_string()),
-        Some(_) | None => None,
-    };
-
-    let adb = report_res.adb.map(|a| SubsystemHealthReport {
-        status: map_function_status(a.status),
-        details: a.details,
-        mac_address: None,
-        online: a.online,
-        driver_state: a.driver_state,
-        active_channels: None,
-    });
-
-    let cdc_ethernet = report_res.cdc_ethernet.map(|c| SubsystemHealthReport {
-        status: map_function_status(c.status),
-        details: c.details,
-        mac_address: None,
-        online: c.online,
-        driver_state: None,
-        active_channels: None,
-    });
-
-    let vsock = report_res.vsock.map(|v| SubsystemHealthReport {
-        status: map_function_status(v.status),
-        details: v.details,
-        mac_address: None,
-        online: v.online,
-        driver_state: v.driver_state,
-        active_channels: v.active_channels,
-    });
-
-    Ok(UsbHealthReport {
-        controller_state: device_state_to_str(report_res.state).to_string(),
-        address: report_res.address,
-        cable_status,
-        adb,
-        cdc_ethernet,
-        vsock,
-    })
+    Ok(usb_diagnostics::health_report_from_fidl(&report_res))
 }
 
 pub(crate) async fn connect_archive_accessor(
@@ -624,12 +316,7 @@ pub(crate) async fn query_usb_inspect(
 
     let (items, errors) = parse_json_diagnostics_stream(&raw_bytes, "Inspect")?;
 
-    let filtered: Vec<_> = items
-        .into_iter()
-        .filter(|item| {
-            item.pointer("/moniker").and_then(|m| m.as_str()).is_some_and(is_usb_moniker)
-        })
-        .collect();
+    let filtered: Vec<_> = items.into_iter().filter(usb_diagnostics::is_usb_inspect_json).collect();
 
     Ok((filtered, errors))
 }
@@ -638,348 +325,423 @@ pub(crate) async fn query_usb_inspect(
 mod tests {
     use super::*;
     use ffx_writer::TestBuffers;
+    use usb_diagnostics::{
+        ControllerDetailsReport, ControllerHealthReport, PeripheralHealthReport, PortHealthReport,
+        SubsystemHealthReport, XhciDeviceReport, XhciHealthReport,
+    };
 
-    #[test]
-    fn test_print_dashboard_report() {
-        let buffers = TestBuffers::default();
-        let mut writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &buffers);
+    fn peripheral_ctrl(
+        id: Option<&str>,
+        peripheral: PeripheralHealthReport,
+    ) -> ControllerHealthReport {
+        ControllerHealthReport {
+            id: id.map(str::to_string),
+            details: ControllerDetailsReport::Peripheral(Box::new(peripheral)),
+        }
+    }
 
+    fn xhci_ctrl(id: Option<&str>, xhci: XhciHealthReport) -> ControllerHealthReport {
+        ControllerHealthReport {
+            id: id.map(str::to_string),
+            details: ControllerDetailsReport::Xhci(Box::new(xhci)),
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_print_dashboard_and_verbose_multi_port_fixed_host() {
         let report = UsbHealthReport {
-            controller_state: "Configured".to_string(),
-            address: Some(22),
-            cable_status: Some("Connected".to_string()),
-            adb: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("Active and connected".to_string()),
-                driver_state: Some("Online".to_string()),
-                online: Some(true),
-                mac_address: None,
-                active_channels: None,
-            }),
-            cdc_ethernet: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("Active and connected".to_string()),
-                mac_address: Some("02:00:00:00:00:01".to_string()),
-                online: Some(true),
-                driver_state: None,
-                active_channels: None,
-            }),
-            vsock: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("Active and connected".to_string()),
-                active_channels: Some(1),
-                online: Some(true),
-                driver_state: Some("Configured".to_string()),
-                mac_address: None,
-            }),
+            ports: vec![
+                PortHealthReport {
+                    id: Some("usb-a".to_string()),
+                    cable_status: None,
+                    data_role: Some("Host".to_string()),
+                    active_controller_id: Some("xhci-0".to_string()),
+                },
+                PortHealthReport {
+                    id: Some("usb-c".to_string()),
+                    cable_status: Some("Connected".to_string()),
+                    data_role: Some("Device".to_string()),
+                    active_controller_id: Some("peripheral".to_string()),
+                },
+            ],
+            controllers: vec![
+                xhci_ctrl(
+                    Some("xhci-0"),
+                    XhciHealthReport {
+                        status: "Connected".to_string(),
+                        hci_version: Some(0x0110),
+                        max_ports: Some(3),
+                        max_device_slots: None,
+                        max_interrupters: None,
+                        has_64_bit_addressing: None,
+                        context_size_bytes: None,
+                        total_irqs: None,
+                        total_event_trbs: None,
+                        port_status_change_events: None,
+                        host_controller_events: None,
+                        devices: Some(vec![XhciDeviceReport {
+                            slot_id: Some(1),
+                            vendor_id: Some(0x18d1),
+                            product_id: Some(0x4ee7),
+                        }]),
+                    },
+                ),
+                peripheral_ctrl(
+                    Some("peripheral"),
+                    PeripheralHealthReport {
+                        controller_state: "Configured".to_string(),
+                        address: Some(12),
+                        adb: Some(SubsystemHealthReport {
+                            status: "Connected".to_string(),
+                            details: Some("Active and connected".to_string()),
+                            mac_address: None,
+                            online: Some(true),
+                            driver_state: Some("Online".to_string()),
+                            active_channels: None,
+                        }),
+                        cdc_ethernet: Some(SubsystemHealthReport {
+                            status: "Connected".to_string(),
+                            details: Some("Active and connected".to_string()),
+                            mac_address: Some("02:00:00:00:00:01".to_string()),
+                            online: Some(true),
+                            driver_state: None,
+                            active_channels: None,
+                        }),
+                        vsock: Some(SubsystemHealthReport {
+                            status: "Connected".to_string(),
+                            details: Some("Active and connected".to_string()),
+                            mac_address: None,
+                            online: Some(true),
+                            driver_state: Some("Configured".to_string()),
+                            active_channels: Some(2),
+                        }),
+                    },
+                ),
+            ],
         };
 
-        print_dashboard_report(&report, &mut writer).unwrap();
-        let out = buffers.into_stdout_str();
-        assert!(out.contains("[CONNECTED]   Cable:          Connected (VBUS present)"));
-        assert!(out.contains("[CONNECTED]   USB Controller: State: Configured, Address: 22"));
-        assert!(out.contains("[CONNECTED]   ADB:            Active and connected (State: Online)"));
-        assert!(out.contains(
-            "[CONNECTED]   CDC Ethernet:   Active and connected (MAC: 02:00:00:00:00:01)"
+        let dash_buffers = TestBuffers::default();
+        let mut dash_writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &dash_buffers);
+        print_dashboard_report(&report, &mut dash_writer).unwrap();
+        let dash = dash_buffers.into_stdout_str();
+        assert!(dash.contains(
+            "Port usb-a:\n  Data Role:        Host\n  xHCI Host:        xHCI 1.10, 3 ports, 1 device(s) [xhci-0]\n    Attached USB Devices:\n      Slot 1: 18d1:4ee7\n"
         ));
-        assert!(out.contains("[CONNECTED]   VSOCK:          Active and connected (Channels: 1)"));
+        assert!(dash.contains(
+            "\nPort usb-c:\n  Cable:            Connected (VBUS present)\n  Data Role:        Device\n  USB Peripheral:   Configured (Address: 12) [peripheral]\n"
+        ));
+        assert!(
+            dash.contains("    CDC Ethernet:   Active and connected (MAC: 02:00:00:00:00:01)\n")
+        );
+        assert!(dash.contains("    VSOCK:          Active and connected (Channels: 2)\n"));
+
+        let verb_buffers = TestBuffers::default();
+        let mut verb_writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &verb_buffers);
+        print_verbose_report(&report, &mut verb_writer).unwrap();
+        let verb = verb_buffers.into_stdout_str();
+        assert!(verb.contains(
+            "► Port usb-a\n  • Data Role:         Host\n  • Active Controller: xhci-0\n"
+        ));
+        assert!(verb.contains("  • HCI Version:       0x0110 (xHCI 1.10)\n"));
+        assert!(verb.contains(
+            "► Port usb-c\n  • Connection:        Connected (VBUS present)\n  • Data Role:         Device\n"
+        ));
+        assert!(verb.contains("  • MAC Address:       02:00:00:00:00:01\n"));
     }
 
-    #[test]
-    fn test_print_verbose_report() {
-        let buffers = TestBuffers::default();
-        let mut writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &buffers);
-
-        let report = UsbHealthReport {
-            controller_state: "Configured".to_string(),
-            address: Some(22),
-            cable_status: Some("Connected".to_string()),
-            adb: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("Active and connected".to_string()),
-                driver_state: Some("Online".to_string()),
-                online: Some(true),
-                mac_address: None,
-                active_channels: None,
-            }),
-            cdc_ethernet: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("Link Up".to_string()),
-                mac_address: Some("02:1A:11:00:00:01".to_string()),
-                online: Some(true),
-                driver_state: None,
-                active_channels: None,
-            }),
-            vsock: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("Active and connected".to_string()),
-                driver_state: Some("Configured".to_string()),
-                online: Some(true),
-                active_channels: Some(2),
-                mac_address: None,
-            }),
-        };
-
-        print_verbose_report(&report, &mut writer).unwrap();
-        let out = buffers.into_stdout_str();
-        assert!(out.contains("► Cable & Physical Layer"));
-        assert!(out.contains("• Connection:        Connected (VBUS present)"));
-        assert!(out.contains("► USB Controller Subsystem"));
-        assert!(out.contains("• Device State:      Configured"));
-        assert!(out.contains("• Device Address:    22"));
-        assert!(out.contains("► ADB Subsystem"));
-        assert!(out.contains("• Driver State:      Online"));
-        assert!(out.contains("• Online:            true"));
-        assert!(out.contains("► CDC Ethernet Subsystem"));
-        assert!(out.contains("• MAC Address:       02:1A:11:00:00:01"));
-        assert!(out.contains("• Online:            true"));
-        assert!(out.contains("• Details:           Link Up"));
-        assert!(out.contains("► VSOCK Subsystem"));
-        assert!(out.contains("• Driver State:      Configured"));
-        assert!(out.contains("• Online:            true"));
-        assert!(out.contains("• Active Channels:   2"));
-    }
-
-    #[test]
-    fn test_json_serialization() {
-        let report = UsbHealthReport {
-            controller_state: "Configured".to_string(),
-            address: Some(22),
-            cable_status: Some("Connected".to_string()),
-            adb: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("Active".to_string()),
-                mac_address: None,
-                online: None,
-                driver_state: None,
-                active_channels: None,
-            }),
-            cdc_ethernet: None,
-            vsock: None,
-        };
-
-        let json = serde_json::to_string(&report).unwrap();
-        assert!(json.contains(r#""controller_state":"Configured""#));
-        assert!(json.contains(r#""address":22"#));
-        assert!(json.contains(r#""cable_status":"Connected""#));
-        assert!(!json.contains("cdc_ethernet"));
-    }
-
-    #[test]
-    fn test_enrich_report_with_inspect() {
-        let inspect_json = vec![
+    #[fuchsia::test]
+    fn test_print_inspect_items_decodes_sorts_and_deduplicates() {
+        let snapshot_utc = DateTime::from_timestamp(1_700_000_005, 0).unwrap();
+        let items = vec![
+            // Null payload before a valid entry for the same moniker must be skipped without
+            // shadowing the subsequent valid tree.
             serde_json::json!({
-                "moniker": "bootstrap/driver_manager:usb-peripheral",
+                "moniker": "core/usb-policy",
+                "payload": null
+            }),
+            serde_json::json!({
+                "moniker": "core/usb-policy",
+                "metadata": { "timestamp": 5_000_000_000i64 },
+                "payload": { "root": { "policy_state": { "current_role": "Host" } } }
+            }),
+            serde_json::json!({
+                "moniker": "bootstrap/boot-drivers:dev.sys.platform.00_00",
+                "metadata": { "timestamp": 5_000_000_000i64 },
                 "payload": {
                     "root": {
-                        "dci": {
-                            "speed": "high",
-                            "state": "configured"
+                        "usb-xhci": {
+                            "hci_version": 0x0110u64,
+                            "Device 10": { "endpoint_address": "0x81" },
+                            "Device 2": { "interface_class": 255u64 }
+                        }
+                    }
+                }
+            }),
+            // Duplicate valid moniker should be printed once.
+            serde_json::json!({
+                "moniker": "core/usb-policy",
+                "payload": { "root": { "policy_state": { "current_role": "Device" } } }
+            }),
+        ];
+
+        let buffers = TestBuffers::default();
+        let mut writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &buffers);
+        print_inspect_items(&items, snapshot_utc, &mut writer).unwrap();
+        let out = buffers.into_stdout_str();
+
+        let xhci_pos = out
+            .find("=== USB xHCI Host Controller Diagnostics (bootstrap/boot-drivers:dev.sys.platform.00_00) ===")
+            .unwrap();
+        let policy_pos = out.find("=== USB Policy State History ===").unwrap();
+        assert!(xhci_pos < policy_pos);
+        assert!(out.contains("hci_version: 0x0110 (xHCI 1.10)\n"));
+        assert!(out.contains("endpoint_address: 0x81 (EP 1 IN)\n"));
+        assert!(out.contains("interface_class: 255 (Vendor Specific)\n"));
+        assert!(out.find("Device 2:").unwrap() < out.find("Device 10:").unwrap());
+        assert_eq!(out.matches("=== USB Policy State History ===").count(), 1);
+        assert!(out.contains("current_role: \"Host\""));
+        assert!(out.contains("=== End of Device-Side USB Inspect Diagnostics ===\n"));
+    }
+
+    #[fuchsia::test]
+    async fn test_terminal_escaping_and_lossless_machine_json() {
+        let untrusted = "usb-\x1b[31mred\r\n\x7f\u{009b}é";
+        let expected_escaped = r"usb-\u{1b}[31mred\r\n\u{7f}\u{9b}é";
+        let report = UsbHealthReport {
+            ports: vec![PortHealthReport {
+                id: Some(untrusted.to_string()),
+                cable_status: Some("Connected".to_string()),
+                data_role: Some("Device".to_string()),
+                active_controller_id: Some(untrusted.to_string()),
+            }],
+            controllers: vec![peripheral_ctrl(
+                Some(untrusted),
+                PeripheralHealthReport {
+                    controller_state: untrusted.to_string(),
+                    address: Some(7),
+                    adb: Some(SubsystemHealthReport {
+                        status: "Error".to_string(),
+                        details: Some(untrusted.to_string()),
+                        mac_address: None,
+                        online: None,
+                        driver_state: Some(untrusted.to_string()),
+                        active_channels: None,
+                    }),
+                    cdc_ethernet: None,
+                    vsock: None,
+                },
+            )],
+        };
+
+        let dash_buffers = TestBuffers::default();
+        let mut dash_writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &dash_buffers);
+        print_dashboard_report(&report, &mut dash_writer).unwrap();
+        let dash = dash_buffers.into_stdout_str();
+        assert!(!dash.contains('\x1b'));
+        assert!(!dash.contains('\r'));
+        assert!(!dash.contains('\x7f'));
+        assert!(!dash.contains('\u{009b}'));
+        assert!(dash.contains(expected_escaped));
+
+        let verb_buffers = TestBuffers::default();
+        let mut verb_writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &verb_buffers);
+        print_verbose_report(&report, &mut verb_writer).unwrap();
+        let verb = verb_buffers.into_stdout_str();
+        assert!(!verb.contains('\x1b'));
+        assert!(!verb.contains('\r'));
+        assert!(!verb.contains('\x7f'));
+        assert!(!verb.contains('\u{009b}'));
+        assert!(verb.contains(expected_escaped));
+
+        // Exercise generic moniker banner, xHCI moniker banner, node/property-key escaping,
+        // and malformed-payload RFC 8259 fallback JSON (DEL + C1).
+        let inspect_items = vec![
+            serde_json::json!({
+                "moniker": format!("core/usb-device-{untrusted}"),
+                "payload": {
+                    "root": {
+                        format!("node-{untrusted}"): {
+                            format!("prop-{untrusted}"): untrusted
                         }
                     }
                 }
             }),
             serde_json::json!({
-                "moniker": "bootstrap/driver_manager:usb-cdc-function",
-                "payload": {
-                    "root": {
-                        "mac_address": "02:00:00:00:00:01",
-                        "online": true
-                    }
-                }
+                "moniker": format!("bootstrap/boot-drivers:dev.xhci-{untrusted}"),
+                "payload": { "root": { "usb-xhci": { "status": untrusted } } }
+            }),
+            serde_json::json!({
+                "moniker": format!("core/usb-raw-{untrusted}"),
+                "payload": format!("fallback-\x7f\u{009b}é")
             }),
         ];
+        let inspect_buffers = TestBuffers::default();
+        let mut inspect_writer =
+            MachineWriter::<DiagnosticsOutput>::new_test(None, &inspect_buffers);
+        print_inspect_items(
+            &inspect_items,
+            DateTime::from_timestamp(1_700_000_005, 0).unwrap(),
+            &mut inspect_writer,
+        )
+        .unwrap();
+        let inspect_out = inspect_buffers.into_stdout_str();
+        assert!(!inspect_out.contains('\x1b'));
+        assert!(!inspect_out.contains('\r'));
+        assert!(!inspect_out.contains('\x7f'));
+        assert!(!inspect_out.contains('\u{009b}'));
+        assert!(
+            inspect_out.contains(&format!("=== Inspect: core/usb-device-{expected_escaped} ==="))
+        );
+        assert!(inspect_out.contains(&format!(
+            "=== USB xHCI Host Controller Diagnostics (bootstrap/boot-drivers:dev.xhci-{expected_escaped}) ==="
+        )));
+        assert!(inspect_out.contains(&format!("node-{expected_escaped}:")));
+        assert!(inspect_out.contains(&format!("prop-{expected_escaped}: \"{expected_escaped}\"")));
+        assert!(inspect_out.contains("fallback-\\u007f\\u009bé"));
 
-        let mut report = UsbHealthReport {
-            controller_state: "Configured".to_string(),
-            address: Some(22),
-            cable_status: Some("Connected".to_string()),
-            adb: None,
-            cdc_ethernet: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("Active".to_string()),
-                mac_address: None,
-                online: None,
-                driver_state: None,
-                active_channels: None,
-            }),
-            vsock: None,
+        // DiagnosticsTool::run escapes untrusted target connection errors.
+        let tool = DiagnosticsTool {
+            cmd: DiagnosticsCommand { health: true, inspect: false, all: false, verbose: false },
+            rcs_holder: Err(fho::user_error!("connect failed: {untrusted}")),
         };
+        let err_buffers = TestBuffers::default();
+        let mut err_writer = MachineWriter::<DiagnosticsOutput>::new_test(None, &err_buffers);
+        let err = tool.run(&mut err_writer).await.unwrap_err().to_string();
+        assert!(!err.contains('\x1b'));
+        assert!(!err.contains('\r'));
+        assert!(!err.contains('\x7f'));
+        assert!(!err.contains('\u{009b}'));
+        assert!(err.contains(expected_escaped));
 
-        enrich_report_with_inspect(&mut report, &inspect_json);
-        assert_eq!(
-            report.cdc_ethernet.as_ref().and_then(|c| c.mac_address.as_deref()),
-            Some("02:00:00:00:00:01")
+        // Machine JSON output stays raw and lossless.
+        let out = DiagnosticsOutput {
+            health: Some(report.clone()),
+            inspect: Some(inspect_items.clone()),
+            errors: vec![untrusted.to_string()],
+        };
+        let json_buffers = TestBuffers::default();
+        let mut json_writer = MachineWriter::<DiagnosticsOutput>::new_test(
+            Some(ffx_writer::Format::Json),
+            &json_buffers,
         );
-        assert_eq!(report.cdc_ethernet.as_ref().and_then(|c| c.online), Some(true));
+        json_writer.machine(&out).unwrap();
+        let parsed: DiagnosticsOutput =
+            serde_json::from_str(&json_buffers.into_stdout_str()).unwrap();
+        assert_eq!(parsed, out);
     }
 
-    #[test]
-    fn test_map_function_status() {
-        assert_eq!(map_function_status(Some(usb_policy::FunctionStatus::Connected)), "Connected");
+    #[fuchsia::test]
+    fn test_fdomain_health_report_from_fidl() {
+        use fdomain_fuchsia_hardware_usb_connector as fconnector;
+
+        let fidl_report = usb_policy::HealthReport {
+            ports: Some(vec![usb_policy::PortHealth {
+                id: Some("typec-0".to_string()),
+                cable_status: Some(usb_policy::CableStatus::Connected),
+                data_role: Some(fconnector::DataRole::Host),
+                active_controller_id: Some("bootstrap/boot-drivers:xhci".to_string()),
+                ..Default::default()
+            }]),
+            controllers: Some(vec![
+                usb_policy::ControllerHealth {
+                    id: Some("bootstrap/boot-drivers:xhci".to_string()),
+                    details: Some(usb_policy::ControllerDetails::Xhci(usb_policy::XhciHealth {
+                        status: Some(usb_policy::FunctionStatus::Connected),
+                        hci_version: Some(0x0110),
+                        max_ports: Some(4),
+                        max_device_slots: Some(32),
+                        max_interrupters: Some(2),
+                        has_64_bit_addressing: Some(true),
+                        context_size_bytes: Some(64),
+                        total_irqs: Some(12),
+                        total_event_trbs: Some(34),
+                        port_status_change_events: Some(1),
+                        host_controller_events: Some(0),
+                        devices: Some(vec![usb_policy::HostDeviceInfo {
+                            slot_id: Some(1),
+                            vendor_id: Some(0x18d1),
+                            product_id: Some(0x4ee7),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                usb_policy::ControllerHealth {
+                    id: Some("future".to_string()),
+                    details: None,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
         assert_eq!(
-            map_function_status(Some(usb_policy::FunctionStatus::Disconnected)),
-            "Disconnected"
+            usb_diagnostics::health_report_from_fidl(&fidl_report),
+            UsbHealthReport {
+                ports: vec![PortHealthReport {
+                    id: Some("typec-0".to_string()),
+                    cable_status: Some("Connected".to_string()),
+                    data_role: Some("Host".to_string()),
+                    active_controller_id: Some("bootstrap/boot-drivers:xhci".to_string()),
+                }],
+                controllers: vec![
+                    xhci_ctrl(
+                        Some("bootstrap/boot-drivers:xhci"),
+                        XhciHealthReport {
+                            status: "Connected".to_string(),
+                            hci_version: Some(0x0110),
+                            max_ports: Some(4),
+                            max_device_slots: Some(32),
+                            max_interrupters: Some(2),
+                            has_64_bit_addressing: Some(true),
+                            context_size_bytes: Some(64),
+                            total_irqs: Some(12),
+                            total_event_trbs: Some(34),
+                            port_status_change_events: Some(1),
+                            host_controller_events: Some(0),
+                            devices: Some(vec![XhciDeviceReport {
+                                slot_id: Some(1),
+                                vendor_id: Some(0x18d1),
+                                product_id: Some(0x4ee7),
+                            }]),
+                        },
+                    ),
+                    ControllerHealthReport {
+                        id: Some("future".to_string()),
+                        details: ControllerDetailsReport::Unknown,
+                    },
+                ],
+            }
         );
-        assert_eq!(map_function_status(Some(usb_policy::FunctionStatus::Disabled)), "Disabled");
-        assert_eq!(map_function_status(Some(usb_policy::FunctionStatus::Error)), "Error");
-        assert_eq!(map_function_status(None), "Unknown");
     }
 
-    #[test]
-    fn test_parse_json_diagnostics_stream_empty() {
+    #[fuchsia::test]
+    fn test_parse_json_diagnostics_stream() {
         let (items, errors) = parse_json_diagnostics_stream(b"", "Inspect").unwrap();
         assert!(items.is_empty());
         assert!(errors.is_empty());
-    }
 
-    #[test]
-    fn test_parse_json_diagnostics_stream_valid() {
-        let json_data = br#"[{"moniker":"core/usb-policy","payload":{"root":{}}}]"#;
-        let (items, errors) = parse_json_diagnostics_stream(json_data, "Inspect").unwrap();
+        let valid = br#"[{"moniker":"core/usb-policy","payload":{"root":{}}}]"#;
+        let (items, errors) = parse_json_diagnostics_stream(valid, "Inspect").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["moniker"], "core/usb-policy");
         assert!(errors.is_empty());
-    }
 
-    #[test]
-    fn test_parse_json_diagnostics_stream_partial_errors() {
-        let json_data = br#"{"moniker":"core/usb-policy"}
+        let partial = br#"{"moniker":"core/usb-policy"}
 {invalid_json}"#;
-        let (items, errors) = parse_json_diagnostics_stream(json_data, "Inspect").unwrap();
+        let (items, errors) = parse_json_diagnostics_stream(partial, "Inspect").unwrap();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["moniker"], "core/usb-policy");
         assert_eq!(errors.len(), 1);
-    }
 
-    #[test]
-    fn test_parse_json_diagnostics_stream_all_invalid() {
-        let json_data = b"{invalid_json}";
-        assert!(parse_json_diagnostics_stream(json_data, "Inspect").is_err());
+        assert!(parse_json_diagnostics_stream(b"{invalid_json}", "Inspect").is_err());
     }
 
     #[fuchsia::test]
-    fn test_health_reports_escape_control_characters() {
-        let report = UsbHealthReport {
-            controller_state: "Configured\x1b[31m".to_string(),
-            address: Some(1),
-            cable_status: Some("Connected".to_string()),
-            adb: Some(SubsystemHealthReport {
-                status: "Connected\x07".to_string(),
-                details: Some("ok\x1b[31m\nfake".to_string()),
-                mac_address: None,
-                online: Some(true),
-                driver_state: Some("ready\r\u{009b}H".to_string()),
-                active_channels: None,
-            }),
-            cdc_ethernet: Some(SubsystemHealthReport {
-                status: "Connected".to_string(),
-                details: Some("eth\x07".to_string()),
-                mac_address: Some("aa:bb\x1b[2J\x7f".to_string()),
-                online: Some(true),
-                driver_state: None,
-                active_channels: None,
-            }),
-            vsock: Some(SubsystemHealthReport {
-                status: "Error\r".to_string(),
-                details: Some("vs\u{009d}osc".to_string()),
-                mac_address: None,
-                online: Some(false),
-                driver_state: Some("down\x1b[0m".to_string()),
-                active_channels: Some(0),
-            }),
-        };
-
-        let dash_buf = TestBuffers::default();
-        let mut dash_writer = MachineWriter::new_test(None, &dash_buf);
-        print_dashboard_report(&report, &mut dash_writer).unwrap();
-        let dash_out = dash_buf.into_stdout_str();
-        assert!(
-            !dash_out.chars().any(|c| c.is_control() && c != '\n'),
-            "unexpected control char in dashboard output: {dash_out:?}"
-        );
-        assert!(dash_out.contains("State: Configured\\u{1b}[31m"));
-        assert!(dash_out.contains("ok\\u{1b}[31m\\nfake (State: ready\\r\\u{9b}H)"));
-        assert!(dash_out.contains("eth\\u{7} (MAC: aa:bb\\u{1b}[2J\\u{7f})"));
-        assert!(dash_out.contains("vs\\u{9d}osc (Channels: 0)"));
-
-        let verb_buf = TestBuffers::default();
-        let mut verb_writer = MachineWriter::new_test(None, &verb_buf);
-        print_verbose_report(&report, &mut verb_writer).unwrap();
-        let verb_out = verb_buf.into_stdout_str();
-        assert!(
-            !verb_out.chars().any(|c| c.is_control() && c != '\n'),
-            "unexpected control char in verbose output: {verb_out:?}"
-        );
-        assert!(verb_out.contains("Device State:      Configured\\u{1b}[31m\n"));
-        assert!(verb_out.contains("Status:            Connected\\u{7}\n"));
-        assert!(verb_out.contains("Driver State:      ready\\r\\u{9b}H\n"));
-        assert!(verb_out.contains("Details:           ok\\u{1b}[31m\\nfake\n"));
-        assert!(verb_out.contains("MAC Address:       aa:bb\\u{1b}[2J\\u{7f}\n"));
-        assert!(verb_out.contains("Details:           eth\\u{7}\n"));
-        assert!(verb_out.contains("Status:            Error\\r\n"));
-        assert!(verb_out.contains("Driver State:      down\\u{1b}[0m\n"));
-        assert!(verb_out.contains("Details:           vs\\u{9d}osc\n"));
-
-        // Verify machine JSON serialization stays lossless.
-        let json_buf = TestBuffers::default();
-        let mut json_writer = MachineWriter::new_test(Some(ffx_writer::Format::Json), &json_buf);
-        let diag =
-            DiagnosticsOutput { health: Some(report.clone()), inspect: None, errors: vec![] };
-        json_writer.machine(&diag).unwrap();
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_buf.into_stdout_str()).expect("valid JSON output");
-        assert_eq!(parsed["health"], serde_json::to_value(&report).unwrap());
-    }
-
-    #[fuchsia::test]
-    fn test_print_inspect_report_escapes_moniker_and_preserves_valid_json() {
-        let items = vec![serde_json::json!({
-            "moniker": "core/usb\x1b[31m\nfake",
-            "payload": {
-                "root": {
-                    "val": "a\x1bb\x7fc\u{009b}d",
-                    "key\x7f\u{0080}\u{009f}": "\\\x7f"
-                }
-            }
-        })];
-        let buf = TestBuffers::default();
-        let mut writer = MachineWriter::new_test(None, &buf);
-        print_inspect_report(&items, &mut writer).unwrap();
-        let out = buf.into_stdout_str();
-        assert!(
-            !out.chars().any(|c| c.is_control() && c != '\n'),
-            "unexpected control char in inspect output: {out:?}"
-        );
-        assert!(out.contains("--- Moniker: core/usb\\u{1b}[31m\\nfake ---"));
-        assert!(out.contains(r#""val": "a\u001bb\u007fc\u009bd""#));
-        assert!(out.contains(r#""key\u007f\u0080\u009f": "\\\u007f""#));
-        // Pretty payload uses valid RFC 8259 \uXXXX escapes and round-trips through serde_json.
-        let json_body: String = out
-            .lines()
-            .skip_while(|l| !l.trim_start().starts_with('{'))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let parsed: serde_json::Value =
-            serde_json::from_str(&json_body).expect("escaped payload must remain valid JSON");
-        assert_eq!(parsed["root"]["val"], "a\x1bb\x7fc\u{009b}d");
-        assert_eq!(parsed["root"]["key\x7f\u{0080}\u{009f}"], "\\\x7f");
-
-        assert!(matches!(escape_json_control_chars(r#""clean": "日本語""#), Cow::Borrowed(_)));
+    fn test_escape_error_lines_preserves_newlines_and_escapes_controls() {
         assert!(matches!(escape_error_lines("line1\n\nline2"), Cow::Borrowed(_)));
         assert_eq!(
-            escape_error_lines("err\x1b[31m\n\nhint\x07").as_ref(),
-            "err\\u{1b}[31m\n\nhint\\u{7}"
+            escape_error_lines("err\x1b[31m\n\nhint\x07\r\u{009b}H").as_ref(),
+            "err\\u{1b}[31m\n\nhint\\u{7}\\r\\u{9b}H"
         );
-
-        let empty_buf = TestBuffers::default();
-        let mut empty_writer = MachineWriter::new_test(None, &empty_buf);
-        print_inspect_report(&[], &mut empty_writer).unwrap();
-        assert!(empty_buf.into_stdout_str().contains("No USB-related Inspect monikers found."));
-
-        let missing_sub_buf = TestBuffers::default();
-        let mut missing_sub_writer = MachineWriter::new_test(None, &missing_sub_buf);
-        print_subsystem_verbose("ADB Subsystem", None, &mut missing_sub_writer).unwrap();
-        assert!(missing_sub_buf.into_stdout_str().contains("Status:            Unknown\n"));
     }
 }

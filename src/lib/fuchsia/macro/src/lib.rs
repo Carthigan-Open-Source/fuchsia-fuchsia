@@ -22,6 +22,12 @@ use transformer::{Finish, Transformer};
 ///  - `logging_panic_prefix` - optional string indicating the panic message prefix to log
 ///  - `instrumentation` - optional argument to enable or disable Inspect instrumentation. If this
 ///                        is set to `true`, `fuchsia_async::Task` data will be exported to Inspect.
+///  - `tracing` - boolean toggle for whether to register a Fuchsia trace provider on the
+///                executor via `ScopeDispatcher`. Default false. Requires depending on
+///                `//src/lib/trace/rust:trace-provider` and an `async fn main`.
+///  - `tracing_wait_for_init` - boolean toggle that enables `tracing` and asynchronously waits
+///                              for an already-running trace session to start before running
+///                              `main`. Default false.
 ///
 /// The main function can return either () or a Result<(), E> where E is an error type.
 #[proc_macro_attribute]

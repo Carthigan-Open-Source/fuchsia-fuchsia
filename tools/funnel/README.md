@@ -1,34 +1,27 @@
 # funnel
 
-`funnel` takes a Fuchsia device in Product mode (i.e. not fastboot or
-zedboot) and forwards the necessary ports from it over `ssh`. This allows for
-you to develop in a remote workflow from your remote host.
+The `funnel` tool is no longer supported and has been removed from the Fuchsia
+source tree.
 
-## Usage
+This removal is due to the move to `ffx` over USB by default (which `funnel`
+cannot support) and because there are fewer than 3 active users of `funnel`.
 
-```
-Usage: funnel -h <host> [-t <target-name>] [-r <repository-port>] [-l <log-level>] [-p <additional-port-forwards...>] [-w <wait-for-target-time>]
+## Downloading from CIPD
 
-ffx Remote forwarding.
+If `funnel` is still needed, previously published binaries can still be
+downloaded from CIPD under `fuchsia/tools/funnel/${platform}` (published for
+`linux-amd64`, `mac-amd64`, and `mac-arm64`), though they are no longer updated
+or supported.
 
-Options:
-  -h, --host        the remote host to forward to
-  -t, --target-name the name of the target to forward
-  -r, --repository-port
-                    the repository port to forward to the remote host
-  -l, --log-level   the level to log at.
-  -p, --additional-port-forwards
-                    additional ports to forward from the remote host to the
-                    target
-  -w, --wait-for-target-time
-                    time to wait to discover targets.
-  --help            display usage information
+Using `cipd` (for example, from `depot_tools` or `fx cipd`):
+
+```sh
+cipd install 'fuchsia/tools/funnel/${platform}' latest -root <destination-dir>
 ```
 
-## Notes
+Or using a CIPD ensure file:
 
-This binary replaces the former `fssh tunnel` command.
-
-## TODO
-
-* Auto add and remove targets when the ssh connection is established/dropped.
+```sh
+echo 'fuchsia/tools/funnel/${platform} latest' > funnel-cipd-manifest
+cipd ensure -ensure-file funnel-cipd-manifest -root <destination-dir>
+```

@@ -10,6 +10,7 @@
 
 #include "src/storage/f2fs/common.h"
 #include "src/storage/f2fs/layout.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
@@ -226,29 +227,27 @@ TEST_P(BcacheMapperTest, RunRequests) {
       std::memcpy(buffer.Data(dev_offset + i), pattern.data(), bcache_->BlockSize());
     }
 
-    ASSERT_EQ(bcache_->RunRequests(
-                  {storage::BufferedOperation{.vmoid = buffer.vmoid(),
-                                              .op =
-                                                  {
-                                                      .type = storage::OperationType::kWrite,
-                                                      .vmo_offset = dev_offset,
-                                                      .dev_offset = dev_offset,
-                                                      .length = length,
-                                                  }}}),
-              ZX_OK);
+    ASSERT_EQ(
+        bcache_->RunRequests({storage::BufferedOperation{.vmoid = buffer.vmoid(),
+                                                         .op = {
+                                                             .type = storage::OperationType::kWrite,
+                                                             .vmo_offset = dev_offset,
+                                                             .dev_offset = dev_offset,
+                                                             .length = length,
+                                                         }}}),
+        ZX_OK);
 
     buffer.Zero(dev_offset, length);
 
-    ASSERT_EQ(bcache_->RunRequests(
-                  {storage::BufferedOperation{.vmoid = buffer.vmoid(),
-                                              .op =
-                                                  {
-                                                      .type = storage::OperationType::kRead,
-                                                      .vmo_offset = dev_offset,
-                                                      .dev_offset = dev_offset,
-                                                      .length = length,
-                                                  }}}),
-              ZX_OK);
+    ASSERT_EQ(
+        bcache_->RunRequests({storage::BufferedOperation{.vmoid = buffer.vmoid(),
+                                                         .op = {
+                                                             .type = storage::OperationType::kRead,
+                                                             .vmo_offset = dev_offset,
+                                                             .dev_offset = dev_offset,
+                                                             .length = length,
+                                                         }}}),
+        ZX_OK);
 
     for (size_t i = 0; i < length; ++i) {
       auto ptr = buffer.Data(dev_offset + i);
@@ -369,38 +368,24 @@ class F2fsMountedBcacheMapperTest : public BcacheMapperTest {
 
   void SetUp() override {
     BcacheMapperTest::SetUp();
-    MkfsOnMultiFakeDevWithOptions(&bc_, MkfsOptions{}, block_counts_, block_sizes_, true);
-    FileTester::MountWithOptions(loop_.dispatcher(), MountOptions{}, &bc_, &fs_);
-
-    fbl::RefPtr<VnodeF2fs> root;
-    FileTester::CreateRoot(fs_.get(), &root);
-
-    root_dir_ = fbl::RefPtr<Dir>::Downcast(std::move(root));
+    std::unique_ptr<BcacheMapper> bc;
+    MkfsOnMultiFakeDevWithOptions(&bc, MkfsOptions{}, block_counts_, block_sizes_, true);
+    env_.emplace(std::move(bc));
   }
 
-  void TearDown() override {
-    ASSERT_EQ(root_dir_->Close(), ZX_OK);
-    root_dir_ = nullptr;
-    FileTester::Unmount(std::move(fs_), &bc_);
-
-    FsckWorker fsck(std::move(bc_), FsckOptions{.repair = false});
-    ASSERT_EQ(fsck.Run(), ZX_OK);
-  }
+  // |env_| unmounts f2fs and runs fsck.
+  void TearDown() override { env_.reset(); }
 
  protected:
-  std::unique_ptr<f2fs::BcacheMapper> bc_;
-  std::unique_ptr<F2fs> fs_;
-  fbl::RefPtr<Dir> root_dir_;
-  async::Loop loop_ = async::Loop(&kAsyncLoopConfigAttachToCurrentThread);
+  std::optional<F2fsTestEnv> env_;
 };
 
 TEST_P(F2fsMountedBcacheMapperTest, ReadWrite) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  zx::result test_file = root_dir_->Create("test", fs::CreationType::kFile);
-  ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
-  fbl::RefPtr<VnodeF2fs> test_file_vn = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(test_file));
-  File *test_file_ptr = static_cast<File *>(test_file_vn.get());
+  zx::result vnode = env_->root()->Create("test", fs::CreationType::kFile);
+  ASSERT_TRUE(vnode.is_ok()) << vnode.status_string();
+  TestFile test_file(fbl::RefPtr<File>::Downcast(*std::move(vnode)));
 
   std::array<size_t, 5> num_pages = {1, 2, 4};
   size_t total_pages = 0;
@@ -418,26 +403,23 @@ TEST_P(F2fsMountedBcacheMapperTest, ReadWrite) {
   char *w_buf_iter = w_buf.get();
   for (auto i : num_pages) {
     size_t cur_size = i * kBlockSize;
-    FileTester::AppendToFile(test_file_ptr, w_buf_iter, cur_size);
+    test_file.Append(w_buf_iter, cur_size);
     w_buf_iter += cur_size;
   }
-  ASSERT_EQ(test_file_ptr->GetSize(), data_size);
+  ASSERT_EQ(test_file->GetSize(), data_size);
 
   // Read verify again after clearing file cache
   char r_buf[kBlockSize];
   {
-    test_file_ptr->Writeback(true, true);
-    test_file_ptr->ResetFileCache();
+    test_file->Writeback(true, true);
+    test_file->ResetFileCache();
   }
   w_buf_iter = w_buf.get();
   for (size_t i = 0; i < total_pages; ++i) {
-    FileTester::ReadFromFile(test_file_ptr, r_buf, kBlockSize, i * kBlockSize);
+    test_file.ReadAt(r_buf, kBlockSize, i * kBlockSize);
     ASSERT_EQ(memcmp(r_buf, w_buf_iter, kBlockSize), 0);
     w_buf_iter += kBlockSize;
   }
-
-  ASSERT_EQ(test_file_vn->Close(), ZX_OK);
-  test_file_vn = nullptr;
 }
 
 const std::array<std::pair<std::vector<uint64_t>, std::vector<uint32_t>>, 3> kBlockCountsAndSizes =

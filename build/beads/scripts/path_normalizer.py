@@ -33,10 +33,12 @@ class GnPathNormalizer(PathNormalizer):
         self,
         fuchsia_dir: pathlib.Path | str,
         build_dir: pathlib.Path | str,
+        pgo_profile_path: str | None = None,
     ) -> None:
         """Create instance."""
         self._fuchsia_dir = pathlib.Path(fuchsia_dir).resolve()
         self._build_dir = pathlib.Path(build_dir).resolve()
+        self._pgo_profile_path = pgo_profile_path or None
         # Compute relative path from build_dir to fuchsia_dir (e.g. "../..")
         self._rel_source_root = os.path.relpath(
             self._fuchsia_dir, self._build_dir
@@ -55,6 +57,11 @@ class GnPathNormalizer(PathNormalizer):
     def build_dir(self) -> pathlib.Path:
         """Absolute path to the Ninja build directory."""
         return self._build_dir
+
+    @property
+    def pgo_profile_path(self) -> str | None:
+        """Configured GN `pgo_profile_path` (relative to build_dir), if any."""
+        return self._pgo_profile_path
 
     def normalize_path(self, path: str) -> str:
         """Normalize a path from a GN command to a canonical string.
@@ -266,3 +273,37 @@ class MockPathNormalizer(PathNormalizer):
 
     def normalize_path(self, path: str) -> str:
         return path
+
+
+def normalize_pgo_profile_path(
+    val: str,
+    normalizer: PathNormalizer,
+    *,
+    normalize_fn: T.Callable[[str, PathNormalizer], str] | None = None,
+    pgo_profile_path: str | None = None,
+) -> str:
+    """Normalize a `-fprofile-use=` / `-Cprofile-use=` PGO profile argument value."""
+    norm = normalize_fn or (lambda p, n: n.normalize_path(p))
+    norm_val = norm(val, normalizer)
+    if isinstance(normalizer, BazelPathNormalizer):
+        if norm_val in (
+            "{OUTPUT_BASE}/external/fuchsia_build_info+/pgo.profdata",
+            "{OUTPUT_BASE}/external/fuchsia_build_info/pgo.profdata",
+        ):
+            return "<GENERATED>/pgo.profdata"
+    else:
+        effective_pgo_path = pgo_profile_path or getattr(
+            normalizer, "pgo_profile_path", None
+        )
+        if effective_pgo_path and norm_val == norm(
+            effective_pgo_path, normalizer
+        ):
+            return "<GENERATED>/pgo.profdata"
+        # Allow synthetic non-GN tests passing @fuchsia_build_info//:pgo.profdata
+        # without instantiating BazelPathNormalizer.
+        if not isinstance(normalizer, GnPathNormalizer) and norm_val in (
+            "external/fuchsia_build_info+/pgo.profdata",
+            "external/fuchsia_build_info/pgo.profdata",
+        ):
+            return "<GENERATED>/pgo.profdata"
+    return norm_val

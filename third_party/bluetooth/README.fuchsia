@@ -30,7 +30,8 @@ Description:
 
   1. Move the pin:
        jiri edit -project=bluetooth=<revision> manifests/third_party/all
-  2. Set "Revision" in this file to the same revision.
+  2. Set "Revision" to the same revision in this file and in
+     //third_party/rust_crates/intree/bluetooth/README.fuchsia.
   3. Bring the local checkout to that revision:
        jiri update -local-manifest-project=fuchsia
      If `jiri update` is not available in your checkout, do it by hand:
@@ -39,8 +40,26 @@ Description:
   4. Update the "License File" lines to match the LICENSE files in the
      checkout:
        fx check-licenses project update third_party/bluetooth
-  5. Commit the manifest and this file together.
+  5. Regenerate the Rust third-party build files:
+       fx update-rustc-third-party
+     The tool also checks the minimum publish age of every crate in
+     Cargo.lock. If it stops with "Minimum publish age policy violation" and
+     names only crates that the roll does not touch, rerun it with
+     --no-min-publish-age.
+  6. Build and test the users of the crates. `git grep "rust_crates:bt-" -- src`
+     lists them. Port them in the same change if the upstream API changed.
+  7. Commit the manifest, both README.fuchsia files, the regenerated files and
+     any ported users together.
+
+  Dependency versions come from src/rust/Cargo.toml. If the new revision
+  needs a version that Fuchsia does not have, or pins one with "=" that
+  differs from Fuchsia's, step 5 fails. Fix bluetooth.git first and roll to
+  the fixed revision.
 
   The .gitmodules entry and the gitlink for src/ exist only for Code Search.
   global-integration-roller synchronizes them from the manifest after the
   manifest change lands. Do not edit them by hand.
+
+  How to build another crate from the checkout:
+
+  See //third_party/rust_crates/intree/bluetooth/README.fuchsia.

@@ -86,12 +86,25 @@ def _is_storage_pager(pager_name: str) -> bool:
     )
 
 
-# Names of some of the metrics that are cumulative, monotonic counters,
-# as opposed to gauges.
+# Names of metrics that are cumulative, monotonic counters, as opposed to
+# gauges. Freeform metrics report cumulative counters as delta and rate over
+# the trace window instead of byte-gauge summary statistics; structured
+# metrics report only the delta instead of raw gauge samples.
 _CUMULATIVE_METRIC_NAMES = frozenset(
     {
+        # Cumulative duration and page-count fields from
+        # `kmem_stats_compression` (`zx_info_kmem_stats_compression_t`).
         "compression_time",
         "decompression_time",
+        "total_page_compression_attempts",
+        "failed_page_compression_attempts",
+        "total_page_decompressions",
+        "compressed_page_evictions",
+        "eager_page_compressions",
+        "memory_pressure_page_compressions",
+        "critical_memory_page_compressions",
+        # Cumulative stall duration and user-pager fault/refault counts from
+        # `memory_stall`.
         "stall_time_some_ns",
         "stall_time_full_ns",
         "page_refaults",
@@ -280,7 +293,9 @@ class MemoryMetricsProcessor(trace_metrics.MetricsProcessor):
         kernel: constant "kernel"
         field name: name of a field from `zx_info_kmem_stats_extended` and
             `zx_info_kmem_stats_compression` structures.
-        statistic name: label of the statistic published by `trace_utils.standard_metrics_set`.
+        statistic name: label of the statistic published by
+            `trace_utils.standard_metrics_set` for gauges, or `"Delta"` and
+            `"Rate"` for cumulative counters.
         float value: metric value.
 
     Sample:

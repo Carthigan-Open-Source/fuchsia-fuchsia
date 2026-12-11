@@ -8,7 +8,7 @@
 
 use core::mem::MaybeUninit;
 
-use fbl::RefPtr;
+use fbl::{NameArray, RefPtr};
 use kprint::{kformat, kprint};
 use zr::slice_from_raw_parts;
 use zx_status::Status;
@@ -100,7 +100,8 @@ struct SymbolizerFile {
 }
 
 impl SymbolizerFile {
-    const VMO_NAME: &[u8] = b"i/logs/vmzircon.symbolizer";
+    const VMO_NAME: NameArray<ZX_MAX_NAME_LEN> =
+        NameArray::from_bytes(b"i/logs/vmzircon.symbolizer");
 
     fn new() -> Self {
         let status =
@@ -129,7 +130,7 @@ impl SymbolizerFile {
             VmObjectDispatcher::create(self.vmo.vmo(), self.pos as u64, InitialMutability::Mutable);
         assert!(status.is_ok());
         let (handle, rights) = status.unwrap();
-        let status = handle.dispatcher().set_name(Self::VMO_NAME);
+        let status = handle.dispatcher().set_name(&Self::VMO_NAME);
         debug_assert!(status.is_ok());
         HandleOwner::make(handle, rights)
     }
@@ -151,11 +152,7 @@ fn print_dumpfile(data: &InstrumentationDataVmo, streams: &mut [&mut dyn OutputS
         .downcast::<VmObjectDispatcher>()
         .expect("instrumentation VMO handle must wrap VmObjectDispatcher");
 
-    let mut name_buffer = [0u8; ZX_MAX_NAME_LEN];
-    let status = vmo.get_name(&mut name_buffer);
-    debug_assert!(status.is_ok());
-    let nul_pos = name_buffer.iter().position(|&b| b == 0).unwrap_or(name_buffer.len());
-    let vmo_name = &name_buffer[..nul_pos];
+    let vmo_name = vmo.get_name();
 
     let stream_size = vmo.get_stream_size() as usize;
     let scaled_size = stream_size / data.scale;
@@ -298,9 +295,7 @@ mod tests {
         let handle = unwrap_some!(sym.finish());
         let disp = unwrap_some!(handle.dispatcher_ref().downcast::<VmObjectDispatcher>());
 
-        let mut name_buf = [0u8; ZX_MAX_NAME_LEN];
-        expect_ok!(disp.get_name(&mut name_buf));
-        expect_true!(name_buf.starts_with(b"i/logs/vmzircon.symbolizer\0"));
+        expect_true!(disp.get_name().as_bytes() == b"i/logs/vmzircon.symbolizer");
 
         let expected_len = line1.len() + line2.len();
         expect_eq!(disp.get_stream_size(), expected_len as u64);
@@ -327,7 +322,9 @@ mod tests {
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page::SIZE as u64));
         let (khandle, rights) =
             unwrap_ok!(VmObjectDispatcher::create(vmo.vmo(), 64, InitialMutability::Mutable));
-        expect_ok!(khandle.dispatcher().set_name(b"data/test.vmo"));
+        expect_ok!(
+            khandle.dispatcher().set_name(&const { NameArray::from_bytes(b"data/test.vmo") })
+        );
         let handle = HandleOwner::make(khandle, rights & !ZX_RIGHT_WRITE);
 
         let data = InstrumentationDataVmo {

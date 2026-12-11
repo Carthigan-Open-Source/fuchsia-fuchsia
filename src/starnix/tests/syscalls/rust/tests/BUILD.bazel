@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//src/starnix/tests/syscalls/rust:rust_syscall_test.bzl",
+    "rust_syscall_test",
+)
+load(":rust_syscall_test_test.bzl", "rust_syscall_test_suite")
+
+package(default_applicable_licenses = ["//:license"])
+
+_NOT_RISCV64 = select({
+    "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
+
+rust_syscall_test_suite(
+    name = "tests",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+rust_syscall_test(
+    name = "sample_test",
+    crate_root = "src/sample_test.rs",
+    includes = ["extra.shard.cml"],
+)
+
+rust_syscall_test(
+    name = "linux_sample_test",
+    crate_root = "src/sample_test.rs",
+    expectations = "expectations/sample.json5",
+    test_name = "sample_test",
+    test_target_kernel = "linux",
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":linux_sample_test",
+        ":sample_test",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"] + _NOT_RISCV64,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

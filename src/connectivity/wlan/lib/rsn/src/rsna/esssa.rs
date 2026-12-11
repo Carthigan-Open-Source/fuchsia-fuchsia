@@ -25,6 +25,12 @@ use zerocopy::SplitByteSlice;
 
 const MAX_KEY_FRAME_RETRIES: u32 = 3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MichaelMicFailureOutcome {
+    Reported,
+    Ignored,
+}
+
 #[derive(Debug)]
 enum Pmksa {
     Initialized { pmk: Option<Pmk> },
@@ -453,11 +459,11 @@ impl EssSa {
         &mut self,
         update_sink: &mut UpdateSink,
         key_type: eapol::KeyType,
-    ) -> Result<(), Error> {
+    ) -> Result<MichaelMicFailureOutcome, Error> {
         // IEEE 802.11-2020 12.5.2.4, 12.7.2: send a KCK-signed EAPOL-Key Michael MIC Failure
         // Report when the failed key uses TKIP and a PTKSA is established.
         let Ptksa::Established { ptk, .. } = self.ptksa.as_ref() else {
-            return Ok(());
+            return Ok(MichaelMicFailureOutcome::Ignored);
         };
         let selected_cipher = match key_type {
             eapol::KeyType::PAIRWISE => &self.negotiated_protection.pairwise,
@@ -468,7 +474,7 @@ impl EssSa {
                 "Ignoring Michael MIC failure for {:?} key with non-TKIP cipher {:?}",
                 key_type, selected_cipher
             );
-            return Ok(());
+            return Ok(MichaelMicFailureOutcome::Ignored);
         }
 
         // Request frames must use a replay counter strictly larger than both the AP's last
@@ -489,7 +495,7 @@ impl EssSa {
             update_sink,
             vec![SecAssocUpdate::TxEapolKeyFrame { frame, expect_response: false }],
         );
-        Ok(())
+        Ok(MichaelMicFailureOutcome::Reported)
     }
 
     pub fn on_rsna_retransmission_timeout(
@@ -2013,11 +2019,12 @@ mod tests {
             .on_key_confirmed(&mut updates, Key::Ptk(ptk.clone()))
             .expect("failed confirming PTK");
         updates.clear();
-        supplicant
+        let outcome = supplicant
             .on_michael_mic_failure(&mut updates, key_type.clone())
             .expect("on_michael_mic_failure failed");
         match expected {
             Some((descriptor, version)) => {
+                assert_eq!(outcome, MichaelMicFailureOutcome::Reported);
                 let report = test_util::expect_eapol_resp(&updates[..]);
                 verify_mic_failure_report(
                     &report,
@@ -2029,7 +2036,10 @@ mod tests {
                     1,
                 );
             }
-            None => assert!(updates.is_empty()),
+            None => {
+                assert_eq!(outcome, MichaelMicFailureOutcome::Ignored);
+                assert!(updates.is_empty());
+            }
         }
     }
 
@@ -2041,7 +2051,7 @@ mod tests {
         let mut updates = UpdateSink::default();
         assert_eq!(
             supplicant.on_michael_mic_failure(&mut updates, eapol::KeyType::PAIRWISE),
-            Ok(())
+            Ok(MichaelMicFailureOutcome::Ignored)
         );
         assert!(updates.is_empty());
     }
@@ -2076,7 +2086,7 @@ mod tests {
         let result = supplicant.on_michael_mic_failure(&mut updates, eapol::KeyType::PAIRWISE);
         match expected {
             Ok(expected_counter) => {
-                assert_eq!(result, Ok(()));
+                assert_eq!(result, Ok(MichaelMicFailureOutcome::Reported));
                 let report = test_util::expect_eapol_resp(&updates[..]);
                 assert_eq!(
                     report.keyframe().key_frame_fields.key_replay_counter.get(),
@@ -2116,7 +2126,10 @@ mod tests {
             .on_key_confirmed(&mut updates, Key::Ptk(ptk))
             .expect("failed confirming PTK");
         updates.clear();
-        supplicant.on_michael_mic_failure(&mut updates, eapol::KeyType::PAIRWISE).unwrap();
+        assert_eq!(
+            supplicant.on_michael_mic_failure(&mut updates, eapol::KeyType::PAIRWISE),
+            Ok(MichaelMicFailureOutcome::Reported)
+        );
         let after_reset = test_util::expect_eapol_resp(&updates[..]);
         assert_eq!(after_reset.keyframe().key_frame_fields.key_replay_counter.get(), 1);
     }

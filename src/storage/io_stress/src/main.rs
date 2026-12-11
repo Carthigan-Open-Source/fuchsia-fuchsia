@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use io_stress::stress::{MemoryPressureStats, watch_memory_pressure};
-use io_stress::workloads::run_workloads;
+use io_stress::workloads::{WorkloadSpec, run_workloads};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -33,9 +33,10 @@ async fn main() -> Result<()> {
     });
 
     // 5. Run the configured workloads
+    let workloads = subcommands.into_iter().map(WorkloadSpec::from).collect();
     let _ = run_workloads(
         "manual",
-        subcommands,
+        workloads,
         duration_secs,
         mem_stats,
         timeseries_csv.as_deref().map(Path::new),

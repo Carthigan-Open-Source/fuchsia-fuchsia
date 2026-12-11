@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//src/starnix/tests/syscalls/cpp:syscall_test.bzl", "syscall_test")
+load(":syscall_test_test.bzl", "syscall_test_suite")
+
+package(default_applicable_licenses = ["//:license"])
+
+_NOT_RISCV64 = select({
+    "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
+
+syscall_test_suite(
+    name = "tests",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_cc_binary(
+    name = "helper_child",
+    testonly = True,
+    srcs = ["helper_child.cc"],
+    tags = ["manual"],
+    target_compatible_with = _NOT_RISCV64,
+)
+
+syscall_test(
+    name = "sample_test",
+    srcs = ["sample_test.cc"],
+    container_config = json.encode({
+        "extra_features": ["framebuffer"],
+    }),
+    executables = [":helper_child"],
+    includes = ["extra.shard.cml"],
+)
+
+syscall_test(
+    name = "linux_sample_test",
+    srcs = ["sample_test.cc"],
+    expectations = "expectations/sample.json5",
+    test_name = "sample_test",
+    test_target_kernel = "linux",
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":linux_sample_test",
+        ":sample_test",
+        ":sample_test_config",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"] + _NOT_RISCV64,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

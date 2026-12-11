@@ -24,7 +24,7 @@ use fuchsia_rcu::{RcuArc, RcuDroppable, RcuDroppableArc, RcuReadGuard, RcuReadSc
 use macro_rules_attribute::apply;
 use starnix_logging::{log_debug, log_warn, set_zx_name};
 use starnix_registers::HeapRegs;
-use starnix_sync::{LockDepGuard, LockDepMutex, LockGuarded, TaskCommandLevel};
+use starnix_sync::{LockDepGuard, LockDepMutex, LockGuarded, TaskCommandLevel, TaskPtraceesLock};
 use starnix_task_command::TaskCommand;
 use starnix_types::stats::TaskTimeStats;
 use starnix_uapi::auth::{CAP_SYS_PTRACE, Credentials};
@@ -36,7 +36,7 @@ use starnix_uapi::{
     CLD_TRAPPED, FUTEX_BITSET_MATCH_ANY, errno, error, from_status_like_fdio, pid_t, sigaction_t,
     sigaltstack, tid_t, uapi,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -622,6 +622,7 @@ impl TaskMutableState<Base = Task> {
             self.set_stopped(tg_stop_state, None, None, None);
         }
         self.base.trace_syscalls.write(self).store(false, Ordering::Relaxed);
+        // Like Linux, this does not wake the tracer's threads blocked in waitpid() on this task.
         self.ptrace = None;
     }
 
@@ -1040,6 +1041,12 @@ pub struct Task {
     /// creator's [`TaskCommand`], which must not trigger name-specific [`RoleOverrides`] until the
     /// new task explicitly sets its own command name.
     has_explicit_command: LockGuarded<AtomicBool, TaskCommand>,
+
+    /// Tasks ptraced by this task.
+    ///
+    /// The thread group counts the tracees of its tasks, so every change must also update that
+    /// count, with `ThreadGroup::add_ptracee()` or `ThreadGroup::remove_ptracee()`.
+    pub(crate) ptracees: LockDepMutex<HashSet<TaskPersistentInfo>, TaskPtraceesLock>,
 }
 
 /// The decoded cross-platform parts we care about for page fault exception reports.
@@ -1096,7 +1103,7 @@ impl Task {
                 if tracer_tg.is_exited() {
                     // An exited tracer has already detached its ptracees and cannot accept new
                     // zombies.
-                    tracer_tg.ptracees.lock().remove(&self.persistent_info);
+                    self.ptrace_disconnect();
                     self.write().clear_ptrace();
                     return;
                 }
@@ -1127,16 +1134,13 @@ impl Task {
 
     /// Disconnects this task from the tracer.
     pub fn ptrace_disconnect(&self) {
-        // Get a reference to the ptracer thread group through the weak reference in PtraceCoreState
+        // Get a reference to the ptracer task through the weak reference in PtraceCoreState
         // to avoid acquiring a PidTable lock.
-        let tracer_tg = self
-            .read()
-            .ptrace
-            .as_ref()
-            .map(|p| p.core_state.thread_group.clone())
-            .and_then(|tg| tg.upgrade());
-        if let Some(tg) = tracer_tg {
-            tg.ptracees.lock().remove(&self.persistent_info);
+        if let Some(tracer_task) = self.ptracer_task() {
+            let removed = tracer_task.ptracees.lock().remove(&self.persistent_info);
+            if removed {
+                tracer_task.thread_group().remove_ptracee();
+            }
         }
     }
 
@@ -1258,6 +1262,7 @@ impl Task {
                 trace_syscalls: LockGuarded::new(AtomicBool::new(false)),
                 stop_in_delivery: AtomicBool::new(false),
                 has_explicit_command: LockGuarded::new(AtomicBool::new(false)),
+                ptracees: Default::default(),
             };
 
             #[cfg(any(test, debug_assertions))]
@@ -1794,6 +1799,8 @@ impl Task {
 impl Drop for Task {
     fn drop(&mut self) {
         debug_assert!(self.running_state.is_none());
+        // An exiting task detaches all its tracees, and an exited task cannot attach new ones.
+        debug_assert!(self.ptracees.get_mut().is_empty());
     }
 }
 

@@ -5,6 +5,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -34,7 +35,12 @@ import sys
 def _scan_worktree(repo: pathlib.Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(repo):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d != ".git"
+            and not (pathlib.Path(dirpath) / d / ".git").exists()
+        ]
         for fname in filenames:
             full = pathlib.Path(dirpath) / fname
             rel = full.relative_to(repo).as_posix()
@@ -42,8 +48,23 @@ def _scan_worktree(repo: pathlib.Path) -> dict[str, str]:
     return out
 
 
+def _git_dir_path(repo: pathlib.Path) -> pathlib.Path:
+    dot_git = repo / ".git"
+    if dot_git.is_file():
+        first = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+        if first.startswith("gitdir:"):
+            raw = first.split(":", 1)[1].strip()
+            cand = pathlib.Path(raw)
+            return (
+                cand.resolve()
+                if cand.is_absolute()
+                else (repo / cand).resolve()
+            )
+    return dot_git.resolve()
+
+
 def _state_path(repo: pathlib.Path) -> pathlib.Path:
-    return repo / ".git" / "fake_state.json"
+    return _git_dir_path(repo) / "fake_state.json"
 
 
 def _load_state(repo: pathlib.Path) -> dict:
@@ -141,6 +162,11 @@ def main() -> int:
         return 0
 
     if cmd == "rev-parse":
+        if "--absolute-git-dir" in sub:
+            if _state_path(repo).is_file():
+                print(str(_git_dir_path(repo)))
+                return 0
+            return 128
         if "--git-dir" in sub:
             if _state_path(repo).is_file():
                 print(".git")
@@ -281,14 +307,15 @@ def main() -> int:
             for p in norm_paths:
                 print(p)
             return 0
+        end = "\\0" if "-z" in flags else "\\n"
         if "--others" in flags:
             for k in sorted(wt):
                 if k not in index and _matches_filters(k, paths):
-                    print(k)
+                    sys.stdout.write(k + end)
             return 0
         for k in sorted(index):
             if _matches_filters(k, paths):
-                print(k)
+                sys.stdout.write(k + end)
         return 0
 
     # Only the `git grep -l` forms that the checks use to find GN files:
@@ -351,11 +378,52 @@ def main() -> int:
                 st = "M"
             else:
                 continue
+            end = "\\0" if "-z" in before_dd else "\\n"
             if name_status:
-                print(f"{st}\\t{k}")
+                sys.stdout.write(f"{st}\\t{k}{end}")
             else:
-                print(k)
+                sys.stdout.write(f"{k}{end}")
         return 0
+
+    if cmd == "ls-tree":
+        if "--" in sub:
+            dd = sub.index("--")
+            before_dd, paths = sub[:dd], sub[dd + 1 :]
+        else:
+            before_dd, paths = sub, []
+        revs = [a for a in before_dd if not a.startswith("-")]
+        if not revs:
+            return 128
+        c = _resolve_rev(state, revs[0])
+        if c is None:
+            return 128
+        end = "\\0" if "-z" in before_dd else "\\n"
+        for k in sorted(c["tree"]):
+            if not _matches_filters(k, paths):
+                continue
+            blob_sha = hashlib.sha1(c["tree"][k].encode("utf-8")).hexdigest()
+            sys.stdout.write(f"100644 blob {blob_sha}\\t{k}{end}")
+        return 0
+
+    if cmd == "cat-file":
+        args = [a for a in sub if not a.startswith("-")]
+        if len(args) < 2 or args[0] != "blob":
+            return 128
+        spec = args[1]
+        if ":" in spec:
+            rev_part, _, path_part = spec.partition(":")
+            c = _resolve_rev(state, rev_part)
+            norm_p = path_part.lstrip("./")
+            if c is None or norm_p not in c["tree"]:
+                return 128
+            sys.stdout.write(c["tree"][norm_p])
+            return 0
+        for c in reversed(state["commits"]):
+            for val in c["tree"].values():
+                if hashlib.sha1(val.encode("utf-8")).hexdigest() == spec:
+                    sys.stdout.write(val)
+                    return 0
+        return 128
 
     if cmd == "show":
         specs = [a for a in sub if not a.startswith("-")]
@@ -2084,6 +2152,907 @@ class VerifyTestsJsonParityTest(unittest.TestCase):
             ),
             [],
         )
+
+    def test_20_vendor_product_roots_resolution_and_build_product_args_gn(
+        self,
+    ) -> None:
+        vpref = "vendor/acme"
+        v_core = f"//{vpref}/bundles/buildbot/core"
+        v_host = f"//{vpref}/bundles/buildbot/host"
+        original = (
+            'import("//boards/x64.gni")\n'
+            'import("//products/minimal.gni")\n'
+            "target_labels = []\n"
+            "host_labels = []\n"
+        )
+
+        # 1. Public fuchsia.git dirs resolve to public buildbot roots.
+        self.assertEqual(
+            vtp.resolve_product_roots(["src/foo"]),
+            (["//bundles/buildbot/core"], ["//bundles/buildbot/host"]),
+        )
+
+        # 2. Nested vendor target_dirs (and repo_prefix fallback) resolve to
+        #    vendor buildbot roots.
+        self.assertEqual(
+            vtp.resolve_product_roots([f"{vpref}/foo/bar"]),
+            ([v_core], [v_host]),
+        )
+        self.assertEqual(
+            vtp.resolve_product_roots([], repo_prefix=vpref),
+            ([v_core], [v_host]),
+        )
+        rendered_v = vtp.build_product_args_gn(
+            original, target_dirs=[f"{vpref}/foo/bar"]
+        )
+        self.assertIn(f'target_labels += ["{v_core}"]', rendered_v)
+        self.assertIn(f'host_labels += ["{v_host}"]', rendered_v)
+        self.assertNotIn('"//bundles/buildbot/core"', rendered_v)
+        self.assertNotIn('"//bundles/buildbot/host"', rendered_v)
+        # Idempotent when vendor roots are already configured.
+        self.assertEqual(
+            vtp.build_product_args_gn(
+                rendered_v, target_dirs=[f"{vpref}/foo/bar"]
+            ),
+            rendered_v,
+        )
+
+        # 3. Workdir-aware checks use vendor roots when present, fall back to
+        #    public roots for vendor subtrees without buildbot bundles, and
+        #    support mixed public + vendor target_dirs.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            for rel in (
+                "bundles/buildbot/core/BUILD.gn",
+                "bundles/buildbot/host/BUILD.gn",
+                f"{vpref}/bundles/buildbot/core/BUILD.gn",
+                f"{vpref}/bundles/buildbot/host/BUILD.gn",
+                "vendor/partial/bundles/buildbot/core/BUILD.gn",
+            ):
+                p = ws / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('group("default") {}\n', encoding="utf-8")
+
+            self.assertEqual(
+                vtp.resolve_product_roots(
+                    [f"{vpref}/foo"], repo_prefix=vpref, workdir=str(ws)
+                ),
+                ([v_core], [v_host]),
+            )
+            self.assertEqual(
+                vtp.resolve_product_roots(
+                    ["vendor/nobundles/foo"],
+                    repo_prefix="vendor/nobundles",
+                    workdir=str(ws),
+                ),
+                (["//bundles/buildbot/core"], ["//bundles/buildbot/host"]),
+            )
+            partial_pref = "vendor/partial"
+            partial_core = f"//{partial_pref}/bundles/buildbot/core"
+            self.assertEqual(
+                vtp.resolve_product_roots(
+                    [f"{partial_pref}/foo"],
+                    repo_prefix=partial_pref,
+                    workdir=str(ws),
+                ),
+                ([partial_core], ["//bundles/buildbot/host"]),
+            )
+            self.assertEqual(
+                vtp.resolve_product_roots(
+                    ["src/foo", f"{vpref}/bar"], workdir=str(ws)
+                ),
+                (
+                    ["//bundles/buildbot/core", v_core],
+                    ["//bundles/buildbot/host", v_host],
+                ),
+            )
+
+    def test_21_resolve_highest_enclosing_groups_vendor_cq_vs_product_bundle(
+        self,
+    ) -> None:
+        vpref = "vendor/acme"
+        v_core = f"//{vpref}/bundles/buildbot/core"
+        v_host = f"//{vpref}/bundles/buildbot/host"
+        v_prod = f"//{vpref}/bundles/buildbot/product_a"
+
+        # 1. Fixture binary transitively wired under vendor core buildbot root
+        #    is recognized as covered by primary CQ roots -> emits no scoped root.
+        gn_files = {
+            f"{vpref}/pkg/data": (
+                'test("fixture_bin") { sources = [ "a.cc" ] }\n'
+                'fuchsia_package("fixture_pkg") { deps = [ ":fixture_bin" ] }\n'
+            ),
+            f"{vpref}/pkg": (
+                'group("tests") { deps = [ "data:fixture_pkg" ] }\n'
+            ),
+            vpref: 'group("tests") { deps = [ "pkg:tests" ] }\n',
+            f"{vpref}/bundles/buildbot/core": (
+                f'group("size-limited") {{ deps = [ "//{vpref}:tests" ] }}\n'
+                'group("core") { deps = [ ":size-limited" ] }\n'
+            ),
+        }
+        refs_graph = {
+            f"//{vpref}/pkg/data:fixture_bin": [
+                f"//{vpref}/pkg/data:fixture_pkg"
+            ],
+            f"//{vpref}/pkg/data:fixture_pkg": [f"//{vpref}/pkg:tests"],
+            f"{v_core}:size-limited": ["//:all_package_manifest_paths"],
+        }
+        calls: list[str] = []
+
+        def tracked_refs(lbl: str) -> list[str]:
+            calls.append(lbl)
+            return refs_graph.get(lbl, [])
+
+        h_cq, d_cq = vtp.resolve_highest_enclosing_groups(
+            [{"label": f"//{vpref}/pkg/data:fixture_bin", "is_host": False}],
+            tracked_refs,
+            gn_files,
+            product_roots=[v_core, v_host],
+        )
+        self.assertEqual(h_cq, [])
+        self.assertEqual(d_cq, [])
+        self.assertNotIn("//:all_package_manifest_paths", calls)
+
+        # 2. Off-CQ test wired ONLY into a product/arch-specific vendor bundle
+        #    (NOT core/host) preserves the off-CQ `fx gn refs` fallback and
+        #    stops below `//vendor/<name>/bundles/`, emitting `//vendor/<name>/off_cq:tests`.
+        off_cq_gn = {
+            f"{vpref}/off_cq": (
+                'fuchsia_unittest_package("off-cq-tests") {}\n'
+                'group("tests") { deps = [ ":off-cq-tests" ] }\n'
+            ),
+            f"{vpref}/bundles/buildbot/product_a": (
+                f'group("product_a") {{ deps = [ "//{vpref}/off_cq:tests" ] }}\n'
+            ),
+        }
+        off_cq_refs = {
+            f"//{vpref}/off_cq:off-cq-tests": [f"//{vpref}/off_cq:tests"],
+            f"//{vpref}/off_cq:tests": [f"{v_prod}:product_a"],
+        }
+        h_off, d_off = vtp.resolve_highest_enclosing_groups(
+            [{"label": f"//{vpref}/off_cq:off-cq-tests", "is_host": False}],
+            lambda lbl: off_cq_refs.get(lbl, []),
+            off_cq_gn,
+            product_roots=[v_core, v_host],
+        )
+        self.assertEqual(h_off, [])
+        self.assertEqual(d_off, [f"//{vpref}/off_cq:tests"])
+
+        # 3. Direct leaf test wired into a product bundle with no local `:tests`
+        #    group falls back to the leaf target itself.
+        leaf_gn = {
+            f"{vpref}/leaf": 'fuchsia_unittest_package("leaf-tests") {}\n',
+            f"{vpref}/bundles/buildbot/product_a": (
+                f'group("product_a") {{ deps = [ "//{vpref}/leaf:leaf-tests" ] }}\n'
+            ),
+        }
+        h_leaf, d_leaf = vtp.resolve_highest_enclosing_groups(
+            [{"label": f"//{vpref}/leaf:leaf-tests", "is_host": False}],
+            lambda lbl: (
+                [f"{v_prod}:product_a"]
+                if lbl == f"//{vpref}/leaf:leaf-tests"
+                else []
+            ),
+            leaf_gn,
+            product_roots=[v_core, v_host],
+        )
+        self.assertEqual(h_leaf, [])
+        self.assertEqual(d_leaf, [f"//{vpref}/leaf:leaf-tests"])
+
+        # 4. Dynamically discovered ancestor groups inside a DIFFERENT vendor
+        #    repo's `bundles/` or `build/` (absent from initial inputs) must
+        #    also stop climbing rather than being emitted as scoped roots.
+        other_vpref = "vendor/other"
+        cross_gn = {
+            f"{vpref}/cross_pkg": (
+                'fuchsia_unittest_package("cross-tests") {}\n'
+                'group("tests") { deps = [ ":cross-tests" ] }\n'
+            ),
+        }
+        cross_refs = {
+            f"//{vpref}/cross_pkg:cross-tests": [f"//{vpref}/cross_pkg:tests"],
+            f"//{vpref}/cross_pkg:tests": [
+                f"//{other_vpref}/bundles/product_b:product_b",
+                f"//{other_vpref}/bundles:all",
+                f"//{other_vpref}/build/images:img_tests",
+            ],
+        }
+        h_cross, d_cross = vtp.resolve_highest_enclosing_groups(
+            [{"label": f"//{vpref}/cross_pkg:cross-tests", "is_host": False}],
+            lambda lbl: cross_refs.get(lbl, []),
+            cross_gn,
+            product_roots=[v_core, v_host],
+        )
+        self.assertEqual(h_cross, [])
+        self.assertEqual(d_cross, [f"//{vpref}/cross_pkg:tests"])
+
+    def _write_fake_parity_fx(
+        self,
+        ws: pathlib.Path,
+        gen_log: pathlib.Path,
+        vpref: str,
+    ) -> None:
+        fx_py = ws / "scripts" / "_fake_fx.py"
+        fx_py.parent.mkdir(parents=True, exist_ok=True)
+        fx_py.write_text(
+            "import json, os, pathlib, sys\n"
+            f"ws = pathlib.Path({str(ws)!r})\n"
+            f"gen_log = pathlib.Path({str(gen_log)!r})\n"
+            f"vpref = {vpref!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['gn', 'refs']:\n"
+            "    lbl = args[3] if len(args) > 3 else ''\n"
+            "    refs_map = {\n"
+            "        f'//{vpref}/off_cq:off-cq-tests': [f'//{vpref}/off_cq:tests'],\n"
+            "        f'//{vpref}/off_cq:tests': [f'//{vpref}/bundles/buildbot/product_a:product_a'],\n"
+            "    }\n"
+            "    for r in refs_map.get(lbl, []):\n"
+            "        print(r)\n"
+            "    sys.exit(0)\n"
+            "if args[:1] != ['gen']:\n"
+            "    sys.exit(0)\n"
+            "out_dir = ws / 'out' / 'default'\n"
+            "args_txt = (out_dir / 'args.gn').read_text(encoding='utf-8')\n"
+            "v_foo_gn = (ws / vpref / 'foo' / 'BUILD.gn').read_text(encoding='utf-8') if (ws / vpref / 'foo' / 'BUILD.gn').is_file() else ''\n"
+            "v_foo_bz = (ws / vpref / 'foo' / 'BUILD.bazel').read_text(encoding='utf-8') if (ws / vpref / 'foo' / 'BUILD.bazel').is_file() else ''\n"
+            "v_off_gn = (ws / vpref / 'off_cq' / 'BUILD.gn').read_text(encoding='utf-8') if (ws / vpref / 'off_cq' / 'BUILD.gn').is_file() else ''\n"
+            "v_off_bz = (ws / vpref / 'off_cq' / 'BUILD.bazel').read_text(encoding='utf-8') if (ws / vpref / 'off_cq' / 'BUILD.bazel').is_file() else ''\n"
+            "r_foo_gn = (ws / 'src' / 'root_pkg' / 'BUILD.gn').read_text(encoding='utf-8') if (ws / 'src' / 'root_pkg' / 'BUILD.gn').is_file() else ''\n"
+            "r_foo_bz = (ws / 'src' / 'root_pkg' / 'BUILD.bazel').read_text(encoding='utf-8') if (ws / 'src' / 'root_pkg' / 'BUILD.bazel').is_file() else ''\n"
+            "with open(gen_log, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps({\n"
+            "        'args_gn': args_txt,\n"
+            "        'v_foo_has_bazel': bool(v_foo_bz),\n"
+            "        'v_foo_has_gn': bool(v_foo_gn),\n"
+            "        'r_foo_has_bazel': bool(r_foo_bz),\n"
+            "    }) + '\\n')\n"
+            "def dev_rec(pkg, lbl, src_lbl):\n"
+            "    url = f'fuchsia-pkg://fuchsia.com/{pkg}#meta/{pkg}.cm'\n"
+            "    return {\n"
+            "        'test': {\n"
+            "            'name': url, 'package_url': url,\n"
+            "            'label': lbl, 'source_label': src_lbl,\n"
+            "            'os': 'fuchsia', 'cpu': 'x64',\n"
+            "            'log_settings': {'max_severity': 'WARN'},\n"
+            "        },\n"
+            "        'environments': [{'dimensions': {'device_type': 'AEMU'}}],\n"
+            "    }\n"
+            "entries = []\n"
+            "v_core = f'//{vpref}/bundles/buildbot/core'\n"
+            "if f'\"{v_core}\"' in args_txt:\n"
+            "    if 'fuchsia_unittest_package(\"foo-tests\")' in v_foo_gn:\n"
+            "        entries.append(dev_rec('foo-tests', f'//{vpref}/foo:foo-tests(//build/toolchain/fuchsia:x64)', f'//{vpref}/foo:foo-tests'))\n"
+            "    if 'fx_unittest_package(name = \"foo-tests\")' in v_foo_bz:\n"
+            "        entries.append(dev_rec('foo-tests', f'@@//{vpref}/foo:foo-tests', f'//{vpref}/foo:foo-tests'))\n"
+            "if f'\"//{vpref}/off_cq:tests\"' in args_txt:\n"
+            "    if 'fuchsia_unittest_package(\"off-cq-tests\")' in v_off_gn:\n"
+            "        entries.append(dev_rec('off-cq-tests', f'//{vpref}/off_cq:off-cq-tests(//build/toolchain/fuchsia:x64)', f'//{vpref}/off_cq:off-cq-tests'))\n"
+            "    if 'fx_unittest_package(name = \"off-cq-tests\")' in v_off_bz:\n"
+            "        entries.append(dev_rec('off-cq-tests', f'@@//{vpref}/off_cq:off-cq-tests', f'//{vpref}/off_cq:off-cq-tests'))\n"
+            "if '\"//bundles/buildbot/core\"' in args_txt:\n"
+            "    if 'fuchsia_unittest_package(\"root-tests\")' in r_foo_gn:\n"
+            "        entries.append(dev_rec('root-tests', '//src/root_pkg:root-tests(//build/toolchain/fuchsia:x64)', '//src/root_pkg:root-tests'))\n"
+            "    if 'fx_unittest_package(name = \"root-tests\")' in r_foo_bz:\n"
+            "        entries.append(dev_rec('root-tests', '@@//src/root_pkg:root-tests', '//src/root_pkg:root-tests'))\n"
+            "(out_dir / 'tests.json').write_text(json.dumps(entries), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        fx_sh = ws / "scripts" / "fx"
+        py_exe = os.path.abspath(sys.executable)
+        fx_sh.write_text(
+            f'#!/bin/sh\nexec "{py_exe}" -B "{fx_py}" "$@"\n',
+            encoding="utf-8",
+        )
+        fx_sh.chmod(0o755)
+
+    def test_22_tests_json_parity_sh_nested_vendor_repo_and_root_repo(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "tests_json_parity.sh"
+        vpref = "vendor/acme"
+        v_core = f"//{vpref}/bundles/buildbot/core"
+        v_host = f"//{vpref}/bundles/buildbot/host"
+        base_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp) / "ws"
+            ws.mkdir()
+            self._init_git_repo(ws)
+            (ws / ".gitignore").write_text(
+                "/vendor/\n/out/\n", encoding="utf-8"
+            )
+            (ws / ".fx-build-dir").write_text("out/default\n", encoding="utf-8")
+            for rel in (
+                "bundles/buildbot/core/BUILD.gn",
+                "bundles/buildbot/host/BUILD.gn",
+            ):
+                p = ws / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('group("default") {}\n', encoding="utf-8")
+            (ws / "src" / "root_pkg").mkdir(parents=True)
+            (ws / "src" / "root_pkg" / "BUILD.gn").write_text(
+                'fuchsia_unittest_package("root-tests") {}\n',
+                encoding="utf-8",
+            )
+            gen_log = ws / "out" / "gen.log"
+            (ws / "out" / "default").mkdir(parents=True)
+            orig_args = (
+                'import("//boards/x64.gni")\n'
+                'import("//products/minimal.gni")\n'
+                "target_labels = []\n"
+                "host_labels = []\n"
+            )
+            (ws / "out" / "default" / "args.gn").write_text(
+                orig_args, encoding="utf-8"
+            )
+            self._write_fake_parity_fx(ws, gen_log, vpref)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "root base"], cwd=ws, check=True
+            )
+            root_base = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+            ).strip()
+
+            # Initialize nested vendor sub-repository under vendor/acme.
+            sub = ws / "vendor" / "acme"
+            sub.mkdir(parents=True)
+            self._init_git_repo(sub)
+            for rel in (
+                "bundles/buildbot/core/BUILD.gn",
+                "bundles/buildbot/host/BUILD.gn",
+            ):
+                p = sub / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text('group("default") {}\n', encoding="utf-8")
+            (sub / "bundles" / "buildbot" / "product_a").mkdir(parents=True)
+            (
+                sub / "bundles" / "buildbot" / "product_a" / "BUILD.gn"
+            ).write_text(
+                f'group("product_a") {{ deps = [ "//{vpref}/off_cq:tests" ] }}\n',
+                encoding="utf-8",
+            )
+            (sub / "foo").mkdir(parents=True)
+            (sub / "foo" / "BUILD.gn").write_text(
+                'fuchsia_unittest_package("foo-tests") {}\n',
+                encoding="utf-8",
+            )
+            (sub / "off_cq").mkdir(parents=True)
+            (sub / "off_cq" / "BUILD.gn").write_text(
+                'fuchsia_unittest_package("off-cq-tests") {}\n'
+                'group("tests") { deps = [ ":off-cq-tests" ] }\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "sub base"], cwd=sub, check=True
+            )
+            sub_base = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=sub, text=True
+            ).strip()
+
+            # Migrate vendor/acme/foo from GN to Bazel (Case 1).
+            (sub / "foo" / "BUILD.gn").unlink()
+            (sub / "foo" / "BUILD.bazel").write_text(
+                'fx_unittest_package(name = "foo-tests")\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", f"Migrate //{vpref}/foo"],
+                cwd=sub,
+                check=True,
+            )
+
+            # 1. Dry-run sees nested repo's changed files and vendor product roots.
+            dry_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=f"{vpref}/foo",
+                PLANTER_CHANGE_BASE=sub_base,
+                PLANTER_BUILD_DRY_RUN="1",
+            )
+            dry_out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=dry_env, text=True
+                )
+            )
+            self.assertEqual(len(dry_out), 1, dry_out)
+            self.assertEqual(dry_out[0]["category"], "build_dry_run")
+            self.assertIn(v_core, dry_out[0]["message"])
+            self.assertIn(v_host, dry_out[0]["message"])
+
+            # 2. Full parity pass on nested repo succeeds, reverts & restores
+            #    files cleanly, and keeps state_dir and planter-workdir-build.lock
+            #    under root .git (workdir_git_dir) for wait_for_tests_json_parity_restore.
+            run_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=f"{vpref}/foo",
+                PLANTER_CHANGE_BASE=sub_base,
+                PLANTER_BUILD_NO_REUSE="1",
+            )
+            out_ok = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            errs_ok = [f for f in out_ok if f["severity"] == "ERROR"]
+            self.assertEqual(errs_ok, [], out_ok)
+            self.assertTrue(
+                any(f["category"] == "tests_json_parity" for f in out_ok),
+                out_ok,
+            )
+            # Working tree and args.gn are completely restored.
+            self.assertFalse((sub / "foo" / "BUILD.gn").exists())
+            self.assertEqual(
+                (sub / "foo" / "BUILD.bazel").read_text(encoding="utf-8"),
+                'fx_unittest_package(name = "foo-tests")\n',
+            )
+            self.assertEqual(
+                (ws / "out" / "default" / "args.gn").read_text(
+                    encoding="utf-8"
+                ),
+                orig_args,
+            )
+            # Baseline `fx gen` saw reverted GN file, removed BUILD.bazel, and
+            # vendor buildbot roots; post-change `fx gen` saw BUILD.bazel.
+            gen_calls = [
+                json.loads(line)
+                for line in gen_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertGreaterEqual(len(gen_calls), 2, gen_calls)
+            self.assertTrue(gen_calls[0]["v_foo_has_gn"])
+            self.assertFalse(gen_calls[0]["v_foo_has_bazel"])
+            self.assertIn(f'"{v_core}"', gen_calls[0]["args_gn"])
+            self.assertIn(f'"{v_host}"', gen_calls[0]["args_gn"])
+            self.assertNotIn(
+                '"//bundles/buildbot/core"', gen_calls[0]["args_gn"]
+            )
+            self.assertTrue(gen_calls[1]["v_foo_has_bazel"])
+            self.assertFalse(gen_calls[1]["v_foo_has_gn"])
+            # State and workdir build lock both live in workdir_git_dir (root .git).
+            ws_state_dir = ws / ".git" / "planter-tests-json-parity"
+            self.assertTrue(ws_state_dir.is_dir())
+            self.assertFalse((ws_state_dir / "restore.json").exists())
+            self.assertFalse(
+                (sub / ".git" / "planter-tests-json-parity").exists()
+            )
+            self.assertTrue(
+                (ws / ".git" / "planter-workdir-build.lock").is_file()
+            )
+
+            # 3. Dropping the test in the nested repo fails closed with
+            #    workspace-relative `file` path.
+            (sub / "foo" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "not_a_test")\n', encoding="utf-8"
+            )
+            out_drop = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            drop_errs = [
+                f
+                for f in out_drop
+                if f["category"] == "test_dropped_from_tests_json"
+            ]
+            self.assertEqual(len(drop_errs), 1, out_drop)
+            self.assertEqual(
+                drop_errs[0].get("file"), f"{vpref}/foo/BUILD.bazel"
+            )
+            # Restore passing BUILD.bazel.
+            (sub / "foo" / "BUILD.bazel").write_text(
+                'fx_unittest_package(name = "foo-tests")\n',
+                encoding="utf-8",
+            )
+
+            # 4. Off-CQ product-bundle test in vendor/acme/off_cq triggers the
+            #    secondary scoped `fx gen` pass with `developer_test_labels`.
+            gen_log.unlink()
+            (sub / "off_cq" / "BUILD.gn").write_text(
+                'group("tests") { testonly = true }\n', encoding="utf-8"
+            )
+            (sub / "off_cq" / "BUILD.bazel").write_text(
+                'fx_unittest_package(name = "off-cq-tests")\n',
+                encoding="utf-8",
+            )
+            off_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=f"{vpref}/off_cq",
+                PLANTER_CHANGE_BASE=sub_base,
+                PLANTER_BUILD_NO_REUSE="1",
+            )
+            out_off = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=off_env, text=True
+                )
+            )
+            self.assertEqual(
+                [f for f in out_off if f["severity"] == "ERROR"], [], out_off
+            )
+            off_calls = [
+                json.loads(line)
+                for line in gen_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(
+                any(
+                    f'developer_test_labels = ["//{vpref}/off_cq:tests"]'
+                    in c["args_gn"]
+                    for c in off_calls
+                ),
+                off_calls,
+            )
+
+            # 5. Interrupted-run journal stored under workdir_git_dir with
+            #    missing backup/ is recovered by
+            #    planter_check_lib.wait_for_tests_json_parity_restore(workdir)
+            #    even without PLANTER_TARGET_DIR/PLANTER_TARGET_DIRS exported.
+            (sub / "off_cq" / "BUILD.gn").write_text(
+                'fuchsia_unittest_package("off-cq-tests") {}\n'
+                'group("tests") { deps = [ ":off-cq-tests" ] }\n',
+                encoding="utf-8",
+            )
+            (sub / "off_cq" / "BUILD.bazel").unlink()
+            head_bz = b'fx_unittest_package(name = "foo-tests")\n'
+            reverted_bz = b"# corrupted during interrupted run\n"
+            journal_payload = json.dumps(
+                {
+                    "git_root": str(sub),
+                    "repo_prefix": vpref,
+                    "paths": [
+                        {
+                            "path": f"{vpref}/foo/BUILD.bazel",
+                            "backup_state": "file:"
+                            + hashlib.sha256(head_bz).hexdigest(),
+                            "written_states": [
+                                "file:"
+                                + hashlib.sha256(reverted_bz).hexdigest()
+                            ],
+                        }
+                    ],
+                }
+            )
+            (sub / "foo" / "BUILD.bazel").write_bytes(reverted_bz)
+            shutil.rmtree(ws_state_dir / "backup", ignore_errors=True)
+            (ws_state_dir / "restore.json").write_text(
+                journal_payload, encoding="utf-8"
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import planter_check_lib as pcl; "
+                    "pcl.wait_for_tests_json_parity_restore(sys.argv[2])",
+                    str(_CHECKS_DIR),
+                    str(ws),
+                ],
+                env=base_env,
+                check=True,
+            )
+            self.assertEqual(
+                (sub / "foo" / "BUILD.bazel").read_bytes(), head_bz
+            )
+            self.assertFalse((ws_state_dir / "restore.json").exists())
+
+            # Also verify direct recovery under PLANTER_SKIP_BUILD=1 emits
+            # `tests_json_parity_restored` and bypasses the bash early-exit
+            # guard when PLANTER_IN_TESTS_JSON_PARITY_RESTORE=1.
+            (sub / "foo" / "BUILD.bazel").write_bytes(reverted_bz)
+            (ws_state_dir / "restore.json").write_text(
+                journal_payload, encoding="utf-8"
+            )
+            rec_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=f"{vpref}/bar",
+                PLANTER_TARGET_DIRS=f"{vpref}/foo,{vpref}/bar",
+                PLANTER_SKIP_BUILD="1",
+                PLANTER_IN_TESTS_JSON_PARITY_RESTORE="1",
+            )
+            out_rec = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=rec_env, text=True
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "tests_json_parity_restored"
+                    for f in out_rec
+                ),
+                out_rec,
+            )
+            self.assertEqual(
+                (sub / "foo" / "BUILD.bazel").read_bytes(), head_bz
+            )
+            self.assertFalse((ws_state_dir / "restore.json").exists())
+
+            # 6. Nested `.git` gitfile (`gitdir: ...`) resolves cleanly while
+            #    keeping state_dir under workdir_git_dir.
+            real_sub_git = ws / ".git" / "modules" / "vendor" / "acme"
+            real_sub_git.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(sub / ".git"), str(real_sub_git))
+            (sub / ".git").write_text(
+                f"gitdir: {real_sub_git}\n", encoding="utf-8"
+            )
+            out_gitfile = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=run_env, text=True
+                )
+            )
+            self.assertEqual(
+                [f for f in out_gitfile if f["severity"] == "ERROR"],
+                [],
+                out_gitfile,
+            )
+            self.assertTrue(ws_state_dir.is_dir())
+            self.assertFalse((ws_state_dir / "restore.json").exists())
+            self.assertFalse(
+                (real_sub_git / "planter-tests-json-parity").exists()
+            )
+
+            # 7. Root fuchsia.git migration still uses public buildbot roots.
+            gen_log.unlink()
+            (ws / "src" / "root_pkg" / "BUILD.gn").unlink()
+            (ws / "src" / "root_pkg" / "BUILD.bazel").write_text(
+                'fx_unittest_package(name = "root-tests")\n',
+                encoding="utf-8",
+            )
+            root_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR="src/root_pkg",
+                PLANTER_CHANGE_BASE=root_base,
+                PLANTER_BUILD_NO_REUSE="1",
+            )
+            out_root = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=root_env, text=True
+                )
+            )
+            self.assertEqual(
+                [f for f in out_root if f["severity"] == "ERROR"], [], out_root
+            )
+            root_calls = [
+                json.loads(line)
+                for line in gen_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertGreaterEqual(len(root_calls), 2, root_calls)
+            self.assertIn('"//bundles/buildbot/core"', root_calls[0]["args_gn"])
+            self.assertIn('"//bundles/buildbot/host"', root_calls[0]["args_gn"])
+            self.assertNotIn(f'"{v_core}"', root_calls[0]["args_gn"])
+            self.assertFalse(root_calls[0]["r_foo_has_bazel"])
+            self.assertTrue(root_calls[1]["r_foo_has_bazel"])
+
+    def test_23_tests_json_parity_sh_nested_repo_hermetic_git_shim(
+        self,
+    ) -> None:
+        script = _CHECKS_DIR / "tests_json_parity.sh"
+        vpref = "vendor/acme"
+        v_core = f"//{vpref}/bundles/buildbot/core"
+        v_host = f"//{vpref}/bundles/buildbot/host"
+
+        with tempfile.TemporaryDirectory() as shim_tmp, tempfile.TemporaryDirectory() as ws_tmp:
+            shim_dir = pathlib.Path(shim_tmp) / "shims"
+            sys_bin = pathlib.Path(shim_tmp) / "sys_bin"
+            sys_bin.mkdir(parents=True, exist_ok=True)
+            for tool in ("sh", "bash", "dirname"):
+                found_tool = shutil.which(tool)
+                if found_tool:
+                    (sys_bin / tool).symlink_to(found_tool)
+            _install_hermetic_tool_shims(shim_dir, include_git=True)
+            bash_bin = (
+                str(sys_bin / "bash")
+                if (sys_bin / "bash").exists()
+                else "/bin/bash"
+            )
+            hermetic_env = {
+                "PATH": f"{shim_dir}:{sys_bin}",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "HOME": shim_tmp,
+            }
+            git_exe = str(shim_dir / "git")
+            ws = pathlib.Path(ws_tmp)
+            subprocess.run(
+                [git_exe, "init", "-q"], cwd=ws, env=hermetic_env, check=True
+            )
+            (ws / ".fx-build-dir").write_text("out/default\n", encoding="utf-8")
+            (ws / "out" / "default").mkdir(parents=True)
+            (ws / "out" / "default" / "args.gn").write_text(
+                "target_labels = []\nhost_labels = []\n", encoding="utf-8"
+            )
+            gen_log = ws / "out" / "gen.log"
+            self._write_fake_parity_fx(ws, gen_log, vpref)
+            subprocess.run(
+                [git_exe, "add", "."], cwd=ws, env=hermetic_env, check=True
+            )
+            subprocess.run(
+                [git_exe, "commit", "-q", "-m", "root base"],
+                cwd=ws,
+                env=hermetic_env,
+                check=True,
+            )
+
+            sub = ws / "vendor" / "acme"
+            sub.mkdir(parents=True)
+            subprocess.run(
+                [git_exe, "init", "-q"], cwd=sub, env=hermetic_env, check=True
+            )
+            (sub / "foo").mkdir(parents=True)
+            (sub / "foo" / "BUILD.gn").write_text(
+                'fuchsia_unittest_package("foo-tests") {}\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [git_exe, "add", "."], cwd=sub, env=hermetic_env, check=True
+            )
+            subprocess.run(
+                [git_exe, "commit", "-q", "-m", "sub base"],
+                cwd=sub,
+                env=hermetic_env,
+                check=True,
+            )
+            sub_base = subprocess.check_output(
+                [git_exe, "rev-parse", "HEAD"],
+                cwd=sub,
+                env=hermetic_env,
+                text=True,
+            ).strip()
+
+            (sub / "foo" / "BUILD.gn").unlink()
+            (sub / "foo" / "BUILD.bazel").write_text(
+                'fx_unittest_package(name = "foo-tests")\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [git_exe, "add", "-A"], cwd=sub, env=hermetic_env, check=True
+            )
+            subprocess.run(
+                [git_exe, "commit", "-q", "-m", f"Migrate //{vpref}/foo"],
+                cwd=sub,
+                env=hermetic_env,
+                check=True,
+            )
+
+            run_env = dict(
+                hermetic_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=f"{vpref}/foo",
+                PLANTER_CHANGE_BASE=sub_base,
+                PLANTER_BUILD_NO_REUSE="1",
+            )
+            out = json.loads(
+                subprocess.check_output(
+                    [bash_bin, str(script)], env=run_env, text=True
+                )
+            )
+            self.assertEqual(
+                [f for f in out if f["severity"] == "ERROR"], [], out
+            )
+            gen_calls = [
+                json.loads(line)
+                for line in gen_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertGreaterEqual(len(gen_calls), 2, gen_calls)
+            self.assertIn(f'"{v_core}"', gen_calls[0]["args_gn"])
+            self.assertIn(f'"{v_host}"', gen_calls[0]["args_gn"])
+            self.assertTrue(gen_calls[0]["v_foo_has_gn"])
+            self.assertFalse(gen_calls[0]["v_foo_has_bazel"])
+            self.assertTrue(gen_calls[1]["v_foo_has_bazel"])
+
+    def test_24_tests_json_parity_sh_bash_early_exit_guard(self) -> None:
+        script = _CHECKS_DIR / "tests_json_parity.sh"
+        vpref = "vendor/acme"
+        base_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        base_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp) / "ws"
+            ws.mkdir()
+            self._init_git_repo(ws)
+            (ws / ".gitignore").write_text(
+                "/vendor/\n/out/\n", encoding="utf-8"
+            )
+            (ws / ".fx-build-dir").write_text("out/default\n", encoding="utf-8")
+            (ws / "out" / "default").mkdir(parents=True)
+            (ws / "out" / "default" / "args.gn").write_text(
+                "target_labels = []\nhost_labels = []\n", encoding="utf-8"
+            )
+            self._write_fake_parity_fx(ws, ws / "out" / "gen.log", vpref)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "root base"], cwd=ws, check=True
+            )
+
+            sub = ws / "vendor" / "acme"
+            (sub / "foo").mkdir(parents=True)
+            self._init_git_repo(sub)
+            (sub / "foo" / "BUILD.gn").write_text(
+                'fuchsia_unittest_package("foo-tests") {}\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "sub base"], cwd=sub, check=True
+            )
+            sub_base = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=sub, text=True
+            ).strip()
+            (sub / "foo" / "BUILD.bazel").write_text(
+                'fx_unittest_package(name = "foo-tests")\n',
+                encoding="utf-8",
+            )
+
+            # 1. Comma-separated / `//` / `./` / trailing-`/` forms matching the
+            #    first directory must NOT early-exit with `[]`.
+            for tdir, tdirs in (
+                (f"{vpref}/foo", f"//{vpref}/foo/,./{vpref}/bar"),
+                (f"./{vpref}/foo/", f"{vpref}/foo,{vpref}/bar"),
+                (f"//{vpref}/foo", f" {vpref}/foo , {vpref}/bar "),
+            ):
+                env = dict(
+                    base_env,
+                    PLANTER_WORKDIR=str(ws),
+                    PLANTER_TARGET_DIR=tdir,
+                    PLANTER_TARGET_DIRS=tdirs,
+                    PLANTER_CHANGE_BASE=sub_base,
+                    PLANTER_BUILD_DRY_RUN="1",
+                )
+                out = json.loads(
+                    subprocess.check_output(
+                        ["bash", str(script)], env=env, text=True
+                    )
+                )
+                self.assertEqual(len(out), 1, (tdir, tdirs, out))
+                self.assertEqual(out[0]["category"], "build_dry_run")
+
+            # 2. Non-first directory normally early-exits with `[]`.
+            skip_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=f"{vpref}/bar",
+                PLANTER_TARGET_DIRS=f"{vpref}/foo,{vpref}/bar",
+                PLANTER_CHANGE_BASE=sub_base,
+                PLANTER_BUILD_DRY_RUN="1",
+            )
+            skip_out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=skip_env, text=True
+                )
+            )
+            self.assertEqual(skip_out, [])
+
+            # 3. PLANTER_IN_TESTS_JSON_PARITY_RESTORE=1 bypasses the early-exit
+            #    guard even when PLANTER_TARGET_DIR is not the first directory.
+            restore_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=f"{vpref}/bar",
+                PLANTER_TARGET_DIRS=f"{vpref}/foo,{vpref}/bar",
+                PLANTER_SKIP_BUILD="1",
+                PLANTER_IN_TESTS_JSON_PARITY_RESTORE="1",
+            )
+            restore_out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=restore_env, text=True
+                )
+            )
+            self.assertEqual(len(restore_out), 1, restore_out)
+            self.assertEqual(
+                restore_out[0]["category"], "tests_json_parity_skipped"
+            )
 
 
 def main() -> None:

@@ -3,15 +3,14 @@
 # found in the LICENSE file.
 
 load(
-    "@fuchsia_rules_common//packages:resources.bzl",
-    "fuchsia_package_resource_group",
+    "//build/bazel/rules/packages:resources.bzl",
+    "resource",
 )
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
 # An uncompressed erofs image with a few files in the root directory.
-fuchsia_package_resource_group(
+resource(
     name = "simple_erofs_image",
     srcs = [
         "data/simple.erofs",
@@ -19,8 +18,7 @@ fuchsia_package_resource_group(
         "data/simple_lz4.erofs",
         "data/simple_lz4_legacy.erofs",
     ],
-    basename_only = True,
-    dest = "data",
+    outputs = ["data/{{source_file_part}}"],
     visibility = [
         "//src/starnix/modules/erofs:__pkg__",
         "//src/storage/erofs:__subpackages__",
@@ -28,7 +26,7 @@ fuchsia_package_resource_group(
 )
 
 # The raw source files that were packed into simple.erofs.
-fuchsia_package_resource_group(
+resource(
     name = "simple_raw_files",
     srcs = [
         "data/simple/file1",
@@ -36,11 +34,9 @@ fuchsia_package_resource_group(
         "data/simple/photosynthesis",
         "data/simple/quantum",
     ],
-    basename_only = True,
-    dest = "data/simple",
+    outputs = ["data/simple/{{source_file_part}}"],
     visibility = [
         "//src/starnix/modules/erofs:__pkg__",
         "//src/storage/erofs:__subpackages__",
     ],
 )
-# LINT.ThenChange(BUILD.gn)

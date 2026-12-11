@@ -224,16 +224,13 @@ build_flags(
     ],
     visibility = ["//:__subpackages__"],
 )
-# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:tsan)
 
-# Kept outside `LINT.IfChange(tsan)` because GN `variant("tsan")` does not
-# currently wire `:tsan_default_options` into `executable_deps`, whereas Bazel
-# links it into TSan executables via `default_variant_executable_deps`.
 extra_linker_flags(
     name = "tsan_executable_deps",
     executable_link_deps = [":tsan_default_options"],
     visibility = ["//:__subpackages__"],
 )
+# LINT.ThenChange(//build/config/sanitizers/BUILD.gn:tsan)
 
 # NOTE: This assumes is_kernel=false in Bazel.
 # LINT.IfChange(cfi)

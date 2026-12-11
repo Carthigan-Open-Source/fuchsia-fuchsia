@@ -29,7 +29,6 @@ use fidl_fuchsia_storage_block as fstorage_block;
 use fidl_fuchsia_storage_cache as fstorage_cache;
 use fidl_fuchsia_storage_mapping as fstorage_mapping;
 use fidl_fuchsia_update::CommitStatusProviderMarker;
-use fuchsia_async as fasync;
 use fuchsia_async::Task;
 use fuchsia_component::client::connect_to_protocol;
 use fuchsia_inspect as finspect;
@@ -109,21 +108,16 @@ impl ConnectedProtocol for CobaltConnectedService {
     }
 }
 
-#[fuchsia::main(logging_tags = ["pkg-cache"])]
-pub fn main() -> Result<(), Error> {
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-
-    let mut executor = fasync::LocalExecutorBuilder::new().build();
-    executor.run_singlethreaded(async move {
-        match main_inner().await {
-            Err(err) => {
-                let err = anyhow!(err);
-                error!("error running pkg-cache: {err:#}");
-                Err(err)
-            }
-            ok => ok,
+#[fuchsia::main(logging_tags = ["pkg-cache"], tracing = true)]
+pub async fn main() -> Result<(), Error> {
+    match main_inner().await {
+        Err(err) => {
+            let err = anyhow!(err);
+            error!("error running pkg-cache: {err:#}");
+            Err(err)
         }
-    })
+        ok => ok,
+    }
 }
 
 struct DriverBlobReader(Arc<blob_pager_and_verifier::BlobPagerAndVerifier>);

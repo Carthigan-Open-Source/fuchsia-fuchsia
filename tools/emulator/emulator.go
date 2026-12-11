@@ -289,23 +289,41 @@ func (d *Distribution) buildCommandLine(
 	return b.Build()
 }
 
-// NewInstance creates an instance of the emulator with the given parameters,
-// passing through ctx to the underlying exec.Cmd.
+type instanceConfig struct {
+	hostPathZbiBinary      string
+	hostPathAuthorizedKeys string
+	extraArgs              []string
+}
+
+// InstanceOption configures an emulator instance created by NewInstance.
+type InstanceOption func(*instanceConfig)
+
+// WithArgs appends extra command-line arguments to the emulator invocation.
+func WithArgs(args ...string) InstanceOption {
+	return func(c *instanceConfig) {
+		c.extraArgs = append(c.extraArgs, args...)
+	}
+}
+
+// WithAuthorizedKeys updates the virtual device's initrd to include the given authorized keys.
+func WithAuthorizedKeys(hostPathZbiBinary, hostPathAuthorizedKeys string) InstanceOption {
+	return func(c *instanceConfig) {
+		c.hostPathZbiBinary = hostPathZbiBinary
+		c.hostPathAuthorizedKeys = hostPathAuthorizedKeys
+	}
+}
+
+// NewInstance creates an emulator instance, passing ctx to the underlying exec.Cmd.
 func (d *Distribution) NewInstance(
 	ctx context.Context,
 	fvd *fvdpb.VirtualDevice,
+	opts ...InstanceOption,
 ) (*Instance, error) {
-	return d.NewInstanceWithAuthorizedKeys(ctx, fvd, "", "")
-}
+	var cfg instanceConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 
-// NewInstanceWithAuthorizedKeys creates an instance of the emulator, passing through ctx to the
-// underlying exec.Cmd, and updating the virtual device's initrd to contain the specified authorized
-// keys.
-func (d *Distribution) NewInstanceWithAuthorizedKeys(
-	ctx context.Context,
-	fvd *fvdpb.VirtualDevice,
-	hostPathZbiBinary, hostPathAuthorizedKeys string,
-) (*Instance, error) {
 	pb, err := d.loadProductBundle()
 	if err != nil {
 		return nil, err
@@ -313,7 +331,7 @@ func (d *Distribution) NewInstanceWithAuthorizedKeys(
 
 	overrides := make(virtual_device.ImageOverrides)
 
-	if hostPathZbiBinary != "" && hostPathAuthorizedKeys != "" {
+	if cfg.hostPathZbiBinary != "" && cfg.hostPathAuthorizedKeys != "" {
 		// This will get cleaned up by d.Delete().
 		root, err := os.MkdirTemp(d.unpackedPath, "zbi-tmp-dir-*")
 		if err != nil {
@@ -333,9 +351,9 @@ func (d *Distribution) NewInstanceWithAuthorizedKeys(
 			return nil, err
 		}
 
-		if err := runZbi(hostPathZbiBinary, oldZBIPath, newZBIPath, []string{
+		if err := runZbi(cfg.hostPathZbiBinary, oldZBIPath, newZBIPath, []string{
 			"--entry",
-			fmt.Sprintf("data/ssh/authorized_keys=%s", hostPathAuthorizedKeys),
+			fmt.Sprintf("data/ssh/authorized_keys=%s", cfg.hostPathAuthorizedKeys),
 		}); err != nil {
 			if rmErr := os.RemoveAll(root); rmErr != nil {
 				log.Println(rmErr)
@@ -350,6 +368,7 @@ func (d *Distribution) NewInstanceWithAuthorizedKeys(
 	if err != nil {
 		return nil, err
 	}
+	args = append(args, cfg.extraArgs...)
 
 	i := &Instance{
 		cmd:            exec.CommandContext(ctx, args[0], args[1:]...),
@@ -950,7 +969,7 @@ func (i *Instance) checkForLogMessages(b *bufio.Reader, msgs []string) error {
 }
 
 // CaptureLinesContaining returns all the lines that contain the given msg, up until a line
-// containing stop is found.
+// containing stop is found. Each line is printed as it is read.
 func (i *Instance) CaptureLinesContaining(msg string, stop string) ([]string, error) {
 	res := []string{}
 	for {
@@ -959,6 +978,7 @@ func (i *Instance) CaptureLinesContaining(msg string, stop string) ([]string, er
 			i.printStderr()
 			return nil, err
 		}
+		fmt.Print(strings.TrimPrefix(line, emuClearPrefix))
 		if strings.Contains(line, msg) {
 			res = append(res, line)
 		}

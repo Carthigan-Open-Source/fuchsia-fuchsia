@@ -49,6 +49,7 @@ fx_cc_library(
     visibility = [
         "//src/devices/pwm/drivers/aml-pwm:__pkg__",
         "//src/devices/testing/mock-mmio-reg/test:__pkg__",
+        "//src/ui/backlight/drivers/ti-lp8556:__pkg__",
     ],
     deps = [
         "//sdk/lib/driver/mmio/cpp",

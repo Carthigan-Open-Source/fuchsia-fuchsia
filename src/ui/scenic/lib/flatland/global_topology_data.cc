@@ -703,10 +703,11 @@ std::unique_ptr<view_tree::SubtreeSnapshot> GlobalTopologyData::GenerateViewTree
   // Compute the parallel vector of local root transforms for hit testing.
   std::vector<TransformHandle> root_transforms;
   root_transforms.reserve(data.topology_vector.size());
+  UberStructLookupCache uber_struct_cache(uber_structs);
   for (const auto& transform : data.topology_vector) {
-    const auto it = uber_structs.find(transform.GetInstanceId());
-    FX_DCHECK(it != uber_structs.end());
-    root_transforms.push_back(it->second->local_topology[0].handle);
+    const UberStruct* uber_struct = uber_struct_cache.Find(transform.GetInstanceId());
+    FX_DCHECK(uber_struct != nullptr);
+    root_transforms.push_back(uber_struct->local_topology[0].handle);
   }
 
   // Note: The ViewTree represents a snapshot of the scene at a specific time. Because of this it's

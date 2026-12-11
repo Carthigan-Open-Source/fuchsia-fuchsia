@@ -18,10 +18,6 @@
                 // TODO(https://fxbug.dev/365971179): deflake and re-enable
                 "PidFdTest.PollWaitsForSecondaryThreadsToo",
 
-                // TODO(https://fxbug.dev/394934526)
-                "PtraceTest.PtraceAttachesToParentThread",
-                "PtraceTest.ExitKillFromThread",
-
                 // TODO(https://fxbug.dev/519695798): This test fails because signal handlers aren't
                 // executed when the signal is delivered while the thread is blocked in ppoll and
                 // the signal is allowed by the temporary signal mask. However, there is a race
@@ -98,11 +94,6 @@
                 // TODO(https://fxbug.dev/495916611)
                 "ProcfsTest.ProcSysNetInvalidWriteReturnsEinval",
 
-                // TODO(https://fxbug.dev/394934526)
-                "PtraceThreadTracerTest.SiblingThreadCannotIssuePtraceCommands",
-                "PtraceThreadTracerTest.TraceeDetachesWhenTracerThreadExits",
-                "PtraceThreadTracerTest.TraceeKilledWhenTracerThreadExitsWithExitKill",
-
                 // TODO(https://fxbug.dev/445790710): Implement ptrace poke across 2 mappings.
                 "PtraceTest.PokeAcrossMappings",
 
@@ -112,11 +103,6 @@
 
                 // TODO(https://fxbug.dev/498681252)
                 "PipeTest.PolloutFragmentation",
-
-                // TODO(https://fxbug.dev/369889180): Remount rw to ro should fail with open files.
-                "MountTest.RemountBindReadWriteToReadOnlyWithOpenWriterToBindFails",
-                "MountTest.RemountFilesystemReadWriteToReadOnlyWithOpenWriterToBindFails",
-                "MountTest.RemountReadWriteToReadOnlyWithOpenWriterFails",
 
                 // Starnix does not currently support this feature (see https://fxbug.dev/322874526)
                 // If it ever does, implementing `security::mmap_addr` will be necessary.

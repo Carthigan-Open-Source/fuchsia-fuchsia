@@ -87,7 +87,7 @@ fn main() {
                 .unwrap();
         }
         finternal::LogDestination::Klog => {
-            klog::KernelLogger::init();
+            klog::GlobalLogger::init();
         }
     };
 

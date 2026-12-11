@@ -19,7 +19,8 @@ use fxfs::object_store::{
     AttributeId, AttributeKey, DataObjectHandle, DirType, Directory, ExtentValue, FSCRYPT_KEY_ID,
     FscryptDirInfo, FscryptPolicyFlags, FsverityMetadata, HandleOptions, MAX_INLINE_SYMLINK_SIZE,
     NewChildStoreOptions, ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKind, ObjectStore,
-    ObjectValue, PosixAttributes, StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
+    ObjectStoreTrait, ObjectValue, PosixAttributes, StoreObjectHandle, StoreOptions, Timestamp,
+    VOLUME_DATA_KEY_ID,
 };
 use fxfs_crypto::{Crypt, EncryptionKey, MAX_SYMLINK_LEN};
 use std::collections::HashSet;
@@ -40,7 +41,7 @@ fn clamp_timestamp(secs: i64, nsecs: u32) -> Timestamp {
     }
 }
 
-fn inode_to_object_attributes(inode: &Inode, allocated_size: u64) -> ObjectAttributes {
+fn inode_to_object_attributes(inode: &Inode) -> ObjectAttributes {
     let mode = inode.header.mode;
     ObjectAttributes {
         creation_time: clamp_timestamp(inode.header.ctime, inode.header.ctime_nanos),
@@ -52,7 +53,6 @@ fn inode_to_object_attributes(inode: &Inode, allocated_size: u64) -> ObjectAttri
             gid: inode.header.gid,
             rdev: 0,
         }),
-        allocated_size,
         access_time: clamp_timestamp(inode.header.atime, inode.header.atime_nanos),
         change_time: clamp_timestamp(inode.header.ctime, inode.header.ctime_nanos),
     }
@@ -305,7 +305,8 @@ pub async fn migrate(
                             ObjectKey::object(object_id),
                             ObjectValue::Object {
                                 kind: ObjectKind::Directory { sub_dirs: 0, dir_type },
-                                attributes: inode_to_object_attributes(&inode, 0),
+                                attributes: inode_to_object_attributes(&inode),
+                                legacy_allocated_size: 0,
                             },
                         ),
                     );
@@ -465,10 +466,20 @@ pub async fn migrate(
                             ObjectKey::object(object_id),
                             ObjectValue::Object {
                                 kind: ObjectKind::File { refs: 1 },
-                                attributes: inode_to_object_attributes(&inode, allocated_size),
+                                attributes: inode_to_object_attributes(&inode),
+                                legacy_allocated_size: 0,
                             },
                         ),
                     );
+                    if allocated_size > 0 {
+                        transaction.add(
+                            dir.owner().store_object_id(),
+                            Mutation::replace_or_insert_object(
+                                ObjectKey::allocated_size(object_id),
+                                ObjectValue::AllocatedSize(allocated_size),
+                            ),
+                        );
+                    }
                     transaction.add(
                         dir.owner().store_object_id(),
                         Mutation::insert_object(
@@ -566,30 +577,28 @@ pub async fn migrate(
                                     ..extent.physical_block_num + extent.length,
                             );
                         }
-                        let object_attributes = inode_to_object_attributes(&inode, 0);
-                        let value = if dir.dir_type().is_encrypted() {
-                            ObjectValue::encrypted_symlink(
-                                filename,
-                                object_attributes.creation_time,
-                                object_attributes.modification_time,
-                                object_attributes.project_id,
-                            )
+                        let kind = if dir.dir_type().is_encrypted() {
+                            ObjectKind::EncryptedSymlink {
+                                refs: 1,
+                                link: filename.into_boxed_slice(),
+                            }
                         } else {
-                            ObjectValue::symlink(
-                                filename,
-                                object_attributes.creation_time,
-                                object_attributes.modification_time,
-                                object_attributes.project_id,
-                            )
+                            ObjectKind::Symlink { refs: 1, link: filename.into_boxed_slice() }
                         };
                         transaction.add(
                             dir.owner().store_object_id(),
-                            Mutation::insert_object(ObjectKey::object(object_id), value),
+                            Mutation::insert_object(
+                                ObjectKey::object(object_id),
+                                ObjectValue::Object {
+                                    kind,
+                                    attributes: inode_to_object_attributes(&inode),
+                                    legacy_allocated_size: 0,
+                                },
+                            ),
                         );
                     } else {
                         files_to_copy.insert(object_id);
-                        let object_attributes =
-                            inode_to_object_attributes(&inode, F2FS_BLOCK_SIZE as u64);
+                        let object_attributes = inode_to_object_attributes(&inode);
                         transaction.add(
                             dir.owner().store_object_id(),
                             Mutation::insert_object(
@@ -597,7 +606,15 @@ pub async fn migrate(
                                 ObjectValue::Object {
                                     kind: ObjectKind::NonInlineSymlink { refs: 1 },
                                     attributes: object_attributes,
+                                    legacy_allocated_size: 0,
                                 },
+                            ),
+                        );
+                        transaction.add(
+                            dir.owner().store_object_id(),
+                            Mutation::replace_or_insert_object(
+                                ObjectKey::allocated_size(object_id),
+                                ObjectValue::AllocatedSize(F2FS_BLOCK_SIZE as u64),
                             ),
                         );
                         transaction.add(
@@ -630,6 +647,32 @@ pub async fn migrate(
         peek_inode_counts(inode_count);
     }
 
+    Ok(())
+}
+
+/// Helper to verify migrated xattrs on `object_id` match `inode`.
+async fn verify_xattrs(
+    inode: &Inode,
+    object_id: u64,
+    store: &Arc<ObjectStore>,
+    filename: &str,
+) -> Result<(), Error> {
+    if inode.xattr.is_empty() {
+        return Ok(());
+    }
+    let handle = StoreObjectHandle::new(store.clone(), object_id, HandleOptions::default(), false);
+    for xattr in &inode.xattr {
+        let prefix: &[u8] = match xattr.index {
+            XattrIndex::User => b"user.",
+            XattrIndex::Security => b"security.",
+            _ => continue,
+        };
+        let mut name = Vec::with_capacity(prefix.len() + xattr.name.len());
+        name.extend_from_slice(prefix);
+        name.extend_from_slice(&xattr.name);
+        let fxfs_xattr_value = handle.get_extended_attribute(name).await.context("xattr read")?;
+        ensure!(&fxfs_xattr_value == xattr.value.as_ref(), "xattr mismatch for {filename}");
+    }
     Ok(())
 }
 
@@ -733,40 +776,14 @@ pub async fn verify(
                 }
             }
 
+            verify_xattrs(&inode, object_id, dir.owner(), &entry.filename).await?;
+
             match entry.file_type {
                 FileType::Directory => {
                     let dir = Directory::open_unchecked(dir.owner().clone(), object_id, dir_type);
 
-                    for xattr in &inode.xattr {
-                        match xattr.index {
-                            XattrIndex::User => {
-                                let mut name: Vec<u8> = b"user.".into();
-                                name.extend_from_slice(&xattr.name);
-                                let fxfs_xattr_value =
-                                    dir.get_extended_attribute(name).await.context("xattr read")?;
-                                ensure!(
-                                    &fxfs_xattr_value == xattr.value.as_ref(),
-                                    "xattr mismatch for {}",
-                                    entry.filename
-                                );
-                            }
-                            XattrIndex::Security => {
-                                let fxfs_xattr_value = dir
-                                    .get_extended_attribute("security.selinux".into())
-                                    .await
-                                    .context("xattr read")?;
-                                ensure!(
-                                    &fxfs_xattr_value == xattr.value.as_ref(),
-                                    "xattr mismatch for {}",
-                                    entry.filename
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-
                     let fxfs_properties = dir.get_properties().await.context("get_properties")?;
-                    let object_attributes = inode_to_object_attributes(&inode, 0);
+                    let object_attributes = inode_to_object_attributes(&inode);
                     let f2fs_properties = ObjectProperties {
                         refs: 1,
                         allocated_size: 0,
@@ -794,36 +811,6 @@ pub async fn verify(
                             .await
                             .context("open object")?;
 
-                    for xattr in &inode.xattr {
-                        match xattr.index {
-                            XattrIndex::User => {
-                                let mut name: Vec<u8> = b"user.".into();
-                                name.extend_from_slice(&xattr.name);
-                                let fxfs_xattr_value = handle
-                                    .get_extended_attribute(name)
-                                    .await
-                                    .context("xattr read")?;
-                                ensure!(
-                                    &fxfs_xattr_value == xattr.value.as_ref(),
-                                    "xattr mismatch for {}",
-                                    entry.filename
-                                );
-                            }
-                            XattrIndex::Security => {
-                                let fxfs_xattr_value = dir
-                                    .get_extended_attribute("security.selinux".into())
-                                    .await
-                                    .context("xattr read")?;
-                                ensure!(
-                                    &fxfs_xattr_value == xattr.value.as_ref(),
-                                    "xattr mismatch for {}",
-                                    entry.filename
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-
                     let fxfs_properties =
                         handle.get_properties().await.context("get properties")?;
                     let f2fs_allocated_size = if let Some(data) = inode.inline_data.as_ref() {
@@ -832,10 +819,10 @@ pub async fn verify(
                         inode.data_blocks().map(|extent| extent.length as u64).sum::<u64>()
                             * F2FS_BLOCK_SIZE as u64
                     };
-                    let object_attributes = inode_to_object_attributes(&inode, f2fs_allocated_size);
+                    let object_attributes = inode_to_object_attributes(&inode);
                     let f2fs_properties = ObjectProperties {
                         refs: inode.header.links as u64,
-                        allocated_size: object_attributes.allocated_size,
+                        allocated_size: f2fs_allocated_size,
                         data_attribute_size: inode.header.size,
                         creation_time: object_attributes.creation_time,
                         modification_time: object_attributes.modification_time,
@@ -924,6 +911,76 @@ pub async fn verify(
                     }
                 }
                 FileType::Symlink => {
+                    let raw_link = f2fs.read_raw_symlink(&inode).await?;
+                    let is_inline = raw_link.len() <= MAX_INLINE_SYMLINK_SIZE;
+                    let f2fs_allocated_size = if is_inline { 0 } else { F2FS_BLOCK_SIZE as u64 };
+                    let expected_attributes = inode_to_object_attributes(&inode);
+
+                    let fxfs_value = dir
+                        .store()
+                        .tree()
+                        .find_value(&ObjectKey::object(object_id))
+                        .await
+                        .context("read fxfs symlink object")?;
+                    let (fxfs_refs, fxfs_attributes, legacy_allocated_size) = match fxfs_value {
+                        Some(ObjectValue::Object { kind, attributes, legacy_allocated_size }) => {
+                            let refs = match kind {
+                                ObjectKind::EncryptedSymlink { refs, link }
+                                    if is_inline && dir.dir_type().is_encrypted() =>
+                                {
+                                    ensure!(
+                                        link.as_ref() == raw_link.as_slice(),
+                                        "inline encrypted symlink target mismatch for {}",
+                                        entry.filename
+                                    );
+                                    refs
+                                }
+                                ObjectKind::Symlink { refs, link }
+                                    if is_inline && !dir.dir_type().is_encrypted() =>
+                                {
+                                    ensure!(
+                                        link.as_ref() == raw_link.as_slice(),
+                                        "inline symlink target mismatch for {}",
+                                        entry.filename
+                                    );
+                                    refs
+                                }
+                                ObjectKind::NonInlineSymlink { refs } if !is_inline => refs,
+                                other => bail!(
+                                    "unexpected fxfs symlink kind for {}: {other:?}",
+                                    entry.filename
+                                ),
+                            };
+                            (refs, attributes, legacy_allocated_size)
+                        }
+                        other => bail!(
+                            "unexpected fxfs object value for symlink {}: {other:?}",
+                            entry.filename
+                        ),
+                    };
+                    let expected_refs = inode.header.links as u64;
+                    ensure!(
+                        fxfs_refs == expected_refs,
+                        "refs mismatch for {}: fxfs {fxfs_refs}, f2fs {expected_refs}",
+                        entry.filename
+                    );
+                    ensure!(
+                        fxfs_attributes == expected_attributes,
+                        "attributes mismatch for {}: fxfs {fxfs_attributes:?}, f2fs \
+                         {expected_attributes:?}",
+                        entry.filename
+                    );
+                    let fxfs_allocated_size = dir
+                        .store()
+                        .get_allocated_size(object_id, legacy_allocated_size)
+                        .await
+                        .context("read fxfs symlink allocated_size")?;
+                    ensure!(
+                        fxfs_allocated_size == f2fs_allocated_size,
+                        "allocated_size mismatch for {}: fxfs {fxfs_allocated_size}, f2fs {f2fs_allocated_size}",
+                        entry.filename
+                    );
+
                     if check_file_contents {
                         let f2fs_link = f2fs.read_symlink(&inode).await?;
                         let fxfs_link = dir

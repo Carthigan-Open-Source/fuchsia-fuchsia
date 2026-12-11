@@ -64,4 +64,5 @@ fx_package(
     package_name = "rust-puppet",
     testonly = True,
     components = [":component"],
+    visibility = ["//src/diagnostics/validator/logs/encoding:__pkg__"],
 )

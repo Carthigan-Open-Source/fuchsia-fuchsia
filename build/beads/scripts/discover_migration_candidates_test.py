@@ -344,7 +344,7 @@ class TestDiscoverMigrationCandidates(unittest.TestCase):
                 ],
             )
 
-    def test_targets_from_gn_file_excludes_driver_templates(self) -> None:
+    def test_targets_from_gn_file_includes_driver_templates(self):
         content = """
 fuchsia_cc_driver("cc_drv") {
   sources = [ "driver.cc" ]
@@ -362,12 +362,27 @@ source_set("lib") {
             pathlib.Path, "read_text", return_value=content
         ), mock.patch.object(pathlib.Path, "exists", return_value=True):
             path = pathlib.Path("BUILD.gn")
-            targets = discover_migration_candidates.targets_from_gn_file(
+            all_targets = discover_migration_candidates.targets_from_gn_file(
                 path, None
             )
-            self.assertEqual(len(targets), 1)
-            self.assertEqual(targets[0].name, "lib")
-            self.assertEqual(targets[0].type, "source_set")
+            self.assertSequenceEqual(
+                tuple((t.name, t.type) for t in all_targets),
+                (
+                    ("cc_drv", "fuchsia_cc_driver"),
+                    ("rust_drv", "fuchsia_rust_driver"),
+                    ("lib", "source_set"),
+                ),
+            )
+            driver_targets = discover_migration_candidates.targets_from_gn_file(
+                path, ["fuchsia_cc_driver", "fuchsia_rust_driver"]
+            )
+            self.assertSequenceEqual(
+                tuple((t.name, t.type) for t in driver_targets),
+                (
+                    ("cc_drv", "fuchsia_cc_driver"),
+                    ("rust_drv", "fuchsia_rust_driver"),
+                ),
+            )
 
     def test_complexity_calculator_initialization(self) -> None:
         root = pathlib.Path("/root")

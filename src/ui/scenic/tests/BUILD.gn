@@ -348,6 +348,10 @@ if (is_fuchsia) {
     testonly = true
     sources = [ "utils/promise.cc" ]
     public = [ "utils/promise.h" ]
+    visibility = [
+      ":*",
+      "//src/ui/scenic/lib/*",
+    ]
     public_deps = [
       "//sdk/lib/async",
       "//sdk/lib/async:async-cpp",

@@ -19,7 +19,6 @@ fidl_library(
         "//src/developer/fuchsia-controller:__subpackages__",
         "//src/sys/pkg/lib:__subpackages__",
         "//tools/fidl/fidlgen_python/tests:__subpackages__",
-        "//tools/funnel:__subpackages__",
         "//vendor/google/tools:__subpackages__",
     ],
     deps = [

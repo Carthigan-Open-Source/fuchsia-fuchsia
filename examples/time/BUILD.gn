@@ -2,11 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
+
 group("time") {
   testonly = true
-  deps = [
-    "c:c-time-example-component",
-    "cpp:cpp-time-example-component",
-    "rust:rust-time-example-component",
-  ]
+  deps = [ ":time-examples" ]
+}
+
+# //examples:examples still references //examples/time from GN.
+bazel_fuchsia_package("time-examples") {
+  bazel_config = "fuchsia_platform"
 }

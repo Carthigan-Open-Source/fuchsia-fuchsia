@@ -51,6 +51,27 @@ pub fn new_eventfd(
     )
 }
 
+impl EventFdFileObject {
+    /// Adds `add_value` to the eventfd counter, saturating at `u64::MAX` on overflow,
+    /// and notifies waiters without requiring a [`CurrentTask`].
+    pub fn signal(&self, add_value: u64) {
+        let events = {
+            let mut inner = self.inner.lock();
+            *inner = inner.saturating_add(add_value);
+            if *inner == u64::MAX {
+                FdEvents::POLLIN | FdEvents::POLLERR
+            } else if *inner > 0 {
+                FdEvents::POLLIN
+            } else {
+                FdEvents::empty()
+            }
+        };
+        if !events.is_empty() {
+            self.wait_queue.notify_fd_events(events);
+        }
+    }
+}
+
 impl FileOps for EventFdFileObject {
     fileops_impl_nonseekable!();
     fileops_impl_noop_sync!();
@@ -75,8 +96,7 @@ impl FileOps for EventFdFileObject {
 
             let should_notify = {
                 let mut inner = self.inner.lock();
-                let headroom = u64::MAX - *inner - 1;
-                if headroom < add_value {
+                if u64::MAX - *inner <= add_value {
                     return error!(EAGAIN);
                 }
                 *inner += add_value;
@@ -144,10 +164,13 @@ impl FileOps for EventFdFileObject {
         _current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
         let inner = self.inner.lock();
-        // TODO check for error and HUP events
+        // TODO check for HUP events
         let mut events = FdEvents::empty();
         if *inner > 0 {
             events |= FdEvents::POLLIN;
+        }
+        if *inner == u64::MAX {
+            events |= FdEvents::POLLERR;
         }
         if *inner < u64::MAX - 1 {
             events |= FdEvents::POLLOUT;
@@ -158,5 +181,97 @@ impl FileOps for EventFdFileObject {
     fn can_query_events_without_wait(&self) -> bool {
         // `wait_async` only registers on the eventfd's wait queue.
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+
+    #[::fuchsia::test]
+    async fn test_eventfd_signal_saturates_while_write_returns_eagain() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = new_eventfd(current_task, 0, EventFdType::Counter, false);
+            let eventfd = file.downcast_file::<EventFdFileObject>().expect("eventfd");
+
+            // Bring the counter to the maximum writable value (`u64::MAX - 1`).
+            let max_writable = u64::MAX - 1;
+            let mut in_buf = VecInputBuffer::new(&max_writable.to_ne_bytes());
+            assert_eq!(file.write(current_task, &mut in_buf).expect("initial write"), DATA_SIZE);
+            assert_eq!(
+                file.query_events(current_task).expect("query_events"),
+                FdEvents::POLLIN | FdEvents::POLLRDNORM
+            );
+
+            // A zero write is allowed at `u64::MAX - 1`, while adding 1 returns `EAGAIN`.
+            let mut zero_buf = VecInputBuffer::new(&0u64.to_ne_bytes());
+            assert_eq!(
+                file.write(current_task, &mut zero_buf).expect("zero write at max writable"),
+                DATA_SIZE
+            );
+            let mut one_buf = VecInputBuffer::new(&1u64.to_ne_bytes());
+            assert_eq!(file.write(current_task, &mut one_buf), error!(EAGAIN));
+
+            // Kernel-internal `signal` saturates at `u64::MAX` and notifies `POLLIN | POLLERR`.
+            let waiter = Waiter::new();
+            let _canceler =
+                file.wait_async(current_task, &waiter, FdEvents::POLLERR, EventHandler::None);
+            eventfd.signal(10);
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::INFINITE_PAST),
+                Ok(())
+            );
+            eventfd.signal(1);
+            assert_eq!(
+                file.query_events(current_task).expect("query_events"),
+                FdEvents::POLLIN | FdEvents::POLLERR | FdEvents::POLLRDNORM
+            );
+
+            // While saturated at `u64::MAX`, both `write(0)` and `write(1)` return `EAGAIN`,
+            // and `write(u64::MAX)` returns `EINVAL`.
+            let mut sat_zero_buf = VecInputBuffer::new(&0u64.to_ne_bytes());
+            assert_eq!(file.write(current_task, &mut sat_zero_buf), error!(EAGAIN));
+            let mut sat_one_buf = VecInputBuffer::new(&1u64.to_ne_bytes());
+            assert_eq!(file.write(current_task, &mut sat_one_buf), error!(EAGAIN));
+            let mut invalid_buf = VecInputBuffer::new(&u64::MAX.to_ne_bytes());
+            assert_eq!(file.write(current_task, &mut invalid_buf), error!(EINVAL));
+
+            // Reading returns `u64::MAX` and clears saturation.
+            let mut out_buf = VecOutputBuffer::new(DATA_SIZE);
+            assert_eq!(file.read(current_task, &mut out_buf).expect("read"), DATA_SIZE);
+            let bytes: Vec<u8> = out_buf.into();
+            assert_eq!(u64::from_ne_bytes(bytes.try_into().unwrap()), u64::MAX);
+            assert_eq!(
+                file.query_events(current_task).expect("query_events after read"),
+                FdEvents::POLLOUT | FdEvents::POLLWRNORM
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_eventfd_semaphore_read_clears_saturation() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = new_eventfd(current_task, 0, EventFdType::Semaphore, false);
+            let eventfd = file.downcast_file::<EventFdFileObject>().expect("eventfd");
+
+            eventfd.signal(u64::MAX);
+            assert_eq!(
+                file.query_events(current_task).expect("query_events"),
+                FdEvents::POLLIN | FdEvents::POLLERR | FdEvents::POLLRDNORM
+            );
+
+            let mut out_buf = VecOutputBuffer::new(DATA_SIZE);
+            assert_eq!(file.read(current_task, &mut out_buf).expect("read"), DATA_SIZE);
+            let bytes: Vec<u8> = out_buf.into();
+            assert_eq!(u64::from_ne_bytes(bytes.try_into().unwrap()), 1);
+            assert_eq!(
+                file.query_events(current_task).expect("query_events after semaphore read"),
+                FdEvents::POLLIN | FdEvents::POLLRDNORM
+            );
+        })
+        .await;
     }
 }

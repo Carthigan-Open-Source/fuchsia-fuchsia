@@ -77,8 +77,8 @@ fx_cc_source_library_zx(
     }),
     includes = ["include"],
     visibility = [
-        "//src/developer/debug/debug_agent:__pkg__",
         "//src/developer/debug/zxdb/client:__pkg__",
+        "//src/developer/debug/zxdump_collector:__subpackages__",
         "//src/performance/cpu_profiler:__pkg__",
     ],
     deps = [

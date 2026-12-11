@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
@@ -21,4 +26,15 @@ rustc_binary(
         "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:futures",
     ],
+)
+
+fx_packaged_binary(
+    name = "mediasession_cli_tool_packaged",
+    binary = ":mediasession_cli_tool_bin",
+    binary_name = "mediasession_cli_tool",
+)
+
+fx_package(
+    name = "mediasession_cli_tool",
+    resources = [":mediasession_cli_tool_packaged"],
 )

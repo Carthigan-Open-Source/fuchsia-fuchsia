@@ -4,10 +4,11 @@ This directory contains unit and integration tests for the Fuchsia PCI bus drive
 
 ## Overview
 
-The test suite consists of two primary test packages:
+The test suite consists of three primary test targets:
 
 1. **`pci-unit-test`**: C++ unit tests verifying internal bus driver subsystems against fakes.
 2. **`pci-driver-test`**: Modern DFv2 Rust integration test suite verifying all `fuchsia.hardware.pci` protocol operations against `fake-bus-pci` (build target `pci_fake`) inside `DriverTestRealm` (DTR).
+3. **`pci-qemu-test`**: Host-driven QEMU device test booting Fuchsia with real emulated PCI devices and a DFv2 test driver (`pci-qemu-test-driver`) bound through production `bus-pci`.
 
 ---
 
@@ -76,12 +77,28 @@ The integration test uses the `TestFixture` struct to manage DriverTestRealm lif
 
 ---
 
+### `pci-qemu-test`
+
+* **Source**: [`e2e/pci_qemu_test.go`](e2e/pci_qemu_test.go), [`e2e/driver/`](e2e/driver/)
+* **Build Target**: `//src/devices/pci/drivers/pci/test/e2e:e2e_tests` (enabled with `--with //src/devices/pci:e2e_tests`)
+* **Framework**: Host Go test (`tools/emulator/emulatortest`) + Rust DFv2 test driver
+
+Boots a bootstrap `eng` Fuchsia image in QEMU with emulated PCI devices (`pci-testdev` at `00:10.0`) and a test driver (`pci-qemu-test-driver`) in bootfs. Production `bus-pci` enumerates the emulated devices, binds `pci-qemu-test-driver` to them, and the driver checks `fuchsia.hardware.pci.Device` against live QEMU hardware state before logging `PCI_QEMU_TEST` pass/fail lines. The host test waits for each device's `DONE` summary, fails on any `FAIL` line, and compares the BAR addresses logged by the driver against `lspci -v` output.
+
+---
+
 ## Running Tests
 
-Run both test suites:
+Run all PCI test suites:
 
 ```bash
-fx test pci-driver-test pci-unit-test
+fx test pci-driver-test pci-unit-test pci-qemu-test
+```
+
+Run only the QEMU e2e device test (requires `--with //src/devices/pci:e2e_tests`):
+
+```bash
+fx test pci-qemu-test
 ```
 
 Run only the Rust integration test suite:

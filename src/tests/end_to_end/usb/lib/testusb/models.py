@@ -45,6 +45,9 @@ KNOWN_TEST_DEVICES: tuple[tuple[int, int], ...] = (
 # Standard Chapter 9 / EP0 generic control tests applicable across configs
 EP0_GENERIC_TESTS: frozenset[int] = frozenset({0, 9, 10, 14, 21})
 
+# Source/Sink tests that run on Configuration 1 (kernel 0-31 + userspace interrupt)
+SOURCESINK_TESTS: frozenset[int] = frozenset(range(32)) | frozenset({41, 42})
+
 # Userspace bidirectional loopback tests that run on Configuration 2 (Loopback)
 LOOPBACK_TESTS: frozenset[int] = frozenset(range(32, 41))
 
@@ -314,5 +317,15 @@ ALL_TEST_CASES: dict[int, TestCase] = {
         40,
         "Test 40: LOOPBACK_INT_ZLP",
         "Bidirectional interrupt loopback zero-length packets",
+    ),
+    41: TestCase(
+        41,
+        "Test 41: INT_SOURCE_SINK_QUEUED",
+        "Queued periodic interrupt OUT and IN streaming",
+    ),
+    42: TestCase(
+        42,
+        "Test 42: INT_UNLINK_QUEUED",
+        "Async interrupt URB cancellation and unlink",
     ),
 }

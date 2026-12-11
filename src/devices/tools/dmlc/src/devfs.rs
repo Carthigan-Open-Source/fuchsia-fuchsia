@@ -39,7 +39,6 @@ pub(crate) const KNOWN_DEVFS_CLASS_NAMES: &[&str] = &[
     "goldfish-pipe",
     "goldfish-sync",
     "gpio",
-    "gpu",
     "hrtimer",
     "i2c",
     "input",
@@ -269,7 +268,7 @@ mod tests {
 
     #[test]
     fn test_known_devfs_class_names_sorted_unique_and_matches_schema() {
-        assert_eq!(KNOWN_DEVFS_CLASS_NAMES.len(), 43);
+        assert_eq!(KNOWN_DEVFS_CLASS_NAMES.len(), 42);
         for pair in KNOWN_DEVFS_CLASS_NAMES.windows(2) {
             assert!(
                 pair[0] < pair[1],

@@ -1402,16 +1402,17 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
         .expect("xattr set extended access");
 
         assert_eq!(dir.info().mode, mode!(IFDIR, 0o770));
-        assert_ne!(dir.info().time_status_change, sentinel_ctime);
+        let ctime = dir.info().time_status_change;
+        assert_ne!(ctime, sentinel_ctime);
         {
             let persisted = state.persisted_modes.lock();
             assert_eq!(persisted.len(), 1);
             assert_eq!(persisted[0].0, mode!(IFDIR, 0o770));
-            assert_eq!(persisted[0].1, dir.info().time_status_change);
+            assert_eq!(persisted[0].1, ctime);
             assert_ne!(persisted[0].1, sentinel_ctime);
         }
         assert_eq!(state.set_xattr_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(dir.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl)));
+        assert_eq!(dir.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl.clone())));
         // Warm cache hit: no extra get_xattr call.
         assert_eq!(state.get_xattr_calls.load(Ordering::SeqCst), 1);
 
@@ -1428,7 +1429,11 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
         assert!(!state.xattrs.lock().contains_key(PosixAclKind::Access.xattr_name()));
         assert!(dir.has_no_access_acl());
 
-        // Removing an already-absent xattr ignores ENODATA.
+        // Removing an already-absent xattr ignores ENODATA and advances ctime strictly past
+        // a future timestamp even when `!fs_manages_timestamps`.
+        let future_ctime =
+            UtcInstant::from_nanos(utc::utc_now().into_nanos().saturating_add(60_000_000_000));
+        dir.update_info(|info| info.time_status_change = future_ctime);
         dir.apply_posix_acl_op(
             &current_task,
             PosixAclKind::Access,
@@ -1437,6 +1442,38 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
         .expect("remove absent xattr");
         assert_eq!(state.remove_xattr_calls.load(Ordering::SeqCst), 2);
         assert!(dir.has_no_access_acl());
+        assert_eq!(
+            dir.info().time_status_change,
+            UtcInstant::from_nanos(future_ctime.into_nanos() + 1)
+        );
+
+        // On a regular file with S_ISGID and no S_IXGRP (mandatory locking), turning on
+        // S_IXGRP with keep_sgid=true preserves S_ISGID and clears HAS_NO_PRIVILEGES via
+        // update_has_no_privileges.
+        let sgid_state = MockXattrState::new();
+        let sgid_file = make_node(
+            &acl_fs,
+            MockXattrNodeOps::new(sgid_state.clone()),
+            mode!(IFREG, 0o2640),
+            FsCred { uid: 1000, gid: 1000 },
+            FsNodeFlags::HAS_NO_PRIVILEGES,
+        );
+        assert!(sgid_file.flags.load(Ordering::Acquire).contains(FsNodeFlags::HAS_NO_PRIVILEGES));
+        sgid_file.update_info(|info| info.time_status_change = future_ctime);
+        sgid_file
+            .apply_posix_acl_op(
+                &current_task,
+                PosixAclKind::Access,
+                PosixAclSetOp::FromXattr { acl: Some(acl.clone()), keep_sgid: true },
+            )
+            .expect("xattr set extended access turning on S_IXGRP with keep_sgid");
+        assert_eq!(sgid_file.info().mode, mode!(IFREG, 0o2770));
+        assert!(!sgid_file.flags.load(Ordering::Acquire).contains(FsNodeFlags::HAS_NO_PRIVILEGES));
+        assert_eq!(
+            sgid_file.info().time_status_change,
+            UtcInstant::from_nanos(future_ctime.into_nanos() + 1)
+        );
+        assert_eq!(sgid_file.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl)));
     })
     .await;
 }
@@ -1547,11 +1584,11 @@ async fn xattr_helpers_fs_manages_timestamps() {
             .expect("managed timestamps mode-changing xattr set");
         assert_eq!(managed_file.info().mode, mode!(IFREG, 0o770));
         assert_eq!(managed_file.info().time_status_change, UtcInstant::from_nanos(2));
-        {
-            let persisted = managed_state.persisted_modes.lock();
-            assert_eq!(persisted.as_slice(), &[(mode!(IFREG, 0o770), sentinel_ctime)]);
-            assert_eq!(managed_state.persisted_mode_changed.lock().as_slice(), &[true]);
-        }
+        assert_eq!(
+            managed_state.persisted_modes.lock().as_slice(),
+            &[(mode!(IFREG, 0o770), sentinel_ctime)]
+        );
+        assert_eq!(managed_state.persisted_mode_changed.lock().as_slice(), &[true]);
 
         // Mode-preserving `FromXattr`: callback is invoked with `mode_changed == false` and its
         // refreshed `time_status_change` is committed atomically with the ACL cache.
@@ -1953,7 +1990,11 @@ async fn xattr_helpers_minimize_remove_xattr_failure_rollback() {
         assert_eq!(node.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl.clone())));
 
         // remove_xattr failure AND persist_mode rollback failure: in-memory info.mode adopts
-        // persisted new_info and cache is invalidated to force reload.
+        // persisted new_info, advances ctime strictly past prev_ctime even if `persist_attrs`
+        // left it unadvanced, and invalidates the cache to force reload.
+        let prev_ctime = UtcInstant::from_nanos(100);
+        node.update_info(|info| info.time_status_change = prev_ctime);
+        state.next_persist_ctime.lock().push_back(prev_ctime);
         state.fail_next_persist_mode.lock().extend([Ok(()), error!(EIO)]);
         *state.fail_next_remove_xattr.lock() = Some(errno!(EIO));
         assert_eq!(
@@ -1965,6 +2006,10 @@ async fn xattr_helpers_minimize_remove_xattr_failure_rollback() {
             error!(EIO)
         );
         assert_eq!(node.info().mode, mode!(IFREG, 0o640));
+        assert_eq!(
+            node.info().time_status_change,
+            UtcInstant::from_nanos(prev_ctime.into_nanos() + 1)
+        );
         assert!(!node.has_no_access_acl());
         let reads_before = state.get_xattr_calls.load(Ordering::SeqCst);
         assert_eq!(node.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl)));

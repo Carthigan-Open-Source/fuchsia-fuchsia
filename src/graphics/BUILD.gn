@@ -25,9 +25,16 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/graphics/..." ]
+  exclude_tests = []
 
   # goldfish_benchmark fails under KASan.
   if (select_variant + [ "kasan" ] - [ "kasan" ] != select_variant) {
-    exclude_tests = [ "//src/graphics/tests/goldfish_benchmark/..." ]
+    exclude_tests += [ "//src/graphics/tests/goldfish_benchmark/..." ]
+  }
+
+  # //third_party/Vulkan-ValidationLayers:VkLayer_khronos_validation OOMs under
+  # HWASan.
+  if (is_hwasan) {
+    exclude_tests += [ "//src/graphics/tests/libvulkan/..." ]
   }
 }

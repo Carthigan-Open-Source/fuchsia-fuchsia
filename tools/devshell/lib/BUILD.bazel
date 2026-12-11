@@ -70,7 +70,4 @@ host_py_test(
         "shac_runner_test.py",
     ],
     imports = ["."],
-    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-    # shac_runner_test.py and remove "no-pyrefly".
-    tags = ["no-pyrefly"],
 )

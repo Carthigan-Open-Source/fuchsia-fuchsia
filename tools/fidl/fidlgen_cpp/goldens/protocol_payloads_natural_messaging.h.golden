@@ -85,6 +85,18 @@ struct ::fidl::internal::NaturalMethodTypes<::test_protocolpayloads::MainProtoco
 };
 
 template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> {
+  using Request = ::test_protocolpayloads::LocalStructPayload;
+
+  using Response = ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult;
+
+  using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>>;
+  using ResultCallback =
+      ::fit::callback<void(::fidl::Result<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>&)>;
+  using DomainError = uint32_t;
+};
+
+template <>
 struct ::fidl::internal::NaturalMethodTypes<::test_protocolpayloads::MainProtocol::OnLocal> {
   using Request = ::test_protocolpayloads::LocalStructPayload;
 };
@@ -240,6 +252,30 @@ class ::fidl::Result<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError
 };
 
 template <>
+class ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> final : public ::fit::result<uint32_t, ::test_protocolpayloads::LocalStructPayload> {
+ public:
+  using ::fit::result<uint32_t, ::test_protocolpayloads::LocalStructPayload>::result;
+  Response(::fit::result<uint32_t, ::test_protocolpayloads::LocalStructPayload> v);
+  Response() = delete;
+};
+template <>
+class ::fidl::internal::ResponseMessageConverter<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> {
+  using DomainObject = ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult;
+
+ public:
+  static DomainObject IntoDomainObject(const ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& m);
+};
+
+template <>
+class ::fidl::Result<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> final : public ::fit::result<::fidl::ErrorsIn<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::test_protocolpayloads::LocalStructPayload> {
+ public:
+  using ::fit::result<::fidl::ErrorsIn<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::test_protocolpayloads::LocalStructPayload>::result;
+
+ protected:
+  Result() = default;
+};
+
+template <>
 class ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayImport> final : public ::test_protocolpayloads_imported::ImportStructPayload {
  public:
   using ::test_protocolpayloads_imported::ImportStructPayload::ImportStructPayload;
@@ -331,6 +367,8 @@ class ::fidl::internal::NaturalClientImpl<::test_protocolpayloads::MainProtocol>
 
   ::fidl::internal::NaturalThenable<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError> TwoWayLocalWithError(const ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>& request) const;
 
+  ::fidl::internal::NaturalThenable<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> TwoWayAliasWithError(const ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& request) const;
+
   ::fidl::internal::NaturalThenable<::test_protocolpayloads::MainProtocol::TwoWayImport> TwoWayImport(const ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayImport>& request) const;
 
   ::fidl::internal::NaturalThenable<::test_protocolpayloads::MainProtocol::TwoWayImportWithError> TwoWayImportWithError(const ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayImportWithError>& request) const;
@@ -371,6 +409,11 @@ class ::fidl::internal::NaturalSyncClientImpl<::test_protocolpayloads::MainProto
 
   ::fidl::Result<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError> TwoWayLocalWithError(const ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>& request);
   // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
+
+  // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+
+  ::fidl::Result<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> TwoWayAliasWithError(const ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& request);
+  // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
 
   // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayImport
 
@@ -526,6 +569,15 @@ class ::fidl::internal::NaturalCompleterBase<::test_protocolpayloads::MainProtoc
 };
 
 template <>
+class ::fidl::internal::NaturalCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> : public ::fidl::CompleterBase {
+ public:
+  void Reply(const ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& response);
+
+ protected:
+  using ::fidl::CompleterBase::CompleterBase;
+};
+
+template <>
 class ::fidl::internal::NaturalCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayImport> : public ::fidl::CompleterBase {
  public:
   void Reply(const ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayImport>& response);
@@ -607,6 +659,12 @@ class ::fidl::Server<::test_protocolpayloads::MainProtocol> : public ::fidl::int
 
   virtual void TwoWayLocalWithError(TwoWayLocalWithErrorRequest& request,
                                     TwoWayLocalWithErrorCompleter::Sync& completer) = 0;
+
+  using TwoWayAliasWithErrorRequest = ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>;
+  using TwoWayAliasWithErrorCompleter = ::fidl::internal::NaturalCompleter<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>;
+
+  virtual void TwoWayAliasWithError(TwoWayAliasWithErrorRequest& request,
+                                    TwoWayAliasWithErrorCompleter::Sync& completer) = 0;
 
   using OneWayImportRequest = ::fidl::Request<::test_protocolpayloads::MainProtocol::OneWayImport>;
   using OneWayImportCompleter = ::fidl::internal::NaturalCompleter<::test_protocolpayloads::MainProtocol::OneWayImport>;

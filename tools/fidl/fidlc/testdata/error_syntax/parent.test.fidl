@@ -4,6 +4,14 @@
 
 library test.errorsyntax.parent;
 
+type ParentStrictError = strict enum {
+    ERR_A = 1;
+};
+
+type ParentFlexibleError = flexible enum {
+    ERR_A = 1;
+};
+
 closed protocol ParentUsesErrorSyntax {
     strict ComposedCallWhichMayFail(struct {
         s string;

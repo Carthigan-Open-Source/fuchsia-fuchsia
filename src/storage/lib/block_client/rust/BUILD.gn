@@ -71,7 +71,7 @@ if (is_fuchsia) {
       "//src/devices/block/drivers/nvme:*",
       "//src/firmware/paver/rust/*",
       "//src/recovery/system/android:*",
-      "//src/starnix/kernel/core:*",
+      "//src/starnix/modules/remote_block_device:*",
       "//src/storage/*",
       "//src/virtualization/tests/virtio_block_test_util:*",
       "//vendor/google/*",

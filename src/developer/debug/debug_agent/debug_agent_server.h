@@ -23,7 +23,7 @@
 namespace debug_agent {
 
 class DebugAgent;
-class DebuggedProcess;
+class ProcessHandle;
 
 class DebugAgentServer : public fidl::Server<fuchsia_debugger::DebugAgent>,
                          public DebugAgentObserver {
@@ -79,11 +79,11 @@ class DebugAgentServer : public fidl::Server<fuchsia_debugger::DebugAgent>,
   debug::Status AttachWithConfig(zx_koid_t koid, const debug_ipc::AttachConfig& config) const;
 
   using GetMatchingProcessesResult =
-      debug::Result<std::vector<DebuggedProcess*>, fuchsia_debugger::FilterError>;
+      debug::Result<std::vector<std::unique_ptr<ProcessHandle>>, fuchsia_debugger::FilterError>;
 
-  // If given, returns all attached processes that match the given filter. This will NOT add the
-  // filter to DebugAgent's filters and will NOT issue any attach commands to DebugAgent. Otherwise,
-  // returns all currently attached processes.
+  // Returns owned ProcessHandles for attached processes and processes under attached jobs that
+  // match |filter|, or all such processes if |filter| is omitted. This does not mutate
+  // DebugAgent's filters or attachment state.
   GetMatchingProcessesResult GetMatchingProcesses(
       std::optional<fuchsia_debugger::Filter> filter) const;
 

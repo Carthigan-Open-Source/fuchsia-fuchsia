@@ -113,11 +113,11 @@ impl RemoteFile {
                     creation_time,
                     modification_time,
                     posix_attributes,
-                    allocated_size,
                     access_time,
                     change_time,
                     ..
                 },
+            legacy_allocated_size,
         } = value
         else {
             return Err(FxfsError::Inconsistent.into());
@@ -154,7 +154,9 @@ impl RemoteFile {
                 protocols: fio::NodeProtocolKinds::FILE,
                 abilities: FILE_ABILITIES,
                 content_size: self.content_size()?,
-                storage_size: allocated_size,
+                storage_size: block_on(
+                    self.handle.store().get_allocated_size(object_id, legacy_allocated_size),
+                )?,
                 // TODO(https://fxbug.dev/570053552): Report 0 for open unlinked or unnamed
                 // temporary files (like `FxFile`'s `to_be_purged` check) once write/unlink support
                 // lands.

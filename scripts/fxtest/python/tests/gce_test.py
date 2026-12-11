@@ -2130,6 +2130,126 @@ class TestGceAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolved, "127.0.0.1")
         mock_run.assert_not_awaited()
 
+    @parameterized.expand(
+        [
+            (
+                "gce_instance_name_and_port_binds_loopback_addr",
+                {
+                    "nodename": "session-gce-vm",
+                    "serial": "GC-SESSION123",
+                    "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                },
+                True,
+                "127.0.0.1:41234",
+            ),
+            (
+                "gce_instance_name_without_serial_binds_loopback_addr",
+                {
+                    "nodename": "session-gce-vm",
+                    "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                },
+                True,
+                "127.0.0.1:41234",
+            ),
+            (
+                "gce_guest_nodename_with_matching_serial_binds_loopback_addr",
+                {
+                    "nodename": "fuchsia-4201-0a80-0002",
+                    "serial": "GC-SESSION123",
+                    "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                },
+                True,
+                "127.0.0.1:41234",
+            ),
+            (
+                "gce_mismatched_port_keeps_nodename",
+                {
+                    "nodename": "session-gce-vm",
+                    "serial": "GC-SESSION123",
+                    "addresses": [{"ip": "127.0.0.1", "ssh_port": 49999}],
+                },
+                True,
+                "session-gce-vm",
+            ),
+            (
+                "non_gce_emulator_same_port_keeps_nodename",
+                {
+                    "nodename": "fuchsia-emulator",
+                    "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                },
+                True,
+                "fuchsia-emulator",
+            ),
+            (
+                "dead_gce_pid_keeps_nodename",
+                {
+                    "nodename": "session-gce-vm",
+                    "serial": "GC-SESSION123",
+                    "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                },
+                False,
+                "session-gce-vm",
+            ),
+            (
+                "non_gce_hardware_keeps_nodename",
+                {
+                    "nodename": "fuchsia-5254-0063-5e7a",
+                    "addresses": [{"ip": "fe80::1", "ssh_port": 22}],
+                },
+                True,
+                "fuchsia-5254-0063-5e7a",
+            ),
+        ]
+    )
+    def test_resolve_active_device_target(
+        self,
+        _name: str,
+        device: dict[str, typing.Any],
+        live_gce_instance: bool,
+        expected_target: str | None,
+    ) -> None:
+        state_home = os.path.join(self.temp_dir, "xdg-state")
+        gce_dir = os.path.join(
+            state_home, "Fuchsia", "ffx", "shared", "gce_instances"
+        )
+        os.makedirs(gce_dir)
+        with open(
+            os.path.join(gce_dir, "proj_zone_session-gce-vm.json"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(
+                {
+                    "instance_name": "session-gce-vm",
+                    "pid": os.getpid(),
+                    "ssh_port": 41234,
+                    "serial_number": "GC-SESSION123",
+                },
+                f,
+            )
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": self.temp_dir,
+                    "XDG_STATE_HOME": state_home,
+                    "XDG_CONFIG_HOME": os.path.join(self.temp_dir, "empty-cfg"),
+                },
+                clear=True,
+            ),
+            mock.patch.object(
+                gce,
+                "is_pid_running",
+                autospec=True,
+                return_value=live_gce_instance,
+            ),
+        ):
+            self.assertEqual(
+                gce.resolve_active_device_target(self.exec_env, device),
+                expected_target,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -488,10 +488,9 @@ enum HttpServices {
     PkgClient(fpkg_http::ClientRequestStream),
 }
 
-#[fuchsia::main]
+#[fuchsia::main(tracing = true)]
 pub async fn main() -> Result<(), anyhow::Error> {
     log::info!("http-client starting");
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
     let inspector = finspect::Inspector::default();
     let pkg_http_node = inspector.root().create_child("pkg-http");
     let pkg_http_connections_node = pkg_http_node.create_child("connections");

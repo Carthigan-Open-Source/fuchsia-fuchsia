@@ -136,6 +136,9 @@ pub enum ChunkedArchiveError {
 
     #[error("Error compressing chunk {index}: {error}")]
     CompressionError { index: usize, error: FormatError },
+
+    #[error("Error committing decompressed data to output buffer.")]
+    CommitError,
 }
 
 /// Options for constructing a chunked archive.

@@ -18,6 +18,9 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
@@ -232,6 +235,26 @@ TEST_F(FirmwareConfigTest, BeaconTimeoutWhenRoamEngineIsSetup) {
     ASSERT_EQ(get_status, ZX_OK);
     // Driver uses different value for beacon timeout if roam engine is enabled.
     EXPECT_EQ(2U, iovar);
+  });
+}
+
+// Verify that a "ver" iovar response with no NUL terminator and no space is handled safely.
+TEST_F(FirmwareConfigTest, MalformedFirmwareVersion) {
+  PreInit();
+
+  const std::vector<uint8_t> ver(BRCMF_DCMD_SMLEN, 'A');
+  WithSimDevice([&ver](brcmfmac::SimDevice* device) {
+    device->GetSim()->sim_fw->err_inj_.AddErrInjIovar("ver", ZX_OK, BCME_OK, std::nullopt, &ver);
+  });
+
+  Init();
+
+  WithSimDevice([](brcmfmac::SimDevice* device) {
+    brcmf_simdev* sim = device->GetSim();
+    sim->sim_fw->err_inj_.DelErrInjIovar("ver");
+
+    const std::string expected(sizeof(sim->drvr->fwver) - 1, 'A');
+    EXPECT_STREQ(sim->drvr->fwver, expected.c_str());
   });
 }
 

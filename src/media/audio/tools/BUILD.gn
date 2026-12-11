@@ -6,7 +6,6 @@ group("tools") {
   testonly = true
   public_deps = [
     "audio-capture-timestamp-validator",
-    "audio-codec-ctl",
     "signal_generator",
     "wav_player",
     "wav_recorder",

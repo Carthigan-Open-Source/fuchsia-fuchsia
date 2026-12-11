@@ -31,7 +31,7 @@ class MemoryPressureTest : public F2fsTest {
 
   // mode: S_IFREG, S_IFDIR
   zx::result<fbl::RefPtr<fs::Vnode>> Create(std::string name, umode_t mode) {
-    return root().CreateWithMode(name, mode);
+    return root()->CreateWithMode(name, mode);
   }
 
   void SetMemoryPressure(MemoryPressure level) { fs().SetMemoryPressure(level); }
@@ -43,16 +43,15 @@ TEST_F(MemoryPressureTest, Basic) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Create file
   zx::result file_or = Create("test", S_IFREG);
   ASSERT_TRUE(file_or.is_ok());
-  auto file = fbl::RefPtr<File>::Downcast(*std::move(file_or));
+  TestFile file(fbl::RefPtr<File>::Downcast(*std::move(file_or)));
 
   zx::result file2_or = Create("test2", S_IFREG);
   ASSERT_TRUE(file2_or.is_ok());
 
   // Hold refptr pf file2
-  auto file2 = fbl::RefPtr<File>::Downcast(*std::move(file2_or));
-  FileTester::AppendToFile(file2.get(), buf, Page::Size());
-  file2->Close();
-  file2.reset();
+  TestFile file2(fbl::RefPtr<File>::Downcast(*std::move(file2_or)));
+  file2.Append(buf, Page::Size());
+  file2.Close();
 
   size_t before = GetCachedVnodeCount();
   ASSERT_EQ(before, 3U);
@@ -60,12 +59,11 @@ TEST_F(MemoryPressureTest, Basic) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Make dirty pages under high memory pressure
   SetMemoryPressure(MemoryPressure::kHigh);
   for (int i = 0; i < kAddrsPerInode + kAddrsPerBlock + 1; ++i) {
-    FileTester::AppendToFile(file.get(), buf, Page::Size());
+    file.Append(buf, Page::Size());
     ASSERT_TRUE(fs().GetSuperblockInfo().GetPageCount(CountType::kDirtyData) <= 1);
     ASSERT_TRUE(fs().GetSuperblockInfo().GetPageCount(CountType::kDirtyNodes) <= 2);
   }
-  file->Close();
-  file.reset();
+  file.Close();
 
   fs().WaitForAvailableMemory();
   fs().GetVCache().Shrink();
@@ -78,7 +76,7 @@ TEST_F(MemoryPressureTest, Basic) TA_NO_THREAD_SAFETY_ANALYSIS {
 TEST_F(MemoryPressureTest, AsyncCheckpoint) {
   zx::result test_file = Create("test", S_IFREG);
   ASSERT_TRUE(test_file.is_ok());
-  fbl::RefPtr<f2fs::File> file = fbl::RefPtr<f2fs::File>::Downcast(*std::move(test_file));
+  TestFile file(fbl::RefPtr<File>::Downcast(*std::move(test_file)));
   constexpr size_t kNTry = kAddrsPerInode + kAddrsPerBlock + 1;
 
   char buf[Page::Size()];
@@ -92,14 +90,14 @@ TEST_F(MemoryPressureTest, AsyncCheckpoint) {
   std::thread write_thread = std::thread([&]() {
     for (size_t i = 0; i < kNTry; ++i) {
       // Test async. task running writeback and checkpoint
-      FileTester::AppendToFile(file.get(), buf, Page::Size());
+      file.Append(buf, Page::Size());
     }
   });
 
   std::thread fsync_thread = std::thread([&]() {
     for (size_t i = 0; i < kNTry; ++i) {
       // Delete dentries to make its child do checkpoint for fsync()
-      FileTester::DeleteChild(&root(), "dir_" + std::to_string(i), true);
+      root().DeleteDir("dir_" + std::to_string(i));
       // Test sync. checkpoint
       ASSERT_EQ(file->SyncFile(false), ZX_OK);
     }
@@ -111,11 +109,10 @@ TEST_F(MemoryPressureTest, AsyncCheckpoint) {
   ASSERT_EQ(file->GetBlockCount(), kNTry + 2U);
   for (size_t i = 0; i < kNTry; ++i) {
     fbl::RefPtr<fs::Vnode> vn;
-    ASSERT_EQ(root().Lookup("dir_" + std::to_string(i), &vn), ZX_ERR_NOT_FOUND);
+    ASSERT_EQ(root()->Lookup("dir_" + std::to_string(i), &vn), ZX_ERR_NOT_FOUND);
   }
 
-  file->Close();
-  file.reset();
+  file.Close();
 }
 
 }  // namespace

@@ -4,7 +4,7 @@
 library fuchsia.bluetooth;
 
 /// The maximum length of a device name. This value was selected based on the HCI and GAP
-/// specifications (v5.2, Vol 4, Part E, 7.3.11 and Vol 3, Part C, 12.1).
+/// specifications (Core Spec v5.2, Vol 4, Part E, Section 7.3.11 and Vol 3, Part C, Section 12.1).
 const MAX_DEVICE_NAME_LENGTH uint8 = 248;
 
 /// Alias for a Bluetooth device name.

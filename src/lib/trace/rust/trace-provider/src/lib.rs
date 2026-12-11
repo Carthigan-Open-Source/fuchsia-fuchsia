@@ -39,30 +39,32 @@ pub fn trace_provider_wait_for_init() {
 /// Use this object to start and run a trace provider under an existing [`libasync`] dispatcher
 /// handle.
 ///
-/// You can use this in combination with `libasync_scope_dispatcher` to run the trace
-/// provider on top of fuchsia-async, for example:
+/// For `#[fuchsia::main]` async components, prefer `#[fuchsia::main(tracing = true)]` (or
+/// `#[fuchsia::main(tracing_wait_for_init = true)]`), which sets up a
+/// [`libasync_scope_dispatcher::ScopeDispatcher`], registers the trace provider, and cleanly shuts
+/// down the dispatcher when `main` completes:
 ///
 /// ```no_run
-/// #[fuchsia::main]
+/// #[fuchsia::main(tracing = true)]
 /// async fn main() {
-///     // create a new scoped async dispatcher object for the current fuchsia-async executor.
-///     let scope_dispatcher = libasync_scope_dispatcher::ScopeDispatcher::new();
-///     // create a trace provider on it.
-///     let trace_provider =
-///         fuchsia_trace_provider::TraceProvider::new_with_fdio(&scope_dispatcher, None);
-///
 ///     // run your program here...
-///
-///     // drop the trace provider before shutting down the dispatcher since it will queue work
-///     // on the dispatcher.
-///     drop(trace_provider);
-///     // shutdown the dispatcher.
-///     scope_dispatcher.shutdown().await;
 /// }
 /// ```
 ///
-/// Note: As in the example above, make sure that this object is dropped before the dispatcher
-/// shuts down.
+/// When managing a [`libasync`] dispatcher directly (e.g. with a custom executor), create a
+/// `ScopeDispatcher` and make sure that `TraceProvider` is dropped before the dispatcher shuts
+/// down:
+///
+/// ```no_run
+/// let scope_dispatcher = libasync_scope_dispatcher::ScopeDispatcher::new();
+/// let trace_provider =
+///     fuchsia_trace_provider::TraceProvider::new_with_fdio(&scope_dispatcher, None);
+///
+/// // run your program here...
+///
+/// drop(trace_provider);
+/// scope_dispatcher.shutdown().await;
+/// ```
 pub struct TraceProvider {
     trace_provider: NonNull<core::ffi::c_void>,
     // Kept here to ensure that the dispatcher object is kept alive for memory safety reasons.

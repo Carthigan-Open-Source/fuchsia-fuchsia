@@ -1,0 +1,128 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//src/starnix/tests/build:starnix_linux_test_component.bzl",
+    "starnix_linux_test_component",
+)
+load(
+    ":starnix_linux_test_component_test.bzl",
+    "starnix_linux_test_component_test_suite",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+_NOT_RISCV64 = select({
+    "@platforms//cpu:riscv64": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
+
+starnix_linux_test_component_test_suite(
+    name = "tests",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "cpp_linux_test_bin",
+    srcs = ["cpp_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = _NOT_RISCV64,
+)
+
+rustc_test(
+    name = "rust_linux_test_bin",
+    srcs = ["rust_test.rs"],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = _NOT_RISCV64,
+)
+
+starnix_linux_test_component(
+    name = "cpp_linux_test",
+    manifest = "meta/cpp_linux_test.cml",
+    test_label = ":cpp_linux_test_bin",
+    test_type = "starnix",
+)
+
+starnix_linux_test_component(
+    name = "rust_linux_test",
+    component_name = "rust_custom_component",
+    expectations = "expectations/rust_linux_test.json5",
+    manifest = "meta/rust_linux_test.cml",
+    test_binary = "rust_custom_bin",
+    test_label = ":rust_linux_test_bin",
+    test_type = "starnix",
+    uses_expectations = True,
+)
+
+starnix_linux_test_component(
+    name = "bench_test",
+    is_starnix_benchmark = True,
+    manifest = "meta/bench_test.cml",
+    test_label = ":cpp_linux_test_bin",
+    test_type = "starnix",
+)
+
+starnix_linux_test_component(
+    name = "machina_test",
+    expectations = "expectations/rust_linux_test.json5",
+    is_machina_test = True,
+    manifest = "meta/machina_test.cml",
+    test_label = ":cpp_linux_test_bin",
+    test_type = "starnix",
+    uses_expectations = True,
+)
+
+starnix_linux_test_component(
+    name = "system_realm_test",
+    manifest = "meta/cpp_linux_test.cml",
+    tags = ["manual"],
+    test_binary = "cpp_linux_test",
+    test_label = ":cpp_linux_test_bin",
+    test_type = "system",
+)
+
+fx_package(
+    name = "starnix_linux_test_pkg",
+    target_compatible_with = ["@platforms//os:fuchsia"] + _NOT_RISCV64,
+    test_components = [
+        ":cpp_linux_test",
+        ":rust_linux_test",
+    ],
+)
+
+fx_test(
+    name = "starnix_linux_test_pkg_test",
+    package = ":starnix_linux_test_pkg",
+    package_resolution_timeout_secs = 660,
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"] + _NOT_RISCV64,
+)
+
+filegroup(
+    name = "build_only_tests",
+    testonly = True,
+    srcs = [
+        ":bench_test",
+        ":machina_test",
+        ":starnix_linux_test_pkg",
+        ":system_realm_test",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"] + _NOT_RISCV64,
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+test_suite(
+    name = "quick_build_only_tests",
+    tags = ["manual"],
+    tests = [
+        ":starnix_linux_test_pkg_test",
+        ":tests",
+    ],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)

@@ -22,7 +22,10 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::{SIGKILL, SIGSEGV};
 use zerocopy::FromZeros;
 
+mod crash_reporter;
 mod table;
+
+pub use crash_reporter::init_crash_reporter;
 
 pub fn enter(current_task: &mut CurrentTask) -> ExitStatus {
     // Zircon will populate this report on restricted exception exits. Initialize it to all zero
@@ -510,18 +513,91 @@ pub fn process_completed_restricted_exit(
                 debug::backtrace_request_current_thread();
             }
 
-            if let Some(pending_report) =
-                current_task.kernel().crash_reporter.begin_crash_report(&current_task)
+            if let Some(crash_reporter) = crash_reporter::get_crash_reporter(current_task.kernel())
             {
-                current_task.kernel().crash_reporter.handle_core_dump(
-                    &current_task,
-                    &signal_info,
-                    pending_report,
-                );
+                if let Some(pending_report) = crash_reporter.begin_crash_report(&current_task) {
+                    crash_reporter.handle_core_dump(&current_task, &signal_info, pending_report);
+                }
+            } else {
+                log_warn!("CrashReporter not initialized; skipping crash report");
             }
         }
     }
     return Ok(result);
+}
+
+#[cfg(test)]
+mod core_dump_tests {
+    use super::*;
+    use fidl_fuchsia_feedback::{CrashReporterMarker, CrashReporterRequest};
+    use futures::StreamExt;
+    use starnix_core::signals::SignalDetail;
+    use starnix_uapi::SI_KERNEL;
+
+    fn trigger_core_dump_exit(current_task: &mut CurrentTask) {
+        let signal_info = SignalInfo::with_sender(
+            SIGSEGV,
+            SI_KERNEL as i32,
+            SignalDetail::None,
+            Some(current_task.weak_task()),
+        );
+        {
+            let mut task_state = current_task.write();
+            task_state.core_dump_signal = Some(signal_info);
+            task_state.set_exiting(ExitStatus::CoreDump(SIGSEGV));
+        }
+
+        let exit_status = process_completed_restricted_exit(current_task, &None)
+            .expect("process_completed_restricted_exit should succeed");
+        assert_eq!(exit_status, Some(ExitStatus::CoreDump(SIGSEGV)));
+        assert!(current_task.read().core_dump_signal.is_none());
+    }
+
+    #[::fuchsia::test]
+    async fn core_dump_without_init_crash_reporter_skips_reporting() {
+        starnix_core::testing::spawn_kernel_and_run(async |current_task| {
+            assert!(crash_reporter::get_crash_reporter(current_task.kernel()).is_none());
+            trigger_core_dump_exit(current_task);
+            assert!(crash_reporter::get_crash_reporter(current_task.kernel()).is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn core_dump_with_crash_reporter_files_report() {
+        let (proxy, mut request_stream) =
+            fidl::endpoints::create_proxy_and_stream::<CrashReporterMarker>();
+
+        let kernel = starnix_core::testing::spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            init_crash_reporter(&kernel, Some(proxy));
+            trigger_core_dump_exit(current_task);
+            kernel
+        })
+        .await;
+
+        // Drop the expando's proxy clone so the only remaining handle lives inside the in-flight
+        // `crash-filing` future; once it completes, `request_stream` observes EOF cleanly.
+        crash_reporter::remove_crash_reporter_for_test(&kernel);
+
+        let request = request_stream
+            .next()
+            .await
+            .expect("expected a FileReport request")
+            .expect("FIDL request should succeed");
+        let CrashReporterRequest::FileReport { report, responder } = request;
+        assert_eq!(report.is_fatal, Some(true));
+        let annotations = report.annotations.expect("report should include annotations");
+        assert!(
+            annotations.iter().any(|a| a.key == "linux.signal" && a.value == SIGSEGV.to_string()),
+            "expected linux.signal={SIGSEGV} annotation, got {annotations:?}"
+        );
+        responder.send(Ok(&Default::default())).expect("send FileReport reply");
+
+        // Wait for the `crash-filing` future on `kthreads` to finish and drop its proxy clone
+        // before the test executor exits.
+        assert!(request_stream.next().await.is_none());
+    }
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]

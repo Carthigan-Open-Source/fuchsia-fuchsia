@@ -254,19 +254,20 @@ void ComputeGlobalResolvedLayersImpl(VectorType& output,
     return;
   }
 
+  UberStructLookupCache uber_struct_cache(snapshot);
+
   for (const ResolvedLayerStack& entry : layer_stacks) {
     if (entry.opacity == 0.f) {
       FX_DCHECK(false) << "ResolvedLayerStack entry for a zero-opacity node: " << entry.handle;
       continue;
     }
 
-    auto uber_struct_kv = snapshot.find(entry.handle.GetInstanceId());
-    if (uber_struct_kv == snapshot.end()) {
+    const UberStruct* uber_struct = uber_struct_cache.Find(entry.handle.GetInstanceId());
+    if (uber_struct == nullptr) {
       FX_DCHECK(false) << "no corresponding UberStruct for ResolvedLayerStack entry: "
                        << entry.handle;
       continue;
     }
-    const auto& uber_struct = uber_struct_kv->second;
     FX_CHECK(uber_struct->flatland_version == 1u || uber_struct->flatland_version == 2u)
         << "unknown UberStruct::flatland_version: " << uber_struct->flatland_version;
 
@@ -449,6 +450,8 @@ void ComputeGlobalResolvedLayerStacks(std::vector<ResolvedLayerStack>& output,
     return;
   }
 
+  UberStructLookupCache uber_struct_cache(snapshot);
+
   for (size_t i = 0; i < topology.topology_vector.size(); ++i) {
     const float inherited_opacity = inherited_opacities[i];
     if (inherited_opacity == 0.f) {
@@ -456,12 +459,11 @@ void ComputeGlobalResolvedLayerStacks(std::vector<ResolvedLayerStack>& output,
     }
 
     const TransformHandle& handle = topology.topology_vector[i];
-    auto uber_struct_kv = snapshot.find(handle.GetInstanceId());
-    if (uber_struct_kv == snapshot.end()) {
+    const UberStruct* uber_struct = uber_struct_cache.Find(handle.GetInstanceId());
+    if (uber_struct == nullptr) {
       FX_DCHECK(false) << "no corresponding UberStruct for global topology entry: " << handle;
       continue;
     }
-    const auto& uber_struct = uber_struct_kv->second;
     if (!uber_struct->layer_stacks.contains(handle)) {
       continue;
     }
@@ -524,13 +526,15 @@ void ComputeGlobalOpacityValues(GlobalOpacityVector& output,
 
   output.reserve(global_topology.size());
 
+  UberStructLookupCache uber_struct_cache(uber_structs);
+
   // The root entry's parent pointer points to itself, so special case it.
   const auto& root_handle = global_topology.front();
-  const auto root_uber_struct_kv = uber_structs.find(root_handle.GetInstanceId());
-  FX_DCHECK(root_uber_struct_kv != uber_structs.end());
+  const UberStruct* root_uber_struct = uber_struct_cache.Find(root_handle.GetInstanceId());
+  FX_DCHECK(root_uber_struct != nullptr);
 
-  const auto root_opacity_kv = root_uber_struct_kv->second->local_opacity_values.find(root_handle);
-  if (root_opacity_kv == root_uber_struct_kv->second->local_opacity_values.end()) {
+  const auto root_opacity_kv = root_uber_struct->local_opacity_values.find(root_handle);
+  if (root_opacity_kv == root_uber_struct->local_opacity_values.end()) {
     output.emplace_back(1.f);
   } else {
     output.emplace_back(root_opacity_kv->second);
@@ -541,11 +545,11 @@ void ComputeGlobalOpacityValues(GlobalOpacityVector& output,
     const size_t parent_index = parent_indices[i];
 
     // Every entry in the global topology comes from an UberStruct.
-    const auto uber_stuct_kv = uber_structs.find(handle.GetInstanceId());
-    FX_DCHECK(uber_stuct_kv != uber_structs.end());
+    const UberStruct* uber_struct = uber_struct_cache.Find(handle.GetInstanceId());
+    FX_DCHECK(uber_struct != nullptr);
 
-    const auto opacity_kv = uber_stuct_kv->second->local_opacity_values.find(handle);
-    if (opacity_kv == uber_stuct_kv->second->local_opacity_values.end()) {
+    const auto opacity_kv = uber_struct->local_opacity_values.find(handle);
+    if (opacity_kv == uber_struct->local_opacity_values.end()) {
       output.emplace_back(output[parent_index]);
     } else {
       output.emplace_back(output[parent_index] * opacity_kv->second);

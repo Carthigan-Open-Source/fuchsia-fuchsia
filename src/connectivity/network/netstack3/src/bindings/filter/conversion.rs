@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use assert_matches::assert_matches;
 use fidl_fuchsia_net_filter_ext as fnet_filter_ext;
+use litemap::LiteMap;
 use net_types::ip::{GenericOverIp, Ip, Ipv4, Ipv6};
 use packet_formats::ip::IpExt;
 
@@ -268,7 +269,7 @@ impl TryFromFidl<fnet_filter_ext::RejectType> for netstack3_core::filter::Reject
 fn convert_rules<I, F>(
     namespace: &fnet_filter_ext::NamespaceId,
     routine: &str,
-    rules: BTreeMap<u32, Rule>,
+    rules: LiteMap<u32, Rule>,
     ip_version_strictness: IpVersionStrictness,
     mut resolve_jump_target: F,
 ) -> Result<Vec<CoreRule<I>>, CommitError>
@@ -488,7 +489,7 @@ enum InstalledRoutineType {
 struct InstalledRoutine {
     name: String,
     routine_type: InstalledRoutineType,
-    rules: BTreeMap<u32, Rule>,
+    rules: LiteMap<u32, Rule>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -500,7 +501,7 @@ enum RoutineType {
 #[derive(Debug, Clone)]
 struct UninstalledRoutine {
     routine_type: RoutineType,
-    rules: BTreeMap<u32, Rule>,
+    rules: LiteMap<u32, Rule>,
     id: usize,
 }
 

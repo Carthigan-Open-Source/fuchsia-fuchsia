@@ -20,6 +20,12 @@ class ExampleUseOfErrorSyntax_TestBase : public ::test::errorsyntax::ExampleUseO
   void CallWhichMayFail(::std::string s, CallWhichMayFailCallback callback) override {
     NotImplemented_("CallWhichMayFail");
   }
+  void CallWithParentStrictError(CallWithParentStrictErrorCallback callback) override {
+    NotImplemented_("CallWithParentStrictError");
+  }
+  void CallWithParentFlexibleError(CallWithParentFlexibleErrorCallback callback) override {
+    NotImplemented_("CallWithParentFlexibleError");
+  }
 };
 }  // namespace testing
 }  // namespace errorsyntax

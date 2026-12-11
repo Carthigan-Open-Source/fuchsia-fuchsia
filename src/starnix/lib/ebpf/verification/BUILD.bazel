@@ -58,5 +58,4 @@ rust_lean_verification_test(
         "proof/Proof/SubsumptionAndTopLevel.lean",
     ],
     spec_lean = "spec/Spec.lean",
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

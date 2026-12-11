@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
@@ -58,4 +59,11 @@ fx_component(
     name = "component",
     compiled_manifest = ":manifest",
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "pkg",
+    package_name = "kernel_debug_broker",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

@@ -15,7 +15,7 @@ use crate::golden_common::{
 };
 use anyhow::{Context, Error, ensure};
 use blob_pager_and_verifier::BlobPagerAndVerifier;
-use block_server::serve_device_mapper;
+use block_server_testing::DeviceMapper;
 use fidl::endpoints::create_proxy;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_storage_block as fblock;
@@ -23,7 +23,7 @@ use fidl_fuchsia_storage_mapping as fmapping;
 use fuchsia_async as fasync;
 use fuchsia_fs::directory::{DirEntry, DirentKind, open_file, read_file, readdir_inclusive};
 use fuchsia_hash::Hash;
-use fxfs::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
+use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
 use fxfs::fsck;
 use fxfs::log::*;
 use fxfs::object_store::volume::root_volume;
@@ -458,8 +458,8 @@ async fn check_blob(blob_pager: &BlobPagerAndVerifier, hash: Hash) -> Result<(),
 }
 
 async fn check_blob_volume(
-    fs: &Arc<FxFilesystem>,
     vol_and_dir: FxVolumeAndRoot,
+    mapper_proxy: &fblock::MapperProxy,
     blob_list: Vec<[u8; 32]>,
 ) -> Result<(), Error> {
     let dir = vol_and_dir.root().clone().into_any().downcast::<BlobDirectory>().unwrap();
@@ -472,14 +472,8 @@ async fn check_blob_volume(
         .await;
     });
 
-    let (mapper_proxy, mapper_server_end) = create_proxy::<fblock::MapperMarker>();
-    let device = fs.device().clone();
-    vol_and_dir.volume().scope().spawn(async move {
-        serve_device_mapper(device, mapper_server_end.into_stream()).await;
-    });
-
     let blob_pager =
-        BlobPagerAndVerifier::new_with_cache_capacity(&mapping_provider, &mapper_proxy, 0).await?;
+        BlobPagerAndVerifier::new_with_cache_capacity(&mapping_provider, mapper_proxy, 0).await?;
     for blob in blob_list {
         let hash = Hash::from_array(blob);
         check_blob(&blob_pager, hash).await.with_context(|| format!("Opening blob {:?}", hash))?;
@@ -489,22 +483,17 @@ async fn check_blob_volume(
 
 async fn open_with_driver_pager(
     device: DeviceHolder,
-) -> Result<(OpenFxFilesystem, fasync::Scope), Error> {
-    let mapper_scope = fasync::Scope::new();
-    let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
-    let mapper_device = (*device).clone();
-    mapper_scope.spawn(async move {
-        serve_device_mapper(mapper_device, mapper_server.into_stream()).await;
-    });
-    let driver_pager = Arc::new(DriverPagerImpl::new(&mapper_proxy).await?);
+) -> Result<(OpenFxFilesystem, DeviceMapper), Error> {
+    let mapper = DeviceMapper::new((*device).clone())?;
+    let driver_pager = Arc::new(DriverPagerImpl::new(mapper.proxy()).await?);
     let fs = FxFilesystemBuilder::new().driver_pager(Some(driver_pager)).open(device).await?;
-    Ok((fs, mapper_scope))
+    Ok((fs, mapper))
 }
 
 /// Validates an image by looking for expected data and performing an fsck.
 async fn check_image(path: &Path) -> Result<(), Error> {
     let device = DeviceHolder::new(load_device(path)?);
-    let (fs, mapper_scope) = open_with_driver_pager(device).await?;
+    let (fs, mapper) = open_with_driver_pager(device).await?;
     let version = fs.journal().super_block_header().earliest_version;
 
     let insecure_crypt = new_insecure_crypt();
@@ -550,9 +539,9 @@ async fn check_image(path: &Path) -> Result<(), Error> {
                     "Should have found blobs listed in unencrypted volume. Did they open in the
                     correct order?"
                 );
-                check_blob_volume(&fs, vol_and_dir, std::mem::take(&mut blob_list))
+                check_blob_volume(vol_and_dir, mapper.proxy(), std::mem::take(&mut blob_list))
                     .await
-                    .with_context(|| format!("Checking {}", vol_name))?;
+                    .with_context(|| format!("Checking {vol_name}"))?;
             } else {
                 let (dir, server_end) = create_proxy::<fio::DirectoryMarker>();
                 vol_and_dir
@@ -577,11 +566,11 @@ async fn check_image(path: &Path) -> Result<(), Error> {
         volumes_dir.terminate().await;
     }
     fs.close().await?;
-    mapper_scope.cancel().await;
+    mapper.close().await;
     let device = fs.take_device().await;
     device.reopen(false);
 
-    let (fs, _mapper_scope) = open_with_driver_pager(device).await?;
+    let (fs, mapper) = open_with_driver_pager(device).await?;
     {
         let volumes_dir = VolumesDirectory::new(
             root_volume(fs.clone()).await.expect("Root volume creation"),
@@ -622,7 +611,9 @@ async fn check_image(path: &Path) -> Result<(), Error> {
 
     fs.journal().force_compact().await?;
     assert_eq!(fs.journal().super_block_header().earliest_version, LATEST_VERSION);
-    fs.close().await
+    fs.close().await?;
+    mapper.close().await;
+    Ok(())
 }
 
 #[fuchsia::test(threads = 10)]

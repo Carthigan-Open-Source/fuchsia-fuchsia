@@ -35,6 +35,17 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+static_library("module_changes_breakpoint") {
+  if (current_cpu == "arm64") {
+    sources = [ "mm/breakpoint_arm64.S" ]
+  } else if (current_cpu == "riscv64") {
+    sources = [ "mm/breakpoint_riscv64.S" ]
+  } else if (current_cpu == "x64") {
+    sources = [ "mm/breakpoint_x64.S" ]
+  }
+  deps = [ "//src/starnix/lib/asm_utils" ]
+}
+
 rustc_library("core") {
   sources = []
   sources += [
@@ -61,10 +72,8 @@ rustc_library("core") {
     "device/mod.rs",
     "device/power_stats.rs",
     "device/registry.rs",
-    "device/remote_block_device.rs",
     "device/service_watcher.rs",
     "device/terminal.rs",
-    "execution/crash_reporter.rs",
     "execution/executor.rs",
     "execution/loop_entry.rs",
     "execution/mod.rs",
@@ -167,7 +176,6 @@ rustc_library("core") {
     "task/task.rs",
     "task/task_running_state.rs",
     "task/thread_group.rs",
-    "task/thread_lockup_detector.rs",
     "task/thread_state.rs",
     "task/tracing.rs",
     "task/uts_namespace.rs",
@@ -289,6 +297,7 @@ rustc_library("core") {
   crate_name = "starnix_core"
   source_root = "lib.rs"
   edition = "2024"
+  link_deps = [ ":module_changes_breakpoint" ]
   lint_config = "//src/starnix/build:kernel_library_config"
   proc_macro_deps = [
     "//src/starnix/lib/filter_methods_macro",
@@ -310,7 +319,6 @@ rustc_library("core") {
     "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
     "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
     "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
     "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
     "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
     "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_rust",
@@ -334,7 +342,6 @@ rustc_library("core") {
     "//sdk/fidl/fuchsia.session.power:fuchsia.session.power_rust",
     "//sdk/fidl/fuchsia.starnix.binder:fuchsia.starnix.binder_rust",
     "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
     "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
     "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
     "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
@@ -368,7 +375,6 @@ rustc_library("core") {
     "//src/lib/trace/rust:trace-observer",
     "//src/memory/attribution/server",
     "//src/starnix/lib/atomic_bitflags",
-    "//src/starnix/lib/crash_throttling",
     "//src/starnix/lib/devicetree",
     "//src/starnix/lib/ebpf",
     "//src/starnix/lib/ebpf_api",
@@ -399,6 +405,7 @@ rustc_library("core") {
     "//src/starnix/lib/third_party/rust_netlink/netlink_packet_sock_diag",
     "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
     "//src/starnix/lib/thread_create_vmars",
+    "//src/starnix/lib/thread_lockup_detector",
     "//src/starnix/lib/usercopy",
     "//src/storage/crypt/starnix:lib",
     "//src/storage/ext4/lib/metadata",
@@ -406,7 +413,6 @@ rustc_library("core") {
     "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
     "//src/storage/fxfs/remote_volume",
     "//src/storage/fxfs/unicode",
-    "//src/storage/lib/block_client/rust:block-client",
     "//src/storage/lib/sync_io_client",
     "//src/storage/lib/vfs/rust:vfs",
     "//src/sys/time/timekeeper/pretty:time_pretty",

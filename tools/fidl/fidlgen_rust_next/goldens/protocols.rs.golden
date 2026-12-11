@@ -1018,6 +1018,235 @@ pub mod natural {
         }
     }
 
+    #[derive(Debug, Default, PartialEq)]
+    pub struct WithErrorSyntaxResourceTableInResultResponse {
+        pub h: ::core::option::Option<::fidl_next::fuchsia::zx::NullableHandle>,
+    }
+
+    impl WithErrorSyntaxResourceTableInResultResponse {
+        fn __max_ordinal(&self) -> usize {
+            if self.h.is_some() {
+                return 1;
+            }
+
+            0
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::Encode<
+            crate::wire::WithErrorSyntaxResourceTableInResultResponse<'static>,
+            ___E,
+        > for WithErrorSyntaxResourceTableInResultResponse
+    where
+        ___E: ::fidl_next::Encoder + ?Sized,
+        ___E: ::fidl_next::fuchsia::HandleEncoder,
+    {
+        #[inline]
+        fn encode(
+            mut self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                crate::wire::WithErrorSyntaxResourceTableInResultResponse<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::WithErrorSyntaxResourceTableInResultResponse { table } = out);
+
+            let max_ord = self.__max_ordinal();
+
+            let mut out = ::core::mem::MaybeUninit::<::fidl_next::wire::Envelope>::uninit();
+            ::fidl_next::Wire::zero_padding(&mut out);
+
+            let mut preallocated = ::fidl_next::EncoderExt::preallocate::<
+                ::fidl_next::wire::Envelope,
+            >(encoder, max_ord);
+
+            for i in 1..=max_ord {
+                match i {
+                    1 => {
+                        if let Some(value) = self.h.take() {
+                            ::fidl_next::wire::Envelope::encode_value::<
+                                ::fidl_next::wire::fuchsia::NullableHandle,
+                                ___E,
+                            >(
+                                value, preallocated.encoder, &mut out, ()
+                            )?;
+                        } else {
+                            ::fidl_next::wire::Envelope::encode_zero(&mut out)
+                        }
+                    }
+
+                    _ => ::fidl_next::wire::Envelope::encode_zero(&mut out),
+                }
+                unsafe {
+                    preallocated.write_next(out.assume_init_ref());
+                }
+            }
+
+            ::fidl_next::wire::Table::encode_len(table, max_ord);
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::WithErrorSyntaxResourceTableInResultResponse<'de>>
+        for WithErrorSyntaxResourceTableInResultResponse
+    {
+        #[inline]
+        fn from_wire(
+            wire_: crate::wire::WithErrorSyntaxResourceTableInResultResponse<'de>,
+        ) -> Self {
+            let wire_ = ::core::mem::ManuallyDrop::new(wire_);
+
+            let h = wire_.table.get(1);
+
+            Self {
+                h: h.map(|envelope| {
+                    ::fidl_next::FromWire::from_wire(unsafe {
+                        envelope.read_unchecked::<::fidl_next::wire::fuchsia::NullableHandle>()
+                    })
+                }),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub enum WithErrorSyntaxResourceUnionInResultResponse {
+        H(::fidl_next::fuchsia::zx::NullableHandle),
+
+        UnknownOrdinal_(u64),
+    }
+
+    impl WithErrorSyntaxResourceUnionInResultResponse {
+        pub fn is_unknown(&self) -> bool {
+            #[allow(unreachable_patterns)]
+            match self {
+                Self::UnknownOrdinal_(_) => true,
+                _ => false,
+            }
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::Encode<
+            crate::wire::WithErrorSyntaxResourceUnionInResultResponse<'static>,
+            ___E,
+        > for WithErrorSyntaxResourceUnionInResultResponse
+    where
+        ___E: ::fidl_next::encoder::InternalHandleEncoder + ?Sized,
+        ___E: ::fidl_next::Encoder,
+        ___E: ::fidl_next::fuchsia::HandleEncoder,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                crate::wire::WithErrorSyntaxResourceUnionInResultResponse<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::WithErrorSyntaxResourceUnionInResultResponse { raw, _phantom: _ } = out);
+
+            match self {
+                Self::H(value) => ::fidl_next::wire::Union::encode_as::<
+                    ___E,
+                    ::fidl_next::wire::fuchsia::NullableHandle,
+                >(value, 1, encoder, raw, ())?,
+
+                Self::UnknownOrdinal_(ordinal) => {
+                    return Err(::fidl_next::EncodeError::UnknownUnionOrdinal(ordinal as usize));
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::EncodeOption<
+            crate::wire_optional::WithErrorSyntaxResourceUnionInResultResponse<'static>,
+            ___E,
+        > for WithErrorSyntaxResourceUnionInResultResponse
+    where
+        ___E: ?Sized,
+        WithErrorSyntaxResourceUnionInResultResponse: ::fidl_next::Encode<
+                crate::wire::WithErrorSyntaxResourceUnionInResultResponse<'static>,
+                ___E,
+            >,
+    {
+        #[inline]
+        fn encode_option(
+            this: ::core::option::Option<Self>,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                crate::wire_optional::WithErrorSyntaxResourceUnionInResultResponse<'static>,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire_optional::WithErrorSyntaxResourceUnionInResultResponse { raw, _phantom: _ } = &mut *out);
+
+            if let Some(inner) = this {
+                let value_out = unsafe { &mut *out.as_mut_ptr().cast() };
+                ::fidl_next::Encode::encode(inner, encoder, value_out, ())?;
+            } else {
+                ::fidl_next::wire::Union::encode_absent(raw);
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::fidl_next::FromWire<crate::wire::WithErrorSyntaxResourceUnionInResultResponse<'de>>
+        for WithErrorSyntaxResourceUnionInResultResponse
+    {
+        #[inline]
+        fn from_wire(wire: crate::wire::WithErrorSyntaxResourceUnionInResultResponse<'de>) -> Self {
+            let wire = ::core::mem::ManuallyDrop::new(wire);
+            match wire.raw.ordinal() {
+                1 => Self::H(::fidl_next::FromWire::from_wire(unsafe {
+                    wire.raw.get().read_unchecked::<::fidl_next::wire::fuchsia::NullableHandle>()
+                })),
+
+                ord => return Self::UnknownOrdinal_(ord as u64),
+            }
+        }
+    }
+
+    impl<'de>
+        ::fidl_next::FromWireOption<
+            crate::wire_optional::WithErrorSyntaxResourceUnionInResultResponse<'de>,
+        > for WithErrorSyntaxResourceUnionInResultResponse
+    {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::WithErrorSyntaxResourceUnionInResultResponse<'de>,
+        ) -> ::core::option::Option<Self> {
+            if let Some(inner) = wire.into_option() {
+                Some(::fidl_next::FromWire::from_wire(inner))
+            } else {
+                None
+            }
+        }
+    }
+
+    impl<'de>
+        ::fidl_next::FromWireOption<
+            crate::wire_optional::WithErrorSyntaxResourceUnionInResultResponse<'de>,
+        > for Box<WithErrorSyntaxResourceUnionInResultResponse>
+    {
+        #[inline]
+        fn from_wire_option(
+            wire: crate::wire_optional::WithErrorSyntaxResourceUnionInResultResponse<'de>,
+        ) -> ::core::option::Option<Self> {
+            <WithErrorSyntaxResourceUnionInResultResponse as ::fidl_next::FromWireOption<
+                crate::wire_optional::WithErrorSyntaxResourceUnionInResultResponse<'de>,
+            >>::from_wire_option(wire)
+            .map(Box::new)
+        }
+    }
+
     #[derive(Debug, PartialEq)]
     #[repr(C)]
     pub struct WithProtocolEndsClientEndsRequest {
@@ -2420,6 +2649,232 @@ pub mod wire {
         type Natural = crate::natural::WithErrorSyntaxHandleInResultResponse;
     }
 
+    /// The wire type corresponding to [`WithErrorSyntaxResourceTableInResultResponse`].
+    #[repr(C)]
+    pub struct WithErrorSyntaxResourceTableInResultResponse<'de> {
+        pub(crate) table: ::fidl_next::wire::Table<'de>,
+    }
+
+    impl<'de> Drop for WithErrorSyntaxResourceTableInResultResponse<'de> {
+        fn drop(&mut self) {
+            let _ = self.table.get(1).map(|envelope| unsafe {
+                envelope.read_unchecked::<::fidl_next::wire::fuchsia::NullableHandle>()
+            });
+        }
+    }
+
+    impl ::fidl_next::Constrained for WithErrorSyntaxResourceTableInResultResponse<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for WithErrorSyntaxResourceTableInResultResponse<'static> {
+        type Narrowed<'de> = WithErrorSyntaxResourceTableInResultResponse<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { table } = out);
+            ::fidl_next::wire::Table::zero_padding(table);
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D>
+        for WithErrorSyntaxResourceTableInResultResponse<'de>
+    where
+        ___D: ::fidl_next::Decoder<'de> + ?Sized,
+        ___D: ::fidl_next::fuchsia::HandleDecoder,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { table } = slot);
+
+            ::fidl_next::wire::Table::decode_with(table, decoder, |ordinal, slot, decoder| {
+                match ordinal {
+                    0 => unsafe { ::core::hint::unreachable_unchecked() },
+
+                    1 => ::fidl_next::wire::Envelope::decode_as::<
+                        ___D,
+                        ::fidl_next::wire::fuchsia::NullableHandle,
+                    >(slot, decoder, ()),
+
+                    _ => ::fidl_next::wire::Envelope::decode_unknown(slot, decoder),
+                }
+            })
+        }
+    }
+
+    impl<'de> WithErrorSyntaxResourceTableInResultResponse<'de> {
+        pub fn h(&self) -> ::core::option::Option<&::fidl_next::wire::fuchsia::NullableHandle> {
+            unsafe { Some(self.table.get(1)?.deref_unchecked()) }
+        }
+
+        pub fn take_h(
+            &mut self,
+        ) -> ::core::option::Option<::fidl_next::wire::fuchsia::NullableHandle> {
+            unsafe { Some(self.table.get_mut(1)?.take_unchecked()) }
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for WithErrorSyntaxResourceTableInResultResponse<'de> {
+        fn fmt(
+            &self,
+            f: &mut ::core::fmt::Formatter<'_>,
+        ) -> ::core::result::Result<(), ::core::fmt::Error> {
+            f.debug_struct("WithErrorSyntaxResourceTableInResultResponse")
+                .field("h", &self.h())
+                .finish()
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for WithErrorSyntaxResourceTableInResultResponse<'de> {
+        type Natural = crate::natural::WithErrorSyntaxResourceTableInResultResponse;
+    }
+
+    /// The wire type corresponding to [`WithErrorSyntaxResourceUnionInResultResponse`].
+    #[repr(transparent)]
+    pub struct WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl<'de> Drop for WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        fn drop(&mut self) {
+            match self.raw.ordinal() {
+                1 => {
+                    let _ = unsafe {
+                        self.raw
+                            .get()
+                            .read_unchecked::<::fidl_next::wire::fuchsia::NullableHandle>()
+                    };
+                }
+
+                _ => (),
+            }
+        }
+    }
+
+    impl ::fidl_next::Constrained for WithErrorSyntaxResourceUnionInResultResponse<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for WithErrorSyntaxResourceUnionInResultResponse<'static> {
+        type Narrowed<'de> = WithErrorSyntaxResourceUnionInResultResponse<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    pub mod with_error_syntax_resource_union_in_result_response {
+        pub enum Ref<'de> {
+            H(&'de ::fidl_next::wire::fuchsia::NullableHandle),
+
+            UnknownOrdinal_(u64),
+        }
+
+        pub enum Value {
+            H(::fidl_next::wire::fuchsia::NullableHandle),
+
+            UnknownOrdinal_(u64),
+        }
+    }
+
+    impl<'de> WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        pub fn as_ref(
+            &self,
+        ) -> crate::wire::with_error_syntax_resource_union_in_result_response::Ref<'_> {
+            match self.raw.ordinal() {
+
+                1 => crate::wire::with_error_syntax_resource_union_in_result_response::Ref::H(
+                    unsafe { self.raw.get().deref_unchecked::<::fidl_next::wire::fuchsia::NullableHandle>() }
+                ),
+
+
+                unknown => crate::wire::with_error_syntax_resource_union_in_result_response::Ref::UnknownOrdinal_(unknown),
+
+        }
+        }
+
+        pub fn into_inner(
+            self,
+        ) -> crate::wire::with_error_syntax_resource_union_in_result_response::Value {
+            let this = ::core::mem::ManuallyDrop::new(self);
+
+            match this.raw.ordinal() {
+
+                1 => crate::wire::with_error_syntax_resource_union_in_result_response::Value::H(
+                    unsafe { this.raw.get().read_unchecked::<::fidl_next::wire::fuchsia::NullableHandle>() }
+                ),
+
+
+                unknown => crate::wire::with_error_syntax_resource_union_in_result_response::Value::UnknownOrdinal_(unknown),
+
+        }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D>
+        for WithErrorSyntaxResourceUnionInResultResponse<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+        ___D: ::fidl_next::fuchsia::HandleDecoder,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<
+                    ___D,
+                    ::fidl_next::wire::fuchsia::NullableHandle,
+                >(raw, decoder, ())?,
+
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            match self.raw.ordinal() {
+                1 => unsafe {
+                    self.raw
+                        .get()
+                        .deref_unchecked::<::fidl_next::wire::fuchsia::NullableHandle>()
+                        .fmt(f)
+                },
+                _ => unsafe { ::core::hint::unreachable_unchecked() },
+            }
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        type Natural = crate::natural::WithErrorSyntaxResourceUnionInResultResponse;
+    }
+
     /// The wire type corresponding to [`WithProtocolEndsClientEndsRequest`].
     #[derive(Debug)]
     #[repr(C)]
@@ -2898,6 +3353,102 @@ pub mod wire {
 pub mod wire_optional {
 
     pub use fidl_next_common_test_protocols::wire_optional::*;
+
+    #[repr(transparent)]
+    pub struct WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        pub(crate) raw: ::fidl_next::wire::Union,
+        pub(crate) _phantom: ::core::marker::PhantomData<&'de mut [::fidl_next::Chunk]>,
+    }
+
+    impl ::fidl_next::Constrained for WithErrorSyntaxResourceUnionInResultResponse<'_> {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for WithErrorSyntaxResourceUnionInResultResponse<'static> {
+        type Narrowed<'de> = WithErrorSyntaxResourceUnionInResultResponse<'de>;
+
+        #[inline]
+        fn zero_padding(out: &mut ::core::mem::MaybeUninit<Self>) {
+            ::fidl_next::munge!(let Self { raw, _phantom: _ } = out);
+            ::fidl_next::wire::Union::zero_padding(raw);
+        }
+    }
+
+    impl<'de> WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        pub fn is_some(&self) -> bool {
+            self.raw.is_some()
+        }
+
+        pub fn is_none(&self) -> bool {
+            self.raw.is_none()
+        }
+
+        pub fn as_ref(
+            &self,
+        ) -> ::core::option::Option<&crate::wire::WithErrorSyntaxResourceUnionInResultResponse<'de>>
+        {
+            if self.is_some() { Some(unsafe { &*(self as *const Self).cast() }) } else { None }
+        }
+
+        pub fn into_option(
+            self,
+        ) -> ::core::option::Option<crate::wire::WithErrorSyntaxResourceUnionInResultResponse<'de>>
+        {
+            if self.is_some() {
+                Some(crate::wire::WithErrorSyntaxResourceUnionInResultResponse {
+                    raw: self.raw,
+                    _phantom: ::core::marker::PhantomData,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe impl<'de, ___D> ::fidl_next::Decode<___D>
+        for WithErrorSyntaxResourceUnionInResultResponse<'de>
+    where
+        ___D: ::fidl_next::decoder::InternalHandleDecoder + ?Sized,
+        ___D: ::fidl_next::Decoder<'de>,
+        ___D: ::fidl_next::fuchsia::HandleDecoder,
+    {
+        fn decode(
+            mut slot: ::fidl_next::Slot<'_, Self>,
+            decoder: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            ::fidl_next::munge!(let Self { mut raw, _phantom: _ } = slot.as_mut());
+            match ::fidl_next::wire::Union::encoded_ordinal(raw.as_mut()) {
+                1 => ::fidl_next::wire::Union::decode_as::<
+                    ___D,
+                    ::fidl_next::wire::fuchsia::NullableHandle,
+                >(raw, decoder, ())?,
+
+                0 => ::fidl_next::wire::Union::decode_absent(raw)?,
+                _ => ::fidl_next::wire::Union::decode_unknown(raw, decoder)?,
+            }
+
+            Ok(())
+        }
+    }
+
+    impl<'de> ::core::fmt::Debug for WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            self.as_ref().fmt(f)
+        }
+    }
+
+    impl<'de> ::fidl_next::IntoNatural for WithErrorSyntaxResourceUnionInResultResponse<'de> {
+        type Natural =
+            ::core::option::Option<crate::natural::WithErrorSyntaxResourceUnionInResultResponse>;
+    }
 }
 
 pub mod generic {
@@ -5294,13 +5845,29 @@ pub mod with_error_syntax {
             WithErrorSyntaxLocalServerHandler, WithErrorSyntaxServerHandler, with_error_syntax,
         };
 
+        pub use crate::natural::CustomErrorEnum;
+
         pub use crate::natural::ErrorEnum;
 
+        pub use crate::natural::FlexibleErrorEnum;
+
+        pub use crate::natural::WithErrorSyntaxErrorAsEmptyFlexibleEnumError;
+
+        pub use crate::natural::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse;
+
         pub use crate::natural::WithErrorSyntaxErrorAsEnumResponse;
+
+        pub use crate::natural::WithErrorSyntaxErrorAsFlexibleEnumResponse;
+
+        pub use crate::natural::WithErrorSyntaxErrorAsGeneratedNameEnumResponse;
 
         pub use crate::natural::WithErrorSyntaxErrorAsPrimitiveResponse;
 
         pub use crate::natural::WithErrorSyntaxHandleInResultResponse;
+
+        pub use crate::natural::WithErrorSyntaxResourceTableInResultResponse;
+
+        pub use crate::natural::WithErrorSyntaxResourceUnionInResultResponse;
 
         pub use crate::natural::WithErrorSyntaxResponseAsStructResponse;
     }
@@ -5413,6 +5980,114 @@ pub mod with_error_syntax {
         }
     }
 
+    pub struct ErrorAsFlexibleEnum;
+
+    impl ::fidl_next::Method for ErrorAsFlexibleEnum {
+        const ORDINAL: u64 = 1614733448227738611;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::WithErrorSyntax;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    impl ::fidl_next::TwoWayMethod for ErrorAsFlexibleEnum {
+        type Response = ::fidl_next::wire::Result<
+            'static,
+            crate::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse,
+            crate::wire::FlexibleErrorEnum,
+        >;
+    }
+
+    impl<___R> ::fidl_next::Respond<___R> for ErrorAsFlexibleEnum {
+        type Output = ::core::result::Result<___R, ::fidl_next::never::Never>;
+
+        fn respond(response: ___R) -> Self::Output {
+            ::core::result::Result::Ok(response)
+        }
+    }
+
+    impl<___R> ::fidl_next::RespondErr<___R> for ErrorAsFlexibleEnum {
+        type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
+
+        fn respond_err(response: ___R) -> Self::Output {
+            ::core::result::Result::Err(response)
+        }
+    }
+
+    pub struct ErrorAsEmptyFlexibleEnum;
+
+    impl ::fidl_next::Method for ErrorAsEmptyFlexibleEnum {
+        const ORDINAL: u64 = 4503698643888014248;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::WithErrorSyntax;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    impl ::fidl_next::TwoWayMethod for ErrorAsEmptyFlexibleEnum {
+        type Response = ::fidl_next::wire::Result<
+            'static,
+            crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse,
+            crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError,
+        >;
+    }
+
+    impl<___R> ::fidl_next::Respond<___R> for ErrorAsEmptyFlexibleEnum {
+        type Output = ::core::result::Result<___R, ::fidl_next::never::Never>;
+
+        fn respond(response: ___R) -> Self::Output {
+            ::core::result::Result::Ok(response)
+        }
+    }
+
+    impl<___R> ::fidl_next::RespondErr<___R> for ErrorAsEmptyFlexibleEnum {
+        type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
+
+        fn respond_err(response: ___R) -> Self::Output {
+            ::core::result::Result::Err(response)
+        }
+    }
+
+    pub struct ErrorAsGeneratedNameEnum;
+
+    impl ::fidl_next::Method for ErrorAsGeneratedNameEnum {
+        const ORDINAL: u64 = 3991930318893888631;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::WithErrorSyntax;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    impl ::fidl_next::TwoWayMethod for ErrorAsGeneratedNameEnum {
+        type Response = ::fidl_next::wire::Result<
+            'static,
+            crate::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse,
+            crate::wire::CustomErrorEnum,
+        >;
+    }
+
+    impl<___R> ::fidl_next::Respond<___R> for ErrorAsGeneratedNameEnum {
+        type Output = ::core::result::Result<___R, ::fidl_next::never::Never>;
+
+        fn respond(response: ___R) -> Self::Output {
+            ::core::result::Result::Ok(response)
+        }
+    }
+
+    impl<___R> ::fidl_next::RespondErr<___R> for ErrorAsGeneratedNameEnum {
+        type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
+
+        fn respond_err(response: ___R) -> Self::Output {
+            ::core::result::Result::Err(response)
+        }
+    }
+
     pub struct HandleInResult;
 
     impl ::fidl_next::Method for HandleInResult {
@@ -5447,6 +6122,78 @@ pub mod with_error_syntax {
     }
 
     impl<___R> ::fidl_next::RespondErr<___R> for HandleInResult {
+        type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
+
+        fn respond_err(response: ___R) -> Self::Output {
+            ::core::result::Result::Err(response)
+        }
+    }
+
+    pub struct ResourceTableInResult;
+
+    impl ::fidl_next::Method for ResourceTableInResult {
+        const ORDINAL: u64 = 8284949443789915839;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::WithErrorSyntax;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    impl ::fidl_next::TwoWayMethod for ResourceTableInResult {
+        type Response = ::fidl_next::wire::Result<
+            'static,
+            crate::wire::WithErrorSyntaxResourceTableInResultResponse<'static>,
+            ::fidl_next::wire::Uint32,
+        >;
+    }
+
+    impl<___R> ::fidl_next::Respond<___R> for ResourceTableInResult {
+        type Output = ::core::result::Result<___R, ::fidl_next::never::Never>;
+
+        fn respond(response: ___R) -> Self::Output {
+            ::core::result::Result::Ok(response)
+        }
+    }
+
+    impl<___R> ::fidl_next::RespondErr<___R> for ResourceTableInResult {
+        type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
+
+        fn respond_err(response: ___R) -> Self::Output {
+            ::core::result::Result::Err(response)
+        }
+    }
+
+    pub struct ResourceUnionInResult;
+
+    impl ::fidl_next::Method for ResourceUnionInResult {
+        const ORDINAL: u64 = 4330480833517519014;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::WithErrorSyntax;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    impl ::fidl_next::TwoWayMethod for ResourceUnionInResult {
+        type Response = ::fidl_next::wire::Result<
+            'static,
+            crate::wire::WithErrorSyntaxResourceUnionInResultResponse<'static>,
+            ::fidl_next::wire::Uint32,
+        >;
+    }
+
+    impl<___R> ::fidl_next::Respond<___R> for ResourceUnionInResult {
+        type Output = ::core::result::Result<___R, ::fidl_next::never::Never>;
+
+        fn respond(response: ___R) -> Self::Output {
+            ::core::result::Result::Ok(response)
+        }
+    }
+
+    impl<___R> ::fidl_next::RespondErr<___R> for ResourceUnionInResult {
         type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
 
         fn respond_err(response: ___R) -> Self::Output {
@@ -5508,6 +6255,42 @@ pub mod with_error_syntax {
                 )
             }
 
+            pub fn error_as_flexible_enum(
+                &self,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::ErrorAsFlexibleEnum, ___T> {
+                ::fidl_next::TwoWayFuture::from_untyped(
+                    self.client.send_two_way::<::fidl_next::wire::EmptyMessageBody>(
+                        1614733448227738611,
+                        <super::ErrorAsFlexibleEnum as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
+            }
+
+            pub fn error_as_empty_flexible_enum(
+                &self,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::ErrorAsEmptyFlexibleEnum, ___T> {
+                ::fidl_next::TwoWayFuture::from_untyped(
+                    self.client.send_two_way::<::fidl_next::wire::EmptyMessageBody>(
+                        4503698643888014248,
+                        <super::ErrorAsEmptyFlexibleEnum as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
+            }
+
+            pub fn error_as_generated_name_enum(
+                &self,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::ErrorAsGeneratedNameEnum, ___T> {
+                ::fidl_next::TwoWayFuture::from_untyped(
+                    self.client.send_two_way::<::fidl_next::wire::EmptyMessageBody>(
+                        3991930318893888631,
+                        <super::ErrorAsGeneratedNameEnum as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
+            }
+
             pub fn handle_in_result(
                 &self,
             ) -> ::fidl_next::TwoWayFuture<'_, super::HandleInResult, ___T> {
@@ -5515,6 +6298,30 @@ pub mod with_error_syntax {
                     self.client.send_two_way::<::fidl_next::wire::EmptyMessageBody>(
                         1371676333068455103,
                         <super::HandleInResult as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
+            }
+
+            pub fn resource_table_in_result(
+                &self,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::ResourceTableInResult, ___T> {
+                ::fidl_next::TwoWayFuture::from_untyped(
+                    self.client.send_two_way::<::fidl_next::wire::EmptyMessageBody>(
+                        8284949443789915839,
+                        <super::ResourceTableInResult as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
+            }
+
+            pub fn resource_union_in_result(
+                &self,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::ResourceUnionInResult, ___T> {
+                ::fidl_next::TwoWayFuture::from_untyped(
+                    self.client.send_two_way::<::fidl_next::wire::EmptyMessageBody>(
+                        4330480833517519014,
+                        <super::ResourceUnionInResult as ::fidl_next::Method>::FLEXIBILITY,
                         (),
                     ),
                 )
@@ -5590,10 +6397,40 @@ pub trait WithErrorSyntaxLocalServerHandler<
         responder: ::fidl_next::Responder<with_error_syntax::ErrorAsEnum, ___T>,
     ) -> impl ::core::future::Future<Output = ()>;
 
+    fn error_as_flexible_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsFlexibleEnum, ___T>,
+    ) -> impl ::core::future::Future<Output = ()>;
+
+    fn error_as_empty_flexible_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsEmptyFlexibleEnum, ___T>,
+    ) -> impl ::core::future::Future<Output = ()>;
+
+    fn error_as_generated_name_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsGeneratedNameEnum, ___T>,
+    ) -> impl ::core::future::Future<Output = ()>;
+
     fn handle_in_result(
         &mut self,
 
         responder: ::fidl_next::Responder<with_error_syntax::HandleInResult, ___T>,
+    ) -> impl ::core::future::Future<Output = ()>;
+
+    fn resource_table_in_result(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ResourceTableInResult, ___T>,
+    ) -> impl ::core::future::Future<Output = ()>;
+
+    fn resource_union_in_result(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ResourceUnionInResult, ___T>,
     ) -> impl ::core::future::Future<Output = ()>;
 }
 
@@ -5644,10 +6481,45 @@ where
                 Ok(())
             }
 
+            1614733448227738611 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.error_as_flexible_enum(responder).await;
+                Ok(())
+            }
+
+            4503698643888014248 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.error_as_empty_flexible_enum(responder).await;
+                Ok(())
+            }
+
+            3991930318893888631 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.error_as_generated_name_enum(responder).await;
+                Ok(())
+            }
+
             1371676333068455103 => {
                 let responder = ::fidl_next::Responder::from_untyped(responder);
 
                 handler.handle_in_result(responder).await;
+                Ok(())
+            }
+
+            8284949443789915839 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.resource_table_in_result(responder).await;
+                Ok(())
+            }
+
+            4330480833517519014 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.resource_union_in_result(responder).await;
                 Ok(())
             }
 
@@ -5707,10 +6579,40 @@ pub trait WithErrorSyntaxServerHandler<
         responder: ::fidl_next::Responder<with_error_syntax::ErrorAsEnum, ___T>,
     ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
 
+    fn error_as_flexible_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsFlexibleEnum, ___T>,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
+    fn error_as_empty_flexible_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsEmptyFlexibleEnum, ___T>,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
+    fn error_as_generated_name_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsGeneratedNameEnum, ___T>,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
     fn handle_in_result(
         &mut self,
 
         responder: ::fidl_next::Responder<with_error_syntax::HandleInResult, ___T>,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
+    fn resource_table_in_result(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ResourceTableInResult, ___T>,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
+    fn resource_union_in_result(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ResourceUnionInResult, ___T>,
     ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
 }
 
@@ -5761,10 +6663,45 @@ where
                 Ok(())
             }
 
+            1614733448227738611 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.error_as_flexible_enum(responder).await;
+                Ok(())
+            }
+
+            4503698643888014248 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.error_as_empty_flexible_enum(responder).await;
+                Ok(())
+            }
+
+            3991930318893888631 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.error_as_generated_name_enum(responder).await;
+                Ok(())
+            }
+
             1371676333068455103 => {
                 let responder = ::fidl_next::Responder::from_untyped(responder);
 
                 handler.handle_in_result(responder).await;
+                Ok(())
+            }
+
+            8284949443789915839 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.resource_table_in_result(responder).await;
+                Ok(())
+            }
+
+            4330480833517519014 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.resource_union_in_result(responder).await;
                 Ok(())
             }
 
@@ -5814,12 +6751,52 @@ where
         ___H::error_as_enum(&mut self.0, responder).await
     }
 
+    async fn error_as_flexible_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsFlexibleEnum, ___T>,
+    ) {
+        ___H::error_as_flexible_enum(&mut self.0, responder).await
+    }
+
+    async fn error_as_empty_flexible_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsEmptyFlexibleEnum, ___T>,
+    ) {
+        ___H::error_as_empty_flexible_enum(&mut self.0, responder).await
+    }
+
+    async fn error_as_generated_name_enum(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ErrorAsGeneratedNameEnum, ___T>,
+    ) {
+        ___H::error_as_generated_name_enum(&mut self.0, responder).await
+    }
+
     async fn handle_in_result(
         &mut self,
 
         responder: ::fidl_next::Responder<with_error_syntax::HandleInResult, ___T>,
     ) {
         ___H::handle_in_result(&mut self.0, responder).await
+    }
+
+    async fn resource_table_in_result(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ResourceTableInResult, ___T>,
+    ) {
+        ___H::resource_table_in_result(&mut self.0, responder).await
+    }
+
+    async fn resource_union_in_result(
+        &mut self,
+
+        responder: ::fidl_next::Responder<with_error_syntax::ResourceUnionInResult, ___T>,
+    ) {
+        ___H::resource_union_in_result(&mut self.0, responder).await
     }
 }
 

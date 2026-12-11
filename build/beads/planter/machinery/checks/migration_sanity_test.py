@@ -1808,6 +1808,164 @@ class MigrationSanitySameFileGroupWrapperTest(unittest.TestCase):
                 str(dup_hits[0].get("remediation", "")),
             )
 
+    def test_nested_repo_migration_sanity_resolves_git_root_and_paths(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(tmpdir, {".gitignore": "/vendor/\n"})
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "parent/BUILD.gn": HEADER
+                    + 'group("parent") {\n  deps = [ "sub" ]\n}\n',
+                    "parent/sub/BUILD.gn": HEADER
+                    + 'group("sub") {\n  deps = [ ":pkg" ]\n}\n\n'
+                    + 'fuchsia_package("pkg") {\n'
+                    + '  package_name = "pkg"\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                sub_repo,
+                "parent/sub/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules:defs.bzl", "fx_package")\n\n'
+                + 'fx_package(\n    name = "pkg",\n)\n',
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "vendor/acme/parent/sub",
+                    "PLANTER_TARGET_DIRS": "vendor/acme/parent/sub",
+                    "PLANTER_CHANGE_BASE": sub_base,
+                }
+            )
+            out = subprocess.run(
+                ["bash", SCRIPT],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            findings = json.loads(out.stdout)
+            dup_hits = [
+                f
+                for f in findings
+                if f.get("category") == "duplicate_gn_fuchsia_package"
+            ]
+            self.assertEqual(len(dup_hits), 1, findings)
+            self.assertEqual(
+                dup_hits[0].get("file"), "vendor/acme/parent/sub/BUILD.gn"
+            )
+            self.assertIn(
+                'bazel_fuchsia_package("pkg")',
+                str(dup_hits[0].get("remediation", "")),
+            )
+
+
+class MigrationSanityDisconnectedPkgTest(unittest.TestCase):
+    def test_grandparent_relative_caller_not_flagged_disconnected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                    "src/graphics/BUILD.gn": HEADER
+                    + 'group("tests") {\n  testonly = true\n  deps = [ "bin/agis:agis-test" ]\n}\n',
+                    "src/graphics/bin/agis/BUILD.gn": HEADER
+                    + 'executable("agis") {\n  sources = [ "main.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/graphics/bin/agis/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_binary")\n'
+                + 'cc_binary(name = "agis", srcs = ["main.cc"])\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/graphics/bin/agis",
+                ["src/graphics/bin/agis/BUILD.bazel"],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
+    def test_caller_removed_in_cl_still_counts_as_connected_at_base(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                    "src/caller/BUILD.gn": HEADER
+                    + 'group("caller") {\n  deps = [ "//src/live:live" ]\n}\n',
+                    "src/live/BUILD.gn": HEADER
+                    + 'source_set("live") {\n  sources = [ "live.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/caller/BUILD.gn",
+                HEADER + 'group("caller") {\n  deps = []\n}\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/live/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                + 'cc_library(name = "live", srcs = ["live.cc"])\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/live",
+                ["src/caller/BUILD.gn", "src/live/BUILD.bazel"],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
+    def test_truly_disconnected_pkg_still_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                    "src/dead/BUILD.gn": HEADER
+                    + 'source_set("dead") {\n  sources = [ "dead.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/dead/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                + 'cc_library(name = "dead", srcs = ["dead.cc"])\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir, base, "src/dead", ["src/dead/BUILD.bazel"]
+            )
+            cats = [f["category"] for f in findings]
+            self.assertIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

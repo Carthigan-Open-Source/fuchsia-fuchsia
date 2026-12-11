@@ -155,8 +155,6 @@ static_library("lib") {
       "zircon_suspend_handle.cc",
       "zircon_system_interface.cc",
       "zircon_thread_handle.cc",
-      "zxdump_collector.cc",
-      "zxdump_suspender.cc",
     ]
   } else if (is_linux) {
     sources += [
@@ -240,8 +238,6 @@ static_library("lib") {
       "zircon_suspend_handle.h",
       "zircon_system_interface.h",
       "zircon_thread_handle.h",
-      "zxdump_collector.h",
-      "zxdump_suspender.h",
     ]
   } else if (is_linux) {
     public += [
@@ -271,10 +267,9 @@ static_library("lib") {
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/stdcompat",
+      "//src/developer/debug/zxdump_collector/lib",
       "//src/lib/debug:backtrace-request-utils",
       "//src/lib/diagnostics/fidl_log_message_parser",
-      "//src/lib/zxdump",
-      "//third_party/zstd",
       "//zircon/system/ulib/sync:sync-cpp",
     ]
   }
@@ -498,7 +493,6 @@ cc_test_executable("unit_tests") {
       "zircon_system_interface_unittest.cc",
       "zircon_thread_handle_unittest.cc",
       "zircon_utils_unittest.cc",
-      "zxdump_collector_unittest.cc",
     ]
   } else if (is_linux) {
     sources += [
@@ -546,12 +540,9 @@ cc_test_executable("unit_tests") {
       "//src/developer/debug/shared:tests",
       "//src/developer/debug/shared/logging",
       "//src/lib/debug:backtrace-request",
-      "//src/lib/fsl",
       "//src/lib/fxl",
       "//src/lib/unwinder:headers",
-      "//src/lib/zxdump",
       "//src/storage/lib/vfs/cpp",
-      "//third_party/zstd",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/sync:sync-cpp",
     ]
@@ -584,10 +575,7 @@ fuchsia_component_manifest("debug_agent_unit_tests_manifest") {
 
 fuchsia_test_component("debug_agent_unit_tests_component") {
   cm_label = ":debug_agent_unit_tests_manifest"
-  deps = [
-    ":unit_tests_packaged",
-    "//src/developer/debug/debug_agent/test_data:zxdump_test_child",
-  ]
+  deps = [ ":unit_tests_packaged" ]
   test_type = "system"
 }
 

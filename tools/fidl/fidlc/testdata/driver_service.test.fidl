@@ -6,6 +6,14 @@ library test.driverservice;
 @transport("Driver")
 closed protocol SomeDriverProtocol {};
 
+@transport("Driver")
+open protocol AnotherDriverProtocol {};
+
 service DriverOnlyService {
     member client_end:SomeDriverProtocol;
+};
+
+service MultiMemberDriverService {
+    first client_end:SomeDriverProtocol;
+    second client_end:AnotherDriverProtocol;
 };

@@ -1389,7 +1389,16 @@ impl Allocator {
                     }
                     root.record(alloc_sizes);
 
-                    let data = this.inner.lock().rebuild_strategy_trigger_histogram;
+                    let (data, tracked_free_extents, overflowed_buckets) = {
+                        let inner = this.inner.lock();
+                        (
+                            inner.rebuild_strategy_trigger_histogram,
+                            inner.strategy.tracked_free_extents() as u64,
+                            inner.strategy.overflowed_bucket_count() as u64,
+                        )
+                    };
+                    root.record_uint("tracked_free_extents", tracked_free_extents);
+                    root.record_uint("overflowed_buckets", overflowed_buckets);
                     let triggers = root.create_uint_linear_histogram(
                         "rebuild_strategy_triggers",
                         fuchsia_inspect::LinearHistogramParams {
@@ -2565,7 +2574,7 @@ mod tests {
     use crate::filesystem::{
         FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem, SyncOptions,
     };
-    use crate::fsck::fsck;
+    use crate::fsck::{FsckOptions, fsck, fsck_volume_with_options};
     use crate::lsm_tree::skip_list_layer::SkipListLayer;
     use crate::lsm_tree::types::{
         CoalescingIterator, FuzzyHash as _, Item, ItemRef, Layer, LayerIterator, LayerKey as _,
@@ -2597,6 +2606,8 @@ mod tests {
     use fuchsia_async as fasync;
     use fuchsia_sync::Mutex;
     use futures::poll;
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
     use std::cmp::{max, min};
     use std::collections::BTreeSet;
     use std::ops::{Bound, Range};
@@ -4633,6 +4644,173 @@ mod tests {
         assert_eq!(range.end - range.start, bs);
         drop(txn);
         drop(preallocs);
+
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_mobile_fragmentation_workload() {
+        // 512 MiB device: large enough to trigger 2 MiB slab splitting, 1.75 MiB max-extent
+        // 256 KiB remainders, and 512 KiB/256 KiB BestFit bucket overflow thrashing while staying
+        // fast (<0.5s) on host.
+        const BLOCK_SIZE: u64 = 4096;
+        const DEVICE_BLOCKS: u64 = 131_072; // 512 MiB
+        const FLUSH_BATCH: usize = 512 * 1024;
+
+        let device = DeviceHolder::new(FakeDevice::new(DEVICE_BLOCKS, BLOCK_SIZE as u32));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume");
+        let store =
+            root_vol.new_volume("vol", NewChildStoreOptions::default()).await.expect("new_volume");
+        let store_id = store.store_object_id();
+        let allocator = fs.allocator();
+        let max_extent = allocator.max_extent_size_bytes as usize; // 1.75 MiB
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open root dir");
+
+        let mut rng = StdRng::seed_from_u64(0x2026_1209);
+
+        let create_file = |name: String| {
+            let store = store.clone();
+            let root_dir = &root_dir;
+            async move {
+                let mut txn = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction");
+                let handle = root_dir.create_child_file(&mut txn, &name).await.expect("create");
+                txn.commit().await.expect("commit");
+                handle
+            }
+        };
+
+        // 1. Write 40 cold immutable anchors using max-extent (1.75 MiB) writes interleaved with
+        //    small 4 KiB cold anchors and 512 KiB temporary files, reproducing a mobile APK/blob +
+        //    metadata pinning pattern that triggers the 256 KiB hole factory.
+        let mut cold_files = Vec::new();
+        let mut temp_512k_files = Vec::new();
+        let mut hot_db_files = Vec::new();
+        let mut hot_small_files = Vec::new();
+
+        for i in 0..40usize {
+            let cold = create_file(format!("cold_{i}")).await;
+            {
+                let mut buf = cold.allocate_buffer(max_extent).await;
+                buf.as_mut_ptr_slice().fill((i & 0xff) as u8);
+                cold.write_or_append(Some(0), buf.as_ref()).await.expect("write cold");
+            }
+            cold_files.push(cold);
+
+            // Pin a 4 KiB cold anchor between 512 KiB temp files so freeing the temp files creates
+            // distinct 512 KiB holes (exceeding old `max_entries(512 KiB) = 8`).
+            let pin = create_file(format!("pin_{i}")).await;
+            {
+                let mut buf = pin.allocate_buffer(BLOCK_SIZE as usize).await;
+                buf.as_mut_ptr_slice().fill(0x11);
+                pin.write_or_append(Some(0), buf.as_ref()).await.expect("write pin");
+            }
+            cold_files.push(pin);
+
+            if i < 20 {
+                let tmp = create_file(format!("tmp_512k_{i}")).await;
+                {
+                    let mut buf = tmp.allocate_buffer(FLUSH_BATCH).await;
+                    buf.as_mut_ptr_slice().fill(0x22);
+                    tmp.write_or_append(Some(0), buf.as_ref()).await.expect("write tmp 512k");
+                }
+                temp_512k_files.push(tmp);
+            }
+
+            if i < 6 {
+                let db = create_file(format!("hot_db_{i}")).await;
+                {
+                    let mut buf = db.allocate_buffer(FLUSH_BATCH).await;
+                    buf.as_mut_ptr_slice().fill(0x5a);
+                    db.write_or_append(Some(0), buf.as_ref()).await.expect("init db");
+                }
+                hot_db_files.push(db);
+            }
+            if i < 6 {
+                let small = create_file(format!("hot_small_{i}")).await;
+                hot_small_files.push(small);
+            }
+        }
+
+        // Free the 20 pinned 512 KiB temp files and sync so 20 distinct 512 KiB holes return to
+        // `BestFit` (overflowing the old 8-entry 512 KiB cap), then allocate 20 new 512 KiB chunks
+        // plus 20 x 256 KiB chunks (which drain the old 16-entry 256 KiB bucket when 256 KiB
+        // remainders overflow it).
+        for tmp in &temp_512k_files {
+            tmp.truncate(0).await.expect("truncate tmp 512k");
+        }
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.expect("sync 1");
+        for tmp in &temp_512k_files {
+            let mut buf = tmp.allocate_buffer(FLUSH_BATCH).await;
+            buf.as_mut_ptr_slice().fill(0x44);
+            tmp.write_or_append(Some(0), buf.as_ref()).await.expect("rewrite tmp 512k");
+        }
+        for i in 0..20usize {
+            let f = create_file(format!("churn_256k_{i}")).await;
+            let mut buf = f.allocate_buffer(256 * 1024).await;
+            buf.as_mut_ptr_slice().fill(0x66);
+            f.write_or_append(Some(0), buf.as_ref()).await.expect("write 256k");
+        }
+
+        // 2. Append 16 separate 4 KiB `Cow` transactions to each `hot_small` file (simulating
+        //    incremental `data` store appends) and run random 4..16 KiB SQLite-like DB overwrites.
+        for small in &hot_small_files {
+            for blk in 0..16u64 {
+                let mut buf = small.allocate_buffer(BLOCK_SIZE as usize).await;
+                buf.as_mut_ptr_slice().fill((blk & 0xff) as u8);
+                small
+                    .write_or_append(Some(blk * BLOCK_SIZE), buf.as_ref())
+                    .await
+                    .expect("small append");
+            }
+        }
+        for step in 0..120usize {
+            let db = &hot_db_files[rng.random_range(0..hot_db_files.len())];
+            let blocks = rng.random_range(1..=4u64);
+            let len = (blocks * BLOCK_SIZE) as usize;
+            let max_blk = (FLUSH_BATCH as u64 / BLOCK_SIZE) - blocks;
+            let offset = rng.random_range(0..=max_blk) * BLOCK_SIZE;
+            let mut buf = db.allocate_buffer(len).await;
+            buf.as_mut_ptr_slice().fill((step & 0xff) as u8);
+            db.write_or_append(Some(offset), buf.as_ref()).await.expect("db overwrite");
+            if step % 30 == 29 {
+                fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+                    .await
+                    .expect("sync");
+            }
+        }
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("final sync");
+
+        let rebuild_triggers: u64 =
+            allocator.inner.lock().rebuild_strategy_trigger_histogram.iter().sum();
+        let fsck_res = fsck_volume_with_options(
+            &fs,
+            &FsckOptions { quiet: true, ..Default::default() },
+            store_id,
+            None,
+        )
+        .await
+        .expect("fsck_volume");
+
+        let frag = &fsck_res.fragmentation;
+        // Verify BestFit fragmentation invariants:
+        // 1. No `rebuild_strategy()` thrashing with ample free space remaining.
+        // 2. No 256 KiB free-space hole spike from 1.75 MiB max-extent allocations.
+        assert_eq!(rebuild_triggers, 0, "unexpected rebuild_strategy() triggers");
+        assert_eq!(
+            frag.free_space[6], 0,
+            "unexpected 256-508 KiB free-space hole spike: {:?}",
+            frag.free_space
+        );
 
         fs.close().await.expect("close failed");
     }

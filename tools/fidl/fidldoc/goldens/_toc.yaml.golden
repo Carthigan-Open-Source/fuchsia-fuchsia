@@ -14,6 +14,9 @@ toc:
   - title: test.anonymous
     path: /test.anonymous
     version_added: ""
+  - title: test.arbitraryerrortypes
+    path: /test.arbitraryerrortypes
+    version_added: ""
   - title: test.arrays
     path: /test.arrays
     version_added: ""
@@ -127,6 +130,9 @@ toc:
     version_added: ""
   - title: test.service
     path: /test.service
+    version_added: ""
+  - title: test.servicecrosslibrary
+    path: /test.servicecrosslibrary
     version_added: ""
   - title: test.struct
     path: /test.struct

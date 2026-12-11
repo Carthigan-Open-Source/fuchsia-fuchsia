@@ -6,6 +6,7 @@
 
 #include <lib/zx/process.h>
 #include <lib/zx/suspend_token.h>
+#include <lib/zx/thread.h>
 
 #include <condition_variable>
 #include <thread>
@@ -160,8 +161,6 @@ void DoUnwindTest(std::optional<unwinder::Frame::Trust> trust,
   // addresses are supposed to be.
 }
 
-}  // namespace
-
 TEST(Unwind, HybridUnwind) { DoUnwindTest(std::nullopt); }
 
 TEST(Unwind, CfiUnwind) { DoUnwindTest(unwinder::Frame::Trust::kCFI); }
@@ -175,4 +174,32 @@ TEST(Unwind, CfiUnwind) { DoUnwindTest(unwinder::Frame::Trust::kCFI); }
 // Shadow call stack only restores PC.
 TEST(Unwind, SCSUnwind) { DoUnwindTest(unwinder::Frame::Trust::kSCS, 1); }
 #endif
+
+TEST(Unwind, UnsupportedForcedUnwinderReturnsError) {
+  zx::process process_handle;
+  ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &process_handle));
+  ZirconProcessHandle process(std::move(process_handle));
+
+  zx::thread thread_handle;
+  ASSERT_EQ(ZX_OK, zx::thread::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &thread_handle));
+  ZirconThreadHandle thread(std::move(thread_handle));
+
+  ModuleList modules;
+  GeneralRegisters regs;
+
+  constexpr unwinder::Frame::Trust kUnsupported[] = {
+      unwinder::Frame::Trust::kScan,
+      unwinder::Frame::Trust::kContext,
+  };
+  for (unwinder::Frame::Trust trust : kUnsupported) {
+    std::vector<debug_ipc::StackFrame> stack;
+    unwinder::Error err = UnwindStack(process, modules, thread, regs, 16, &stack, trust);
+    EXPECT_TRUE(err.has_err());
+    EXPECT_EQ("Unsupported unwinder", err.msg());
+    EXPECT_TRUE(stack.empty());
+  }
+}
+
+}  // namespace
+
 }  // namespace debug_agent

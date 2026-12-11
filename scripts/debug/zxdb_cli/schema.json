@@ -1221,7 +1221,6 @@
                                     "fp",
                                     "scs",
                                     "plt",
-                                    "armehabi",
                                     "sigreturn"
                                 ],
                                 "type": "string"

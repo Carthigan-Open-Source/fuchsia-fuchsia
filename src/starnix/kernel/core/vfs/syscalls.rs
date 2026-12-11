@@ -1723,7 +1723,7 @@ fn do_mount_remount(
     //   useful for setting or clearing the "read-only" flag on a mount
     //   without changing the underlying filesystem.
     if flags.contains(MountFlags::BIND) {
-        mount.update_flags(flags.mountpoint_flags());
+        mount.update_flags(flags.mountpoint_flags())?;
     } else {
         // Non-bind remounts update both the underlying filesystem and this mount's flags.
         security::sb_remount(current_task, &mount, mount_options)?;
@@ -3157,6 +3157,7 @@ pub fn sys_io_cancel(
 
 pub fn sys_io_destroy(current_task: &CurrentTask, ctx_id: aio_context_t) -> Result<(), Errno> {
     let aio_context = current_task.mm()?.destroy_aio_context(ctx_id.into())?;
+    aio_context.destroy();
     std::mem::drop(aio_context);
     Ok(())
 }

@@ -168,6 +168,7 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
   const std::map<zx_koid_t, std::unique_ptr<DebuggedProcess>>& GetAllProcesses() const {
     return procs_;
   }
+  const std::map<zx_koid_t, std::unique_ptr<DebuggedJob>>& GetAllJobs() const { return jobs_; }
 
   // Warning this returns pointers into our internal buffer of filters. If the internal buffer is
   // mutated, these pointers will be invalidated.

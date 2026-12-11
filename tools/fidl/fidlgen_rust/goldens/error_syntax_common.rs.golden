@@ -28,6 +28,8 @@ impl fidl::Persistable for ExampleUseOfErrorSyntaxCallWhichMayFailResponse {}
 pub mod example_use_of_error_syntax_ordinals {
     pub const COMPOSED_CALL_WHICH_MAY_FAIL: u64 = 0x3179cf8f46814221;
     pub const CALL_WHICH_MAY_FAIL: u64 = 0x3424ff83ce3004a2;
+    pub const CALL_WITH_PARENT_STRICT_ERROR: u64 = 0x2f2ae96ed0f544f8;
+    pub const CALL_WITH_PARENT_FLEXIBLE_ERROR: u64 = 0x331a9b02c6565829;
 }
 
 mod internal {

@@ -23,8 +23,6 @@ unwinder::Frame::Trust ConvertTrust(debug_ipc::StackFrame::Trust trust) {
       return unwinder::Frame::Trust::kFP;
     case StackFrame::Trust::kPLT:
       return unwinder::Frame::Trust::kPLT;
-    case StackFrame::Trust::kArmEhAbi:
-      return unwinder::Frame::Trust::kArmEhAbi;
     case StackFrame::Trust::kCFI:
       return unwinder::Frame::Trust::kCFI;
     case StackFrame::Trust::kContext:
@@ -46,8 +44,6 @@ debug_ipc::StackFrame::Trust ConvertTrust(unwinder::Frame::Trust unwinder_trust)
       return StackFrame::Trust::kFP;
     case unwinder::Frame::Trust::kPLT:
       return StackFrame::Trust::kPLT;
-    case unwinder::Frame::Trust::kArmEhAbi:
-      return StackFrame::Trust::kArmEhAbi;
     case unwinder::Frame::Trust::kCFI:
       return StackFrame::Trust::kCFI;
     case unwinder::Frame::Trust::kContext:
@@ -107,7 +103,6 @@ std::vector<debug_ipc::StackFrame> ConvertFrames(const std::vector<unwinder::Fra
       case unwinder::Registers::Arch::kX64:
         arch = debug::Arch::kX64;
         break;
-      case unwinder::Registers::Arch::kArm32:
       case unwinder::Registers::Arch::kArm64:
         arch = debug::Arch::kArm64;
         break;

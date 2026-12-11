@@ -56,7 +56,6 @@ use crate::vm::vm::{
 use crate::vm::vm_address_region::{allocate_exposed, free_exposed};
 use core::cell::{Cell, UnsafeCell};
 use core::convert::Infallible;
-use core::ffi::c_char;
 use core::fmt;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -64,8 +63,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use fbl::{
     BoxRecyclable, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    HasRefCount, Recyclable, RefPtr, UninitRecyclable, WavlTree, WavlTreeContainable, WavlTreeNode,
-    ref_counted,
+    HasRefCount, NameArray, Recyclable, RefPtr, UninitRecyclable, WavlTree, WavlTreeContainable,
+    WavlTreeNode, ref_counted,
 };
 use ksync::{KMutex, LockToken, guarded};
 use page_source_bindings as bindings;
@@ -84,7 +83,11 @@ define_kcounter!(PGREQ_OVERLAP_5_TO_10, "vm.page_request.overlap_5_to_10", Sum);
 define_kcounter!(PGREQ_OVERLAP_MORE_THAN_10, "vm.page_request.overlap_more_than_10", Sum);
 
 /// Debug information identifying the VMO a page request is for.
-pub type VmoDebugInfo = bindings::VmoDebugInfo;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmoDebugInfo {
+    pub vmo_id: u64,
+    pub vmo_name: NameArray<8>,
+}
 
 /// The different types of page requests that can exist.
 #[repr(u32)]
@@ -165,20 +168,6 @@ impl fmt::Display for PageRequestType {
 /// TODO(dustingreen): (or rashaeqbal) Migrate more const per-PageProvider-type properties to
 /// PageSourceProperties, after the initial round of merging is done.
 pub type PageSourceProperties = bindings::PageSourceProperties;
-
-/// Returns the printable prefix of a (possibly not NUL-terminated) VMO or provider name.
-fn name_prefix(name: &[u8]) -> &str {
-    let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    let slice = &name[..len];
-    match core::str::from_utf8(slice) {
-        Ok(s) => s,
-        Err(e) => {
-            // SAFETY: `e.valid_up_to()` is in bounds of `slice` and guarantees a valid UTF-8
-            // prefix.
-            unsafe { core::str::from_utf8_unchecked(slice.get_unchecked(..e.valid_up_to())) }
-        }
-    }
-}
 
 /// The `PageRequest` provides the ability to be in two difference linked list. One owned by the
 /// page source (for overlapping requests), and one owned by the page provider (for tracking
@@ -326,7 +315,7 @@ pub struct PageRequest {
     pending_size: SourceLocked<u64>,
 
     /// The name of the vmobject this page request is for.
-    vmo_name: SourceLocked<[c_char; 8]>,
+    vmo_name: SourceLocked<NameArray<8>>,
 
     /// Linked list for overlapping requests.
     #[pin]
@@ -400,7 +389,7 @@ impl PageRequest {
             src: UnsafeCell::new(None),
             wake_offset: SourceLocked::new(u64::MAX),
             pending_size: SourceLocked::new(0),
-            vmo_name: SourceLocked::new([0; 8]),
+            vmo_name: SourceLocked::new(NameArray::EMPTY),
             overlap <- SourceLocked::pin_init(DoublyLinkedList::new()),
             complete_status: SourceLocked::new(ZX_OK),
             early_wake: UnsafeCell::new(early_wake),
@@ -582,7 +571,7 @@ impl PageRequest {
             // the request.
             let src = unsafe { &*this.src.get() };
             let src = src.as_ref().expect("waiting on a PageRequest that was never initialized");
-            let mut pager_name = MaybeUninit::<[u8; ZX_MAX_NAME_LEN]>::uninit();
+            let mut pager_name = MaybeUninit::<NameArray<ZX_MAX_NAME_LEN>>::uninit();
             let pager_name = &mut pager_name;
             oom_ktrace_duration!(
                 1,
@@ -596,9 +585,7 @@ impl PageRequest {
                     "Dirty"
                 },
                 "pager_name" => {
-                    let pager_name = MaybeUninit::write(pager_name, [0u8; ZX_MAX_NAME_LEN]);
-                    src.get_provider_debug_name(pager_name);
-                    name_prefix(pager_name)
+                    &*MaybeUninit::write(pager_name, src.get_provider_debug_name())
                 }
             );
             let status = src.wait_on_request(this, suspendable);
@@ -881,8 +868,8 @@ pub trait PageProvider: HasRefCount + Send + Sync {
     }
 
     /// Retrieves the debug name for this page provider, if it has one.
-    fn get_debug_name(&self, name: &mut [u8; ZX_MAX_NAME_LEN]) {
-        name[0] = 0;
+    fn get_debug_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        NameArray::EMPTY
     }
 }
 
@@ -1167,8 +1154,8 @@ impl PageSource {
     }
 
     /// Retrieves the debug name of the backing page provider, if any.
-    fn get_provider_debug_name(&self, name: &mut [u8; ZX_MAX_NAME_LEN]) {
-        self.page_provider.get_debug_name(name);
+    fn get_provider_debug_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        self.page_provider.get_debug_name()
     }
 
     /// Sends a request to the backing source to provide the requested page at `offset`.
@@ -1462,7 +1449,7 @@ impl PageSource {
                 dump::emit!(
                     printer,
                     "  vmo <{}>/k{} {} req [0x{:x}, 0x{:x}) pending 0x{:x} overlap {} {}",
-                    name_prefix(zerocopy::IntoBytes::as_bytes(&name)),
+                    name,
                     req.cur_vmo_id(),
                     ty,
                     req.cur_offset(),
@@ -2453,18 +2440,6 @@ pub extern "C" fn rust_page_source_is_valid_internal_failure_code(
     error_status: zx_status_t,
 ) -> bool {
     Status::try_from_raw(error_status).is_some_and(PageSource::is_valid_internal_failure_code)
-}
-
-/// FFI for `PageSource::request_dirty_transition`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_request_dirty_transition(
-    src: &PageSource,
-    request: Pin<&PageRequest>,
-    offset: u64,
-    len: u64,
-    vmo_debug_info: VmoDebugInfo,
-) -> zx_status_t {
-    Status::result_into_raw(src.request_dirty_transition(request, offset, len, vmo_debug_info))
 }
 
 /// FFI for `PageSource::detach`.

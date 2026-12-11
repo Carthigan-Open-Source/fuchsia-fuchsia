@@ -64,8 +64,8 @@ rustc_library("mediasession_types") {
     "//src/connectivity/bluetooth/profiles/bt-a2dp:*",
   ]
   deps = [
-    "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
-    "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
+    "//sdk/fidl/fuchsia.media:fuchsia.media_rust_common",
+    "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust_common",
     "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fidl_table_validation",
   ]
@@ -76,8 +76,8 @@ rustc_test("mediasession_types_test") {
   source_root = "src/types.rs"
   edition = "2024"
   deps = [
-           "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
-           "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
+           "//sdk/fidl/fuchsia.media:fuchsia.media_rust_common",
+           "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust_common",
            "//src/lib/diagnostics/inspect/rust",
            "//src/lib/fidl_table_validation",
          ] + [

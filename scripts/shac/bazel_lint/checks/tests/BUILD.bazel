@@ -16,14 +16,20 @@ _CHECKS = [
     "load_visibility",
     "migration_bazel2gn_overwrites",
     "no_test_suite_rollups",
+    "no_undiscovered_test_targets",
     "package_default_visibility",
     "repository_paths",
     "root_package_labels",
     "target_visibility",
+    "test_visibility",
     "vendor_paths",
     "visibility_for_public_by_default_types",
 ]
 # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)
+
+_EXTRA_DATA = {
+    "no_undiscovered_test_targets": ["//build/prebuilt/third_party/gn"],
+}
 
 # One target per check, rather than a single target that runs every check's
 # tests, because `shac test` only runs separate `test_*` functions in
@@ -38,7 +44,7 @@ _CHECKS = [
             "//:prebuilt_python_files",
             "//scripts/shac:starlark_files",
             "//scripts/shac/bazel_lint:files",
-        ],
+        ] + _EXTRA_DATA.get(check, []),
     )
     for check in _CHECKS
 ]

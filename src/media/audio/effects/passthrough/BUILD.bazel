@@ -8,7 +8,6 @@ package(default_applicable_licenses = ["//:license"])
 
 # audio_core currently only supports a single .so that must be called
 # 'audio_effects.so'.
-# TODO(https://fxbug.dev/570694755): Verify whether audio_effects should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 fx_cc_binary(
     name = "audio_effects",
     srcs = ["passthrough.cc"],

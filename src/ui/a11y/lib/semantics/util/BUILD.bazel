@@ -10,7 +10,6 @@ fx_cc_library(
     name = "util",
     srcs = ["semantic_transform.cc"],
     hdrs = ["semantic_transform.h"],
-    implementation_deps = ["//sdk/lib/fidl/hlcpp"],
     visibility = ["//src/ui/a11y/lib:__subpackages__"],
     deps = ["//sdk/fidl/fuchsia.accessibility.semantics:fuchsia.accessibility.semantics_hlcpp"],
     alwayslink = True,

@@ -60,7 +60,6 @@ if (is_host) {
     visibility = [
       ":*",
       "//src/developer/ffx/*",
-      "//tools/funnel/*",
     ]
     with_unit_tests = true
     deps = [

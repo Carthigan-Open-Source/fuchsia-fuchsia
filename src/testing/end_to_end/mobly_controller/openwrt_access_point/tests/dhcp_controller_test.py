@@ -12,53 +12,65 @@ from openwrt_access_point import DhcpConfig, Dnsmasq, Lan
 from openwrt_access_point.lib.dhcp_controller import DhcpController
 from openwrt_access_point.lib.uci_dhcp_options import UciSection
 
+_EXPECTED_RESET_CONFIG_CMDS = (
+    "uci revert dhcp",
+    "cp /rom/etc/config/dhcp /etc/config/dhcp",
+    "sh /rom/etc/uci-defaults/15_odhcpd",
+)
+
+_EXPECTED_RESET_CMD = (
+    "prev=$(mktemp) && trap 'rm -f \"$prev\"' EXIT && "
+    'cp /etc/config/dhcp "$prev" && '
+    f"{' && '.join(_EXPECTED_RESET_CONFIG_CMDS)} && "
+    'if ! cmp -s "$prev" /etc/config/dhcp '
+    "|| ! pidof dnsmasq >/dev/null "
+    "|| ! pidof odhcpd >/dev/null; then "
+    "/etc/init.d/dnsmasq restart && "
+    "/etc/init.d/odhcpd restart; "
+    "fi"
+)
+
 
 class DhcpControllerTest(unittest.TestCase):
-    """Tests batched UCI command generation in DhcpController.start_dhcp."""
+    """Unit tests for DhcpController."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mock_ssh = mock.MagicMock()
+        self.controller = DhcpController(self.mock_ssh)
 
     def test_start_dhcp_defaults(self) -> None:
-        ssh = mock.MagicMock()
-        controller = DhcpController(ssh)
+        self.controller.start_dhcp()
 
-        controller.start_dhcp()
-
-        self.assertEqual(ssh.run.call_count, 3)
-        self.assertEqual(
-            ssh.run.call_args_list[0],
-            mock.call(
-                "cmp -s /rom/etc/config/dhcp /etc/config/dhcp && pidof dnsmasq >/dev/null "
-                "|| (cp /rom/etc/config/dhcp /etc/config/dhcp && /etc/init.d/dnsmasq restart)"
+        self.assertSequenceEqual(
+            self.mock_ssh.run.call_args_list,
+            (
+                mock.call(
+                    " && ".join(
+                        (
+                            *_EXPECTED_RESET_CONFIG_CMDS,
+                            "uci set dhcp.lan.dynamicdhcp='1'",
+                            "uci set dhcp.lan.leasetime='12h'",
+                            "uci commit dhcp",
+                            "/etc/init.d/dnsmasq restart",
+                            "/etc/init.d/odhcpd restart",
+                        )
+                    )
+                ),
+                mock.call("logger 'dnsmasq-dhcp: TEST_START'"),
             ),
-        )
-        self.assertEqual(
-            ssh.run.call_args_list[1],
-            mock.call(
-                " && ".join(
-                    [
-                        "uci set dhcp.lan.dynamicdhcp='1'",
-                        "uci set dhcp.lan.leasetime='12h'",
-                        "uci commit dhcp",
-                        "/etc/init.d/dnsmasq restart",
-                    ]
-                )
-            ),
-        )
-        self.assertEqual(
-            ssh.run.call_args_list[2],
-            mock.call("logger 'dnsmasq-dhcp: TEST_START'"),
         )
 
     def test_start_dhcp_with_custom_options_and_sections(self) -> None:
-        ssh = mock.MagicMock()
-        controller = DhcpController(ssh)
-
-        controller.start_dhcp(
+        self.controller.start_dhcp(
             config=DhcpConfig(
                 lan=Lan(
                     dynamic_dhcp=False,
                     lease_time="120s",
                     start=100,
                     limit=5,
+                    ipv6_ra_enabled=True,
+                    preferred_lifetime="5m",
                     custom_uci_options={"dhcp_option_force": ["58,3"]},
                 ),
                 dnsmasq=Dnsmasq(custom_uci_options={"noping": True}),
@@ -74,26 +86,79 @@ class DhcpControllerTest(unittest.TestCase):
             )
         )
 
-        self.assertEqual(ssh.run.call_count, 3)
-        self.assertEqual(
-            ssh.run.call_args_list[1],
-            mock.call(
-                " && ".join(
-                    [
-                        "uci set dhcp.lan.dynamicdhcp='0'",
-                        "uci set dhcp.lan.leasetime='120s'",
-                        "uci set dhcp.lan.start='100'",
-                        "uci set dhcp.lan.limit='5'",
-                        "uci add_list dhcp.lan.dhcp_option_force='58,3'",
-                        "uci set dhcp.@dnsmasq[0].noping='1'",
-                        "uci set dhcp.broadcast_all='mac'",
-                        "uci set dhcp.broadcast_all.networkid='needs-broadcast'",
-                        "uci set dhcp.broadcast_all.mac='*:*:*:*:*:*'",
-                        "uci commit dhcp",
-                        "/etc/init.d/dnsmasq restart",
-                    ]
-                )
+        self.assertSequenceEqual(
+            self.mock_ssh.run.call_args_list,
+            (
+                mock.call(
+                    " && ".join(
+                        (
+                            *_EXPECTED_RESET_CONFIG_CMDS,
+                            "uci set dhcp.lan.dynamicdhcp='0'",
+                            "uci set dhcp.lan.leasetime='120s'",
+                            "uci set dhcp.lan.start='100'",
+                            "uci set dhcp.lan.limit='5'",
+                            "uci set dhcp.lan.ra='server'",
+                            "uci set dhcp.lan.ra_slaac='1'",
+                            "uci set dhcp.lan.preferred_lifetime='5m'",
+                            "uci add_list dhcp.lan.dhcp_option_force='58,3'",
+                            "uci set dhcp.@dnsmasq[0].noping='1'",
+                            "uci set dhcp.broadcast_all='mac'",
+                            "uci set dhcp.broadcast_all.networkid='needs-broadcast'",
+                            "uci set dhcp.broadcast_all.mac='*:*:*:*:*:*'",
+                            "uci commit dhcp",
+                            "/etc/init.d/dnsmasq restart",
+                            "/etc/init.d/odhcpd restart",
+                        )
+                    )
+                ),
+                mock.call("logger 'dnsmasq-dhcp: TEST_START'"),
             ),
+        )
+
+    def test_start_dhcp_with_ipv6_ra_disabled(self) -> None:
+        self.controller.start_dhcp(
+            config=DhcpConfig(lan=Lan(ipv6_ra_enabled=False))
+        )
+
+        self.assertSequenceEqual(
+            self.mock_ssh.run.call_args_list,
+            (
+                mock.call(
+                    " && ".join(
+                        (
+                            *_EXPECTED_RESET_CONFIG_CMDS,
+                            "uci set dhcp.lan.dynamicdhcp='1'",
+                            "uci set dhcp.lan.leasetime='12h'",
+                            "uci set dhcp.lan.ra='disabled'",
+                            "uci set dhcp.lan.ra_slaac='0'",
+                            "uci commit dhcp",
+                            "/etc/init.d/dnsmasq restart",
+                            "/etc/init.d/odhcpd restart",
+                        )
+                    )
+                ),
+                mock.call("logger 'dnsmasq-dhcp: TEST_START'"),
+            ),
+        )
+
+    def test_lan_rejects_preferred_lifetime_when_ra_disabled(self) -> None:
+        with self.assertRaises(ValueError):
+            Lan(ipv6_ra_enabled=False, preferred_lifetime="10m")
+
+    def test_stop_dhcp(self) -> None:
+        self.controller.stop_dhcp()
+
+        self.assertSequenceEqual(
+            self.mock_ssh.run.call_args_list,
+            (mock.call("/etc/init.d/dnsmasq stop && /etc/init.d/odhcpd stop"),),
+        )
+
+    def test_reset_dhcp_config(self) -> None:
+        self.controller.reset_dhcp_config()
+
+        self.assertSequenceEqual(
+            self.mock_ssh.run.call_args_list,
+            (mock.call(_EXPECTED_RESET_CMD),),
         )
 
     def test_get_dhcp_logs_filters_after_last_test_start_marker(self) -> None:

@@ -106,7 +106,7 @@ const_assert_eq!(MAX_VARINT_U64_SIZE, 9);
 /// Maximum serialized size of an `ObjectKey::extent` record:
 /// `object_id` (u64) + `ObjectKeyData::Attribute` tag (1) + `AttributeId` (u64)
 /// + `AttributeKey::Extent` tag (1) + `Extent(Range<u64>)` (2 * u64).
-const MAX_EXTENT_KEY_SERIALIZED_SIZE: usize = MAX_VARINT_U64_SIZE // object_id
+pub(crate) const MAX_EXTENT_KEY_SERIALIZED_SIZE: usize = MAX_VARINT_U64_SIZE // object_id
     + 1 // ObjectKeyData::Attribute discriminant
     + MAX_VARINT_U64_SIZE // attribute_id
     + 1 // AttributeKey::Extent discriminant
@@ -117,7 +117,7 @@ const_assert_eq!(MAX_EXTENT_KEY_SERIALIZED_SIZE, 38);
 /// per-block checksum bytes):
 /// `ObjectValue::Extent` tag (1) + `ExtentValue::Some` tag (1) + `device_offset` (u64)
 /// + `ExtentMode::Cow` tag (1) + `Checksums` byte-slice length (u64) + `key_id` (u64).
-const MAX_EXTENT_VALUE_SERIALIZED_SIZE: usize = 1 // ObjectValue::Extent discriminant
+pub(crate) const MAX_EXTENT_VALUE_SERIALIZED_SIZE: usize = 1 // ObjectValue::Extent discriminant
     + 1 // ExtentValue::Some discriminant
     + MAX_VARINT_U64_SIZE // device_offset
     + 1 // ExtentMode::Cow discriminant

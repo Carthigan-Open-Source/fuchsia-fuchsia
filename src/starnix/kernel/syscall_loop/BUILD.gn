@@ -43,31 +43,14 @@ static_library("restricted_trampoline") {
   deps = [ "//src/starnix/lib/asm_utils" ]
 }
 
-static_library("module_changes_breakpoint") {
-  if (current_cpu == "arm64") {
-    sources = [ "src/breakpoint_arm64.S" ]
-  } else if (current_cpu == "riscv64") {
-    sources = [ "src/breakpoint_riscv64.S" ]
-  } else if (current_cpu == "x64") {
-    sources = [ "src/breakpoint_x64.S" ]
-  }
-  deps = [ "//src/starnix/lib/asm_utils" ]
-  visibility = [
-    ":*",
-    "//src/starnix/kernel/core:*",
-  ]
-}
-
 rustc_library("starnix_syscall_loop") {
   sources = [
+    "src/crash_reporter.rs",
     "src/lib.rs",
     "src/table.rs",
   ]
   edition = "2024"
-  link_deps = [
-    ":module_changes_breakpoint",
-    ":restricted_trampoline",
-  ]
+  link_deps = [ ":restricted_trampoline" ]
   lint_config = "//src/starnix/build:kernel_library_config"
   proc_macro_deps = [ "//third_party/rust_crates:paste" ]
   visibility = [
@@ -75,10 +58,13 @@ rustc_library("starnix_syscall_loop") {
     "//src/starnix/kernel/runner:*",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
     "//sdk/rust/zx",
     "//src/lib/debug/rust",
+    "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
     "//src/lib/trace/rust:trace",
     "//src/starnix/kernel/core",
+    "//src/starnix/lib/crash_throttling",
     "//src/starnix/lib/extended_pstate:lib",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_registers",
@@ -96,33 +82,39 @@ rustc_library("starnix_syscall_loop") {
 
 rustc_test("starnix_syscall_loop_test") {
   sources = [
+    "src/crash_reporter.rs",
     "src/lib.rs",
     "src/table.rs",
   ]
   edition = "2024"
-  link_deps = [
-    ":module_changes_breakpoint",
-    ":restricted_trampoline",
-  ]
+  link_deps = [ ":restricted_trampoline" ]
   proc_macro_deps = [ "//third_party/rust_crates:paste" ]
   deps = [
-    "//sdk/rust/zx",
-    "//src/lib/debug/rust",
-    "//src/lib/trace/rust:trace",
-    "//src/starnix/kernel/core",
-    "//src/starnix/lib/extended_pstate:lib",
-    "//src/starnix/lib/starnix_logging",
-    "//src/starnix/lib/starnix_registers",
-    "//src/starnix/lib/starnix_syscalls",
-    "//src/starnix/lib/starnix_uapi",
-    "//src/starnix/modules/inotify",
-    "//src/starnix/modules/iouring",
-    "//src/starnix/modules/perf",
-    "//src/starnix/modules/syscalls",
-    "//src/starnix/modules/userfaultfd",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:zerocopy",
-  ]
+           "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
+           "//sdk/rust/zx",
+           "//src/lib/debug/rust",
+           "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
+           "//src/lib/trace/rust:trace",
+           "//src/starnix/kernel/core",
+           "//src/starnix/lib/crash_throttling",
+           "//src/starnix/lib/extended_pstate:lib",
+           "//src/starnix/lib/starnix_logging",
+           "//src/starnix/lib/starnix_registers",
+           "//src/starnix/lib/starnix_syscalls",
+           "//src/starnix/lib/starnix_uapi",
+           "//src/starnix/modules/inotify",
+           "//src/starnix/modules/iouring",
+           "//src/starnix/modules/perf",
+           "//src/starnix/modules/syscalls",
+           "//src/starnix/modules/userfaultfd",
+           "//third_party/rust_crates:anyhow",
+           "//third_party/rust_crates:zerocopy",
+         ] +
+         [
+           "//src/lib/fidl/rust/fidl",
+           "//src/lib/fuchsia",
+           "//third_party/rust_crates:futures",
+         ]
   output_name = "starnix_syscall_loop_lib_test"
   exclude_toolchain_tags = [
     "asan",

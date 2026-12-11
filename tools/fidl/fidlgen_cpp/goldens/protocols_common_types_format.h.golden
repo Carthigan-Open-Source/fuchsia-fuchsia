@@ -28,5 +28,50 @@ struct std::formatter<::test_protocols::ErrorEnum> {
     return std::format_to(ctx.out(), "test_protocols::ErrorEnum::{}", output);
   }
 };
+template <>
+struct std::formatter<::test_protocols::FlexibleErrorEnum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_protocols::FlexibleErrorEnum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_protocols::FlexibleErrorEnum::kErrFoo:
+        output = "kErrFoo";
+        break;
+      case ::test_protocols::FlexibleErrorEnum::kErrBar:
+        output = "kErrBar";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_protocols::FlexibleErrorEnum::{}", output);
+  }
+};
+template <>
+struct std::formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError::{}", output);
+  }
+};
+template <>
+struct std::formatter<::test_protocols::CustomErrorEnum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_protocols::CustomErrorEnum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_protocols::CustomErrorEnum::kErrFoo:
+        output = "kErrFoo";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_protocols::CustomErrorEnum::{}", output);
+  }
+};
 
 #endif

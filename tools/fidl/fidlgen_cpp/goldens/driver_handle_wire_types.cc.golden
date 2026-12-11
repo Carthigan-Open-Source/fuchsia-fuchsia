@@ -69,6 +69,41 @@ static_assert(std::is_standard_layout_v<::test_driverhandle::wire::ServerEndWrap
 static_assert(offsetof(::test_driverhandle::wire::ServerEndWrapper, value) == 0);
 static_assert(sizeof(::test_driverhandle::wire::ServerEndWrapper) == ::fidl::TypeTraits<::test_driverhandle::wire::ServerEndWrapper>::kPrimarySize);
 
+void ::test_driverhandle::wire::OptionalDriverEnds::_CloseHandles() {
+  client.reset();
+  server.reset();
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_driverhandle::wire::OptionalDriverEnds, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_driverhandle::wire::OptionalDriverEnds* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (kIsMemcpyCompatible) {
+    memcpy(position.As<void>(), value, sizeof(::test_driverhandle::wire::OptionalDriverEnds));
+  } else {
+    internal::WireCodingTraits<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, true>, IsRecursive>::Encode(encoder, &value->client, position + 0, recursion_depth);
+    internal::WireCodingTraits<::fdf::ServerEnd<::test_driverhandle::DriverProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, true>, IsRecursive>::Encode(encoder, &value->server, position + 4, recursion_depth);
+  }
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_driverhandle::wire::OptionalDriverEnds, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (!Base::are_members_memcpy_compatible) {
+    internal::WireCodingTraits<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, true>, IsRecursive>::Decode(
+        decoder, position + 0, recursion_depth);
+    internal::WireCodingTraits<::fdf::ServerEnd<::test_driverhandle::DriverProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, true>, IsRecursive>::Decode(
+        decoder, position + 4, recursion_depth);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_driverhandle::wire::OptionalDriverEnds, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_driverhandle::wire::OptionalDriverEnds, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_driverhandle::wire::OptionalDriverEnds>);
+static_assert(offsetof(::test_driverhandle::wire::OptionalDriverEnds, client) == 0);
+static_assert(offsetof(::test_driverhandle::wire::OptionalDriverEnds, server) == 4);
+static_assert(sizeof(::test_driverhandle::wire::OptionalDriverEnds) == ::fidl::TypeTraits<::test_driverhandle::wire::OptionalDriverEnds>::kPrimarySize);
+
 void ::test_driverhandle::wire::HandlesInProtocolSendHandlesRequest::_CloseHandles() {
   t._CloseHandles();
 }
@@ -111,6 +146,12 @@ uint64_t fidl::WireTableFrame<::test_driverhandle::wire::T>::ComputeMaxOrdinal()
   if (!fdf_handle_.has_data()) {
     max_ordinal = 2;
   }
+  if (!channel_client_end_.has_data()) {
+    max_ordinal = 3;
+  }
+  if (!channel_server_end_.has_data()) {
+    max_ordinal = 4;
+  }
   return max_ordinal;
 }
 
@@ -132,7 +173,7 @@ void test_driverhandle::wire::T::Init(::fidl::ObjectView<::fidl::WireTableFrame<
 bool ::test_driverhandle::wire::T::IsEmpty() const { return max_ordinal_ == 0; }
 
 bool ::test_driverhandle::wire::T::HasUnknownData() const {
-  if (max_ordinal_ > 2) {
+  if (max_ordinal_ > 4) {
     return true;
   }
   if (frame_ptr_ == nullptr) {
@@ -147,6 +188,12 @@ void ::test_driverhandle::wire::T::_CloseHandles() {
   }
   if (has_fdf_handle()) {
     fdf_handle().reset();
+  }
+  if (has_channel_client_end()) {
+    channel_client_end().reset();
+  }
+  if (has_channel_server_end()) {
+    channel_server_end().reset();
   }
 }
 
@@ -193,6 +240,52 @@ bool test_driverhandle::wire::T::has_fdf_handle() const {
   ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
   frame_ptr_->fdf_handle_.set_data(std::move(elem));
   max_ordinal_ = std::max(max_ordinal_, static_cast<uint64_t>(2));
+  return *this;
+}
+
+::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>& test_driverhandle::wire::T::channel_client_end() const {
+  ZX_ASSERT(has_channel_client_end());
+  return frame_ptr_->channel_client_end_.get_data();
+}
+
+bool test_driverhandle::wire::T::has_channel_client_end() const {
+  return max_ordinal_ >= 3 && frame_ptr_->channel_client_end_.has_data();
+}
+
+::test_driverhandle::wire::T& test_driverhandle::wire::T::clear_channel_client_end() {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->channel_client_end_.clear_data();
+  max_ordinal_ = frame_ptr_->ComputeMaxOrdinal();
+  return *this;
+}
+
+::test_driverhandle::wire::T& test_driverhandle::wire::T::set_channel_client_end(::fidl::ClientEnd<::test_driverhandle::ChannelProtocol> elem) {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->channel_client_end_.set_data(std::move(elem));
+  max_ordinal_ = std::max(max_ordinal_, static_cast<uint64_t>(3));
+  return *this;
+}
+
+::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>& test_driverhandle::wire::T::channel_server_end() const {
+  ZX_ASSERT(has_channel_server_end());
+  return frame_ptr_->channel_server_end_.get_data();
+}
+
+bool test_driverhandle::wire::T::has_channel_server_end() const {
+  return max_ordinal_ >= 4 && frame_ptr_->channel_server_end_.has_data();
+}
+
+::test_driverhandle::wire::T& test_driverhandle::wire::T::clear_channel_server_end() {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->channel_server_end_.clear_data();
+  max_ordinal_ = frame_ptr_->ComputeMaxOrdinal();
+  return *this;
+}
+
+::test_driverhandle::wire::T& test_driverhandle::wire::T::set_channel_server_end(::fidl::ServerEnd<::test_driverhandle::ChannelProtocol> elem) {
+  ZX_DEBUG_ASSERT(frame_ptr_ != nullptr);
+  frame_ptr_->channel_server_end_.set_data(std::move(elem));
+  max_ordinal_ = std::max(max_ordinal_, static_cast<uint64_t>(4));
   return *this;
 }
 
@@ -257,6 +350,48 @@ BuilderImpl& fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, 
   table_.max_ordinal_ = std::max(table_.max_ordinal_, static_cast<uint64_t>(2));
   return *static_cast<BuilderImpl*>(this);
 }
+template <typename BuilderImpl>
+bool fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, BuilderImpl>::has_channel_client_end() const {
+  return table_.has_channel_client_end();
+}
+
+template <typename BuilderImpl>
+void fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, BuilderImpl>::clear_channel_client_end() {
+  table_.clear_channel_client_end();
+}
+
+template <typename BuilderImpl>
+::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>& fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, BuilderImpl>::channel_client_end() const {
+  return table_.channel_client_end();
+}
+template <typename BuilderImpl>
+BuilderImpl& fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, BuilderImpl>::channel_client_end(::fidl::ClientEnd<::test_driverhandle::ChannelProtocol> elem) {
+  ZX_DEBUG_ASSERT(table_.frame_ptr_ != nullptr);
+  table_.frame_ptr_->channel_client_end_.set_data(std::move(elem));
+  table_.max_ordinal_ = std::max(table_.max_ordinal_, static_cast<uint64_t>(3));
+  return *static_cast<BuilderImpl*>(this);
+}
+template <typename BuilderImpl>
+bool fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, BuilderImpl>::has_channel_server_end() const {
+  return table_.has_channel_server_end();
+}
+
+template <typename BuilderImpl>
+void fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, BuilderImpl>::clear_channel_server_end() {
+  table_.clear_channel_server_end();
+}
+
+template <typename BuilderImpl>
+::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>& fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, BuilderImpl>::channel_server_end() const {
+  return table_.channel_server_end();
+}
+template <typename BuilderImpl>
+BuilderImpl& fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, BuilderImpl>::channel_server_end(::fidl::ServerEnd<::test_driverhandle::ChannelProtocol> elem) {
+  ZX_DEBUG_ASSERT(table_.frame_ptr_ != nullptr);
+  table_.frame_ptr_->channel_server_end_.set_data(std::move(elem));
+  table_.max_ordinal_ = std::max(table_.max_ordinal_, static_cast<uint64_t>(4));
+  return *static_cast<BuilderImpl*>(this);
+}
 
 template class fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, ::fidl::WireTableBuilder<::test_driverhandle::wire::T>>;
 template class fidl::internal::WireTableBaseBuilder<::test_driverhandle::wire::T, ::fidl::WireTableExternalBuilder<::test_driverhandle::wire::T>>;
@@ -293,6 +428,12 @@ void fidl::internal::WireCodingTraits<::test_driverhandle::wire::T, ::fidl::inte
       case 1:
         encode_inline_size = ::fidl::internal::WireCodingTraits<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::kInlineSize;
         break;
+      case 2:
+        encode_inline_size = ::fidl::internal::WireCodingTraits<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::kInlineSize;
+        break;
+      case 3:
+        encode_inline_size = ::fidl::internal::WireCodingTraits<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::kInlineSize;
+        break;
     }
     ::fidl::internal::EncodeFn<IsRecursive> encode_fn = nullptr;
     switch (i) {
@@ -301,6 +442,12 @@ void fidl::internal::WireCodingTraits<::test_driverhandle::wire::T, ::fidl::inte
         break;
       case 1:
         encode_fn = ::fidl::internal::MakeEncodeFn<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>();
+        break;
+      case 2:
+        encode_fn = ::fidl::internal::MakeEncodeFn<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>();
+        break;
+      case 3:
+        encode_fn = ::fidl::internal::MakeEncodeFn<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>();
         break;
     }
     WirePosition envelope_position = vector_position + i * sizeof(fidl_envelope_t);
@@ -331,6 +478,12 @@ void fidl::internal::WireCodingTraits<::test_driverhandle::wire::T, ::fidl::inte
       case 1:
         decode_inline_size = ::fidl::internal::WireCodingTraits<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::kInlineSize;
         break;
+      case 2:
+        decode_inline_size = ::fidl::internal::WireCodingTraits<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::kInlineSize;
+        break;
+      case 3:
+        decode_inline_size = ::fidl::internal::WireCodingTraits<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>::kInlineSize;
+        break;
     }
     DecodeFn<IsRecursive> decode_fn = nullptr;
     switch (i) {
@@ -339,6 +492,12 @@ void fidl::internal::WireCodingTraits<::test_driverhandle::wire::T, ::fidl::inte
         break;
       case 1:
         decode_fn = ::fidl::internal::MakeDecodeFn<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>();
+        break;
+      case 2:
+        decode_fn = ::fidl::internal::MakeDecodeFn<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>();
+        break;
+      case 3:
+        decode_fn = ::fidl::internal::MakeDecodeFn<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>, fidl::internal::WireCodingConstraintHandle<ZX_OBJ_TYPE_CHANNEL, ZX_DEFAULT_CHANNEL_RIGHTS, false>, IsRecursive>();
         break;
     }
     ::fidl::internal::WireDecodeOptionalEnvelope(decode_inline_size, decode_fn, decoder, vector_position + i * sizeof(fidl_envelope_t), inner_depth);

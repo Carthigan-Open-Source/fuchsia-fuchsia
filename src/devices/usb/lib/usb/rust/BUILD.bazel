@@ -27,11 +27,11 @@ rustc_library(
         "//src/devices/usb:__subpackages__",
     ],
     deps = [
-        # TODO(https://fxbug.dev/592716448): Revisit migrating from `_rust` to
-        # `_rust_next` once `fuchsia.hardware.usb.*` drivers move off legacy
+        # TODO(https://fxbug.dev/592716448): Revisit migrating from `_rust_common`
+        # to `_rust_next` once `fuchsia.hardware.usb.*` drivers move off legacy
         # Rust FIDL bindings and `fuchsia.hardware.usb.descriptor_rust_next`
         # compiles cleanly.
-        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_rust",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_rust_common",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
     ],

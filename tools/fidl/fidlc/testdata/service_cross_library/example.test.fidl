@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library test.servicecrosslibrary;
+
+using test.servicecrosslibrary.imported;
+
+closed protocol LocalProtocol {
+    strict MethodOnLocal();
+};
+
+service CrossLibraryService {
+    local_member client_end:LocalProtocol;
+    imported_member client_end:test.servicecrosslibrary.imported.ImportedProtocol;
+};

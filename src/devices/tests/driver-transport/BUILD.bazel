@@ -1,0 +1,164 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "fuchsia.driver.transport.test",
+    srcs = ["test.fidl"],
+    contains_drivers = True,
+    deps = ["//zircon/vdso/zx"],
+)
+
+# Transitively #includes headers from dependencies without declaring direct
+# dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    gn_output_name = "driver-transport-test",
+    deps = [
+        ":fuchsia.driver.transport.test_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_hlcpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_unittest_component(
+    name = "driver-transport-test-component",
+    binary = ":test",
+    component_name = "driver-transport-test",
+)
+
+fx_package(
+    name = "driver-transport-test-pkg",
+    package_name = "driver-transport-test",
+    components = [
+        ":child",
+        ":parent",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = ["//src/devices/bin/driver_manager:driver_shared_libraries"],
+    test_components = [":driver-transport-test-component"],
+)
+
+fx_test(
+    name = "driver-transport-test",
+    package = ":driver-transport-test-pkg",
+)
+
+dml_outputs(
+    name = "parent-dml",
+    dml = "meta/parent.dml",
+    driver_name = "parent",
+)
+
+driver_bind_bytecode(
+    name = "parent-driver-bind",
+    dml = ":parent-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "parent-drv",
+    srcs = ["parent-driver.cc"],
+    deps = [
+        ":fuchsia.driver.transport.test_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fdio",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "parent",
+    component_name = "parent",
+    dml = ":parent-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":parent-driver-bind",
+        ":parent-drv",
+    ],
+)
+
+dml_outputs(
+    name = "child-dml",
+    dml = "meta/child.dml",
+    driver_name = "child",
+)
+
+driver_bind_bytecode(
+    name = "child-driver-bind",
+    dml = ":child-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "child-drv",
+    srcs = ["child-driver.cc"],
+    deps = [
+        ":fuchsia.driver.transport.test_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fidl_driver",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "child",
+    component_name = "child",
+    dml = ":child-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":child-driver-bind",
+        ":child-drv",
+    ],
+)

@@ -35,10 +35,8 @@
             availability: "optional",
         },
         {
-            protocol: [ "fuchsia.diagnostics.ArchiveAccessor" ],
-        },
-        {
             protocol: [
+                "fuchsia.diagnostics.ArchiveAccessor",
                 "fuchsia.hwinfo.Device",
                 "fuchsia.power.system.ActivityGovernor",
                 "fuchsia.time.alarms.WakeAlarms",

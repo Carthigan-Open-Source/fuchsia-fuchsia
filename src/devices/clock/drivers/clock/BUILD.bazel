@@ -91,16 +91,22 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         ":common",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
         "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
         "//sdk/lib/async_patterns/testing/cpp",
         "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/resource-vote/cpp:conformance",
         "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/testing/mock-ddk",
         "//src/lib/ddk:ddk-metadata-headers",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
     ],
 )
 

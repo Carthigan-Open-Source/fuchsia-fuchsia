@@ -83,19 +83,47 @@ zx::result<> StorageBackedTransferBuffer::PopulateImpl(
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  auto block_iter = block_iter_provider_->BlockIteratorByNodeIndex(info.node_index);
-  if (block_iter.is_error()) {
-    return block_iter.take_error();
-  }
-
   uint64_t start_block = (info.layout->DataOffset() + offset) / kBlobfsBlockSize;
   uint64_t block_count = fbl::round_up(length, kBlobfsBlockSize) / kBlobfsBlockSize;
 
   TRACE_DURATION("blobfs", "StorageBackedTransferBuffer::Populate", "offset",
                  start_block * kBlobfsBlockSize, "length", block_count * kBlobfsBlockSize);
 
+  std::vector<storage::BufferedOperation> operations;
+  {
+    auto block_iter = block_iter_provider_->BlockIteratorByNodeIndex(info.node_index);
+    if (block_iter.is_error()) {
+      return block_iter.take_error();
+    }
+
+    // Navigate to the start block.
+    zx_status_t status = IterateToBlock(&block_iter.value(), start_block);
+    if (status != ZX_OK) {
+      FX_PLOGS(ERROR, status) << "Failed to navigate to start block " << start_block;
+      return zx::error(status);
+    }
+
+    // Enqueue operations to read in the required blocks to the transfer buffer.
+    const uint64_t data_start = DataStartBlock(txn_manager_->Info());
+    status = StreamBlocks(&block_iter.value(), block_count,
+                          [&](uint64_t vmo_offset, uint64_t dev_offset, uint64_t length) {
+                            operations.push_back({.vmoid = vmoid_.get(),
+                                                  .op = {
+                                                      .type = storage::OperationType::kRead,
+                                                      .vmo_offset = vmo_offset - start_block,
+                                                      .dev_offset = dev_offset + data_start,
+                                                      .length = length,
+                                                  }});
+                            return ZX_OK;
+                          });
+    if (status != ZX_OK) {
+      FX_PLOGS(ERROR, status) << "Failed to enqueue read operations";
+      return zx::error(status);
+    }
+  }
+
   // Pre-commit pages to the VMO. Committing all of the pages at once can make copying data into the
-  // VMO faster
+  // VMO faster.
   if (zx_status_t status =
           vmo_.op_range(ZX_VMO_OP_COMMIT, 0, block_count * kBlobfsBlockSize, nullptr, 0);
       status != ZX_OK) {
@@ -103,34 +131,8 @@ zx::result<> StorageBackedTransferBuffer::PopulateImpl(
     // This is only an optimization, it's fine if it fails.
   }
 
-  // Navigate to the start block.
-  zx_status_t status = IterateToBlock(&block_iter.value(), start_block);
-  if (status != ZX_OK) {
-    FX_PLOGS(ERROR, status) << "Failed to navigate to start block " << start_block;
-    return zx::error(status);
-  }
-
-  std::vector<storage::BufferedOperation> operations;
-  // Enqueue operations to read in the required blocks to the transfer buffer.
-  const uint64_t data_start = DataStartBlock(txn_manager_->Info());
-  status = StreamBlocks(&block_iter.value(), block_count,
-                        [&](uint64_t vmo_offset, uint64_t dev_offset, uint64_t length) {
-                          operations.push_back({.vmoid = vmoid_.get(),
-                                                .op = {
-                                                    .type = storage::OperationType::kRead,
-                                                    .vmo_offset = vmo_offset - start_block,
-                                                    .dev_offset = dev_offset + data_start,
-                                                    .length = length,
-                                                }});
-                          return ZX_OK;
-                        });
-  if (status != ZX_OK) {
-    FX_PLOGS(ERROR, status) << "Failed to enqueue read operations";
-    return zx::error(status);
-  }
-
   // Issue the read.
-  status = txn_manager_->RunRequests(operations, decompression_info);
+  zx_status_t status = txn_manager_->RunRequests(operations, decompression_info);
   if (status != ZX_OK) {
     FX_PLOGS(ERROR, status) << "Failed to transact read operations";
     return zx::error(status);

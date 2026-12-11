@@ -120,6 +120,8 @@ class HitRegion {
   // Hit test interaction accessor.
   fuchsia_ui_composition::HitTestInteraction interaction() const;
 
+  bool operator==(const HitRegion&) const = default;
+
  private:
   // Helper for Infinite().
   explicit HitRegion(fuchsia_ui_composition::HitTestInteraction interaction);

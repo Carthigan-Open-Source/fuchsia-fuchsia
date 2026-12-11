@@ -20,6 +20,7 @@
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
 #include <zircon/time.h>
+#include <zircon/types.h>
 
 #include <algorithm>
 #include <atomic>
@@ -30,6 +31,7 @@
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <fbl/auto_lock.h>
 #include <usb/cdc.h>
 #include <usb/descriptors.h>
 #include <usb/request-cpp.h>
@@ -74,6 +76,38 @@ std::optional<uint64_t> IncrementDelayCapped(std::atomic<uint64_t>& delay_us, ui
     }
   }
   return std::nullopt;
+}
+
+// Tracks synchronous inline UsbReadComplete() re-entry during an active
+// usb_.RequestQueue() call on the same thread so inline errors park instead of
+// recursing unboundedly.
+thread_local usb_cdc_ecm::UsbCdcEcm* g_inline_rx_submit_driver = nullptr;
+
+// Statuses indicating expected disconnect or teardown cancellation.
+bool IsDisconnectOrCanceledUsbStatus(zx_status_t status) {
+  return status == ZX_ERR_IO_NOT_PRESENT || status == ZX_ERR_CANCELED ||
+         status == ZX_ERR_PEER_CLOSED;
+}
+
+// Statuses indicating the device or endpoint pipe is torn down or disconnected.
+bool IsTerminalUsbStatus(zx_status_t status) {
+  return IsDisconnectOrCanceledUsbStatus(status) || status == ZX_ERR_BAD_STATE;
+}
+
+// Statuses indicating an invalid or unsupported request/endpoint or inactive
+// transfer ring; must not be retried.
+bool IsNonRetryableUsbStatus(zx_status_t status) {
+  return status == ZX_ERR_INVALID_ARGS || status == ZX_ERR_NOT_SUPPORTED ||
+         status == ZX_ERR_INTERNAL;
+}
+
+// xHCI returns ZX_ERR_INVALID_ARGS when an endpoint is not marked stalled (for
+// example, on ZX_ERR_IO_INVALID or trailing completions after a prior reset; it
+// also uses ZX_ERR_INVALID_ARGS for invalid device/endpoint arguments).
+// Treat other non-OK statuses (such as ZX_ERR_NOT_SUPPORTED, which cannot clear
+// a host-side halt, or hardware errors) as failed resets.
+bool IsEndpointResetOk(zx_status_t status) {
+  return status == ZX_OK || status == ZX_ERR_INVALID_ARGS;
 }
 
 }  // namespace
@@ -138,6 +172,21 @@ void UsbCdcEcm::Stop(fdf::StopCompleter completer) {
   completer(zx::ok());
 }
 
+bool UsbCdcEcm::ResetTxEndpoint() {
+  ZX_ASSERT(tx_endpoint_.has_value());
+  fdf::debug("Resetting transmit endpoint");
+  const zx_status_t status = usb_.ResetEndpoint(tx_endpoint_->addr);
+  if (IsEndpointResetOk(status)) {
+    return true;
+  }
+  if (IsDisconnectOrCanceledUsbStatus(status)) {
+    fdf::debug("Failed to reset transmit endpoint: {}", zx_status_get_string(status));
+  } else {
+    fdf::warn("Failed to reset transmit endpoint: {}", zx_status_get_string(status));
+  }
+  return false;
+}
+
 std::optional<fdf::StopCompleter> UsbCdcEcm::TakeStopCompleterOnLastRequestLocked() {
   ZX_DEBUG_ASSERT(in_flight_requests_ > 0);
   if (--in_flight_requests_ == 0 && stop_completer_.has_value()) {
@@ -146,45 +195,81 @@ std::optional<fdf::StopCompleter> UsbCdcEcm::TakeStopCompleterOnLastRequestLocke
   return std::nullopt;
 }
 
-void UsbCdcEcm::UpdateOnlineStatus(bool is_online) {
-  fbl::AutoLock lock(&mutex_);
-  if (unbound_) {
-    return;
+void UsbCdcEcm::TakeRxRequestsLocked(usb::RequestQueue<void>* out) {
+  const size_t request_size = usb::Request<>::RequestSize(parent_req_size_);
+  while (auto request = rx_request_pool_.Get(request_size)) {
+    in_flight_requests_++;
+    rx_requests_in_flight_++;
+    out->push(*std::move(request));
   }
-  fbl::AutoLock ethernet_lock(&ethernet_mutex_);
-  if ((is_online && online_) || (!is_online && !online_)) {
-    return;
-  }
+}
 
-  usb_request_complete_callback_t callback = {
+void UsbCdcEcm::UpdateOnlineStatus(bool is_online) {
+  usb::RequestQueue<void> rx_to_queue;
+  {
+    fbl::AutoLock lock(&mutex_);
+    if (unbound_) {
+      return;
+    }
+    fbl::AutoLock ethernet_lock(&ethernet_mutex_);
+    if (!is_online) {
+      if (!online_) {
+        return;
+      }
+      fdf::info("No connection to network");
+      online_ = false;
+      if (ethernet_ifc_.ops) {
+        // Hold locks across non-reentrant ethernet_ifc_status() to synchronize
+        // with EthernetImplStop().
+        ethernet_ifc_status(&ethernet_ifc_, 0);
+      }
+      return;
+    }
+
+    if (!online_) {
+      fdf::info("Connected to network");
+      online_ = true;
+      if (ethernet_ifc_.ops) {
+        // Hold locks across non-reentrant ethernet_ifc_status() to synchronize
+        // with EthernetImplStop().
+        ethernet_ifc_status(&ethernet_ifc_, ETHERNET_STATUS_ONLINE);
+      } else {
+        fdf::warn("Not connected to ethermac interface");
+      }
+    }
+    TakeRxRequestsLocked(&rx_to_queue);
+    if (!rx_to_queue.is_empty()) {
+      // Keep Stop() from cancelling RX until SubmitRxQueue() finishes.
+      rx_requeues_in_progress_++;
+    }
+  }
+  SubmitRxQueue(std::move(rx_to_queue));
+}
+
+void UsbCdcEcm::SubmitRxQueue(usb::RequestQueue<void> rx_to_queue) {
+  if (rx_to_queue.is_empty()) {
+    return;
+  }
+  usb_request_complete_callback_t complete = {
       .callback = [](void* ctx, usb_request_t* request) {
         static_cast<UsbCdcEcm*>(ctx)->UsbReadComplete(request);
       },
       .ctx = this,
   };
-
-  if (is_online) {
-    fdf::info("Connected to network");
-    online_ = true;
-
-    std::optional<usb::Request<>> request;
-    size_t request_size = usb::Request<>::RequestSize(parent_req_size_);
-    while ((request = rx_request_pool_.Get(request_size))) {
-      in_flight_requests_++;
-      usb_.RequestQueue(request->take(), &callback);
+  // Queued without mutex_ and ethernet_mutex_: parent interfaces (such as
+  // usb-composite's UsbInterface on error/teardown) may invoke completions
+  // synchronously inline regardless of request->direct.
+  {
+    auto* prev = std::exchange(g_inline_rx_submit_driver, this);
+    auto restore = fit::defer([prev] { g_inline_rx_submit_driver = prev; });
+    while (auto request = rx_to_queue.pop()) {
+      usb_.RequestQueue(request->take(), &complete);
     }
-
-    if (ethernet_ifc_.ops) {
-      ethernet_ifc_status(&ethernet_ifc_, ETHERNET_STATUS_ONLINE);
-    } else {
-      fdf::warn("Not connected to ethermac interface");
-    }
-  } else {
-    fdf::info("No connection to network");
-    online_ = false;
-    if (ethernet_ifc_.ops) {
-      ethernet_ifc_status(&ethernet_ifc_, 0);
-    }
+  }
+  fbl::AutoLock lock(&mutex_);
+  ZX_DEBUG_ASSERT(rx_requeues_in_progress_ > 0);
+  if (--rx_requeues_in_progress_ == 0) {
+    rx_requeues_done_.Broadcast();
   }
 }
 
@@ -266,7 +351,13 @@ void UsbCdcEcm::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t* netbuf,
     }
   }
 
-  if (!pending_tx_queue_.is_empty()) {
+  if (tx_aborted_) {
+    lock.release();
+    op.Complete(ZX_ERR_UNAVAILABLE);
+    return;
+  }
+
+  if (tx_reset_state_ != TxResetState::kIdle || !pending_tx_queue_.is_empty()) {
     pending_tx_queue_.push(std::move(op));
     return;
   }
@@ -646,45 +737,58 @@ zx_status_t UsbCdcEcm::SendLocked(const eth::BorrowedOperation<void>& op) {
 void UsbCdcEcm::UsbReadComplete(usb_request_t* usb_request) {
   usb::Request<> request(usb_request, parent_req_size_);
   const zx_status_t response_status = request.request()->response.status;
+  const bool inline_error = g_inline_rx_submit_driver == this && response_status != ZX_OK;
 
   if (response_status != ZX_OK) {
     fdf::debug("UsbReadComplete called with status {}", zx_status_get_string(response_status));
   }
 
-  auto request_cleanup = fit::defer([this, &request, response_status]() {
+  auto request_cleanup = fit::defer([this, &request, response_status, inline_error] {
     std::optional<fdf::StopCompleter> completer;
-    bool requeue = false;
+    usb::RequestQueue<void> rx_to_requeue;
     {
       fbl::AutoLock lock(&mutex_);
-      if (unbound_ || response_status == ZX_ERR_IO_NOT_PRESENT ||
-          response_status == ZX_ERR_CANCELED || response_status == ZX_ERR_PEER_CLOSED) {
+      if (unbound_ || inline_error || response_status == ZX_ERR_IO_NOT_PRESENT ||
+          response_status == ZX_ERR_CANCELED || response_status == ZX_ERR_PEER_CLOSED ||
+          response_status == ZX_ERR_BAD_STATE) {
+        ZX_DEBUG_ASSERT(rx_requests_in_flight_ > 0);
+        rx_requests_in_flight_--;
         rx_request_pool_.Add(std::move(request));
+        if (!unbound_ && rx_requests_in_flight_ == 0 && response_status != ZX_ERR_IO_NOT_PRESENT &&
+            response_status != ZX_ERR_CANCELED && response_status != ZX_ERR_PEER_CLOSED) {
+          fbl::AutoLock ethernet_lock(&ethernet_mutex_);
+          if (online_) {
+            fdf::warn("All RX buffers parked after status {}; marking link offline",
+                      zx_status_get_string(response_status));
+            online_ = false;
+            if (ethernet_ifc_.ops) {
+              // Hold locks across non-reentrant ethernet_ifc_status() to
+              // synchronize with EthernetImplStop().
+              ethernet_ifc_status(&ethernet_ifc_, 0);
+            }
+          }
+        }
         if (auto c = TakeStopCompleterOnLastRequestLocked()) {
           completer.emplace(std::move(*c));
         }
       } else {
-        // Stop() waits for in-progress requeues before it cancels the rx endpoint.
+        rx_to_requeue.push(std::move(request));
+        if (response_status == ZX_OK && !rx_request_pool_.is_empty()) {
+          fbl::AutoLock ethernet_lock(&ethernet_mutex_);
+          if (online_) {
+            TakeRxRequestsLocked(&rx_to_requeue);
+          }
+        }
+        // Stop() waits for in-progress requeues before cancelling endpoints.
         rx_requeues_in_progress_++;
-        requeue = true;
       }
     }
-    if (requeue) {
+    if (!rx_to_requeue.is_empty()) {
       if (const uint64_t rx_delay_us = rx_endpoint_delay_.load(std::memory_order_relaxed);
           rx_delay_us > 0) {
         zx_nanosleep(zx_deadline_after(ZX_USEC(rx_delay_us)));
       }
-      usb_request_complete_callback_t complete = {
-          .callback = [](void* ctx, usb_request_t* request) {
-            static_cast<UsbCdcEcm*>(ctx)->UsbReadComplete(request);
-          },
-          .ctx = this,
-      };
-      // Queued without mutex_ held: the HCI may complete the request inline, re-entering here.
-      usb_.RequestQueue(request.take(), &complete);
-      fbl::AutoLock lock(&mutex_);
-      if (--rx_requeues_in_progress_ == 0) {
-        rx_requeues_done_.Broadcast();
-      }
+      SubmitRxQueue(std::move(rx_to_requeue));
     }
     if (completer.has_value()) {
       (*completer)(zx::ok());
@@ -736,43 +840,91 @@ void UsbCdcEcm::UsbReadComplete(usb_request_t* usb_request) {
 
 void UsbCdcEcm::UsbWriteComplete(usb_request_t* usb_request) {
   usb::Request<> request(usb_request, parent_req_size_);
+  const zx_status_t response_status = request.request()->response.status;
 
-  if (request.request()->response.status == ZX_ERR_IO_REFUSED) {
-    fdf::debug("Resetting transmit endpoint");
-    usb_.ResetEndpoint(tx_endpoint_->addr);
-
-  } else if (request.request()->response.status == ZX_ERR_IO_INVALID) {
-    if (std::optional<uint64_t> new_delay = IncrementDelayCapped(
-            tx_endpoint_delay_, kEthernetTransmitDelay, kEthernetMaxTransmitDelay)) {
+  bool needs_reset = false;
+  bool reset_ok = true;
+  if (response_status == ZX_ERR_IO_REFUSED || response_status == ZX_ERR_IO_INVALID) {
+    std::optional<uint64_t> new_delay;
+    {
+      fbl::AutoLock tx_lock(&mutex_);
+      if (!unbound_ && !tx_aborted_) {
+        if (response_status == ZX_ERR_IO_INVALID) {
+          new_delay = IncrementDelayCapped(tx_endpoint_delay_, kEthernetTransmitDelay,
+                                           kEthernetMaxTransmitDelay);
+        }
+        if (tx_reset_state_ == TxResetState::kIdle) {
+          tx_reset_state_ = response_status == ZX_ERR_IO_REFUSED
+                                ? TxResetState::kInProgress
+                                : TxResetState::kNonStallInProgress;
+          needs_reset = true;
+        } else if (response_status == ZX_ERR_IO_REFUSED &&
+                   tx_reset_state_ == TxResetState::kNonStallInProgress) {
+          tx_reset_state_ = TxResetState::kStallQueued;
+        }
+      }
+    }
+    if (new_delay.has_value()) {
       fdf::debug("Slowing down TX requests to {} usec", *new_delay);
     }
-    fdf::debug("Resetting transmit endpoint");
-    usb_.ResetEndpoint(tx_endpoint_->addr);
   }
 
-  // Return transmission buffer to pool
+  // Return transmission buffer to pool, run any TX reset (plus at most one
+  // sequential follow-up stall reset if IO_REFUSED arrived during an
+  // IO_INVALID reset), then drain or abort pending TX.
+  bool log_tx_abort = false;
   std::optional<fdf::StopCompleter> completer;
   std::vector<std::pair<eth::BorrowedOperation<>, zx_status_t>> completed_ops;
-  {
-    fbl::AutoLock tx_lock(&mutex_);
-    tx_request_pool_.Add(std::move(request));
+  for (;;) {
+    if (needs_reset) {
+      reset_ok = ResetTxEndpoint();
+    }
+    {
+      fbl::AutoLock tx_lock(&mutex_);
+      if (needs_reset) {
+        if (reset_ok && !unbound_ && !tx_aborted_ &&
+            tx_reset_state_ == TxResetState::kStallQueued) {
+          tx_reset_state_ = TxResetState::kInProgress;
+          continue;
+        }
+        tx_reset_state_ = TxResetState::kIdle;
+      }
+      tx_request_pool_.Add(std::move(request));
 
-    while (!unbound_ && !pending_tx_queue_.is_empty()) {
-      auto op = pending_tx_queue_.pop().value();
-      zx_status_t status = SendLocked(op);
-      if (status == ZX_ERR_SHOULD_WAIT) {
-        pending_tx_queue_.push_next(std::move(op));
-        break;
+      const bool was_tx_aborted = tx_aborted_;
+      const bool non_retryable = IsNonRetryableUsbStatus(response_status);
+      if (!reset_ok || IsTerminalUsbStatus(response_status) || non_retryable) {
+        tx_aborted_ = true;
+        log_tx_abort =
+            !was_tx_aborted && !unbound_ && (non_retryable || response_status == ZX_ERR_BAD_STATE);
       }
-      completed_ops.emplace_back(std::move(op), status);
-    }
-    if (completed_ops.empty()) {
-      if (auto c = TakeStopCompleterOnLastRequestLocked()) {
-        completer.emplace(std::move(*c));
+      if (!unbound_ && (tx_aborted_ || tx_reset_state_ == TxResetState::kIdle)) {
+        while (std::optional<eth::BorrowedOperation<>> op = pending_tx_queue_.pop()) {
+          if (tx_aborted_) {
+            completed_ops.emplace_back(std::move(*op), ZX_ERR_UNAVAILABLE);
+            continue;
+          }
+          zx_status_t status = SendLocked(*op);
+          if (status == ZX_ERR_SHOULD_WAIT) {
+            pending_tx_queue_.push_next(std::move(*op));
+            break;
+          }
+          completed_ops.emplace_back(std::move(*op), status);
+        }
       }
-    } else {
-      tx_completions_in_progress_ += completed_ops.size();
+      if (completed_ops.empty()) {
+        if (auto c = TakeStopCompleterOnLastRequestLocked()) {
+          completer.emplace(std::move(*c));
+        }
+      } else {
+        tx_completions_in_progress_ += completed_ops.size();
+      }
+      break;
     }
+  }
+  if (log_tx_abort) {
+    fdf::warn("Transmit completion error ({}); aborting any pending TX",
+              zx_status_get_string(response_status));
   }
   if (!completed_ops.empty()) {
     for (auto& [op, status] : completed_ops) {

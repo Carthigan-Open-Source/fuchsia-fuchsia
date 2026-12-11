@@ -428,6 +428,10 @@ pub struct SocketOptions {
     pub ip_options: TcpIpSockOptions,
     /// The user-configured maximum segment size.
     pub user_mss: Option<Mss>,
+    /// Whether Dynamic Right Sizing (DRS) is enabled for the send buffer.
+    ///
+    /// Disabled when the user explicitly sets `SO_SNDBUF`.
+    pub(crate) send_drs_enabled: bool,
 }
 
 impl Default for SocketOptions {
@@ -444,6 +448,9 @@ impl Default for SocketOptions {
             max_syn_retries: DEFAULT_MAX_SYN_RETRIES,
             ip_options: TcpIpSockOptions::default(),
             user_mss: None,
+            // TODO(https://fxbug.dev/450616196): Enable by default once
+            // bindings supports live ring-buffer reallocation.
+            send_drs_enabled: false,
         }
     }
 }

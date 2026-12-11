@@ -22,6 +22,10 @@ struct fidl::ostream::Formatter<::test_protocolpayloads::MainProtocolTwoWayLocal
   static std::ostream& Format(std::ostream& os, const ::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult& value);
 };
 template <>
+struct fidl::ostream::Formatter<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult& value);
+};
+template <>
 struct fidl::ostream::Formatter<::test_protocolpayloads::MainProtocolOneWayAnonRequest> {
   static std::ostream& Format(std::ostream& os, const ::test_protocolpayloads::MainProtocolOneWayAnonRequest& value);
 };
@@ -59,6 +63,8 @@ namespace test_protocolpayloads {
 std::ostream& operator<<(std::ostream& os, const ::test_protocolpayloads::LocalStructPayload& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocolpayloads::MainProtocolOneWayAnonRequest& value);
 

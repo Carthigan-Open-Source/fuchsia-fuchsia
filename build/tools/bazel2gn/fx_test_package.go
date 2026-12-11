@@ -294,7 +294,7 @@ func unskippedTestComponents(call *syntax.CallExpr) ([]string, error) {
 // hand-written GN copy.
 func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName string
-	var testComponents, components, resources, subpackages, visArg *syntax.BinaryExpr
+	var testComponents, components, resources, subpackages, renamedSubpackages, visArg *syntax.BinaryExpr
 	// Build-time package validation attributes (`validate_elf_binaries` maps
 	// to `!disable_elf_binaries_checks` in GN; `validate_structured_config` has
 	// the same name and meaning in both).
@@ -337,6 +337,8 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			resources = binaryExpr
 		case "subpackages":
 			subpackages = binaryExpr
+		case "renamed_subpackages":
+			renamedSubpackages = binaryExpr
 		case "validate_elf_binaries":
 			validateElfBinaries = binaryExpr
 		case "validate_structured_config":
@@ -345,10 +347,9 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			visArg = binaryExpr
 		case fxTestArg:
 			fxTest = binaryExpr.Y.(*syntax.CallExpr)
-		case "renamed_subpackages", "tags", "testonly":
-			// GN test packages are always testonly, Bazel tags have no GN
-			// meaning for test packages, and renamed_subpackages is ignored for
-			// now.
+		case "tags", "testonly":
+			// GN test packages are always testonly, and Bazel tags have no GN
+			// meaning for test packages.
 		default:
 			return nil, fmt.Errorf("bazel2gn doesn't support attribute %q of fx_package with test_components; use # @bazel2gn:skip and write the GN copy by hand", ident.Name)
 		}
@@ -408,6 +409,14 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		body = append(body, lines...)
 	}
 
+	if renamedSubpackages != nil {
+		lines, err := renamedSubpackagesToGN(renamedSubpackages.Y)
+		if err != nil {
+			return nil, fmt.Errorf("converting fx_package %q renamed_subpackages: %v", name, err)
+		}
+		body = append(body, lines...)
+	}
+
 	if validateElfBinaries != nil {
 		rhs, ok := unwrapParenExpr(validateElfBinaries.Y).(*syntax.Ident)
 		if !ok || (rhs.Name != "True" && rhs.Name != "False") {
@@ -443,6 +452,121 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	ret = append(ret, indent(body, 1)...)
 	ret = append(ret, "}")
 	return ret, nil
+}
+
+// renamedSubpackagesToGN converts a Bazel `renamed_subpackages` attribute
+// (a `string_keyed_label_dict` literal or `select()` of dict literals) to GN's
+// `renameable_subpackages` list of `{ name = ..., package = ... }` scopes.
+func renamedSubpackagesToGN(expr syntax.Expr) ([]string, error) {
+	unwrapped := unwrapParenExpr(expr)
+	if isSelectCall(unwrapped) {
+		return selectWithConverterToGN(
+			"renameable_subpackages",
+			"=",
+			unwrapped.(*syntax.CallExpr),
+			renamedSubpackagesDictExprToGN,
+		)
+	}
+	dictExpr, ok := unwrapped.(*syntax.DictExpr)
+	if !ok {
+		return nil, fmt.Errorf("expected dictionary literal or select() for renamed_subpackages, got %T", expr)
+	}
+	lines, err := renamedSubpackagesDictExprToGN(dictExpr)
+	if err != nil {
+		return nil, err
+	}
+	if len(lines) == 2 && lines[0] == "[" && lines[1] == "]" {
+		return nil, nil
+	}
+	lines[0] = "renameable_subpackages = " + lines[0]
+	return lines, nil
+}
+
+// renamedSubpackagesDictExprToGN converts a Bazel `renamed_subpackages`
+// dictionary literal expression to a GN list expression of `{ name, package }`
+// scopes.
+func renamedSubpackagesDictExprToGN(expr syntax.Expr) ([]string, error) {
+	dictExpr, ok := unwrapParenExpr(expr).(*syntax.DictExpr)
+	if !ok {
+		return nil, fmt.Errorf("expected dictionary literal for renamed_subpackages, got %T", expr)
+	}
+
+	ret := []string{"["}
+	for _, entry := range dictExpr.List {
+		dictEntry, ok := entry.(*syntax.DictEntry)
+		if !ok {
+			return nil, fmt.Errorf("unexpected node type in renamed_subpackages dictionary entry: %T", entry)
+		}
+
+		skipped := false
+		for _, node := range []syntax.Node{dictEntry, dictEntry.Key, dictEntry.Value} {
+			shouldSkip, err := hasSkipAnnotation(node)
+			if err != nil {
+				return nil, fmt.Errorf("failed to check skip annotation: %v", err)
+			}
+			if shouldSkip {
+				skipped = true
+				break
+			}
+		}
+		if skipped {
+			continue
+		}
+
+		subpkgName, err := stringLiteralValue(dictEntry.Key)
+		if err != nil {
+			return nil, fmt.Errorf("renamed_subpackages key: %v", err)
+		}
+		if subpkgName == "" {
+			return nil, errors.New("renamed_subpackages key must not be empty")
+		}
+
+		pkgGN, err := renamedSubpackageLabelToGN(dictEntry)
+		if err != nil {
+			return nil, fmt.Errorf("renamed_subpackages value for %q: %v", subpkgName, err)
+		}
+
+		scope := []string{
+			"{",
+			indentPrefix + fmt.Sprintf("name = %s", gnQuoteLiteral(subpkgName)),
+			indentPrefix + fmt.Sprintf("package = %s", pkgGN),
+			"},",
+		}
+		ret = append(ret, indent(scope, 1)...)
+	}
+
+	ret = append(ret, "]")
+	return ret, nil
+}
+
+// renamedSubpackageLabelToGN converts the package label value of a
+// `renamed_subpackages` dict entry to a GN expression, handling
+// `# @bazel2gn:raw_overwrite:` and `# @bazel2gn:path_overwrite:` annotations
+// and applying `bazelDepToGN`.
+func renamedSubpackageLabelToGN(entry *syntax.DictEntry) (string, error) {
+	if raw, ok := overwrittenRawOnAny(entry, entry.Value); ok {
+		return raw, nil
+	}
+	if path, ok := overwrittenPathOnAny(entry, entry.Value); ok {
+		return gnQuote(path), nil
+	}
+	label, err := stringLiteralValue(entry.Value)
+	if err != nil {
+		return "", err
+	}
+	if label == "" {
+		return "", errors.New("subpackage label must not be empty")
+	}
+	lit := &syntax.Literal{
+		Token: syntax.STRING,
+		Raw:   gnQuoteLiteral(label),
+		Value: label,
+	}
+	transformed, err := bazelDepToGN(lit)
+	if err != nil {
+		return "", err
+	}
+	return transformed.(*syntax.Literal).Raw, nil
 }
 
 // logSettingsToGN returns the `log_settings` scope of GN `test_specs` for the

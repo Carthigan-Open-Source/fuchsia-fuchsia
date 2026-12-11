@@ -10,6 +10,7 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "dma-buffer-test-bin",
     srcs = ["dma-buffer-test.cc"],
+    aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
     # TODO(https://fxbug.dev/495789303): Suppress -Wunused-but-set-global on
     # `last_cache_flush_len` in dma-buffer-test.cc (suppressed globally in GN
     # via //build/config:Wno-unused-but-set-variable).

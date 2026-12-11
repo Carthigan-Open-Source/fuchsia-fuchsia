@@ -19,8 +19,6 @@ Error PltUnwinder::Step(Memory* stack, const Registers& current, Registers& next
   switch (current.arch()) {
     case Registers::Arch::kX64:
       return StepX64(stack, current, next);
-    case Registers::Arch::kArm32:
-      return StepArm32(stack, current, next);
     case Registers::Arch::kArm64:
       return StepArm64(stack, current, next);
     case Registers::Arch::kRiscv64:
@@ -54,12 +52,6 @@ void PltUnwinder::AsyncStep(AsyncMemory* stack, const Registers& current,
                                  auto err = StepX64(stack, current, next);
                                  cb(err, std::move(next));
                                });
-      break;
-    }
-    case Registers::Arch::kArm32: {
-      // Arm32 only requires register and module memory access which can be provided synchronously.
-      auto err = StepArm32(stack, current, next);
-      cb(err, std::move(next));
       break;
     }
     case Registers::Arch::kArm64: {
@@ -106,46 +98,6 @@ Error PltUnwinder::StepX64(Memory* stack, const Registers& current, Registers& n
   next = current;
   next.SetPC(ra);
   next.SetSP(sp);
-  return Success();
-}
-
-Error PltUnwinder::StepArm32(Memory* stack, const Registers& current, Registers& next) {
-  // The PLT stub looks like
-  //
-  // 000ce930 <printf@plt>:
-  //   ce930: e28fc600      add     r12, pc, #0, #12
-  //   ce934: e28cca24      add     r12, r12, #36, #20
-  //   ce938: e5bcf44c      ldr     pc, [r12, #0x44c]!
-  //   ce93c: d4 d4 d4 d4   .word   0xd4d4d4d4
-
-  uint64_t lr;
-  if (auto err = current.GetReturnAddress(lr); err.has_err()) {
-    return err;
-  }
-  uint64_t pc;
-  if (auto err = current.GetPC(pc); err.has_err()) {
-    return err;
-  }
-
-  // Check whether the machine instruction is a PLT entry to avoid false positives. The compiler
-  // inserts an invalid instruction encoded as d4d4d4d4 represented in little endian that we use as
-  // a signature.
-  auto loaded_elf_module = module_cache().GetLoadedElfModuleForPc(lr);
-  if (loaded_elf_module.is_error()) {
-    return loaded_elf_module.error_value();
-  }
-  uint32_t instruction;
-  if (auto err = loaded_elf_module->get().binary_memory()->Read((pc & ~0xf) | 0xc, instruction);
-      err.has_err()) {
-    return err;
-  }
-  if (instruction != 0xd4d4d4d4) {
-    return Error("It doesn't look like a PLT trampoline");
-  }
-
-  next = current;
-  next.SetPC(lr);
-  next.Unset(RegisterID::kArm32_lr);
   return Success();
 }
 

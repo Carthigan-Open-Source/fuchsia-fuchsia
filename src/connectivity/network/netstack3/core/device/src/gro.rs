@@ -12,7 +12,7 @@ use assert_matches::assert_matches;
 use derivative::Derivative;
 use net_types::ethernet::Mac;
 use net_types::for_any_ip_version;
-use net_types::ip::{Ip, IpAddress, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
+use net_types::ip::{Ip, IpAddress, IpVersion, IpVersionMarker, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
 use packet::ParsablePacket;
 use packet_formats::ethernet::{EtherType, EthernetFrame, EthernetFrameLengthCheck};
 use packet_formats::ip::{DscpAndEcn, IpExt, IpProto, Ipv4Proto, Ipv6Proto};
@@ -20,6 +20,7 @@ use packet_formats::ipv4::{Ipv4Header, Ipv4Packet, Ipv4PacketRaw};
 use packet_formats::ipv6::ext_hdrs::Ipv6ExtensionHeader;
 use packet_formats::ipv6::{IPV6_FIXED_HDR_LEN, Ipv6Header, Ipv6Packet, Ipv6PacketRaw};
 use packet_formats::tcp::{MAX_OPTIONS_LEN, TcpParseArgs, TcpSegment, TcpSegmentRaw};
+use packet_formats::udp::{UdpPacket, UdpPacketRaw, UdpParseArgs};
 use static_assertions::const_assert;
 
 use netstack3_base::{
@@ -249,6 +250,13 @@ impl IpPacket<'_> {
         }
     }
 
+    fn body_len(&self) -> usize {
+        match self {
+            IpPacket::V4(packet) => packet.body().len(),
+            IpPacket::V6(packet) => packet.body().len(),
+        }
+    }
+
     /// The range of the IP extension headers (see [`GroPacket::ip_ext_hdrs`])
     /// in a frame with this packet's header `offsets`.
     fn ext_hdrs_range(&self, offsets: &HeaderOffsets) -> Range<usize> {
@@ -329,18 +337,37 @@ struct TcpFlowId {
     dst_port: NonZeroU16,
 }
 
+/// UDP flow identifier for GRO matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UdpFlowId {
+    src_port: Option<NonZeroU16>,
+    dst_port: NonZeroU16,
+}
+
 /// Transport layer flow identifier for GRO matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransportFlowId {
     Tcp(TcpFlowId),
+    Udp(UdpFlowId),
 }
 
 fn flag_requires_flush(segment: &TcpSegment<&'_ [u8]>) -> bool {
     segment.syn() || segment.fin() || segment.rst() || segment.urg() || segment.psh()
 }
 
+/// Returns whether `ip` carries trailing padding after `udp`.
+///
+/// Such packets cannot be coalesced: coalescing would interleave a seed's
+/// padding into the merged UDP payload, and GSO resegmentation cannot preserve
+/// per-datagram trailing IP padding (violating the invariant that GSO
+/// reproduces the original packets).
+fn udp_has_trailing_ip_padding(ip: &IpPacket<'_>, udp: &UdpPacket<&'_ [u8]>) -> bool {
+    udp.total_packet_len() != ip.body_len()
+}
+
 enum TransportPacket<'a> {
     Tcp(TcpSegment<&'a [u8]>),
+    Udp(UdpPacket<&'a [u8]>),
 }
 
 impl<'a> TransportPacket<'a> {
@@ -352,7 +379,7 @@ impl<'a> TransportPacket<'a> {
         protocols: GroTransportProtocolConfig,
         context: &mut NetworkParsingContext,
     ) -> Option<TransportPacket<'a>> {
-        let GroTransportProtocolConfig { tcp } = protocols;
+        let GroTransportProtocolConfig { tcp, udp } = protocols;
         match proto {
             IpProto::Tcp => tcp
                 .then(|| {
@@ -364,18 +391,24 @@ impl<'a> TransportPacket<'a> {
                     .map(TransportPacket::Tcp)
                 })
                 .flatten(),
-            // TODO(https://fxbug.dev/555942793): Implement GRO for UDP.
-            IpProto::Udp
-            | IpProto::Ipv4Encap
-            | IpProto::Ipv6Encap
-            | IpProto::Esp
-            | IpProto::Reserved => None,
+            IpProto::Udp => udp
+                .then(|| {
+                    UdpPacket::parse(
+                        transport_view,
+                        UdpParseArgs::with_context(src_ip, dst_ip, context),
+                    )
+                    .ok()
+                    .map(TransportPacket::Udp)
+                })
+                .flatten(),
+            IpProto::Ipv4Encap | IpProto::Ipv6Encap | IpProto::Esp | IpProto::Reserved => None,
         }
     }
 
     fn body(&self) -> &[u8] {
         match self {
             Self::Tcp(tcp) => tcp.body(),
+            Self::Udp(udp) => udp.body(),
         }
     }
 
@@ -386,6 +419,9 @@ impl<'a> TransportPacket<'a> {
     ) -> Result<[u8; 2], TryFromIntError> {
         match self {
             Self::Tcp(tcp) => tcp.recover_payload_partial_sum::<I>(src_ip, dst_ip),
+            Self::Udp(udp) => Ok(udp
+                .recover_payload_partial_sum::<I>(src_ip, dst_ip)?
+                .expect("coalesced UDP packet must be checksummed")),
         }
     }
 
@@ -395,6 +431,10 @@ impl<'a> TransportPacket<'a> {
                 src_port: tcp.src_port(),
                 dst_port: tcp.dst_port(),
             }),
+            Self::Udp(udp) => TransportFlowId::Udp(UdpFlowId {
+                src_port: udp.src_port(),
+                dst_port: udp.dst_port(),
+            }),
         }
     }
 
@@ -403,12 +443,36 @@ impl<'a> TransportPacket<'a> {
     /// failed the merge checks.
     ///
     /// If it need not be flushed, it's eligible to become a new flow.
-    fn flush_if_not_merged(&self) -> bool {
+    fn flush_if_not_merged(&self, ip: &IpPacket<'_>) -> bool {
         match self {
             Self::Tcp(tcp) => {
                 let is_payload_segment = !tcp.body().is_empty();
                 !is_payload_segment || flag_requires_flush(tcp)
             }
+            Self::Udp(udp) => {
+                // A coalesced datagram's checksum is derived from those of the
+                // datagrams it's made of, so they must all carry one. Only IPv4
+                // allows omitting it.
+                // TODO(https://fxbug.dev/555942793): Consider supporting
+                // coalescing flows where all IPv4 datagrams omit a checksum.
+                udp.body().is_empty() || !udp.checksummed() || udp_has_trailing_ip_padding(ip, udp)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn unwrap_tcp(self) -> TcpSegment<&'a [u8]> {
+        match self {
+            Self::Tcp(tcp) => tcp,
+            Self::Udp(_) => panic!("expected TCP packet"),
+        }
+    }
+
+    #[cfg(test)]
+    fn unwrap_udp(self) -> UdpPacket<&'a [u8]> {
+        match self {
+            Self::Udp(udp) => udp,
+            Self::Tcp(_) => panic!("expected UDP packet"),
         }
     }
 }
@@ -537,7 +601,7 @@ impl<'a> GroPacket<'a> {
         // accept another segment, so don't let it establish a flow. This also
         // guarantees that every flow's accumulated transport packet length can
         // be represented in the IP pseudo-header.
-        gro_headroom(frame_len) == 0 || self.transport.flush_if_not_merged()
+        gro_headroom(frame_len) == 0 || self.transport.flush_if_not_merged(&self.ip)
     }
 }
 
@@ -646,10 +710,42 @@ impl TcpFlow {
     }
 }
 
+/// UDP-specific GRO flow state.
+///
+/// UDP carries no protocol-specific matching or accumulation state beyond the
+/// shared fields on [`TransportFlow`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UdpFlow;
+
+impl UdpFlow {
+    fn can_coalesce(&self, ip: &IpPacket<'_>, packet: &UdpPacket<&'_ [u8]>) -> bool {
+        packet.checksummed() && !udp_has_trailing_ip_padding(ip, packet)
+    }
+
+    fn coalesce(&mut self, _packet: &UdpPacket<&'_ [u8]>) -> CoalesceResult {
+        // No-op: unlike TCP, no UDP header field needs to be accumulated across
+        // coalesced datagrams. The length and checksum are updated once in
+        // `finalize`.
+        CoalesceResult::Continue
+    }
+
+    fn finalize(&self, ip: &IpFlow, mut transport_view: &mut [u8], checksum: [u8; 2]) {
+        let udp_len_u16 = u16::try_from(transport_view.len()).expect("UDP length fits in u16");
+        for_any_ip_version!(ip.ip_version(), I, {
+            let mut udp =
+                UdpPacketRaw::parse_mut(&mut transport_view, IpVersionMarker::<I>::default())
+                    .expect("valid UDP header");
+            udp.set_checksum(checksum);
+            udp.set_length(udp_len_u16);
+        });
+    }
+}
+
 /// Protocol-specific transport flow state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TransportProtocolFlow {
     Tcp(TcpFlow),
+    Udp(UdpFlow),
 }
 
 /// Transport-layer flow accumulation state shared across transport protocols.
@@ -658,7 +754,7 @@ struct TransportFlow {
     checksum: [u8; 2],
     /// The total length of the first transport packet in the flow (header, any
     /// options, and payload), i.e. the pseudo header length covered by the
-    /// accumulated `checksum`.
+    /// accumulated `checksum` (and, for UDP, the UDP header's length field).
     ///
     /// The difference between this and the final coalesced length is applied to
     /// the checksum once in `finalize`.
@@ -674,7 +770,7 @@ struct TransportFlow {
     /// the possible exception of the last which is permitted to be shorter.
     ///
     /// This is tracked so that the coalesced packet can be faithfully
-    /// resegmented in the event that it needs to be forwarded.
+    /// resegmented on forwarding (or local delivery for UDP).
     gso_size: NonZeroU16,
     protocol: TransportProtocolFlow,
 }
@@ -691,11 +787,19 @@ impl TransportFlow {
                 tcp.checksum(),
                 TransportProtocolFlow::Tcp(TcpFlow::new(tcp)),
             ),
+            TransportPacket::Udp(udp) => {
+                (udp.total_packet_len(), udp.checksum(), TransportProtocolFlow::Udp(UdpFlow))
+            }
         };
         Self { checksum, orig_len: total_len, len_is_odd: total_len % 2 == 1, gso_size, protocol }
     }
 
-    fn can_coalesce(&self, current_frame_len: usize, packet: &TransportPacket<'_>) -> bool {
+    fn can_coalesce(
+        &self,
+        current_frame_len: usize,
+        ip: &IpPacket<'_>,
+        packet: &TransportPacket<'_>,
+    ) -> bool {
         let Self { checksum: _, orig_len: _, len_is_odd: _, gso_size, protocol } = self;
         let payload_len = packet.body().len();
         // All coalesced packets must have size `gso_size` save for the last,
@@ -708,13 +812,20 @@ impl TransportFlow {
         }
         match (protocol, packet) {
             (TransportProtocolFlow::Tcp(flow), TransportPacket::Tcp(tcp)) => flow.can_coalesce(tcp),
+            (TransportProtocolFlow::Udp(flow), TransportPacket::Udp(udp)) => {
+                flow.can_coalesce(ip, udp)
+            }
+            (TransportProtocolFlow::Tcp(_), TransportPacket::Udp(_))
+            | (TransportProtocolFlow::Udp(_), TransportPacket::Tcp(_)) => {
+                unreachable!("mismatched transport protocols can't match the same flow ID")
+            }
         }
     }
 
     /// Updates the accumulated checksum to cover `packet`'s payload.
     ///
-    /// The pseudo header length is not updated here; it is applied once in
-    /// `finalize`.
+    /// The pseudo header (and UDP header) length is not updated here; it is
+    /// applied once in `finalize`.
     fn update_checksum(&mut self, ip_flow: &IpFlowId, packet: &TransportPacket<'_>) {
         let mut partial_sum = ip_flow.recover_payload_partial_sum(packet);
         // The transport checksum is computed by summing the pseudo-header and
@@ -744,15 +855,19 @@ impl TransportFlow {
         coalesce_into.extend_from_slice(body);
         let proto_result = match (&mut self.protocol, packet) {
             (TransportProtocolFlow::Tcp(flow), TransportPacket::Tcp(tcp)) => flow.coalesce(tcp),
+            (TransportProtocolFlow::Udp(flow), TransportPacket::Udp(udp)) => flow.coalesce(udp),
+            (TransportProtocolFlow::Tcp(_), TransportPacket::Udp(_))
+            | (TransportProtocolFlow::Udp(_), TransportPacket::Tcp(_)) => {
+                unreachable!("mismatched transport protocols can't be coalesced")
+            }
         };
         self.update_checksum(ip_flow, packet);
         self.len_is_odd ^= body.len() % 2 == 1;
 
         // All GRO'd packets must be the same length, save for the last one,
         // which may be shorter. This allows us to pass a single value up the
-        // stack to indicate the original packet size and ensure that we can
-        // resegment along the original packet boundaries if we end up
-        // forwarding the frame.
+        // stack to indicate the original packet size and preserve the original
+        // boundaries for forwarding (or local delivery for UDP).
         let size_result = if body.len() < usize::from(self.gso_size.get()) {
             CoalesceResult::Flush
         } else {
@@ -762,12 +877,12 @@ impl TransportFlow {
     }
 
     /// Finalizes the coalesced transport packet by updating its header with the
-    /// correct checksum and protocol-specific fields (e.g. merged `FIN`/`PSH`
-    /// flags for TCP).
+    /// correct checksum (and merged `FIN`/`PSH` flags for TCP, or length for
+    /// UDP).
     ///
     /// Returns the GSO segment size (the payload length of each coalesced
     /// packet).
-    fn finalize(&self, transport_view: &mut [u8]) -> NonZeroU16 {
+    fn finalize(&self, ip: &IpFlow, transport_view: &mut [u8]) -> NonZeroU16 {
         // By the time the flow is finalized, the view holds exactly the
         // coalesced transport packet: any trailing bytes on the seed frame
         // were trimmed before the first payload was appended.
@@ -787,6 +902,7 @@ impl TransportFlow {
 
         match &self.protocol {
             TransportProtocolFlow::Tcp(tcp_flow) => tcp_flow.finalize(transport_view, checksum),
+            TransportProtocolFlow::Udp(udp_flow) => udp_flow.finalize(ip, transport_view, checksum),
         }
         self.gso_size
     }
@@ -959,6 +1075,13 @@ impl IpFlow {
         }
     }
 
+    fn ip_version(&self) -> IpVersion {
+        match self {
+            Self::Ipv4(_) => IpVersion::V4,
+            Self::Ipv6(_) => IpVersion::V6,
+        }
+    }
+
     fn ipv4_id_mode(&self) -> Option<Ipv4IdMode> {
         match self {
             Self::Ipv4(flow) => Some(flow.ipv4_id_mode()),
@@ -1004,7 +1127,7 @@ impl<T: Eq> GroFlow<T> {
 
     fn can_coalesce(&self, current_frame_len: usize, parsed: &GroPacket<'_>) -> bool {
         self.ip.can_coalesce(&parsed.ip)
-            && self.transport.can_coalesce(current_frame_len, &parsed.transport)
+            && self.transport.can_coalesce(current_frame_len, &parsed.ip, &parsed.transport)
     }
 
     fn coalesce(&mut self, parsed: GroPacket<'_>, coalesce_into: &mut Vec<u8>) -> CoalesceResult {
@@ -1017,7 +1140,7 @@ impl<T: Eq> GroFlow<T> {
         let HeaderOffsets { ip_offset, transport_offset } = self.offsets;
         if self.num_coalesced > 1 {
             self.ip.finalize(&mut view[ip_offset..]);
-            let gso_size = self.transport.finalize(&mut view[transport_offset..]);
+            let gso_size = self.transport.finalize(&self.ip, &mut view[transport_offset..]);
             let ipv4_id_mode = self.ip.ipv4_id_mode();
             // Every coalesced segment carries at least one payload byte and
             // the frame is at most `MAX_GRO_FRAME_LEN` bytes, so the count
@@ -1038,12 +1161,14 @@ impl<T: Eq> GroFlow<T> {
 pub struct GroTransportProtocolConfig {
     /// Whether TCP segments may be coalesced.
     pub tcp: bool,
+    /// Whether UDP datagrams may be coalesced.
+    pub udp: bool,
 }
 
 impl GroTransportProtocolConfig {
     /// Returns a configuration with GRO disabled for all protocols.
     pub const fn none() -> Self {
-        Self { tcp: false }
+        Self { tcp: false, udp: false }
     }
 }
 
@@ -1723,7 +1848,7 @@ mod tests {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use net_declare::{net_ip_v4, net_ip_v6, net_mac};
-    use net_types::ip::{Ipv4, Ipv6};
+    use net_types::ip::{IpAddr, Ipv4, Ipv6};
     use netstack3_base::{CounterCollection as _, NetworkSerializationContext};
     use packet::{Buf, InnerPacketBuilder, NestableSerializer as _, Serializer};
     use packet_formats::arp::{ArpOp, ArpPacketBuilder};
@@ -1814,9 +1939,13 @@ mod tests {
     /// GRO disabled for all protocols.
     const NO_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig::none();
     /// GRO enabled for TCP only.
-    const TCP_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig { tcp: true };
-    /// GRO enabled for all supported protocols.
-    const ALL_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig { tcp: true };
+    const TCP_GRO: GroTransportProtocolConfig =
+        GroTransportProtocolConfig { tcp: true, udp: false };
+    /// GRO enabled for UDP only.
+    const UDP_GRO: GroTransportProtocolConfig =
+        GroTransportProtocolConfig { tcp: false, udp: true };
+    /// GRO enabled for both TCP and UDP.
+    const ALL_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig { tcp: true, udp: true };
 
     /// Wraps `buffer` in an Ethernet GRO input item.
     fn input_item(buffer: TrackedBuffer) -> GroInputItem<TrackedBuffer, GroFrameType> {
@@ -1862,8 +1991,9 @@ mod tests {
 
     /// A transport-over-IP frame to feed to GRO.
     ///
-    /// Construct with [`frame_spec`], [`tcp_v4`], or [`tcp_v6`] and override
-    /// any fields of interest with struct update syntax.
+    /// Construct with [`frame_spec`], [`tcp_v4`], [`tcp_v6`], [`udp_v4`], or
+    /// [`udp_v6`] and override any fields of interest with struct update
+    /// syntax.
     #[derive(Clone, Debug)]
     struct FrameSpec {
         /// The IP version to emit, along with its version-specific fields.
@@ -1894,11 +2024,18 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum TransportSpec {
         Tcp(TcpSegmentSpec),
+        Udp(UdpDatagramSpec),
     }
 
     impl From<TcpSegmentSpec> for TransportSpec {
         fn from(spec: TcpSegmentSpec) -> Self {
             Self::Tcp(spec)
+        }
+    }
+
+    impl From<UdpDatagramSpec> for TransportSpec {
+        fn from(spec: UdpDatagramSpec) -> Self {
+            Self::Udp(spec)
         }
     }
 
@@ -1939,6 +2076,22 @@ mod tests {
         }
     }
 
+    /// The UDP-specific fields of a [`FrameSpec`].
+    #[derive(Clone, Copy, Debug)]
+    struct UdpDatagramSpec {
+        src_port: NonZeroU16,
+        /// Whether to emit a computed UDP checksum (only IPv4 allows omitting it).
+        checksummed: bool,
+        /// Trailing bytes appended after the UDP datagram inside the IP payload.
+        trailing_ip_padding: &'static [u8],
+    }
+
+    impl Default for UdpDatagramSpec {
+        fn default() -> Self {
+            Self { src_port: TEST_SRC_PORT, checksummed: true, trailing_ip_padding: &[] }
+        }
+    }
+
     fn frame_spec(
         ip: IpSpec,
         transport: impl Into<TransportSpec>,
@@ -1971,6 +2124,16 @@ mod tests {
     /// Returns a default IPv6 TCP frame carrying `payload` at `seq`.
     fn tcp_v6(seq: u32, payload: &'static [u8]) -> FrameSpec {
         frame_spec(v6(), tcp(seq), payload)
+    }
+
+    /// Returns a default IPv4 UDP frame carrying `payload`.
+    fn udp_v4(payload: &'static [u8]) -> FrameSpec {
+        frame_spec(v4(), UdpDatagramSpec::default(), payload)
+    }
+
+    /// Returns a default IPv6 UDP frame carrying `payload`.
+    fn udp_v6(payload: &'static [u8]) -> FrameSpec {
+        frame_spec(v6(), UdpDatagramSpec::default(), payload)
     }
 
     fn serialize_tcp<A: IpAddress>(
@@ -2009,6 +2172,36 @@ mod tests {
         }
     }
 
+    fn serialize_udp<A: IpAddress>(
+        UdpDatagramSpec { src_port, checksummed, trailing_ip_padding }: UdpDatagramSpec,
+        src: A,
+        dst: A,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut udp_bytes = if checksummed {
+            let udp = UdpPacketBuilder::new(src, dst, Some(src_port), TEST_DST_PORT);
+            Buf::new(payload.to_vec(), ..)
+                .wrap_in(udp)
+                .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                .unwrap()
+                .unwrap_b()
+                .into_inner()
+        } else {
+            let (IpAddr::V4(src), IpAddr::V4(dst)) = (src.into(), dst.into()) else {
+                panic!("only IPv4 allows omitting the UDP checksum");
+            };
+            let udp = UdpPacketBuilder::new_unchecksummed(src, dst, Some(src_port), TEST_DST_PORT);
+            Buf::new(payload.to_vec(), ..)
+                .wrap_in(udp)
+                .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                .unwrap()
+                .unwrap_b()
+                .into_inner()
+        };
+        udp_bytes.extend_from_slice(trailing_ip_padding);
+        udp_bytes
+    }
+
     fn serialize_transport<A: IpAddress>(
         transport: TransportSpec,
         src: A,
@@ -2017,6 +2210,7 @@ mod tests {
     ) -> Vec<u8> {
         match transport {
             TransportSpec::Tcp(spec) => serialize_tcp(spec, src, dst, payload),
+            TransportSpec::Udp(spec) => serialize_udp(spec, src, dst, payload),
         }
     }
 
@@ -2052,6 +2246,7 @@ mod tests {
 
             let proto = match transport {
                 TransportSpec::Tcp(_) => IpProto::Tcp,
+                TransportSpec::Udp(_) => IpProto::Udp,
             };
 
             match ip_spec {
@@ -2202,7 +2397,7 @@ mod tests {
             let IpFlowId::Ipv6(Ipv6FlowId { flowlabel, .. }) = parsed.flow_id.ip else {
                 panic!("expected IPv6 packet");
             };
-            let TransportPacket::Tcp(tcp) = parsed.transport;
+            let tcp = parsed.transport.unwrap_tcp();
             output.push((flowlabel, tcp.body().to_vec()));
         }
         drop(gro);
@@ -2254,7 +2449,7 @@ mod tests {
             let IpFlowId::Ipv6(Ipv6FlowId { flowlabel, .. }) = parsed.flow_id.ip else {
                 panic!("expected IPv6 packet");
             };
-            let TransportPacket::Tcp(tcp) = parsed.transport;
+            let tcp = parsed.transport.unwrap_tcp();
             output.push((flowlabel, tcp.body().to_vec()));
         }
         drop(gro);
@@ -2447,8 +2642,10 @@ mod tests {
         vec![FrameSpec { min_body_len: 70, ..tcp_v6(200, b"c") }, tcp_v6(201, b"ipv6_normal")],
         vec![b"c", b"ipv6_normal"]; "unmerged_padded_ipv6_frame_is_emitted_verbatim")]
     #[test_case(
-        vec![tcp_v4(100, b"short"), tcp_v4(105, b"longer_payload")],
-        vec![b"short", b"longer_payload"]; "payload_larger_than_gso_size_flushes")]
+        vec![tcp_v4(100, b"short"), tcp_v4(105, b"longer_1"), tcp_v4(113, b"longer_2")],
+        vec![b"short", b"longer_1longer_2"];
+        "payload_larger_than_gso_size_flushes_and_seeds_new_flow"
+    )]
     #[test_case(
         vec![tcp_v4(100, b"data"), tcp_v4(104, b"")],
         vec![b"data", b""]; "empty_payload_in_active_flow_flushes")]
@@ -2494,7 +2691,7 @@ mod tests {
 
         for (index, ((frame, _), payload)) in output.iter().zip(expected.iter()).enumerate() {
             let parsed = parse_frame(&frame[..]);
-            let TransportPacket::Tcp(tcp) = parsed.transport;
+            let tcp = parsed.transport.unwrap_tcp();
             assert_eq!(tcp.body(), *payload, "frame {index}");
         }
     }
@@ -2527,7 +2724,7 @@ mod tests {
         let payloads = output
             .iter()
             .map(|frame| {
-                let TransportPacket::Tcp(tcp) = parse_frame(frame).transport;
+                let tcp = parse_frame(frame).transport.unwrap_tcp();
                 tcp.body().to_vec()
             })
             .collect::<Vec<_>>();
@@ -2552,7 +2749,7 @@ mod tests {
         let len = ip + IPV6_PAYLOAD_LEN_BYTE_RANGE.start..ip + IPV6_PAYLOAD_LEN_BYTE_RANGE.end;
         assert_eq!(output[..len.start], seed[..len.start]);
         assert_eq!(output[len.end..end], seed[len.end..end]);
-        let TransportPacket::Tcp(tcp) = parsed.transport;
+        let tcp = parsed.transport.unwrap_tcp();
         assert_eq!(tcp.body(), b"hello world");
     }
 
@@ -2602,7 +2799,7 @@ mod tests {
         let output = assert_matches!(&output[..], [(output, _)] => output);
 
         let parsed = parse_frame(output);
-        let TransportPacket::Tcp(tcp) = parsed.transport;
+        let tcp = parsed.transport.unwrap_tcp();
         assert_eq!(tcp.body(), b"hello world");
         assert_eq!(tcp.seq_num(), 100);
         assert_eq!(tcp.ack_num(), Some(1000));
@@ -2620,7 +2817,7 @@ mod tests {
         let output = assert_matches!(&output[..], [(output, _)] => output);
 
         let parsed = parse_frame(output);
-        let TransportPacket::Tcp(tcp) = parsed.transport;
+        let tcp = parsed.transport.unwrap_tcp();
         assert_eq!(tcp.body(), b"data fin");
         assert!(tcp.fin());
     }
@@ -3197,12 +3394,10 @@ mod tests {
     }
 
     #[test]
-    fn gro_ineligible_non_tcp_transport_proto() {
-        let udp =
-            UdpPacketBuilder::new(Ipv4::SRC_IP, Ipv4::DST_IP, Some(TEST_SRC_PORT), TEST_DST_PORT);
+    fn gro_ineligible_transport_proto() {
+        let ip = Ipv4PacketBuilder::new(Ipv4::SRC_IP, Ipv4::DST_IP, 64, Ipv4Proto::Icmp);
         let packet = Buf::new(TEST_PAYLOAD.to_vec(), ..)
-            .wrap_in(udp)
-            .wrap_in(Ipv4::ip_builder(IpProto::Udp))
+            .wrap_in(ip)
             .wrap_in(ethernet_builder::<Ipv4>())
             .serialize_vec_outer(&mut NetworkSerializationContext::default())
             .unwrap()
@@ -3213,6 +3408,215 @@ mod tests {
         assert!(
             GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
         );
+    }
+
+    /// Runs UDP GRO over datagrams carrying `payloads` and returns the
+    /// payloads of the emitted datagrams, verifying their checksums, along
+    /// with the emitted GSO metadata.
+    fn run_udp_gro(
+        ip_version: IpVersion,
+        payloads: &[&'static str],
+        protocols: GroTransportProtocolConfig,
+    ) -> Vec<(Vec<u8>, Option<GsoInfo>)> {
+        let make_frame = match ip_version {
+            IpVersion::V4 => udp_v4,
+            IpVersion::V6 => udp_v6,
+        };
+        let frames: Vec<_> = payloads.iter().map(|p| make_frame(p.as_bytes())).collect();
+        run_gro(&frames, protocols)
+            .into_iter()
+            .map(|(frame, gso_info)| {
+                let parsed = parse_frame(&frame);
+                let udp = parsed.transport.unwrap_udp();
+                assert_eq!(udp.total_packet_len(), frame.len() - parsed.offsets.transport_offset);
+                (udp.body().to_vec(), gso_info)
+            })
+            .collect()
+    }
+
+    #[test_case(&["abcd", "efgh", "ij"], &["abcdefghij"]; "coalesces_with_shorter_last")]
+    #[test_case(&["abcd", "efgh"], &["abcdefgh"]; "coalesces_equal_sizes")]
+    #[test_case(&["abc", "def", "g"], &["abcdefg"]; "coalesces_odd_lengths")]
+    #[test_case(
+        &["ab", "cde", "fgh"],
+        &["ab", "cdefgh"];
+        "larger_than_gso_size_flushes_and_seeds_new_flow"
+    )]
+    #[test_case(&["abcd", "ef", "ghij"], &["abcdef", "ghij"]; "shorter_datagram_terminates_flow")]
+    #[test_case(&["abcd", "", "efgh"], &["abcd", "", "efgh"]; "empty_datagram_flushes")]
+    fn gro_udp_coalescing(datagrams: &[&'static str], expected: &[&str]) {
+        for ip_version in [IpVersion::V4, IpVersion::V6] {
+            let output: Vec<_> =
+                run_udp_gro(ip_version, datagrams, UDP_GRO).into_iter().map(|(p, _)| p).collect();
+            let expected: Vec<_> = expected.iter().map(|p| p.as_bytes().to_vec()).collect();
+            assert_eq!(output, expected, "{ip_version:?}");
+        }
+    }
+
+    #[test_case(IpVersion::V4)]
+    #[test_case(IpVersion::V6)]
+    fn gro_udp_gso_info_metadata(ip_version: IpVersion) {
+        let output = run_udp_gro(ip_version, &["abcd", "efgh", "ij"], UDP_GRO);
+        let ipv4_id_mode = match ip_version {
+            IpVersion::V4 => Some(Ipv4IdMode::Fixed),
+            IpVersion::V6 => None,
+        };
+        assert_eq!(
+            output,
+            vec![(
+                b"abcdefghij".to_vec(),
+                Some(GsoInfo {
+                    gso_size: NonZeroU16::new(4).unwrap(),
+                    gso_segs: NonZeroU16::new(3).unwrap(),
+                    ipv4_id_mode,
+                })
+            )]
+        );
+    }
+
+    #[test]
+    fn gro_udp_disabled_emits_every_frame_unchanged() {
+        let frames = [udp_v4(b"abcd"), udp_v4(b"efgh")];
+        let output = run_gro(&frames, TCP_GRO);
+        assert_eq!(output, frames.iter().map(|f| (f.build(), None)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn gro_udp_port_mismatch_uses_separate_flows() {
+        let other_port = NonZeroU16::new(TEST_SRC_PORT.get() + 1).unwrap();
+        let other = |payload| {
+            frame_spec(
+                v4(),
+                UdpDatagramSpec { src_port: other_port, ..Default::default() },
+                payload,
+            )
+        };
+        let frames = [udp_v4(b"abcd"), other(b"efgh"), udp_v4(b"ijkl"), other(b"mnop")];
+        let output: Vec<_> = run_gro(&frames, UDP_GRO)
+            .into_iter()
+            .map(|(frame, gso_info)| {
+                let udp = parse_frame(&frame).transport.unwrap_udp();
+                (udp.src_port(), udp.body().to_vec(), gso_info.is_some())
+            })
+            .collect();
+        assert_eq!(
+            output,
+            vec![
+                (Some(TEST_SRC_PORT), b"abcdijkl".to_vec(), true),
+                (Some(other_port), b"efghmnop".to_vec(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn gro_udp_ineligible_without_checksum() {
+        // IPv4 allows UDP datagrams without a checksum, which can't be
+        // coalesced and must flush any active flow in-order rather than
+        // overtaking buffered datagrams.
+        let unchecksummed = |payload| {
+            frame_spec(v4(), UdpDatagramSpec { checksummed: false, ..Default::default() }, payload)
+        };
+        let frames = [unchecksummed(b"abcd"), unchecksummed(b"efgh")];
+        let output = run_gro(&frames, UDP_GRO);
+        assert_eq!(output, frames.iter().map(|f| (f.build(), None)).collect::<Vec<_>>());
+
+        let interleaved = [udp_v4(b"1111"), unchecksummed(b"2222"), udp_v4(b"3333")];
+        let output = run_gro(&interleaved, UDP_GRO);
+        assert_eq!(output, interleaved.iter().map(|f| (f.build(), None)).collect::<Vec<_>>());
+    }
+
+    #[test_case(IpVersion::V4)]
+    #[test_case(IpVersion::V6)]
+    fn gro_udp_zero_checksum_converted_to_all_ones(ip_version: IpVersion) {
+        let build_udp_frame = |payload: &[u8]| {
+            for_any_ip_version!(ip_version, I, {
+                Buf::new(payload.to_vec(), ..)
+                    .wrap_in(UdpPacketBuilder::new(
+                        I::SRC_IP,
+                        I::DST_IP,
+                        Some(TEST_SRC_PORT),
+                        TEST_DST_PORT,
+                    ))
+                    .wrap_in(I::ip_builder(IpProto::Udp))
+                    .wrap_in(ethernet_builder::<I>())
+                    .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                    .unwrap()
+                    .into_inner()
+                    .as_ref()
+                    .to_vec()
+            })
+        };
+        let run = |payloads: &[&[u8]]| {
+            let items: Vec<_> = payloads
+                .iter()
+                .map(|p| input_item(TrackedBuffer::new(build_udp_frame(p), true)))
+                .collect();
+            let counters = GroCounters::default();
+            let mut storage = GroBufferStorage::new();
+            let mut gro = storage.coalesce(items.into_iter(), UDP_GRO, &counters);
+            let mut output = Vec::new();
+            while let Some(mut item) = gro.next() {
+                output.push((item.buffers.slice_mut().to_vec(), item.gso_info));
+            }
+            output
+        };
+
+        // Coalesce two zero-filled 4-byte datagrams to find the base checksum.
+        let base_output = run(&[&[0; 4], &[0; 4]]);
+        let (base_frame, _) = assert_matches!(&base_output[..], [item] => item);
+        let udp = parse_frame(base_frame).transport.unwrap_udp();
+        let base_csum = udp.checksum();
+
+        // Placing `base_csum` into the second datagram's first two bytes adds
+        // `base_csum = ~S` to the 1's-complement sum `S`, driving the computed
+        // checksum to `0x0000`, which RFC 768 requires transmitting as `0xFFFF`.
+        let crafted_payload = [base_csum[0], base_csum[1], 0, 0];
+        let output = run(&[&[0; 4], &crafted_payload]);
+        assert_eq!(output.len(), 1);
+        let (frame, gso_info) = &output[0];
+        assert!(gso_info.is_some());
+        let udp = parse_frame(frame).transport.unwrap_udp();
+        assert_eq!(udp.checksum(), [0xFF, 0xFF]);
+    }
+
+    #[test_case(IpVersion::V4)]
+    #[test_case(IpVersion::V6)]
+    fn gro_udp_ineligible_with_ip_padding(ip_version: IpVersion) {
+        let ip = match ip_version {
+            IpVersion::V4 => v4(),
+            IpVersion::V6 => v6(),
+        };
+        let make_frame = |payload| frame_spec(ip, UdpDatagramSpec::default(), payload);
+        // Build a UDP packet with trailing IP padding (UDP length < IP payload
+        // length).
+        let padded = frame_spec(
+            ip,
+            UdpDatagramSpec { trailing_ip_padding: b"pad!", ..Default::default() },
+            b"abcd",
+        );
+        let padded_bytes = padded.build();
+        let parsed = parse_frame(&padded_bytes);
+        assert!(parsed.flush_if_not_merged(padded_bytes.len()));
+
+        // A padded UDP packet cannot seed a GRO flow or merge into an active
+        // one, and flushes any active flow in-order.
+        let frames = [padded.clone(), make_frame(b"1234"), padded, make_frame(b"5678")];
+        let output = run_gro(&frames, UDP_GRO);
+        assert_eq!(output, frames.iter().map(|f| (f.build(), None)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn gro_tcp_and_udp_flows_are_kept_separate() {
+        let frames = [tcp_v4(100, b"tcp1"), udp_v4(b"udp1"), tcp_v4(104, b"tcp2"), udp_v4(b"udp2")];
+        let output = run_gro(&frames, ALL_GRO);
+        let payloads: Vec<_> = output
+            .iter()
+            .map(|(frame, _)| match parse_frame(frame).transport {
+                TransportPacket::Tcp(tcp) => tcp.body().to_vec(),
+                TransportPacket::Udp(udp) => udp.body().to_vec(),
+            })
+            .collect();
+        assert_eq!(payloads, vec![b"tcp1tcp2".to_vec(), b"udp1udp2".to_vec()]);
     }
 
     #[test]
@@ -3255,9 +3659,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn upgrades_csum_offload_on_verified_tcp() {
-        let packet = build_ethernet_tcp_packet::<Ipv4>();
+    #[test_case(IpProto::Tcp, TCP_GRO, true; "tcp_enabled")]
+    #[test_case(IpProto::Tcp, UDP_GRO, false; "tcp_disabled")]
+    #[test_case(IpProto::Udp, UDP_GRO, true; "udp_enabled")]
+    #[test_case(IpProto::Udp, TCP_GRO, false; "udp_disabled")]
+    fn csum_offload_reflects_protocol_gro_enabled(
+        proto: IpProto,
+        protocols: GroTransportProtocolConfig,
+        expect_verified: bool,
+    ) {
+        let packet = match proto {
+            IpProto::Tcp => build_ethernet_tcp_packet::<Ipv4>(),
+            IpProto::Udp => udp_v4(b"hello").build(),
+            other => unreachable!("unexpected protocol {other:?}"),
+        };
         let items: Vec<GroInputItem<TrackedBuffer, GroFrameType>> = vec![GroInputItem {
             buffer: TrackedBuffer::new(packet, true),
             target: GroFrameType::Ethernet,
@@ -3266,12 +3681,14 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, TCP_GRO);
+        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, protocols);
         let item = gro.next().unwrap();
-        assert_eq!(
-            item.checksum_offload,
+        let expected = if expect_verified {
             ChecksumRxOffloading::Offloaded(Some(NonZeroU16::new(1).unwrap()))
-        );
+        } else {
+            ChecksumRxOffloading::default()
+        };
+        assert_eq!(item.checksum_offload, expected);
     }
 
     #[test]

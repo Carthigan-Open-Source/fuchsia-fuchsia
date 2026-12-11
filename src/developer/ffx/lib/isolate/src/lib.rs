@@ -10,9 +10,10 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 use tempfile::TempDir;
 use thiserror::Error;
+
+const FUCHSIA_DEVICE_ADDR_ENV: &str = "FUCHSIA_DEVICE_ADDR";
 
 /// Where to search for ffx and subtools, based on either being part of an
 /// ffx command (like `ffx self-test`) or being part of the build (using the
@@ -196,12 +197,6 @@ impl Isolate {
         let sdk_config = search.sdk_config();
         let log_dir = get_log_dir(&tmpdir);
         create_directories(&log_dir, &tmpdir)?;
-        let mut target_addr = None;
-        if let Some(addr) =
-            std::env::var("FUCHSIA_DEVICE_ADDR").ok().filter(|addr| !addr.is_empty())
-        {
-            target_addr = Option::Some(Cow::Owned(addr + ":0"));
-        }
         let mut log_config: Value = env_context
             .get::<Value, _>("log")
             .ok()
@@ -212,7 +207,7 @@ impl Isolate {
             obj.insert("enabled".to_string(), Value::Bool(true));
         }
 
-        let user_config = UserConfig::for_test(log_config, target_addr, search_paths, sdk_config);
+        let user_config = UserConfig::for_test(log_config, search_paths, sdk_config);
         let user_config_str = serde_json::to_string(&user_config)?;
         std::fs::write(tmpdir.path().join(".ffx_user_config.json"), user_config_str)
             .map_err(|e| IsolateError::WriteFile(tmpdir.path().join(".ffx_user_config.json"), e))?;
@@ -263,6 +258,19 @@ impl Isolate {
         // ensure that the isolate has a viable key path.
         let _ =
             env_vars.insert("FUCHSIA_SSH_KEY".to_owned(), ssh_key.to_string_lossy().to_string());
+
+        // Propagate FUCHSIA_DEVICE_ADDR so isolated ffx picks it up as its
+        // default target via `target.default` (which accepts any `TargetAddr`,
+        // such as an IP, `usb:cid:N`, `vsock:cid:N`, or `uart:...`), rather
+        // than writing an IP-only manual target into config.
+        if let Some(addr) = env_context
+            .env_var(FUCHSIA_DEVICE_ADDR_ENV)
+            .ok()
+            .or_else(|| std::env::var(FUCHSIA_DEVICE_ADDR_ENV).ok())
+            .filter(|addr| !addr.trim().is_empty())
+        {
+            let _ = env_vars.insert(FUCHSIA_DEVICE_ADDR_ENV.to_owned(), addr);
+        }
 
         let env_ctx = ffx_config::EnvironmentContext::isolated(
             env_context.exe_kind(),
@@ -353,7 +361,6 @@ impl Isolate {
 struct UserConfig<'a> {
     log: Value,
     test: UserConfigTest,
-    targets: UserConfigTargets<'a>,
     ffx: UserConfigFfx<'a>,
     sdk: Option<FfxSdkConfig>,
 }
@@ -370,26 +377,15 @@ struct UserConfigTest {
     is_isolated: bool,
 }
 
-#[derive(Serialize, Debug)]
-struct UserConfigTargets<'a> {
-    manual: HashMap<Cow<'a, str>, Option<SystemTime>>,
-}
-
 impl<'a> UserConfig<'a> {
     fn for_test(
         log: Value,
-        target: Option<Cow<'a, str>>,
         subtool_search_paths: Vec<Cow<'a, Path>>,
         sdk: Option<FfxSdkConfig>,
     ) -> Self {
-        let mut manual_targets = HashMap::new();
-        if !target.is_none() {
-            manual_targets.insert(target.unwrap(), None);
-        }
         Self {
             log,
             test: UserConfigTest { is_isolated: true },
-            targets: UserConfigTargets { manual: manual_targets },
             ffx: UserConfigFfx { subtool_search_paths },
             sdk,
         }
@@ -413,21 +409,15 @@ impl<'a> FfxEnvConfig<'a> {
 mod tests {
     use super::*;
     use ffx_config::ConfigMap;
+    use ffx_config::keys::TARGET_DEFAULT_KEY;
     use serde_json::json;
+    use std::ffi::OsStr;
 
-    #[fuchsia::test]
-    async fn test_log_config_propagation() {
-        let env_vars = HashMap::new();
-        let mut config_map = ConfigMap::new();
-        config_map.insert(
-            "log".to_string(),
-            json!({
-                "level": "debug",
-                "rotations": 42,
-                "rotate_size": 12345,
-            }),
-        );
-
+    async fn create_test_isolate(
+        name: &str,
+        env_vars: HashMap<String, String>,
+        config_map: ConfigMap,
+    ) -> (Isolate, TempDir) {
         let parent_context = EnvironmentContext::isolated(
             ffx_config::environment::ExecutableKind::Test,
             std::env::current_dir().unwrap(),
@@ -445,7 +435,7 @@ mod tests {
 
         let ffx_path = tempdir.path().join("ffx");
         let isolate = Isolate::new_with_search(
-            "test_propagation",
+            name,
             SearchContext::Runtime { ffx_path, sdk_root: None, subtool_search_paths: vec![] },
             ssh_key,
             &parent_context,
@@ -453,9 +443,31 @@ mod tests {
         .await
         .unwrap();
 
+        (isolate, tempdir)
+    }
+
+    fn read_user_config(isolate: &Isolate) -> Value {
         let user_config_path = isolate.dir().join(".ffx_user_config.json");
         let user_config_str = std::fs::read_to_string(&user_config_path).unwrap();
-        let user_config: Value = serde_json::from_str(&user_config_str).unwrap();
+        serde_json::from_str(&user_config_str).unwrap()
+    }
+
+    #[fuchsia::test]
+    async fn test_log_config_propagation() {
+        let mut config_map = ConfigMap::new();
+        config_map.insert(
+            "log".to_string(),
+            json!({
+                "level": "debug",
+                "rotations": 42,
+                "rotate_size": 12345,
+            }),
+        );
+
+        let (isolate, _tempdir) =
+            create_test_isolate("test_propagation", HashMap::new(), config_map).await;
+
+        let user_config = read_user_config(&isolate);
 
         let log = user_config.get("log").unwrap();
         assert_eq!(log["enabled"], true);
@@ -463,5 +475,87 @@ mod tests {
         assert_eq!(log["rotations"], 42);
         assert_eq!(log["rotate_size"], 12345);
         assert_eq!(log["dir"], isolate.log_dir().to_str().unwrap());
+    }
+
+    #[fuchsia::test]
+    async fn test_device_addr_propagation() {
+        let addrs = [
+            "192.168.1.1",
+            "127.0.0.1:8022",
+            "fe80::1",
+            "[fe80::1%lo]:22",
+            "usb:cid:42",
+            "vsock:cid:3",
+            "uart:/dev/ttyUSB0",
+        ];
+
+        for addr in addrs {
+            let env_vars = HashMap::from([(FUCHSIA_DEVICE_ADDR_ENV.to_owned(), addr.to_owned())]);
+            let (isolate, _tempdir) =
+                create_test_isolate("test_device_addr", env_vars, ConfigMap::new()).await;
+
+            let user_config = read_user_config(&isolate);
+            assert!(
+                user_config.get("targets").is_none(),
+                "expected no manual targets in user config for {addr}, got: {user_config:?}"
+            );
+
+            assert_eq!(
+                isolate.env_context().env_var(FUCHSIA_DEVICE_ADDR_ENV),
+                Ok(addr.to_owned()),
+                "expected {FUCHSIA_DEVICE_ADDR_ENV} in isolate env_context for {addr}"
+            );
+
+            assert_eq!(
+                isolate
+                    .env_context()
+                    .get_optional::<Option<String>, _>(TARGET_DEFAULT_KEY)
+                    .unwrap(),
+                Some(addr.to_owned()),
+                "expected {TARGET_DEFAULT_KEY} to resolve to {addr}"
+            );
+
+            let cmd = isolate.make_ffx_cmd(&[]).unwrap();
+            let envs: Vec<_> = cmd.get_envs().collect();
+            assert!(
+                envs.contains(&(OsStr::new(FUCHSIA_DEVICE_ADDR_ENV), Some(OsStr::new(addr)))),
+                "expected {FUCHSIA_DEVICE_ADDR_ENV}={addr} in child command env, got: {envs:?}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_empty_device_addr_not_propagated() {
+        for empty_addr in ["", "   "] {
+            let env_vars =
+                HashMap::from([(FUCHSIA_DEVICE_ADDR_ENV.to_owned(), empty_addr.to_owned())]);
+            let (isolate, _tempdir) =
+                create_test_isolate("test_empty_device_addr", env_vars, ConfigMap::new()).await;
+
+            let user_config = read_user_config(&isolate);
+            assert!(
+                user_config.get("targets").is_none(),
+                "expected no manual targets in user config, got: {user_config:?}"
+            );
+
+            assert_eq!(
+                isolate.env_context().env_var(FUCHSIA_DEVICE_ADDR_ENV),
+                Err(std::env::VarError::NotPresent),
+            );
+
+            let cmd = isolate.make_ffx_cmd(&[]).unwrap();
+            assert!(
+                !cmd.get_envs().any(|(k, _)| k == OsStr::new(FUCHSIA_DEVICE_ADDR_ENV)),
+                "expected {FUCHSIA_DEVICE_ADDR_ENV} to be absent from child command env"
+            );
+
+            assert_eq!(
+                isolate
+                    .env_context()
+                    .get_optional::<Option<String>, _>(TARGET_DEFAULT_KEY)
+                    .unwrap(),
+                None,
+            );
+        }
     }
 }

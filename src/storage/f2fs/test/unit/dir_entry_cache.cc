@@ -20,59 +20,59 @@ TEST_F(DirEntryCacheTest, Basic) {
 
   // Create children
   for (auto &child : child_set) {
-    FileTester::CreateChild(&root(), S_IFDIR, child.c_str());
+    root().CreateChild(S_IFDIR, child.c_str());
   }
 
   // Check if all children exist on the cache
   for (auto &child : child_set) {
-    ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache(child));
+    ASSERT_TRUE(root()->GetDirEntryCache().IsElementInCache(child));
   }
 
   // Remove "bravo"
-  FileTester::DeleteChild(&root(), "bravo");
+  root().DeleteDir("bravo");
   child_set.erase("bravo");
 
   // Check if "bravo" is not exist on the cache
-  ASSERT_FALSE(root().GetDirEntryCache().IsElementInCache("bravo"));
+  ASSERT_FALSE(root()->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Check if all other children still exist on the cache
   for (auto &child : child_set) {
-    ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache(child));
+    ASSERT_TRUE(root()->GetDirEntryCache().IsElementInCache(child));
   }
 }
 
 TEST_F(DirEntryCacheTest, SubDirectory) {
   // Create "alpha"
-  FileTester::CreateChild(&root(), S_IFDIR, "alpha");
-  OpenVnode<Dir> child_dir = env_.OpenDir(root(), "alpha");
+  root().CreateChild(S_IFDIR, "alpha");
+  TestDir child_dir = root().OpenDir("alpha");
   ASSERT_TRUE(child_dir);
-  ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache("alpha"));
+  ASSERT_TRUE(root()->GetDirEntryCache().IsElementInCache("alpha"));
 
   // Create "alpha/bravo"
-  FileTester::CreateChild(child_dir.get(), S_IFDIR, "bravo");
+  child_dir.CreateChild(S_IFDIR, "bravo");
   ASSERT_TRUE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Delete "alpha/bravo"
-  FileTester::DeleteChild(child_dir.get(), "bravo");
+  child_dir.DeleteDir("bravo");
   ASSERT_FALSE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Delete "alpha"
   child_dir.Close();
-  FileTester::DeleteChild(&root(), "alpha");
-  ASSERT_FALSE(root().GetDirEntryCache().IsElementInCache("alpha"));
+  root().DeleteDir("alpha");
+  ASSERT_FALSE(root()->GetDirEntryCache().IsElementInCache("alpha"));
 
   // Create "alpha", and check if "alpha/bravo" is not exist
-  FileTester::CreateChild(&root(), S_IFDIR, "alpha");
-  ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache("alpha"));
-  child_dir = env_.OpenDir(root(), "alpha");
+  root().CreateChild(S_IFDIR, "alpha");
+  ASSERT_TRUE(root()->GetDirEntryCache().IsElementInCache("alpha"));
+  child_dir = root().OpenDir("alpha");
   ASSERT_TRUE(child_dir);
   ASSERT_FALSE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Create "alpha/bravo", move "alpha" to "charlie", and check if "charlie/bravo" is exist
-  FileTester::CreateChild(child_dir.get(), S_IFDIR, "bravo");
+  child_dir.CreateChild(S_IFDIR, "bravo");
   child_dir.Close();
-  ASSERT_EQ(root().Rename(fbl::RefPtr<Dir>(&root()), "alpha", "charlie", true, true), ZX_OK);
-  child_dir = env_.OpenDir(root(), "charlie");
+  ASSERT_EQ(root()->Rename(fbl::RefPtr<Dir>(root().get()), "alpha", "charlie", true, true), ZX_OK);
+  child_dir = root().OpenDir("charlie");
   ASSERT_TRUE(child_dir);
   ASSERT_TRUE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 }
@@ -83,12 +83,12 @@ TEST_F(DirEntryCacheTest, CacheDataValidation) {
   // Create children
   for (uint32_t i = 0; i < nr_child; ++i) {
     std::string child = std::to_string(i);
-    FileTester::CreateChild(&root(), S_IFDIR, child);
-    ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache(child));
+    root().CreateChild(S_IFDIR, child);
+    ASSERT_TRUE(root()->GetDirEntryCache().IsElementInCache(child));
   }
 
   // Check whether cached data is valid
-  auto &map = root().GetDirEntryCache().GetMap();
+  auto &map = root()->GetDirEntryCache().GetMap();
   for (auto &cached : map) {
     std::string child_name_from_key = cached.first;
     auto element = cached.second;
@@ -96,7 +96,7 @@ TEST_F(DirEntryCacheTest, CacheDataValidation) {
     ASSERT_EQ(element->GetName(), child_name_from_key);
 
     // To validate cached parent ino, read a page for cached index
-    auto page_or = root().FindDataPage(element->GetInfo().page_index);
+    auto page_or = root()->FindDataPage(element->GetInfo().page_index);
     ASSERT_TRUE(page_or.is_ok());
     DentryBlock *dentry_block = page_or->GetAddress<DentryBlock>();
     PageBitmap dentry_bitmap(dentry_block->dentry_bitmap, kNrDentryInBlock);

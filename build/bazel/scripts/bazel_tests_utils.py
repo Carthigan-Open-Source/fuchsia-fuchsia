@@ -65,10 +65,11 @@ class _RuleKind(enum.StrEnum):
     `DEVICE_TEST` and `BOOTFS_TEST` provide FuchsiaTestInfo.
     """
 
-    # TODO(https://fxbug.dev/585649932): Tell device-driving E2E host tests
-    # (e.g. python_mobly_test(), which set expects_ssh rather than
-    # _NEEDS_ASSEMBLY_TAG) apart from plain host tests so regenerator.py can
-    # route and validate them separately from host-only builds.
+    # Bazel E2E tests that drive a Fuchsia device (e.g. python_mobly_test(),
+    # which set `expects_ssh` rather than `_NEEDS_ASSEMBLY_TAG`) are
+    # host_test()s too. They're told apart from other host tests after the
+    # host cquery, by their device environments, and are routed like device
+    # tests.
     # LINT.IfChange(test_rule_kinds)
     HOST_TEST = "host_test"
     DEVICE_TEST = "fx_test"
@@ -77,6 +78,7 @@ class _RuleKind(enum.StrEnum):
     #     //build/bazel/rules/testing/fx_bootfs_test_impl.bzl:fx_bootfs_test_rule_kind,
     #     //build/bazel/rules/testing/fx_test.bzl:fx_test_rule_kind,
     #     //build/bazel/rules/host_tests/host_test_impl.bzl:host_test_rule_kind,
+    #     //scripts/shac/bazel_lint/checks/test_rules_utils.py:leaf_test_rules,
     # )
     TEST_SUITE = "test_suite"
 
@@ -614,29 +616,36 @@ def generate_tests_json(
     # Walking a group's `target_tests` only finds its device tests, and
     # walking its `host_tests` only finds its host tests, so that a
     # `bazel_test_suite()` with both doesn't add host tests to every product
-    # bundle group that runs its device tests.
+    # bundle group that runs its device tests. E2E host tests are the
+    # exception: they run against a product bundle, so a group's
+    # `target_tests` claims them too (see below).
     pb_host_tests = tuple(
         tests_of_kind(host_suites, (_RuleKind.HOST_TEST,))
         for _, host_suites in pb_suites
+    )
+    pb_target_host_tests = tuple(
+        tests_of_kind(target_suites, (_RuleKind.HOST_TEST,))
+        for target_suites, _ in pb_suites
     )
     pb_device_tests = tuple(
         tests_of_kind(target_suites, _DEVICE_TEST_KINDS)
         for target_suites, _ in pb_suites
     )
-
-    # Host tests don't run against a product bundle, so every one that's
-    # built is ungrouped, unless a product bundle group's `host_tests` claims
-    # it. Then it only runs through that group, e.g. not at all if the group
-    # is `build_only`, unless it's also found outside every group.
-    grouped_host_tests = {
-        test for tests in pb_host_tests for test in tests
-    } - set(tests_of_kind(ungrouped_suites, (_RuleKind.HOST_TEST,)))
-    discovered_host_tests = sorted(
-        {
-            *tests_of_kind(built_suites, (_RuleKind.HOST_TEST,)),
-            *(test for tests in pb_host_tests for test in tests),
-        }
+    ungrouped_host_tests = set(
+        tests_of_kind(ungrouped_suites, (_RuleKind.HOST_TEST,))
     )
+
+    built_host_tests = {
+        *tests_of_kind(built_suites, (_RuleKind.HOST_TEST,)),
+        *(test for tests in pb_host_tests for test in tests),
+    }
+    # Host tests that are only found in a group's `target_tests`, which only
+    # claims E2E host tests. They're queried to tell, but other ones don't
+    # run.
+    target_only_host_tests = {
+        test for tests in pb_target_host_tests for test in tests
+    } - built_host_tests
+    discovered_host_tests = sorted(built_host_tests | target_only_host_tests)
     # Check this before running `cquery`: without //build/bazel/assembly_host_tests,
     # @gn_targets lacks the board and assembly inputs that these tests depend
     # on, so `cquery` would fail with an obscure "no such package" error.
@@ -658,11 +667,48 @@ def generate_tests_json(
         discovered_tests=discovered_host_tests,
         needs_assembly_tests=discovered.needs_assembly_tests,
     )
+    # E2E host tests drive a Fuchsia device, which only the host cquery can
+    # tell (from their device environments), not the rule kind.
+    e2e_host_tests = {
+        label
+        for label, test in host_tests_by_label.items()
+        if test["expects_ssh"]
+    }
+
+    # Other host tests don't run against a product bundle, so every one
+    # that's built is ungrouped, unless a product bundle group's `host_tests`
+    # claims it. Then it only runs through that group, e.g. not at all if the
+    # group is `build_only`, unless it's also found outside every group.
+    #
+    # E2E host tests are routed like device tests instead: they're only
+    # ungrouped if they're found outside every `tests_barrier`, and a group's
+    # `host_tests` or `target_tests` claims them. Ones that are only behind a
+    # `tests_barrier` (e.g. in
+    # //bundles/buildbot/fuchsia:additional_build_targets) are only built.
+    grouped_host_tests = {
+        test for tests in pb_host_tests for test in tests
+    } - ungrouped_host_tests
+    not_ungrouped_host_tests = grouped_host_tests | target_only_host_tests
     host_tests_json = [
         test
         for label, test in host_tests_by_label.items()
-        if label not in grouped_host_tests
+        if (
+            label in ungrouped_host_tests
+            if label in e2e_host_tests
+            else label not in not_ungrouped_host_tests
+        )
     ]
+    pb_group_host_tests = tuple(
+        sorted(
+            {
+                *host_tests,
+                *(test for test in target_host_tests if test in e2e_host_tests),
+            }
+        )
+        for host_tests, target_host_tests in zip(
+            pb_host_tests, pb_target_host_tests, strict=True
+        )
+    )
     device_tests = _generate_device_tests_json(
         bazel_paths,
         command_runner,
@@ -687,7 +733,9 @@ def generate_tests_json(
                 if test in host_tests_by_label
             ]
             for device_group_tests, host_tests in zip(
-                device_tests.product_bundle_tests, pb_host_tests, strict=True
+                device_tests.product_bundle_tests,
+                pb_group_host_tests,
+                strict=True,
             )
         ],
         inputs=host_inputs

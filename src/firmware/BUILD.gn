@@ -16,7 +16,6 @@ group("tests") {
     "lib/android_bootloader_message/rust:tests",
     "lib/boot-shim-utils:tests",
     "lib/efi/testing:tests",
-    "lib/efi/variable:tests",
     "lib/fastboot:tests",
     "lib/storage/test",
     "lib/zbi-rs:tests",

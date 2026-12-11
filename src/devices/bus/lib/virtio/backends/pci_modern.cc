@@ -3,11 +3,15 @@
 // found in the LICENSE file.
 
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
+#include <lib/memory_barriers/memory_barriers.h>
 #include <lib/mmio-ptr/mmio-ptr.h>
+#include <lib/pci/constants.h>
 #include <lib/virtio/backends/pci.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <cinttypes>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 
@@ -67,21 +71,38 @@ void MmioWrite<uint64_t>(MMIO_PTR volatile uint64_t* addr, uint64_t value) {
   MmioWrite(&words[1], static_cast<uint32_t>(value >> 32));
 }
 
-template <>
-void MmioRead<uint64_t>(MMIO_PTR const volatile uint64_t* addr, uint64_t* value) {
-  auto words = reinterpret_cast<MMIO_PTR const volatile uint32_t*>(addr);
-  uint32_t lo, hi;
-  MmioRead(&words[0], &lo);
-  MmioRead(&words[1], &hi);
-  *value = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-}
-
 uint64_t GetOffset64(virtio_pci_cap64 cap64) {
   return (static_cast<uint64_t>(cap64.offset_hi) << 32) | cap64.cap.offset;
 }
 
 uint64_t GetLength64(virtio_pci_cap64 cap64) {
   return (static_cast<uint64_t>(cap64.length_hi) << 32) | cap64.cap.length;
+}
+
+// VIRTIO 1.4 Section 4.1.4: Minimum PCI vendor-specific capability header covering
+// cap_vndr, cap_next, cap_len, and cfg_type.
+constexpr size_t kVirtioCapHeaderSize = offsetof(virtio_pci_cap_t, cfg_type) + sizeof(uint8_t);
+static_assert(kVirtioCapHeaderSize == 4);
+
+// VIRTIO 1.4 Section 2.5.1: Bound config_generation retries when reading 64-bit
+// device configuration fields so a misbehaving device cannot livelock the driver.
+constexpr size_t kMaxConfigGenerationRetries = 16;
+
+constexpr uint16_t CapFieldOffset(uint8_t base, size_t field) {
+  return static_cast<uint16_t>(static_cast<uint16_t>(base) + field);
+}
+
+bool IsHandledVirtioCapType(uint8_t cfg_type) {
+  switch (cfg_type) {
+    case VIRTIO_PCI_CAP_COMMON_CFG:
+    case VIRTIO_PCI_CAP_NOTIFY_CFG:
+    case VIRTIO_PCI_CAP_ISR_CFG:
+    case VIRTIO_PCI_CAP_DEVICE_CFG:
+    case VIRTIO_PCI_CAP_SHARED_MEMORY_CFG:
+      return true;
+    default:
+      return false;
+  }
 }
 
 }  // anonymous namespace
@@ -97,45 +118,93 @@ namespace virtio {
   }
 
 // For reading the virtio specific vendor capabilities that can be PIO or MMIO space
-#define cap_field(offset, field) static_cast<uint8_t>((offset) + offsetof(virtio_pci_cap_t, field))
 zx_status_t PciModernBackend::ReadVirtioCap(uint8_t offset, virtio_pci_cap* cap) {
-  fidl::Result result = fidl::Call(pci())->ReadConfig8(cap_field(offset, cap_vndr));
+  *cap = {};
+
+  // VIRTIO 1.4 Section 4.1.4: Standard PCI capabilities reside in the 256-byte
+  // base configuration space starting after the 64-byte header.
+  if (offset < pci::kConfigHeaderSize ||
+      static_cast<uint32_t>(offset) + kVirtioCapHeaderSize > pci::kBaseConfigSize) {
+    zxlogf(ERROR, "%s: virtio capability header at offset %#x out of standard PCI config space",
+           tag(), offset);
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+
+  fidl::Result result =
+      fidl::Call(pci())->ReadConfig8(CapFieldOffset(offset, offsetof(virtio_pci_cap_t, cap_vndr)));
   CHECK_RESULT(result);
   cap->cap_vndr = result->value();
-  result = fidl::Call(pci())->ReadConfig8(cap_field(offset, cap_next));
+  result =
+      fidl::Call(pci())->ReadConfig8(CapFieldOffset(offset, offsetof(virtio_pci_cap_t, cap_next)));
   CHECK_RESULT(result);
   cap->cap_next = result->value();
-  result = fidl::Call(pci())->ReadConfig8(cap_field(offset, cap_len));
+  result =
+      fidl::Call(pci())->ReadConfig8(CapFieldOffset(offset, offsetof(virtio_pci_cap_t, cap_len)));
   CHECK_RESULT(result);
   cap->cap_len = result->value();
-  result = fidl::Call(pci())->ReadConfig8(cap_field(offset, cfg_type));
+
+  if (cap->cap_len < kVirtioCapHeaderSize ||
+      static_cast<uint32_t>(offset) + cap->cap_len > pci::kBaseConfigSize) {
+    zxlogf(ERROR, "%s: virtio capability at offset %#x has invalid length %u", tag(), offset,
+           cap->cap_len);
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+
+  result =
+      fidl::Call(pci())->ReadConfig8(CapFieldOffset(offset, offsetof(virtio_pci_cap_t, cfg_type)));
   CHECK_RESULT(result);
   cap->cfg_type = result->value();
-  result = fidl::Call(pci())->ReadConfig8(cap_field(offset, bar));
+
+  // VIRTIO 1.4 Section 4.1.4.1 / 4.1.4.8: Ignore unknown or unhandled capability types
+  // (such as VIRTIO_PCI_CAP_VENDOR_CFG, which has a minimum length of 8 bytes, and
+  // VIRTIO_PCI_CAP_PCI_CFG) before requiring the 16-byte virtio_pci_cap layout.
+  if (!IsHandledVirtioCapType(cap->cfg_type)) {
+    return ZX_OK;
+  }
+
+  if (cap->cap_len < sizeof(virtio_pci_cap_t) ||
+      static_cast<uint32_t>(offset) + sizeof(virtio_pci_cap_t) > pci::kBaseConfigSize) {
+    zxlogf(ERROR, "%s: virtio capability type %u at offset %#x truncated (cap_len=%u)", tag(),
+           cap->cfg_type, offset, cap->cap_len);
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+
+  result = fidl::Call(pci())->ReadConfig8(CapFieldOffset(offset, offsetof(virtio_pci_cap_t, bar)));
   CHECK_RESULT(result);
   cap->bar = result->value();
-  result = fidl::Call(pci())->ReadConfig8(cap_field(offset, id));
+  result = fidl::Call(pci())->ReadConfig8(CapFieldOffset(offset, offsetof(virtio_pci_cap_t, id)));
   CHECK_RESULT(result);
   cap->id = result->value();
 
-  fidl::Result result2 = fidl::Call(pci())->ReadConfig32(cap_field(offset, offset));
+  fidl::Result result2 =
+      fidl::Call(pci())->ReadConfig32(CapFieldOffset(offset, offsetof(virtio_pci_cap_t, offset)));
   CHECK_RESULT(result2);
   cap->offset = result2->value();
-  result2 = fidl::Call(pci())->ReadConfig32(cap_field(offset, length));
-  CHECK_RESULT(result)
+  result2 =
+      fidl::Call(pci())->ReadConfig32(CapFieldOffset(offset, offsetof(virtio_pci_cap_t, length)));
+  CHECK_RESULT(result2);
   cap->length = result2->value();
   return ZX_OK;
 }
-#undef cap_field
 
 zx_status_t PciModernBackend::ReadVirtioCap64(uint8_t cap_config_offset, virtio_pci_cap& cap,
                                               virtio_pci_cap64* cap64_out) {
-  fidl::Result offset_hi =
-      fidl::Call(pci())->ReadConfig32(cap_config_offset + sizeof(virtio_pci_cap_t));
+  // VIRTIO 1.4 Section 4.1.4.7: 64-bit capabilities extend virtio_pci_cap with
+  // offset_hi and length_hi within the 256-byte standard PCI config space.
+  if (cap_config_offset < pci::kConfigHeaderSize || cap.cap_len < sizeof(virtio_pci_cap64_t) ||
+      static_cast<uint32_t>(cap_config_offset) + sizeof(virtio_pci_cap64_t) >
+          pci::kBaseConfigSize) {
+    zxlogf(ERROR, "%s: 64-bit virtio capability at offset %#x out of range (cap_len=%u)", tag(),
+           cap_config_offset, cap.cap_len);
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+
+  fidl::Result offset_hi = fidl::Call(pci())->ReadConfig32(
+      CapFieldOffset(cap_config_offset, offsetof(virtio_pci_cap64_t, offset_hi)));
   CHECK_RESULT(offset_hi);
 
   fidl::Result length_hi = fidl::Call(pci())->ReadConfig32(
-      cap_config_offset + sizeof(virtio_pci_cap_t) + sizeof(offset_hi));
+      CapFieldOffset(cap_config_offset, offsetof(virtio_pci_cap64_t, length_hi)));
   CHECK_RESULT(length_hi);
 
   cap64_out->cap = cap;
@@ -162,18 +231,33 @@ zx_status_t PciModernBackend::Init() {
       zxlogf(ERROR, "Failed to read PCI capabilities");
       return st;
     }
+    if (!IsHandledVirtioCapType(cap.cfg_type)) {
+      continue;
+    }
+    // VIRTIO 1.4 Section 4.1.4.1: Ignore capabilities referencing reserved BAR indices.
+    if (cap.bar >= fuchsia_hardware_pci::wire::kMaxBarCount) {
+      zxlogf(DEBUG, "%s: ignoring virtio capability type %u with reserved bar %u", tag(),
+             cap.cfg_type, cap.bar);
+      continue;
+    }
+
     switch (cap.cfg_type) {
       case VIRTIO_PCI_CAP_COMMON_CFG:
         CommonCfgCallbackLocked(cap);
         break;
       case VIRTIO_PCI_CAP_NOTIFY_CFG: {
-        // Virtio 1.0 section 4.1.4.4
-        // notify_off_multiplier is a 32bit field following this capability
-        fidl::Result result =
-            fidl::Call(pci())->ReadConfig32(static_cast<uint8_t>(off + sizeof(virtio_pci_cap_t)));
+        // VIRTIO 1.4 Section 4.1.4.4: notify_off_multiplier is a 32-bit field
+        // immediately following virtio_pci_cap.
+        if (cap.cap_len < sizeof(virtio_pci_notify_cap_t) ||
+            static_cast<uint32_t>(off) + sizeof(virtio_pci_notify_cap_t) > pci::kBaseConfigSize) {
+          zxlogf(ERROR, "%s: notify capability at offset %#x out of range (cap_len=%u)", tag(), off,
+                 cap.cap_len);
+          return ZX_ERR_OUT_OF_RANGE;
+        }
+        fidl::Result result = fidl::Call(pci())->ReadConfig32(
+            CapFieldOffset(off, offsetof(virtio_pci_notify_cap_t, notify_off_multiplier)));
         CHECK_RESULT(result);
-        notify_off_mul_ = result->value();
-        NotifyCfgCallbackLocked(cap);
+        NotifyCfgCallbackLocked(cap, result->value());
         break;
       }
       case VIRTIO_PCI_CAP_ISR_CFG:
@@ -181,9 +265,6 @@ zx_status_t PciModernBackend::Init() {
         break;
       case VIRTIO_PCI_CAP_DEVICE_CFG:
         DeviceCfgCallbackLocked(cap);
-        break;
-      case VIRTIO_PCI_CAP_PCI_CFG:
-        PciCfgCallbackLocked(cap);
         break;
       case VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: {
         virtio_pci_cap64 cap64;
@@ -198,8 +279,9 @@ zx_status_t PciModernBackend::Init() {
     }
   }
 
-  // Ensure we found needed capabilities during parsing
-  if (common_cfg_ == nullptr || isr_status_ == nullptr || device_cfg_ == 0 || notify_base_ == 0) {
+  // VIRTIO 1.4 Section 4.1.4.6 / 5.4.4: Device-specific configuration is optional
+  // for devices that expose no device-specific fields (e.g. entropy).
+  if (common_cfg_ == nullptr || !isr_status_mmio_.has_value() || !notify_mmio_.has_value()) {
     zxlogf(ERROR, "%s: failed to bind, missing capabilities", tag());
     return ZX_ERR_BAD_STATE;
   }
@@ -208,45 +290,99 @@ zx_status_t PciModernBackend::Init() {
   return ZX_OK;
 }
 
+template <typename T>
+void PciModernBackend::ReadDeviceConfigLocked(uint16_t offset, T* value) {
+  if (!device_cfg_mmio_.has_value() || offset > device_cfg_mmio_->get_size() ||
+      sizeof(T) > device_cfg_mmio_->get_size() - offset) {
+    zxlogf(ERROR, "%s: device config read at offset %#x (size %zu) out of range (cfg size %#zx)",
+           tag(), offset, sizeof(T), device_cfg_mmio_ ? device_cfg_mmio_->get_size() : 0);
+    *value = 0;
+    return;
+  }
+
+  if constexpr (sizeof(T) == sizeof(uint64_t)) {
+    // VIRTIO 1.4 Section 2.5.1 / 4.1.3.1: 64-bit fields must be accessed as two
+    // 32-bit fields, retried if config_generation changes across the pair of reads.
+    for (size_t attempt = 0; attempt < kMaxConfigGenerationRetries; ++attempt) {
+      uint8_t gen_before = 0;
+      MmioRead(&common_cfg_->config_generation, &gen_before);
+      ReadDataMemoryBarrier();
+      const uint32_t lo = device_cfg_mmio_->Read32(offset);
+      const uint32_t hi = device_cfg_mmio_->Read32(offset + sizeof(uint32_t));
+      ReadDataMemoryBarrier();
+      uint8_t gen_after = 0;
+      MmioRead(&common_cfg_->config_generation, &gen_after);
+      if (gen_before == gen_after) {
+        *value = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+        return;
+      }
+    }
+    zxlogf(ERROR,
+           "%s: device config 64-bit read at offset %#x failed after %zu config_generation retries",
+           tag(), offset, kMaxConfigGenerationRetries);
+    *value = 0;
+  } else {
+    *value = device_cfg_mmio_->Read<T>(offset);
+  }
+}
+
+template <typename T>
+void PciModernBackend::WriteDeviceConfigLocked(uint16_t offset, T value) {
+  if (!device_cfg_mmio_.has_value() || offset > device_cfg_mmio_->get_size() ||
+      sizeof(T) > device_cfg_mmio_->get_size() - offset) {
+    zxlogf(ERROR, "%s: device config write at offset %#x (size %zu) out of range (cfg size %#zx)",
+           tag(), offset, sizeof(T), device_cfg_mmio_ ? device_cfg_mmio_->get_size() : 0);
+    return;
+  }
+
+  if constexpr (sizeof(T) == sizeof(uint64_t)) {
+    // VIRTIO 1.4 Section 4.1.3.1: 64-bit fields must be accessed as two 32-bit fields.
+    device_cfg_mmio_->Write32(static_cast<uint32_t>(value), offset);
+    device_cfg_mmio_->Write32(static_cast<uint32_t>(value >> 32), offset + sizeof(uint32_t));
+  } else {
+    device_cfg_mmio_->Write<T>(value, offset);
+  }
+}
+
 // value pointers are used to maintain type safety with field width
 void PciModernBackend::ReadDeviceConfig(uint16_t offset, uint8_t* value) {
   std::lock_guard guard(lock());
-  MmioRead(reinterpret_cast<MMIO_PTR volatile uint8_t*>(device_cfg_ + offset), value);
+  ReadDeviceConfigLocked(offset, value);
 }
 
 void PciModernBackend::ReadDeviceConfig(uint16_t offset, uint16_t* value) {
   std::lock_guard guard(lock());
-  MmioRead(reinterpret_cast<MMIO_PTR volatile uint16_t*>(device_cfg_ + offset), value);
+  ReadDeviceConfigLocked(offset, value);
 }
 
 void PciModernBackend::ReadDeviceConfig(uint16_t offset, uint32_t* value) {
   std::lock_guard guard(lock());
-  MmioRead(reinterpret_cast<MMIO_PTR volatile uint32_t*>(device_cfg_ + offset), value);
+  ReadDeviceConfigLocked(offset, value);
 }
 
 void PciModernBackend::ReadDeviceConfig(uint16_t offset, uint64_t* value) {
   std::lock_guard guard(lock());
-  MmioRead(reinterpret_cast<MMIO_PTR volatile uint64_t*>(device_cfg_ + offset), value);
+  ReadDeviceConfigLocked(offset, value);
 }
 
 void PciModernBackend::WriteDeviceConfig(uint16_t offset, uint8_t value) {
   std::lock_guard guard(lock());
-  MmioWrite(reinterpret_cast<MMIO_PTR volatile uint8_t*>(device_cfg_ + offset), value);
+  WriteDeviceConfigLocked(offset, value);
 }
 
 void PciModernBackend::WriteDeviceConfig(uint16_t offset, uint16_t value) {
   std::lock_guard guard(lock());
-  MmioWrite(reinterpret_cast<MMIO_PTR volatile uint16_t*>(device_cfg_ + offset), value);
+  WriteDeviceConfigLocked(offset, value);
 }
 
 void PciModernBackend::WriteDeviceConfig(uint16_t offset, uint32_t value) {
   std::lock_guard guard(lock());
-  MmioWrite(reinterpret_cast<MMIO_PTR volatile uint32_t*>(device_cfg_ + offset), value);
+  WriteDeviceConfigLocked(offset, value);
 }
 
 void PciModernBackend::WriteDeviceConfig(uint16_t offset, uint64_t value) {
   std::lock_guard guard(lock());
-  MmioWrite(reinterpret_cast<MMIO_PTR volatile uint64_t*>(device_cfg_ + offset), value);
+  WriteDeviceConfigLocked(offset, value);
 }
 
 // Attempt to map a bar found in a capability structure. If it has already been
@@ -283,60 +419,113 @@ zx_status_t PciModernBackend::MapBar(uint8_t bar) {
   return ZX_OK;
 }
 
-void PciModernBackend::CommonCfgCallbackLocked(const virtio_pci_cap_t& cap) {
-  zxlogf(DEBUG, "%s: common cfg found in bar %u offset %#x", tag(), cap.bar, cap.offset);
-  if (MapBar(cap.bar) != ZX_OK) {
-    return;
+zx::result<fdf::MmioView> PciModernBackend::MapCapabilityView(uint8_t bar, uint64_t offset,
+                                                              uint64_t length, size_t min_length) {
+  if (zx_status_t status = MapBar(bar); status != ZX_OK) {
+    return zx::error(status);
   }
-
-  // Common config is a structure of type virtio_pci()common_cfg_t located at an
-  // the bar and offset specified by the capability.
-  auto addr = reinterpret_cast<uintptr_t>(bar_[cap.bar]->get()) + cap.offset;
-  common_cfg_ = reinterpret_cast<MMIO_PTR volatile virtio_pci_common_cfg_t*>(addr);
-
-  // Cache this when we find the config for kicking the queues later
+  const size_t bar_size = bar_[bar]->get_size();
+  if (length < min_length || offset > bar_size || length > bar_size - offset) {
+    zxlogf(ERROR,
+           "%s: capability range [%#" PRIx64 ", +%#" PRIx64
+           ") invalid for bar %u (size %#zx, min_length %#zx)",
+           tag(), offset, length, bar, bar_size, min_length);
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
+  return zx::ok(bar_[bar]->View(offset, static_cast<size_t>(length)));
 }
 
-void PciModernBackend::NotifyCfgCallbackLocked(const virtio_pci_cap_t& cap) {
-  zxlogf(DEBUG, "%s: notify cfg found in bar %u offset %#x", tag(), cap.bar, cap.offset);
-  if (MapBar(cap.bar) != ZX_OK) {
+void PciModernBackend::CommonCfgCallbackLocked(const virtio_pci_cap_t& cap) {
+  zxlogf(DEBUG, "%s: common cfg found in bar %u offset %#x", tag(), cap.bar, cap.offset);
+  // VIRTIO 1.4 Section 4.1.4.1: Prefer the first supported capability of each type.
+  if (common_cfg_ != nullptr) {
+    return;
+  }
+  // VIRTIO 1.4 Section 4.1.4.3.1: Common configuration offset must be 4-byte aligned.
+  if (cap.offset % alignof(uint32_t) != 0) {
+    zxlogf(ERROR, "%s: common cfg offset %#x is not 4-byte aligned", tag(), cap.offset);
+    return;
+  }
+  zx::result view =
+      MapCapabilityView(cap.bar, cap.offset, cap.length, sizeof(virtio_pci_common_cfg_t));
+  if (view.is_error()) {
     return;
   }
 
-  notify_base_ = reinterpret_cast<uintptr_t>(bar_[cap.bar]->get()) + cap.offset;
+  // Common config is a structure of type virtio_pci_common_cfg_t located at
+  // the bar and offset specified by the capability.
+  common_cfg_ = reinterpret_cast<MMIO_PTR volatile virtio_pci_common_cfg_t*>(view->get());
+}
+
+void PciModernBackend::NotifyCfgCallbackLocked(const virtio_pci_cap_t& cap,
+                                               uint32_t notify_off_mul) {
+  zxlogf(DEBUG, "%s: notify cfg found in bar %u offset %#x", tag(), cap.bar, cap.offset);
+  // VIRTIO 1.4 Section 4.1.4.1: Prefer the first supported capability of each type.
+  if (notify_mmio_.has_value()) {
+    return;
+  }
+  // VIRTIO 1.4 Section 4.1.4.4.1: Notify offset and notify_off_multiplier must be
+  // 2-byte aligned (or 0 for notify_off_multiplier).
+  if (cap.offset % alignof(uint16_t) != 0 || notify_off_mul % alignof(uint16_t) != 0) {
+    zxlogf(ERROR, "%s: notify cfg offset %#x or multiplier %#x is not 2-byte aligned", tag(),
+           cap.offset, notify_off_mul);
+    return;
+  }
+  zx::result view = MapCapabilityView(cap.bar, cap.offset, cap.length, sizeof(uint16_t));
+  if (view.is_error()) {
+    return;
+  }
+
+  notify_mmio_.emplace(*view);
+  notify_off_mul_ = notify_off_mul;
 }
 
 void PciModernBackend::IsrCfgCallbackLocked(const virtio_pci_cap_t& cap) {
   zxlogf(DEBUG, "%s: isr cfg found in bar %u offset %#x", tag(), cap.bar, cap.offset);
-  if (MapBar(cap.bar) != ZX_OK) {
+  // VIRTIO 1.4 Section 4.1.4.1: Prefer the first supported capability of each type.
+  if (isr_status_mmio_.has_value()) {
+    return;
+  }
+  // VIRTIO 1.4 Section 4.1.4.5: ISR status is a 1-byte register with no alignment requirement.
+  zx::result view = MapCapabilityView(cap.bar, cap.offset, cap.length, sizeof(uint8_t));
+  if (view.is_error()) {
     return;
   }
 
-  // interrupt status is directly read from the register at this address
-  isr_status_ = reinterpret_cast<volatile uint32_t*>(
-      reinterpret_cast<uintptr_t>(bar_[cap.bar]->get()) + cap.offset);
+  isr_status_mmio_.emplace(*view);
 }
 
 void PciModernBackend::DeviceCfgCallbackLocked(const virtio_pci_cap_t& cap) {
   zxlogf(DEBUG, "%s: device cfg found in bar %u offset %#x", tag(), cap.bar, cap.offset);
-  if (MapBar(cap.bar) != ZX_OK) {
+  // VIRTIO 1.4 Section 4.1.4.1: Prefer the first supported capability of each type.
+  if (device_cfg_mmio_.has_value()) {
+    return;
+  }
+  // VIRTIO 1.4 Section 4.1.4.6.1: Device-specific configuration offset must be 4-byte aligned.
+  if (cap.offset % alignof(uint32_t) != 0) {
+    zxlogf(ERROR, "%s: device cfg offset %#x is not 4-byte aligned", tag(), cap.offset);
+    return;
+  }
+  zx::result view = MapCapabilityView(cap.bar, cap.offset, cap.length, /*min_length=*/0);
+  if (view.is_error()) {
     return;
   }
 
-  device_cfg_ = reinterpret_cast<uintptr_t>(bar_[cap.bar]->get()) + cap.offset;
+  device_cfg_mmio_.emplace(*view);
 }
 
 void PciModernBackend::SharedMemoryCfgCallbackLocked(const virtio_pci_cap_t& cap, uint64_t offset,
                                                      uint64_t length) {
-  if (MapBar(cap.bar) != ZX_OK) {
+  // VIRTIO 1.4 Section 4.1.4.7: cap.id identifies distinct shared memory regions.
+  // GetSharedMemoryVmo() currently exposes only the first valid region's BAR.
+  if (shared_memory_bar_.has_value()) {
+    return;
+  }
+  zx::result view = MapCapabilityView(cap.bar, offset, length, /*min_length=*/0);
+  if (view.is_error()) {
     return;
   }
   shared_memory_bar_ = cap.bar;
-}
-
-void PciModernBackend::PciCfgCallbackLocked(const virtio_pci_cap_t& cap) {
-  // We are not using this capability presently since we can map the
-  // bars for direct memory access.
 }
 
 // Get the ring size of a specific index
@@ -379,14 +568,20 @@ zx_status_t PciModernBackend::SetRing(uint16_t index, uint16_t count, zx_paddr_t
     }
   }
 
-  MmioWrite<uint16_t>(&common_cfg_->queue_enable, 1);
-  // Assert that queue_notify_off is equal to the ring index.
-  uint16_t queue_notify_off;
+  // VIRTIO 1.4 Section 4.1.4.3.2 / 4.1.4.4: Validate the queue's notification offset
+  // within the notify capability before enabling the queue.
+  uint16_t queue_notify_off = 0;
   MmioRead(&common_cfg_->queue_notify_off, &queue_notify_off);
-  if (queue_notify_off != index) {
-    zxlogf(ERROR, "Virtio queue notify setup failed");
-    return ZX_ERR_BAD_STATE;
+  const uint64_t notify_offset = static_cast<uint64_t>(queue_notify_off) * notify_off_mul_;
+  if (!notify_mmio_.has_value() || notify_offset > notify_mmio_->get_size() ||
+      sizeof(uint16_t) > notify_mmio_->get_size() - notify_offset) {
+    zxlogf(ERROR, "%s: queue %u notify offset %#" PRIx64 " out of range (notify size %#zx)", tag(),
+           index, notify_offset, notify_mmio_ ? notify_mmio_->get_size() : 0);
+    return ZX_ERR_OUT_OF_RANGE;
   }
+
+  queue_notify_offsets_[index] = notify_offset;
+  MmioWrite<uint16_t>(&common_cfg_->queue_enable, 1);
 
   return ZX_OK;
 }
@@ -394,17 +589,16 @@ zx_status_t PciModernBackend::SetRing(uint16_t index, uint16_t count, zx_paddr_t
 void PciModernBackend::RingKick(uint16_t ring_index) {
   std::lock_guard guard(lock());
 
-  // Virtio 1.0 Section 4.1.4.4
-  // The address to notify for a queue is calculated using information from
-  // the notify_off_multiplier, the capability's base + offset, and the
-  // selected queue's offset.
-  //
-  // For performance reasons, we assume that the selected queue's offset is
-  // equal to the ring index.
-  auto addr = notify_base_ + ring_index * notify_off_mul_;
-  auto ptr = reinterpret_cast<volatile uint16_t*>(addr);
-  zxlogf(TRACE, "%s: kick %u addr %p", tag(), ring_index, ptr);
-  *ptr = ring_index;
+  // VIRTIO 1.4 Section 4.1.5.2.1: Write the 16-bit virtqueue index to the
+  // queue's validated notification offset within the notify capability.
+  auto it = queue_notify_offsets_.find(ring_index);
+  if (it == queue_notify_offsets_.end()) {
+    zxlogf(ERROR, "%s: kick for unconfigured ring %u", tag(), ring_index);
+    return;
+  }
+  const uint64_t offset = it->second;
+  zxlogf(TRACE, "%s: kick %u offset %#" PRIx64, tag(), ring_index, offset);
+  notify_mmio_->Write16(ring_index, offset);
 }
 
 uint64_t PciModernBackend::ReadFeatures() {
@@ -463,6 +657,7 @@ zx_status_t PciModernBackend::ConfirmFeatures() {
 void PciModernBackend::DeviceReset() {
   std::lock_guard guard(lock());
 
+  queue_notify_offsets_.clear();
   MmioWrite<uint8_t>(&common_cfg_->device_status, 0u);
 }
 
@@ -494,13 +689,13 @@ void PciModernBackend::DriverStatusAck() {
 }
 
 uint32_t PciModernBackend::IsrStatus() {
-  return (*isr_status_ & (VIRTIO_ISR_QUEUE_INT | VIRTIO_ISR_DEV_CFG_INT));
+  // VIRTIO 1.4 Section 4.1.4.5: ISR status is a single 8-bit register.
+  return static_cast<uint32_t>(isr_status_mmio_->Read8(0)) &
+         (VIRTIO_ISR_QUEUE_INT | VIRTIO_ISR_DEV_CFG_INT);
 }
 
 zx_status_t PciModernBackend::GetBarVmo(uint8_t bar_id, zx::vmo* vmo_out) {
   fidl::Result result = fidl::Call(pci())->GetBar(bar_id);
-  CHECK_RESULT(result);
-
   CHECK_RESULT(result);
 
   if (result->result().result().Which() != fuchsia_hardware_pci::BarResult::Tag::kVmo) {
@@ -512,10 +707,15 @@ zx_status_t PciModernBackend::GetBarVmo(uint8_t bar_id, zx::vmo* vmo_out) {
 }
 
 zx_status_t PciModernBackend::GetSharedMemoryVmo(zx::vmo* vmo_out) {
-  if (!shared_memory_bar_) {
+  std::optional<uint8_t> bar;
+  {
+    std::lock_guard guard(lock());
+    bar = shared_memory_bar_;
+  }
+  if (!bar) {
     return ZX_ERR_NOT_SUPPORTED;
   }
-  return GetBarVmo(*shared_memory_bar_, vmo_out);
+  return GetBarVmo(*bar, vmo_out);
 }
 
 }  // namespace virtio

@@ -4,7 +4,7 @@
 library fuchsia.bluetooth.avdtp.test;
 
 /// Maximum number of peers that can be connected to a node.
-/// (Core Spec 5.0, Vol 2, Part B, Section 1)
+/// (Core Spec v5.0, Vol 2, Part B, Section 1)
 const MAX_PICONET_SIZE uint64 = 8;
 
 /// Represents the return status of a [`fuchsia.bluetooth.avdtp.Peer`] method

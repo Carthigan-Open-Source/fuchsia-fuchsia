@@ -327,8 +327,8 @@ open protocol Profile {
     /// If both `service_uuid` and `full_uuid` are present, then `ZX_ERR_INVALID_ARGS` will be
     /// returned.
     /// If `attr_ids` is empty or omitted, all attributes will be requested. The additional
-    /// attribute BLUETOOTH_PROTOCOL_DESCRIPTOR_LIST is always requested. See the Bluetooth
-    /// Spec v5.2, Vol 3, Part B, Section 5) and relevant profile specification documents.
+    /// attribute BLUETOOTH_PROTOCOL_DESCRIPTOR_LIST is always requested. See Core Spec v5.2,
+    /// Vol 3, Part B, Section 5 and relevant profile specification documents.
     flexible Search(resource table {
         /// Required - only one of `service_uuid` or `full_uuid` should be present.
         1: service_uuid ServiceClassProfileIdentifier;

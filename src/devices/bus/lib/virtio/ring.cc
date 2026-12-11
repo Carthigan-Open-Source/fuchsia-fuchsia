@@ -109,7 +109,14 @@ zx_status_t Ring::Init(uint16_t index, uint16_t count) {
   zx_paddr_t pa_desc = ring_buffer_->phys();
   zx_paddr_t pa_avail = pa_desc + ((uintptr_t)ring_.avail - (uintptr_t)ring_.desc);
   zx_paddr_t pa_used = pa_desc + ((uintptr_t)ring_.used - (uintptr_t)ring_.desc);
-  device_->SetRing(index_, count, pa_desc, pa_avail, pa_used);
+  status = device_->SetRing(index_, count, pa_desc, pa_avail, pa_used);
+  if (status != ZX_OK) {
+    zxlogf(ERROR, "failed to configure ring %u: %s", index_, zx_status_get_string(status));
+    ring_ = {};
+    free_desc_next_.reset();
+    ring_buffer_.reset();
+    return status;
+  }
 
   return ZX_OK;
 }

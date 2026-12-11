@@ -6,11 +6,11 @@ load("@fuchsia_rules_common//packages:resources.bzl", "resource")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange(images)
+# TODO(https://fxbug.dev/570694755): Remove once GN callers under
+# //src/storage/f2fs_reader migrate to Bazel.
 resource(
     name = "images",
     src = "f2fs.img.zst",
     dest = "testdata/f2fs.img.zst",
     visibility = ["//src/storage/f2fs_reader:__subpackages__"],
 )
-# LINT.ThenChange(BUILD.gn:images)

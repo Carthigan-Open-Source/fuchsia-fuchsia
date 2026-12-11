@@ -16,6 +16,58 @@ namespace fidl {
 namespace internal {
 
 template <>
+struct NaturalToHLCPPTraits<fidl::ClientEnd<::test_driverhandle::ChannelProtocol>> {
+  using HLCPPType = fidl::InterfaceHandle<::test::driverhandle::ChannelProtocol>;
+  static inline fidl::InterfaceHandle<::test::driverhandle::ChannelProtocol> Convert(fidl::ClientEnd<::test_driverhandle::ChannelProtocol>&& c) {
+    return fidl::InterfaceHandle<::test::driverhandle::ChannelProtocol>(c.TakeChannel());
+  }
+};
+
+template <>
+struct NaturalToHLCPPTraits<fidl::ServerEnd<::test_driverhandle::ChannelProtocol>> {
+  using HLCPPType = fidl::InterfaceRequest<::test::driverhandle::ChannelProtocol>;
+  static inline fidl::InterfaceRequest<::test::driverhandle::ChannelProtocol> Convert(fidl::ServerEnd<::test_driverhandle::ChannelProtocol>&& c) {
+    return fidl::InterfaceRequest<::test::driverhandle::ChannelProtocol>(c.TakeChannel());
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceHandle<::test::driverhandle::ChannelProtocol>> {
+  using NaturalType = fidl::ClientEnd<::test_driverhandle::ChannelProtocol>;
+  static inline fidl::ClientEnd<::test_driverhandle::ChannelProtocol> Convert(fidl::InterfaceHandle<::test::driverhandle::ChannelProtocol>&& c) {
+    return fidl::ClientEnd<::test_driverhandle::ChannelProtocol>(c.TakeChannel());
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceRequest<::test::driverhandle::ChannelProtocol>> {
+  using NaturalType = fidl::ServerEnd<::test_driverhandle::ChannelProtocol>;
+  static inline fidl::ServerEnd<::test_driverhandle::ChannelProtocol> Convert(fidl::InterfaceRequest<::test::driverhandle::ChannelProtocol>&& c) {
+    return fidl::ServerEnd<::test_driverhandle::ChannelProtocol>(c.TakeChannel());
+  }
+};
+
+template <>
+struct NaturalToHLCPPTraits<fidl::ProtocolHandler<::test_driverhandle::ChannelProtocol>> {
+  using HLCPPType = fidl::InterfaceRequestHandler<::test::driverhandle::ChannelProtocol>;
+  static inline fidl::InterfaceRequestHandler<::test::driverhandle::ChannelProtocol> Convert(fidl::ProtocolHandler<::test_driverhandle::ChannelProtocol>&& c) {
+    return [c = std::move(c)](fidl::InterfaceRequest<::test::driverhandle::ChannelProtocol> r) {
+      c(::fidl::HLCPPToNatural(r));
+    };
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceRequestHandler<::test::driverhandle::ChannelProtocol>> {
+  using NaturalType = fidl::ProtocolHandler<::test_driverhandle::ChannelProtocol>;
+  static inline fidl::ProtocolHandler<::test_driverhandle::ChannelProtocol> Convert(fidl::InterfaceRequestHandler<::test::driverhandle::ChannelProtocol>&& c) {
+    return [c = std::move(c)](fidl::ServerEnd<::test_driverhandle::ChannelProtocol> r) {
+      c(::fidl::NaturalToHLCPP(r));
+    };
+  }
+};
+
+template <>
 struct NaturalToHLCPPTraits<::test_driverhandle::ClientEndWrapper> {
   using HLCPPType = ::test::driverhandle::ClientEndWrapper;
   static inline ::test::driverhandle::ClientEndWrapper Convert(::test_driverhandle::ClientEndWrapper&&);
@@ -34,6 +86,16 @@ template <>
 struct HLCPPToNaturalTraits<::test::driverhandle::ServerEndWrapper> {
   using NaturalType = ::test_driverhandle::ServerEndWrapper;
   static inline ::test_driverhandle::ServerEndWrapper Convert(::test::driverhandle::ServerEndWrapper&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_driverhandle::OptionalDriverEnds> {
+  using HLCPPType = ::test::driverhandle::OptionalDriverEnds;
+  static inline ::test::driverhandle::OptionalDriverEnds Convert(::test_driverhandle::OptionalDriverEnds&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::driverhandle::OptionalDriverEnds> {
+  using NaturalType = ::test_driverhandle::OptionalDriverEnds;
+  static inline ::test_driverhandle::OptionalDriverEnds Convert(::test::driverhandle::OptionalDriverEnds&&);
 };
 template <>
 struct NaturalToHLCPPTraits<::test_driverhandle::HandlesInProtocolSendHandlesRequest> {
@@ -78,6 +140,19 @@ struct HLCPPToNaturalTraits<::test::driverhandle::T> {
       .value = ::fidl::HLCPPToNatural(std::move(value.value)),
   }};
 }
+::test::driverhandle::OptionalDriverEnds NaturalToHLCPPTraits<::test_driverhandle::OptionalDriverEnds>::Convert(::test_driverhandle::OptionalDriverEnds&& value) {
+  ::test::driverhandle::OptionalDriverEnds hlcpp;
+  hlcpp.client = ::fidl::NaturalToHLCPP(std::move(value.client()));
+  hlcpp.server = ::fidl::NaturalToHLCPP(std::move(value.server()));
+  return hlcpp;
+}
+
+::test_driverhandle::OptionalDriverEnds HLCPPToNaturalTraits<::test::driverhandle::OptionalDriverEnds>::Convert(::test::driverhandle::OptionalDriverEnds&& value) {
+  return ::test_driverhandle::OptionalDriverEnds{{
+      .client = ::fidl::HLCPPToNatural(std::move(value.client)),
+      .server = ::fidl::HLCPPToNatural(std::move(value.server)),
+  }};
+}
 ::test::driverhandle::HandlesInProtocolSendHandlesRequest NaturalToHLCPPTraits<::test_driverhandle::HandlesInProtocolSendHandlesRequest>::Convert(::test_driverhandle::HandlesInProtocolSendHandlesRequest&& value) {
   ::test::driverhandle::HandlesInProtocolSendHandlesRequest hlcpp;
   hlcpp.t = ::fidl::NaturalToHLCPP(std::move(value.t()));
@@ -97,6 +172,12 @@ struct HLCPPToNaturalTraits<::test::driverhandle::T> {
   if (value.fdf_handle().has_value()) {
     hlcpp.set_fdf_handle(::fidl::NaturalToHLCPP(std::move(value.fdf_handle().value())));
   }
+  if (value.channel_client_end().has_value()) {
+    hlcpp.set_channel_client_end(::fidl::NaturalToHLCPP(std::move(value.channel_client_end().value())));
+  }
+  if (value.channel_server_end().has_value()) {
+    hlcpp.set_channel_server_end(::fidl::NaturalToHLCPP(std::move(value.channel_server_end().value())));
+  }
   return hlcpp;
 }
 
@@ -107,6 +188,12 @@ struct HLCPPToNaturalTraits<::test::driverhandle::T> {
   }
   if (value.has_fdf_handle()) {
     natural.fdf_handle() = ::fidl::HLCPPToNatural(std::move(*value.mutable_fdf_handle()));
+  }
+  if (value.has_channel_client_end()) {
+    natural.channel_client_end() = ::fidl::HLCPPToNatural(std::move(*value.mutable_channel_client_end()));
+  }
+  if (value.has_channel_server_end()) {
+    natural.channel_server_end() = ::fidl::HLCPPToNatural(std::move(*value.mutable_channel_server_end()));
   }
   return natural;
 }

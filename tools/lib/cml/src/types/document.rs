@@ -566,6 +566,41 @@ fn compute_diff_context<T: ContextCapabilityClause>(ours: &mut T, theirs: &mut T
     }
 }
 
+/// Removes service names from `use` declarations that are identical to an earlier `use` of the
+/// same service, and then drops any declarations that are left without names.
+///
+/// Using the same service twice with identical fields is redundant rather than conflicting, so
+/// only the first use is kept. Service uses that differ in any field (e.g. `from`, `path`, or
+/// `availability`) are left alone, and are rejected for having a duplicate target path during
+/// validation.
+fn dedup_service_uses(uses: &mut Vec<ContextSpanned<ContextUse>>) {
+    // Every service used so far, as a copy of its `use` declaration containing only that name.
+    let mut seen: Vec<ContextUse> = Vec::new();
+    uses.retain_mut(|use_| {
+        if !matches!(use_.value.capability_type(None), Ok("service")) {
+            return true;
+        }
+        let names = use_.value.names();
+        let num_names = names.len();
+        let mut unique_names = Vec::with_capacity(num_names);
+        for name in names {
+            let mut single_use = use_.value.clone();
+            single_use.set_names(vec![name.clone()]);
+            if !seen.contains(&single_use) {
+                seen.push(single_use);
+                unique_names.push(name);
+            }
+        }
+        if unique_names.is_empty() {
+            return false;
+        }
+        if unique_names.len() != num_names {
+            use_.value.set_names(unique_names);
+        }
+        true
+    });
+}
+
 /// Trait that allows us to merge `serde_json::Map`s into `indexmap::IndexMap`s and vice versa.
 trait ValueMap {
     fn get_mut(&mut self, key: &str) -> Option<&mut Value>;
@@ -658,6 +693,7 @@ impl DocumentContext {
             expose.canonicalize_context();
         }
         if let Some(r#use) = &mut self.r#use {
+            dedup_service_uses(r#use);
             r#use.canonicalize_context();
         }
     }
@@ -1581,6 +1617,44 @@ mod tests {
                 ],
             }).to_string())
         )
+    }
+
+    #[test]
+    fn test_canonicalize_dedups_identical_service_uses() {
+        let mut some = document_context(
+            &json!({
+                "use": [
+                    { "service": "a" },
+                    // "a" is a duplicate of the use above and will be removed.
+                    { "service": ["a", "b"] },
+                    // Will be removed, because "a" and "b" are both already used.
+                    { "service": ["b", "a"] },
+                    // Will be kept, because its availability is different.
+                    { "service": "b", "availability": "optional" },
+                    // Uses with a `path` will be deduplicated too.
+                    { "service": "c", "path": "/svc/c" },
+                    { "service": "c", "path": "/svc/c" },
+                    // Only services are deduplicated. These will be merged as usual, and then
+                    // rejected for having a duplicate target path during validation.
+                    { "protocol": "d" },
+                    { "protocol": "d" },
+                ],
+            })
+            .to_string(),
+        );
+        some.canonicalize();
+
+        assert_eq!(
+            to_value(&some).unwrap(),
+            json!({
+                "use": [
+                    { "protocol": ["d", "d"] },
+                    { "service": ["a", "b"] },
+                    { "service": "b", "availability": "optional" },
+                    { "service": "c", "path": "/svc/c" },
+                ],
+            })
+        );
     }
 
     #[test]

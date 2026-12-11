@@ -34,51 +34,6 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/starnix/..." ]
-
-  # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-  # Bazel now honors exclude_toolchain_tags; remove the migrated entries below
-  # in a follow-up CL once verified under ASan CQ.
-  if (is_asan) {
-    exclude_tests = [
-      "//src/starnix/kernel/...",
-      "//src/starnix/modules:starnix_module_registry-tests",
-      "//src/starnix/modules/android_usb/...",
-      "//src/starnix/modules/battery_manager/...",
-      "//src/starnix/modules/binderfs/...",
-      "//src/starnix/modules/boot/...",
-      "//src/starnix/modules/cgroupfs/...",
-      "//src/starnix/modules/consent_sync/...",
-      "//src/starnix/modules/device_mapper/...",
-      "//src/starnix/modules/devpts/...",
-      "//src/starnix/modules/erofs/...",
-      "//src/starnix/modules/ext4/...",
-      "//src/starnix/modules/fastrpc/...",
-      "//src/starnix/modules/framebuffer/...",
-      "//src/starnix/modules/functionfs/...",
-      "//src/starnix/modules/goog_chip_info/...",
-      "//src/starnix/modules/hvdcp_opti/...",
-      "//src/starnix/modules/inotify/...",
-      "//src/starnix/modules/input/...",
-      "//src/starnix/modules/iouring/...",
-      "//src/starnix/modules/layeredfs/...",
-      "//src/starnix/modules/loop/...",
-      "//src/starnix/modules/magma/...",
-      "//src/starnix/modules/mmcblk_stub/...",
-      "//src/starnix/modules/nanohub/...",
-      "//src/starnix/modules/nmfs/...",
-      "//src/starnix/modules/odpm/...",
-      "//src/starnix/modules/overlayfs/...",
-      "//src/starnix/modules/perf/...",
-      "//src/starnix/modules/power_residency/...",
-      "//src/starnix/modules/procfs/...",
-      "//src/starnix/modules/selinuxfs/...",
-      "//src/starnix/modules/syscalls/...",
-      "//src/starnix/modules/system_mode/...",
-      "//src/starnix/modules/thermal/...",
-      "//src/starnix/modules/tracefs/...",
-      "//src/starnix/modules/wakeup_test/...",
-    ]
-  }
 }
 
 group("benchmarks") {

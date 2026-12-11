@@ -96,6 +96,33 @@ namespace internal {
       .__reserved = WireNaturalConversionTraits<uint8_t, uint8_t>::ToWire(arena, std::move(src.__reserved())),
   };
 }
+
+::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse>::ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse src) {
+  return ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse(WireNaturalConversionTraits<uint8_t, uint8_t>::ToNatural(std::move(src.__reserved)));
+}
+::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse src) {
+  return ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse{
+      .__reserved = WireNaturalConversionTraits<uint8_t, uint8_t>::ToWire(arena, std::move(src.__reserved())),
+  };
+}
+
+::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse>::ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse src) {
+  return ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse(WireNaturalConversionTraits<uint8_t, uint8_t>::ToNatural(std::move(src.__reserved)));
+}
+::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse src) {
+  return ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse{
+      .__reserved = WireNaturalConversionTraits<uint8_t, uint8_t>::ToWire(arena, std::move(src.__reserved())),
+  };
+}
+
+::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse>::ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse src) {
+  return ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse(WireNaturalConversionTraits<uint8_t, uint8_t>::ToNatural(std::move(src.__reserved)));
+}
+::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse src) {
+  return ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse{
+      .__reserved = WireNaturalConversionTraits<uint8_t, uint8_t>::ToWire(arena, std::move(src.__reserved())),
+  };
+}
 #if __FIDL_SUPPORT_HANDLES
 
 ::test_protocols::WithErrorSyntaxHandleInResultResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxHandleInResultResponse, ::test_protocols::WithErrorSyntaxHandleInResultResponse>::ToNatural(::test_protocols::wire::WithErrorSyntaxHandleInResultResponse src) {
@@ -367,6 +394,27 @@ namespace internal {
   };
 }
 
+#if __FIDL_SUPPORT_HANDLES
+::test_protocols::WithErrorSyntaxResourceTableInResultResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::ToNatural(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse src) {
+  ::test_protocols::WithErrorSyntaxResourceTableInResultResponse dst;
+  if (src.has_h()) {
+    dst.h() =
+        WireNaturalConversionTraits<::zx::handle, ::zx::handle>::ToNatural(std::move(src.h()));
+  }
+
+  return dst;
+}
+::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse src) {
+  auto builder = ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse::Builder(arena);
+  if (src.h().has_value()) {
+    builder.h(
+        WireNaturalConversionTraits<::zx::handle, ::zx::handle>::ToWire(arena, std::move(src.h().value())));
+  }
+  return builder.Build();
+}
+
+#endif  // __FIDL_SUPPORT_HANDLES
+
 ::test_protocols::WithErrorSyntaxResponseAsStructResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResponseAsStructResult, ::test_protocols::WithErrorSyntaxResponseAsStructResult>::ToNatural(::test_protocols::wire::WithErrorSyntaxResponseAsStructResult src) {
   switch (src.Which()) {
     case ::test_protocols::wire::WithErrorSyntaxResponseAsStructResult::Tag::kResponse:
@@ -436,6 +484,75 @@ namespace internal {
   }
 }
 
+::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult>::ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::Tag::kResponse:
+      return ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse>::ToNatural(std::move(src.response())));
+    case ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::Tag::kErr:
+      return ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::WithErr(
+          WireNaturalConversionTraits<::test_protocols::wire::FlexibleErrorEnum, ::test_protocols::FlexibleErrorEnum>::ToNatural(std::move(src.err())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::Tag::kResponse:
+      return ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse>::ToWire(arena, std::move(src.response().value())));
+    case ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::Tag::kErr:
+      return ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::WithErr(
+          WireNaturalConversionTraits<::test_protocols::wire::FlexibleErrorEnum, ::test_protocols::FlexibleErrorEnum>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
+::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult>::ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::Tag::kResponse:
+      return ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse>::ToNatural(std::move(src.response())));
+    case ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::Tag::kErr:
+      return ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithErr(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>::ToNatural(std::move(src.err())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::Tag::kResponse:
+      return ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse>::ToWire(arena, std::move(src.response().value())));
+    case ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::Tag::kErr:
+      return ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithErr(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
+::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult>::ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::Tag::kResponse:
+      return ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse>::ToNatural(std::move(src.response())));
+    case ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::Tag::kErr:
+      return ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithErr(
+          WireNaturalConversionTraits<::test_protocols::wire::CustomErrorEnum, ::test_protocols::CustomErrorEnum>::ToNatural(std::move(src.err())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::Tag::kResponse:
+      return ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse>::ToWire(arena, std::move(src.response().value())));
+    case ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::Tag::kErr:
+      return ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithErr(
+          WireNaturalConversionTraits<::test_protocols::wire::CustomErrorEnum, ::test_protocols::CustomErrorEnum>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
 #if __FIDL_SUPPORT_HANDLES
 
 ::test_protocols::WithErrorSyntaxHandleInResultResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxHandleInResultResult, ::test_protocols::WithErrorSyntaxHandleInResultResult>::ToNatural(::test_protocols::wire::WithErrorSyntaxHandleInResultResult src) {
@@ -457,6 +574,71 @@ namespace internal {
           WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxHandleInResultResponse, ::test_protocols::WithErrorSyntaxHandleInResultResponse>::ToWire(arena, std::move(src.response().value())));
     case ::test_protocols::WithErrorSyntaxHandleInResultResult::Tag::kErr:
       return ::test_protocols::wire::WithErrorSyntaxHandleInResultResult::WithErr(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
+::test_protocols::WithErrorSyntaxResourceTableInResultResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult, ::test_protocols::WithErrorSyntaxResourceTableInResultResult>::ToNatural(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::Tag::kResponse:
+      return ::test_protocols::WithErrorSyntaxResourceTableInResultResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::ToNatural(std::move(src.response())));
+    case ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::Tag::kErr:
+      return ::test_protocols::WithErrorSyntaxResourceTableInResultResult::WithErr(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.err())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult, ::test_protocols::WithErrorSyntaxResourceTableInResultResult>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxResourceTableInResultResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceTableInResultResult::Tag::kResponse:
+      return ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::WithResponse(arena,
+                                                                                              WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::ToWire(arena, std::move(src.response().value())));
+    case ::test_protocols::WithErrorSyntaxResourceTableInResultResult::Tag::kErr:
+      return ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::WithErr(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
+::test_protocols::WithErrorSyntaxResourceUnionInResultResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::ToNatural(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse src) {
+  switch (src.Which()) {
+    case ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse::Tag::kH:
+      return ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse::WithH(
+          WireNaturalConversionTraits<::zx::handle, ::zx::handle>::ToNatural(std::move(src.h())));
+    default:
+      return ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
+  }
+}
+::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse src) {
+  switch (src.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse::Tag::kH:
+      return ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse::WithH(
+          WireNaturalConversionTraits<::zx::handle, ::zx::handle>::ToWire(arena, std::move(src.h().value())));
+    default:
+      return ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse();
+  }
+}
+
+::test_protocols::WithErrorSyntaxResourceUnionInResultResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult, ::test_protocols::WithErrorSyntaxResourceUnionInResultResult>::ToNatural(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::Tag::kResponse:
+      return ::test_protocols::WithErrorSyntaxResourceUnionInResultResult::WithResponse(
+          WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::ToNatural(std::move(src.response())));
+    case ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::Tag::kErr:
+      return ::test_protocols::WithErrorSyntaxResourceUnionInResultResult::WithErr(
+          WireNaturalConversionTraits<uint32_t, uint32_t>::ToNatural(std::move(src.err())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult, ::test_protocols::WithErrorSyntaxResourceUnionInResultResult>::ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxResourceUnionInResultResult src) {
+  switch (src.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResult::Tag::kResponse:
+      return ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::WithResponse(arena,
+                                                                                              WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::ToWire(arena, std::move(src.response().value())));
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResult::Tag::kErr:
+      return ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::WithErr(
           WireNaturalConversionTraits<uint32_t, uint32_t>::ToWire(arena, std::move(src.err().value())));
   }
 }
@@ -529,6 +711,33 @@ namespace internal {
       WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEnumResult, ::fit::result<::test_protocols::ErrorEnum>>::ToWire(arena, std::move(src)));
 }
 
+::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>>::ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> src) {
+  return ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult, ::fit::result<::test_protocols::FlexibleErrorEnum>>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> src) {
+  return ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult, ::fit::result<::test_protocols::FlexibleErrorEnum>>::ToWire(arena, std::move(src)));
+}
+
+::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>>::ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> src) {
+  return ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, ::fit::result<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> src) {
+  return ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, ::fit::result<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>>::ToWire(arena, std::move(src)));
+}
+
+::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>>::ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> src) {
+  return ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult, ::fit::result<::test_protocols::CustomErrorEnum>>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> src) {
+  return ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult, ::fit::result<::test_protocols::CustomErrorEnum>>::ToWire(arena, std::move(src)));
+}
+
 ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult>>::ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult> src) {
   return ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult>(
       WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxHandleInResultResult, ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxHandleInResultResponse>>::ToNatural(std::move(src)));
@@ -536,6 +745,24 @@ namespace internal {
 ::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult> src) {
   return ::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult>(
       WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxHandleInResultResult, ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxHandleInResultResponse>>::ToWire(arena, std::move(src)));
+}
+
+::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult>>::ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult> src) {
+  return ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult, ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse>>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult> src) {
+  return ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult, ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse>>::ToWire(arena, std::move(src)));
+}
+
+::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult>>::ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult> src) {
+  return ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult, ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult> src) {
+  return ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(
+      WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult, ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>>::ToWire(arena, std::move(src)));
 }
 
 ::fidl::Response<::test_protocols::ChannelProtocol::MethodB> WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::ChannelProtocol::MethodB>, ::fidl::Response<::test_protocols::ChannelProtocol::MethodB>>::ToNatural(::fidl::WireResponse<::test_protocols::ChannelProtocol::MethodB> src) {

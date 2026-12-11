@@ -27,6 +27,14 @@ class WireTestBase<::test_errorsyntax::ExampleUseOfErrorSyntax> : public ::fidl:
       CallWhichMayFailCompleter::Sync& completer) override {
     NotImplemented_("CallWhichMayFail", completer);
   }
+  virtual void CallWithParentStrictError(
+      CallWithParentStrictErrorCompleter::Sync& completer) override {
+    NotImplemented_("CallWithParentStrictError", completer);
+  }
+  virtual void CallWithParentFlexibleError(
+      CallWithParentFlexibleErrorCompleter::Sync& completer) override {
+    NotImplemented_("CallWithParentFlexibleError", completer);
+  }
 };
 
 template <>

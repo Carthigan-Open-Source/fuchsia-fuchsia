@@ -39,6 +39,7 @@ load(
     ":shared_library_test.bzl",
     "cc_link_stub_from_ifs_file_name_test",
     "cc_shared_library_transitive_features_test",
+    "shared_library_gn_outputs_novariant_test",
     "verify_elf_dt_needed",
 )
 load(
@@ -343,6 +344,19 @@ fx_cc_shared_library_link_actions_test(
     target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib",
 )
 
+shared_library_gn_outputs_novariant_test(
+    name = "fx_shlib_gn_outputs_novariant_test",
+    expected_dir = "fx_shlib.gn_outputs.novariant",
+    expected_relative_outputs = [
+        "libfx_shlib.so",
+        "lib.unstripped/libfx_shlib.so",
+        "link_stub/libfx_shlib.so",
+        "libfx_shlib.full_ifs.ifs",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs.novariant",
+)
+
 fx_cc_shared_library_link_actions_test(
     name = "no_import_shlib_link_actions_test",
     expected_link_flag_substrings = ["-Wl,-z,defs"],
@@ -388,6 +402,7 @@ test_suite(
     tests = [
         ":fuchsia_only_overlap_propagation_test",
         ":fuchsia_shlib_pic_link_flag_test",
+        ":fx_shlib_gn_outputs_novariant_test",
         ":fx_shlib_info_test",
         ":fx_shlib_link_actions_test",
         ":headers_overlap_propagation_test",
@@ -600,6 +615,7 @@ filegroup(
         ":test_subdir_fx_cc_shared_library",
         "//build/bazel/rules/cc/tests/src/fx_shlib",
         "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs",
+        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs.novariant",
         "//build/bazel/rules/cc/tests/src/fx_shlib_consumer",
         "//build/bazel/rules/cc/tests/src/shlib_consumer",
         "//build/bazel/rules/cc/tests/src/top_shlib",

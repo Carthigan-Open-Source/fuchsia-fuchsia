@@ -12,8 +12,14 @@ const MAX_NAME_LEN uint8 = 255;
 // TODO(https://fxbug.dev/42061412): Use signal constants directly once they're
 // defined in the zx library.
 
-/// Signal asserted by the netstack to request the client to wake up.
+/// Signal asserted by the netstack to request the client to wake up, mutually
+/// exclusive with [`GROUP_IDLE_SIGNAL`].
 const GROUP_WAKEUP_SIGNAL uint32 = 0x01000000; // USER_SIGNAL_0
+
+/// Signal asserted by the netstack when the wake group is not requesting the
+/// client to wake up. This signal implies that the client is free to sleep /
+/// suspend. Mutually exclusive with [`GROUP_WAKEUP_SIGNAL`].
+const GROUP_IDLE_SIGNAL uint32 = 0x02000000; // USER_SIGNAL_1
 
 // These two signals were picked to specifically match the Starnix wake watcher.
 /// Signal asserted by the client when it's awake.
@@ -81,6 +87,10 @@ closed protocol WakeGroupProvider {
         /// asserted, it remains asserted until the netstack observes
         /// [`WAITER_AWAKE_SIGNAL`] or closes the wake group. How long it
         /// remains asserted after the client wakes is unspecified.
+        ///
+        /// [`GROUP_IDLE_SIGNAL`] is asserted whenever [`GROUP_WAKEUP_SIGNAL`]
+        /// is not (including on creation), and cleared atomically when
+        /// [`GROUP_WAKEUP_SIGNAL`] is asserted.
         ///
         /// Always present.
         1: token fuchsia.net.resources.WakeGroupToken;

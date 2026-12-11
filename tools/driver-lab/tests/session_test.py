@@ -533,7 +533,8 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
 
         # Invalid mode string
         with self.assertRaises(ValueError):
-            await lab_proxy.attach("node-1", mode="invalid")  # type: ignore[arg-type]
+            # pyrefly: ignore[bad-argument-type]
+            await lab_proxy.attach("node-1", mode="invalid")
 
     async def test_mutating_session_consent_enforcement(self) -> None:
         # Consent denied
@@ -624,7 +625,8 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         desc = DirectDescription(
             node_id="dev", protocol_name="multi", boot_id="b1"
         )
-        fake_session = await target.open_direct_session(None)  # type: ignore[arg-type]
+        # pyrefly: ignore[bad-argument-type]
+        fake_session = await target.open_direct_session(None)
 
         session = HardwareSession(
             capabilities=caps,

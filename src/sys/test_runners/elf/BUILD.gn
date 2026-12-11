@@ -88,6 +88,7 @@ rustc_library("lib") {
     "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
     "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
     "//sdk/fidl/fuchsia.test:fuchsia.test_rust",
+    "//sdk/lib/async/rust/scope_dispatcher",
     "//sdk/rust/zx",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",

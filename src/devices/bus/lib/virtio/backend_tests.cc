@@ -23,6 +23,7 @@
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
+#include <algorithm>
 #include <optional>
 
 #include <ddktl/device.h>
@@ -31,6 +32,9 @@
 
 #include "src/devices/pci/testing/pci_protocol_fake.h"
 #include "src/devices/testing/mock-ddk/mock-device.h"
+
+// PCI Vendor-Specific capability ID used by all Virtio PCI capabilities.
+constexpr uint8_t kVendorCapId = fidl::ToUnderlying(fuchsia_hardware_pci::CapabilityId::kVendor);
 
 // This capability configuration comes straight from a Virtio
 // device running inside FEMU.
@@ -170,6 +174,19 @@ class AsyncState {
   component::OutgoingDirectory outgoing_;
 };
 
+constexpr virtio_pci_cap_t MakeVirtioCap(uint8_t cfg_type, uint8_t bar, uint32_t offset,
+                                         uint32_t length,
+                                         uint8_t cap_len = sizeof(virtio_pci_cap_t)) {
+  return {
+      .cap_vndr = kVendorCapId,
+      .cap_len = cap_len,
+      .cfg_type = cfg_type,
+      .bar = bar,
+      .offset = offset,
+      .length = length,
+  };
+}
+
 fx_log_severity_t kTestLogLevel = DDK_LOG_INFO;
 class VirtioTests : public zxtest::Test {
  public:
@@ -221,6 +238,24 @@ class VirtioTests : public zxtest::Test {
                                 ZX_CACHE_POLICY_UNCACHED_DEVICE);
     ZX_ASSERT(mmio.is_ok());
     bars_[kModernBar] = std::move(*mmio);
+  }
+
+  std::unique_ptr<virtio::PciModernBackend> CreateModernBackend() {
+    zx::result pci =
+        ddk::Device<void>::DdkConnectFidlProtocol<fuchsia_hardware_pci::Service::Device>(
+            fake_parent_.get());
+    ZX_ASSERT(pci.is_ok());
+    auto info = fidl::Call(*pci)->GetDeviceInfo();
+    ZX_ASSERT(info.is_ok());
+    return std::make_unique<virtio::PciModernBackend>(std::move(*pci), info->info());
+  }
+
+  void AddVendorCapRaw(uint8_t offset, uint8_t fake_size, const void* data, size_t write_len) {
+    zx::unowned_vmo config = async_.SyncCall([&](AsyncState* async) {
+      async->fake_pci.AddVendorCapability(offset, fake_size);
+      return async->fake_pci.GetConfigVmo();
+    });
+    ZX_ASSERT(config->write(data, offset, write_len) == ZX_OK);
   }
 
   void SetUpModernCapabilities() {
@@ -812,6 +847,128 @@ TEST_F(VirtioTests, LegacyMsiX) {
   ASSERT_EQ(value, virtio::PciBackend::kMsiConfigVector);
   value = bars()[kLegacyBar]->Read16(VIRTIO_PCI_MSI_QUEUE_VECTOR);
   ASSERT_EQ(value, virtio::PciBackend::kMsiQueueVector);
+}
+
+TEST_F(VirtioTests, ModernReadVirtioCapBounds) {
+  SetUpProtocol();
+  zx::unowned_vmo config =
+      async_state().SyncCall([](AsyncState* async) { return async->fake_pci.GetConfigVmo(); });
+
+  // Populate config header bytes so a uint8_t wrap-around would read non-zero data.
+  constexpr uint32_t kHeaderSentinel = 0xAABBCCDD;
+  ASSERT_OK(config->write(&kHeaderSentinel, 0x00, sizeof(kHeaderSentinel)));
+
+  auto backend = CreateModernBackend();
+  virtio_pci_cap_t cap = {};
+
+  // Offsets inside the 64-byte PCI config header or past the 4-byte cap header boundary fail.
+  EXPECT_EQ(backend->ReadVirtioCap(0x3C, &cap), ZX_ERR_OUT_OF_RANGE);
+  EXPECT_EQ(backend->ReadVirtioCap(0xFD, &cap), ZX_ERR_OUT_OF_RANGE);
+
+  // Handled cap at 0xF4 with cap_len=16 exceeds 256 bytes (previously wrapped length to 0x00).
+  const uint8_t wrap_hdr[4] = {kVendorCapId, 0x00, sizeof(virtio_pci_cap_t),
+                               VIRTIO_PCI_CAP_COMMON_CFG};
+  ASSERT_OK(config->write(wrap_hdr, 0xF4, sizeof(wrap_hdr)));
+  EXPECT_EQ(backend->ReadVirtioCap(0xF4, &cap), ZX_ERR_OUT_OF_RANGE);
+
+  // Handled cap with cap_len < sizeof(virtio_pci_cap_t) is rejected at an in-bounds offset.
+  const uint8_t short_handled_hdr[4] = {kVendorCapId, 0x00, 12, VIRTIO_PCI_CAP_COMMON_CFG};
+  ASSERT_OK(config->write(short_handled_hdr, 0x80, sizeof(short_handled_hdr)));
+  EXPECT_EQ(backend->ReadVirtioCap(0x80, &cap), ZX_ERR_OUT_OF_RANGE);
+
+  // Valid 16-byte handled cap at exact boundary offset 0xF0 succeeds without wrapping.
+  const virtio_pci_cap_t boundary_cap =
+      MakeVirtioCap(VIRTIO_PCI_CAP_COMMON_CFG, kModernBar, 0x1234, 0x5678);
+  ASSERT_OK(config->write(&boundary_cap, 0xF0, sizeof(boundary_cap)));
+  ASSERT_OK(backend->ReadVirtioCap(0xF0, &cap));
+  EXPECT_EQ(cap.offset, 0x1234u);
+  EXPECT_EQ(cap.length, 0x5678u);
+
+  // VIRTIO 1.4 Section 4.1.4.8: 8-byte VIRTIO_PCI_CAP_VENDOR_CFG (cfg_type=9) at 0xF8 is accepted.
+  constexpr uint8_t kVirtioPciCapVendorCfg = 9;
+  const uint8_t vendor_cap[8] = {kVendorCapId, 0x00, 8,    kVirtioPciCapVendorCfg,
+                                 0xF4,         0x1A, 0x00, 0x00};
+  ASSERT_OK(config->write(vendor_cap, 0xF8, sizeof(vendor_cap)));
+  ASSERT_OK(backend->ReadVirtioCap(0xF8, &cap));
+  EXPECT_EQ(cap.cfg_type, kVirtioPciCapVendorCfg);
+  EXPECT_EQ(cap.cap_len, 8u);
+}
+
+TEST_F(VirtioTests, ModernNotifyCapBounds) {
+  SetUpProtocol();
+
+  auto bind_with_notify_cap = [&](uint8_t pos, uint8_t cap_len = sizeof(virtio_pci_notify_cap_t))
+      -> zx::result<std::unique_ptr<virtio::PciModernBackend>> {
+    async_state().SyncCall([](AsyncState* async) {
+      async->fake_pci.Reset();
+      async->fake_pci.AddLegacyInterrupt();
+    });
+    SetUpModernBars();
+
+    const virtio_pci_cap_t common_cap =
+        MakeVirtioCap(VIRTIO_PCI_CAP_COMMON_CFG, kModernBar, 0x0000, 0x0100);
+    const virtio_pci_cap_t isr_cap = MakeVirtioCap(VIRTIO_PCI_CAP_ISR_CFG, kModernBar, 0x0100, 1);
+    const virtio_pci_notify_cap_t notify_cap = {
+        .cap = MakeVirtioCap(VIRTIO_PCI_CAP_NOTIFY_CFG, kModernBar, 0x0200, 0x0100, cap_len),
+        .notify_off_multiplier = 4,
+    };
+    AddVendorCapRaw(0x40, sizeof(common_cap), &common_cap, sizeof(common_cap));
+    AddVendorCapRaw(0x50, sizeof(isr_cap), &isr_cap, sizeof(isr_cap));
+    const uint8_t fake_size =
+        static_cast<uint8_t>(std::min<size_t>(cap_len, pci::kBaseConfigSize - 1 - pos));
+    const size_t write_len = std::min<size_t>(sizeof(notify_cap), pci::kBaseConfigSize - pos);
+    AddVendorCapRaw(pos, fake_size, &notify_cap, write_len);
+
+    auto backend = CreateModernBackend();
+    if (zx_status_t status = backend->Bind(); status != ZX_OK) {
+      return zx::error(status);
+    }
+    return zx::ok(std::move(backend));
+  };
+
+  // Notify cap at 0xF0 would previously wrap notify_off_multiplier read to offset 0x00.
+  EXPECT_EQ(bind_with_notify_cap(0xF0).status_value(), ZX_ERR_OUT_OF_RANGE);
+
+  // Notify cap with cap_len < sizeof(virtio_pci_notify_cap_t) is rejected.
+  EXPECT_EQ(bind_with_notify_cap(0x70, sizeof(virtio_pci_cap_t)).status_value(),
+            ZX_ERR_OUT_OF_RANGE);
+
+  // Exact boundary 0xEC + 20 == 256 reads notify_off_multiplier from 0xFC..0xFF.
+  zx::result result = bind_with_notify_cap(0xEC);
+  ASSERT_OK(result);
+  bars()[kModernBar]->Write(uint16_t{3}, offsetof(virtio_pci_common_cfg_t, queue_notify_off));
+  ASSERT_OK((*result)->SetRing(2, 1, 0, 0, 0));
+  (*result)->RingKick(2);
+  EXPECT_EQ(bars()[kModernBar]->Read16(0x0200 + 3 * 4), 2u);
+}
+
+TEST_F(VirtioTests, ModernReadVirtioCap64) {
+  SetUpProtocol();
+  zx::unowned_vmo config =
+      async_state().SyncCall([](AsyncState* async) { return async->fake_pci.GetConfigVmo(); });
+
+  const virtio_pci_cap64_t expected = {
+      .cap = MakeVirtioCap(VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, kModernBar, 0x00001000, 0x00002000,
+                           sizeof(virtio_pci_cap64_t)),
+      .offset_hi = 0x11223344,
+      .length_hi = 0x55667788,
+  };
+  ASSERT_OK(config->write(&expected, 0xE8, sizeof(expected)));
+
+  auto backend = CreateModernBackend();
+  virtio_pci_cap_t cap = {};
+  virtio_pci_cap64_t cap64 = {};
+
+  // Exact boundary 0xE8 + 24 == 256 succeeds and reads high offset/length fields.
+  ASSERT_OK(backend->ReadVirtioCap(0xE8, &cap));
+  ASSERT_OK(backend->ReadVirtioCap64(0xE8, cap, &cap64));
+  EXPECT_EQ(cap64.offset_hi, 0x11223344u);
+  EXPECT_EQ(cap64.length_hi, 0x55667788u);
+
+  // Out-of-range offset and short cap_len fail.
+  EXPECT_EQ(backend->ReadVirtioCap64(0xEC, cap, &cap64), ZX_ERR_OUT_OF_RANGE);
+  cap.cap_len = sizeof(virtio_pci_cap64_t) - 1;
+  EXPECT_EQ(backend->ReadVirtioCap64(0xE8, cap, &cap64), ZX_ERR_OUT_OF_RANGE);
 }
 
 class FakeRingBackend : public virtio::FakeBackend {

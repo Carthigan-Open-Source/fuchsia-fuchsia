@@ -47,6 +47,11 @@ class WireTestBase<::test_protocolpayloads::MainProtocol> : public ::fidl::WireS
       TwoWayLocalWithErrorCompleter::Sync& completer) override {
     NotImplemented_("TwoWayLocalWithError", completer);
   }
+  virtual void TwoWayAliasWithError(
+      ::test_protocolpayloads::wire::LocalStructPayload* request,
+      TwoWayAliasWithErrorCompleter::Sync& completer) override {
+    NotImplemented_("TwoWayAliasWithError", completer);
+  }
   virtual void OneWayImport(
       ::test_protocolpayloads_imported::wire::ImportStructPayload* request,
       OneWayImportCompleter::Sync& completer) override {

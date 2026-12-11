@@ -25,6 +25,22 @@ std::ostream& fidl::ostream::Formatter<::test_drivertwoway::TwoWayAddResponse>::
   os << "}";
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_drivertwoway::ChannelBaseEchoRequest>::Format(std::ostream& os, const ::test_drivertwoway::ChannelBaseEchoRequest& value) {
+  os << "test_drivertwoway::ChannelBaseEchoRequest";
+  os << "{ ";
+  os << "val";
+  os << " = " << fidl::ostream::Formatted<uint32_t>(value.val()) << ", ";
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_drivertwoway::ChannelBaseEchoResponse>::Format(std::ostream& os, const ::test_drivertwoway::ChannelBaseEchoResponse& value) {
+  os << "test_drivertwoway::ChannelBaseEchoResponse";
+  os << "{ ";
+  os << "val";
+  os << " = " << fidl::ostream::Formatted<uint32_t>(value.val()) << ", ";
+  os << "}";
+  return os;
+}
 #if __FIDL_SUPPORT_HANDLES
 
 std::ostream& fidl::ostream::Formatter<::fdf::ClientEnd<::test_drivertwoway::TwoWay>>::Format(std::ostream& os, const ::fdf::ClientEnd<::test_drivertwoway::TwoWay>& value) {
@@ -42,6 +58,51 @@ std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_drivert
 std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_drivertwoway::TwoWay>& value) {
   return fidl::ostream::Formatter<::fdf::ServerEnd<::test_drivertwoway::TwoWay>>::Format(os, value);
 }
+std::ostream& fidl::ostream::Formatter<::fdf::ClientEnd<::test_drivertwoway::DiscoverableDriverProtocol>>::Format(std::ostream& os, const ::fdf::ClientEnd<::test_drivertwoway::DiscoverableDriverProtocol>& value) {
+  return os << "ClientEnd<" << "test_drivertwoway::DiscoverableDriverProtocol" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& fidl::ostream::Formatter<::fdf::ServerEnd<::test_drivertwoway::DiscoverableDriverProtocol>>::Format(std::ostream& os, const ::fdf::ServerEnd<::test_drivertwoway::DiscoverableDriverProtocol>& value) {
+  return os << "ServerEnd<" << "test_drivertwoway::DiscoverableDriverProtocol" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_drivertwoway::DiscoverableDriverProtocol>& value) {
+  return fidl::ostream::Formatter<::fdf::ClientEnd<::test_drivertwoway::DiscoverableDriverProtocol>>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_drivertwoway::DiscoverableDriverProtocol>& value) {
+  return fidl::ostream::Formatter<::fdf::ServerEnd<::test_drivertwoway::DiscoverableDriverProtocol>>::Format(os, value);
+}
+std::ostream& fidl::ostream::Formatter<::fidl::ClientEnd<::test_drivertwoway::ChannelBase>>::Format(std::ostream& os, const ::fidl::ClientEnd<::test_drivertwoway::ChannelBase>& value) {
+  return os << "ClientEnd<" << "test_drivertwoway::ChannelBase" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& fidl::ostream::Formatter<::fidl::ServerEnd<::test_drivertwoway::ChannelBase>>::Format(std::ostream& os, const ::fidl::ServerEnd<::test_drivertwoway::ChannelBase>& value) {
+  return os << "ServerEnd<" << "test_drivertwoway::ChannelBase" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_drivertwoway::ChannelBase>& value) {
+  return fidl::ostream::Formatter<::fidl::ClientEnd<::test_drivertwoway::ChannelBase>>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_drivertwoway::ChannelBase>& value) {
+  return fidl::ostream::Formatter<::fidl::ServerEnd<::test_drivertwoway::ChannelBase>>::Format(os, value);
+}
+std::ostream& fidl::ostream::Formatter<::fdf::ClientEnd<::test_drivertwoway::DriverComposesChannel>>::Format(std::ostream& os, const ::fdf::ClientEnd<::test_drivertwoway::DriverComposesChannel>& value) {
+  return os << "ClientEnd<" << "test_drivertwoway::DriverComposesChannel" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& fidl::ostream::Formatter<::fdf::ServerEnd<::test_drivertwoway::DriverComposesChannel>>::Format(std::ostream& os, const ::fdf::ServerEnd<::test_drivertwoway::DriverComposesChannel>& value) {
+  return os << "ServerEnd<" << "test_drivertwoway::DriverComposesChannel" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_drivertwoway::DriverComposesChannel>& value) {
+  return fidl::ostream::Formatter<::fdf::ClientEnd<::test_drivertwoway::DriverComposesChannel>>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_drivertwoway::DriverComposesChannel>& value) {
+  return fidl::ostream::Formatter<::fdf::ServerEnd<::test_drivertwoway::DriverComposesChannel>>::Format(os, value);
+}
 
 #endif  // __FIDL_SUPPORT_HANDLES
 namespace test_drivertwoway {
@@ -52,6 +113,14 @@ std::ostream& operator<<(std::ostream& os, const ::test_drivertwoway::TwoWayAddR
 
 std::ostream& operator<<(std::ostream& os, const ::test_drivertwoway::TwoWayAddResponse& value) {
   return fidl::ostream::Formatter<::test_drivertwoway::TwoWayAddResponse>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_drivertwoway::ChannelBaseEchoRequest& value) {
+  return fidl::ostream::Formatter<::test_drivertwoway::ChannelBaseEchoRequest>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_drivertwoway::ChannelBaseEchoResponse& value) {
+  return fidl::ostream::Formatter<::test_drivertwoway::ChannelBaseEchoResponse>::Format(os, value);
 }
 
 #pragma clang diagnostic pop

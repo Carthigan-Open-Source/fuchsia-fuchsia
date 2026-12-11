@@ -1013,6 +1013,11 @@
             "path_prefix": "third_party/rust_crates/forks/"
         },
         {
+            "bug": "https://fxbug.dev/570203009",
+            "comment": "Update `fx update-rustc-third-party` to not use package default_visibility.",
+            "path_prefix": "third_party/rust_crates/intree/bluetooth/"
+        },
+        {
             "path": "third_party/ubpf/BUILD.bazel",
             "bug": "https://fxbug.dev/570203009"
         },

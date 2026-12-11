@@ -17,38 +17,7 @@ group("tests") {
 ###############################################################################
 # SOURCES
 ###############################################################################
-source_set("attachment_providers") {
-  sources = [
-    "attachment_providers.cc",
-    "attachment_providers.h",
-  ]
-
-  public_deps = [
-    "attachments",
-    "attachments:disk_backed_system_log",
-    "attachments:file_backed_provider",
-    "attachments:inspect",
-    "attachments:kernel_log",
-    "attachments:previous_boot_inspect",
-    "attachments:process_tree",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/sys/cpp",
-    "//src/developer/forensics/feedback_data:inspect_budget",
-    "//src/developer/forensics/utils/cobalt",
-    "//src/developer/forensics/utils/redact",
-    "//src/lib/backoff",
-    "//src/lib/timekeeper",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    ":constants",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback_data:constants",
-  ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/crash_reports/info:info, //src/developer/forensics/crash_reports:annotation_map, //src/developer/forensics/crash_reports:constants, //src/developer/forensics/crash_reports:crash_register migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/crash_reports:crash_register, //src/developer/forensics/crash_reports:crash_reporter, //src/developer/forensics/crash_reports:crash_server, //src/developer/forensics/crash_reports:snapshot_collector migrate
 source_set("main") {
   sources = [
     "main.cc",
@@ -75,7 +44,7 @@ source_set("main") {
   ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/crash_reports/info:info, //src/developer/forensics/crash_reports:annotation_map, //src/developer/forensics/crash_reports:constants, //src/developer/forensics/crash_reports:crash_register migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/crash_reports:crash_register, //src/developer/forensics/crash_reports:crash_reporter, //src/developer/forensics/crash_reports:crash_server, //src/developer/forensics/crash_reports:snapshot_collector migrate
 source_set("main_service") {
   sources = [
     "annotation_providers.cc",
@@ -149,7 +118,7 @@ source_set("main_service") {
   ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/feedback_data/system_log_recorder/encoding:production, //src/developer/forensics/feedback_data/system_log_recorder/encoding:version, //src/developer/forensics/feedback_data/system_log_recorder:reader migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data/system_log_recorder/encoding:production, //src/developer/forensics/feedback_data/system_log_recorder:reader migrate
 source_set("namespace_init") {
   sources = [
     "namespace_init.cc",
@@ -170,26 +139,6 @@ source_set("namespace_init") {
     "//src/lib/files",
     "//src/lib/fxl",
   ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/feedback/reboot_log:reboot_log migrate
-source_set("stop_signals") {
-  sources = [
-    "stop_signals.cc",
-    "stop_signals.h",
-  ]
-
-  public_deps = [
-    "reboot_log",
-    "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
-    "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/fit",
-    "//src/developer/forensics/utils:errors",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [ "//sdk/lib/syslog/cpp" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -218,6 +167,38 @@ source_set("stop_signals") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_fuchsia) {
+  source_set("attachment_providers") {
+    sources = [ "attachment_providers.cc" ]
+    public = [ "attachment_providers.h" ]
+    deps = [
+      ":constants",
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/feedback_data:constants",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/feedback/tests:*",
+    ]
+    public_deps = [
+      "//sdk/lib/async:async-cpp",
+      "//sdk/lib/sys/cpp",
+      "//src/developer/forensics/feedback/attachments",
+      "//src/developer/forensics/feedback/attachments:disk_backed_system_log",
+      "//src/developer/forensics/feedback/attachments:file_backed_provider",
+      "//src/developer/forensics/feedback/attachments:inspect",
+      "//src/developer/forensics/feedback/attachments:kernel_log",
+      "//src/developer/forensics/feedback/attachments:previous_boot_inspect",
+      "//src/developer/forensics/feedback/attachments:process_tree",
+      "//src/developer/forensics/feedback_data:inspect_budget",
+      "//src/developer/forensics/utils/cobalt",
+      "//src/developer/forensics/utils/redact",
+      "//src/lib/backoff",
+      "//src/lib/timekeeper",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
   source_set("config") {
     sources = [ "config.cc" ]
     public = [ "config.h" ]
@@ -233,7 +214,6 @@ if (is_fuchsia) {
     public_deps = [
       ":constants",
       "//zircon/system/ulib/inspect",
-      "//zircon/system/ulib/zx",
     ]
   }
 }
@@ -281,6 +261,26 @@ if (is_fuchsia) {
       ":config",
       ":constants",
       "//src/developer/forensics/utils/redact",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("stop_signals") {
+    sources = [ "stop_signals.cc" ]
+    public = [ "stop_signals.h" ]
+    deps = [ "//sdk/lib/syslog/cpp" ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+      "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+      "//sdk/lib/async:async-cpp",
+      "//sdk/lib/fit",
+      "//src/developer/forensics/feedback/reboot_log",
+      "//src/developer/forensics/utils:errors",
+      "//zircon/system/ulib/zx",
     ]
   }
 }

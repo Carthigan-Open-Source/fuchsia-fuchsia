@@ -69,6 +69,7 @@ driver_component(
     name = "nand-component",
     component_name = "nand",
     dml = ":nand-dml",
+    visibility = ["//src/devices/nand/drivers/ram-nand:__pkg__"],
     deps = [
         ":nand-bind",
         ":nand-driver",

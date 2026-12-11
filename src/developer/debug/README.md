@@ -45,6 +45,10 @@ This directory partitions the debugger into these subsystems:
   (`dap_integration_tests`).
 - [zxdump_collector](./zxdump_collector/README.md): Stub component serving
   `fuchsia.debugger.internal.ZxdumpCollector` (`CollectError::kInternalError`).
+- [zxdump_collector/lib](./zxdump_collector/lib/README.md): Standalone Fuchsia
+  library for collecting zstd-compressed Zircon core dumps and job archives.
+  Reuses `//src/developer/debug/debug_agent:zircon_utils` without depending on
+  `debug_agent:lib`, `shared`, or Crashpad.
 - [skills/fuchsia-debugger](./skills/fuchsia-debugger/SKILL.md): Agent skill
   instructions for debugging Fuchsia test failures with `fx debug cli`.
 - [.agents/skills/editing_zxdb](./.agents/skills/editing_zxdb/SKILL.md): Agent
@@ -96,4 +100,4 @@ Run these commands to build and test all debugger components:
   `fx bazel build --config=fuchsia_platform //src/developer/debug/zxdump_collector:package`
 - Test: `fx test zxdb_tests debug_agent_unit_tests
   debug_agent_launcher_unit_tests debug_agent_integration_tests
-  zxdump_collector_integration_tests`
+  zxdump_collector_integration_tests zxdump_collector_lib_unit_tests`

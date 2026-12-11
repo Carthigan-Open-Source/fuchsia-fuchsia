@@ -22,7 +22,7 @@ use futures::stream::FusedStream;
 use futures::{Future, FutureExt, Stream, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::Poll;
 use zx;
 
@@ -42,6 +42,10 @@ impl bt_gatt::GattTypes for FuchsiaTypes {
     type Client = Client;
     type ConnectFuture = Ready<Result<Self::Client>>;
     type PeriodicAdvertising = PeriodicAdvertising;
+    // TODO(https://fxbug.dev/594492570): Implement connected isochronous groups on top of
+    // fuchsia.bluetooth.le. Until then every operation fails with
+    // `ConnectedIsochronousError::NotSupported`.
+    type ConnectedIsochronous = connected_isochronous::NotSupported;
 
     type PeerServiceHandle = PeerServiceHandle;
     type FindServicesFut = fasync::Task<Result<Vec<PeerServiceHandle>>>;
@@ -122,6 +126,12 @@ impl bt_gatt::Central<FuchsiaTypes> for Central {
         &self,
     ) -> bt_gatt::Result<<FuchsiaTypes as GattTypes>::PeriodicAdvertising> {
         Ok(PeriodicAdvertising { proxy: self.proxy.clone() })
+    }
+
+    fn connected_isochronous(
+        &self,
+    ) -> bt_gatt::Result<<FuchsiaTypes as GattTypes>::ConnectedIsochronous> {
+        Ok(connected_isochronous::NotSupported)
     }
 
     fn connect(&self, peer_id: PeerId) -> <FuchsiaTypes as GattTypes>::ConnectFuture {
@@ -254,6 +264,26 @@ fn to_gatt_descriptor(d: &fidl_gatt2::Descriptor) -> Option<bt_gatt::types::Desc
     })
 }
 
+/// Returns the `CharacteristicProperties` that holds exactly `properties`.
+///
+/// `CharacteristicProperties` wraps a `&'static` slice and bt_gatt has no constructor for a set
+/// that is only known at runtime, as the properties of a peer's characteristics are. Each distinct
+/// set is therefore leaked once and reused afterwards. There are nine properties, so at most 512
+/// small slices are ever leaked.
+// TODO(https://fxbug.dev/594492570): Replace this with a runtime constructor once bt_gatt has one.
+fn intern_properties(
+    properties: Vec<bt_gatt::types::CharacteristicProperty>,
+) -> bt_gatt::types::CharacteristicProperties {
+    static INTERNED: LazyLock<
+        Mutex<HashMap<u16, &'static [bt_gatt::types::CharacteristicProperty]>>,
+    > = LazyLock::new(|| Mutex::new(HashMap::new()));
+    // The discriminants are distinct bits, so the union identifies the set.
+    let key = properties.iter().fold(0, |acc, prop| acc | (*prop as u16));
+    let interned: &'static [bt_gatt::types::CharacteristicProperty] =
+        *INTERNED.lock().entry(key).or_insert_with(|| Box::leak(properties.into_boxed_slice()));
+    interned.into()
+}
+
 fn to_gatt_characteristic(c: &fidl_gatt2::Characteristic) -> bt_gatt::types::Characteristic {
     let mut property_bits = Vec::new();
     let properties = c.properties.unwrap();
@@ -291,7 +321,7 @@ fn to_gatt_characteristic(c: &fidl_gatt2::Characteristic) -> bt_gatt::types::Cha
     bt_gatt::types::Characteristic {
         handle: to_gatt_handle(&c.handle.unwrap()),
         uuid: to_gatt_uuid(&c.type_.unwrap()),
-        properties: bt_gatt::types::CharacteristicProperties(property_bits),
+        properties: intern_properties(property_bits),
         permissions: bt_gatt::types::AttributePermissions::default(),
         descriptors,
     }
@@ -818,7 +848,7 @@ fn to_fidl_permissions(
 fn to_fidl_char(gatt: &bt_gatt::types::Characteristic) -> fidl_gatt2::Characteristic {
     // Property bits match between bt_gatt and fidl_gatt2
     let properties = fidl_gatt2::CharacteristicPropertyBits::from_bits(
-        gatt.properties.0.iter().fold(0, |acc, prop| acc | (*prop as u16)),
+        gatt.properties.iter().fold(0, |acc, prop| acc | (*prop as u16)),
     );
     fidl_gatt2::Characteristic {
         handle: Some(to_fidl_handle(&gatt.handle)),

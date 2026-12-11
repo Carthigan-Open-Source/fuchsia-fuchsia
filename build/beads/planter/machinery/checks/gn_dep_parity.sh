@@ -67,14 +67,20 @@ import subprocess
 import sys
 
 workdir = os.path.abspath(sys.argv[1])
-target_dir = sys.argv[2].strip().strip("/")
 if len(sys.argv) > 3 and sys.argv[3]:
     sys.path.insert(0, os.path.abspath(sys.argv[3]))
 import planter_check_lib as pcl
 
+target_dir = pcl.normalize_target_dir(sys.argv[2], workdir=workdir)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=[target_dir] if target_dir else None
+)
+
 change_base = (
     os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-    or (pcl.resolve_change_base(workdir) if pcl is not None else "")
+    or pcl.resolve_change_base(
+        workdir, target_dirs=[target_dir] if target_dir else None
+    )
     or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
     or "HEAD"
 )
@@ -127,26 +133,15 @@ GN_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 NOT_TARGETS = {"template", "declare_args", "foreach", "forward_variables_from"}
 
 
-def git_lines(args):
-    try:
-        out = subprocess.check_output(["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True)
-    except Exception:
-        return []
-    return [l.strip() for l in out.splitlines() if l.strip()]
-
-
 _shown = {}
 
 
 def old_text(rel):
     """The file as of $PLANTER_CHANGE_BASE, or None."""
     if rel not in _shown:
-        try:
-            _shown[rel] = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{rel}"], stderr=subprocess.DEVNULL, text=True
-            )
-        except Exception:
-            _shown[rel] = None
+        _shown[rel] = pcl.git_show(
+            git_root, change_base, rel, repo_prefix=repo_prefix, default=None
+        )
     return _shown[rel]
 
 
@@ -2058,13 +2053,15 @@ EXCLUDED_GLOBAL_DIRS = (
 candidate_dirs = {target_dir} if target_dir else set()
 _env_changed = os.environ.get("PLANTER_CHANGED_FILES")
 changed_all = (
-    [l.strip() for l in _env_changed.splitlines() if l.strip()]
+    pcl.normalize_workspace_paths(
+        _env_changed.splitlines(),
+        workdir,
+        git_root=git_root,
+        repo_prefix=repo_prefix,
+    )
     if _env_changed is not None
-    else (
-        pcl.changed_files(workdir, change_base)
-        if pcl is not None
-        else git_lines(["diff", "--name-only", change_base])
-        + git_lines(["ls-files", "--others", "--exclude-standard"])
+    else pcl.changed_files(
+        workdir, change_base, target_dirs=[target_dir] if target_dir else None
     )
 )
 changed_set = set(changed_all)

@@ -29,39 +29,26 @@ fx_cc_library(
     implementation_deps = ["//src/starnix/lib/asm_utils"],
 )
 
-# Kept separate from `restricted_trampoline` so that targets which only need the breakpoint (such
-# as the starnix_core unit tests) don't link the trampolines, which call into
-# `restricted_exit_callback_c` in this crate.
-fx_cc_library(
-    name = "module_changes_breakpoint",
-    srcs = select({
-        "@platforms//cpu:arm64": ["src/breakpoint_arm64.S"],
-        "@platforms//cpu:riscv64": ["src/breakpoint_riscv64.S"],
-        "@platforms//cpu:x86_64": ["src/breakpoint_x64.S"],
-    }),
-    implementation_deps = ["//src/starnix/lib/asm_utils"],
-    visibility = ["//src/starnix/kernel/core:__pkg__"],
-)
-
 rustc_library(
     name = "starnix_syscall_loop",
     srcs = [
+        "src/crash_reporter.rs",
         "src/lib.rs",
         "src/table.rs",
     ],
     edition = "2024",
-    link_deps = [
-        ":module_changes_breakpoint",
-        ":restricted_trampoline",
-    ],
+    link_deps = [":restricted_trampoline"],
     lint_config = "//src/starnix/build:kernel_library_config",
     proc_macro_deps = ["//third_party/rust_crates/vendor:paste"],
     visibility = ["//src/starnix/kernel/runner:__pkg__"],
     deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
         "//sdk/rust/zx",
         "//src/lib/debug/rust",
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
         "//src/lib/trace/rust:trace",
         "//src/starnix/kernel/core",
+        "//src/starnix/lib/crash_throttling",
         "//src/starnix/lib/extended_pstate:lib",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_registers",
@@ -88,6 +75,11 @@ rustc_test(
         "hwasan",
     ],
     lint_config = "//src/starnix/build:kernel_library_config",
+    deps = [
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
 )
 
 fx_packaged_binary(

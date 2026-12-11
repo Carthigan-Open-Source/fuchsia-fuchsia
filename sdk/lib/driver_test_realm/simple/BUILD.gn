@@ -66,6 +66,12 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 expect_includes("client_includes") {
   includes = [ "meta/client.shard.cml" ]
+  visibility = [
+    ":*",
+    "//src/devices/tests/autobind:*",
+    "//src/devices/tests/devfs:*",
+    "//src/devices/tests/runtime-composite-test:*",
+  ]
 }
 
 executable("bin") {
@@ -91,5 +97,11 @@ fuchsia_component_manifest("simple_component_manifest") {
 fuchsia_component("simple_component") {
   testonly = true
   cm_label = ":simple_component_manifest"
+  visibility = [
+    ":*",
+    "//src/devices/tests/autobind:*",
+    "//src/devices/tests/devfs:*",
+    "//src/devices/tests/runtime-composite-test:*",
+  ]
   deps = [ ":bin" ]
 }

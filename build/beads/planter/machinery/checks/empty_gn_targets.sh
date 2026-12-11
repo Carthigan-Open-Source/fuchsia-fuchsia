@@ -40,8 +40,12 @@ script_dir = os.path.abspath(sys.argv[4])
 sys.path.insert(0, script_dir)
 import planter_check_lib as pcl
 
+raw_target_dirs = sys.argv[3]
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=raw_target_dirs
+)
 change_base = pcl.resolve_change_base(
-    workdir, sys.argv[2].strip() or "HEAD", target_dirs=sys.argv[3]
+    workdir, sys.argv[2].strip() or "HEAD", target_dirs=raw_target_dirs
 )
 
 DEP_ATTRS = ("deps", "public_deps", "data_deps")
@@ -56,23 +60,21 @@ EXEMPT_FILES = (
 )
 
 
-def git(args):
-    proc = subprocess.run(
-        ["git", "-C", workdir] + args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        check=False,
-    )
-    return proc.stdout if proc.returncode == 0 else None
-
-
 def changed_gn_files():
     raw = os.environ.get("PLANTER_CHANGED_FILES", "")
-    paths = [l.strip() for l in raw.splitlines() if l.strip()]
+    paths = pcl.normalize_workspace_paths(
+        raw.splitlines(), workdir, git_root=git_root, repo_prefix=repo_prefix
+    )
     if not paths:
-        paths = (git(["diff", "--name-only", "--diff-filter=AMR", change_base]) or "").split()
-        paths += (git(["ls-files", "--others", "--exclude-standard"]) or "").split()
+        paths = pcl.git_ws_lines(
+            git_root,
+            ["diff", "--name-only", "--diff-filter=AMR", change_base],
+            repo_prefix=repo_prefix,
+        ) + pcl.git_ws_lines(
+            git_root,
+            ["ls-files", "--others", "--exclude-standard"],
+            repo_prefix=repo_prefix,
+        )
     return sorted(
         {
             p
@@ -247,11 +249,17 @@ def base_path(rel):
     global _renames
     if _renames is None:
         _renames = {}
-        out = git(["diff", "--name-status", "-M", "--diff-filter=R", change_base]) or ""
+        out = pcl.git_output(
+            git_root,
+            ["diff", "--name-status", "-M", "--diff-filter=R", change_base],
+            default="",
+        )
         for line in out.splitlines():
             parts = line.split("\t")
             if len(parts) == 3:
-                _renames[parts[2]] = parts[1]
+                old_ws = pcl.to_workspace_path(parts[1], repo_prefix)
+                new_ws = pcl.to_workspace_path(parts[2], repo_prefix)
+                _renames[new_ws] = old_ws
     return _renames.get(rel, rel)
 
 
@@ -261,7 +269,13 @@ class UnparsableBase(Exception):
 
 def parse_base(rel):
     """Returns the file at the change base, or None if it didn't exist."""
-    content = git(["show", f"{change_base}:{base_path(rel)}"])
+    content = pcl.git_show(
+        git_root,
+        change_base,
+        base_path(rel),
+        repo_prefix=repo_prefix,
+        default=None,
+    )
     if content is None:
         return None
     parsed = parse(content)

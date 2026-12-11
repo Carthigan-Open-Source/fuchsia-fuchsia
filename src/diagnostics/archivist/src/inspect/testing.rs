@@ -7,7 +7,7 @@ use crate::diagnostics::{AccessorStats, BatchIteratorConnectionStats};
 use crate::events::router::EventConsumer;
 use crate::events::types::{Event, EventPayload, InspectSinkRequestedPayload};
 use crate::identity::ComponentIdentity;
-use crate::inspect::ReaderServer;
+use crate::inspect::reader::stream_filtered_inspect_data;
 use crate::inspect::repository::InspectRepository;
 use crate::inspect::servers::InspectSinkServer;
 use crate::pipeline::Pipeline;
@@ -344,11 +344,9 @@ pub fn start_snapshot(
 
     let trace_id = ftrace::Id::new();
     let static_hierarchy_allowlist = pipeline.static_hierarchy_allowlist();
-    let reader_server = ReaderServer::stream(
+    let inspect_stream = stream_filtered_inspect_data(
         inspect_repo.fetch_inspect_data(&None, static_hierarchy_allowlist),
         test_performance_config,
-        // No selectors
-        None,
         Arc::clone(&stats),
         trace_id,
     );
@@ -357,7 +355,7 @@ pub fn start_snapshot(
         consumer,
         Task::spawn(async {
             BatchIterator::new(
-                reader_server,
+                inspect_stream,
                 batch_iterator_requests.peekable(),
                 StreamMode::Snapshot,
                 stats,

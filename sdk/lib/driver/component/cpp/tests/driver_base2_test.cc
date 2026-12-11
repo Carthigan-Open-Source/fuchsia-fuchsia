@@ -10,6 +10,7 @@
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/minimal_compat_environment.h>
 #include <lib/fdf/cpp/wake_vector.h>
+#include <lib/fit/defer.h>
 #include <lib/inspect/cpp/reader.h>
 #include <lib/zx/interrupt.h>
 
@@ -38,6 +39,95 @@ TEST(DriverBase2Test, DispatcherInConstructor) {
   EXPECT_NE(nullptr, driver.dispatcher_in_constructor());
   EXPECT_EQ(fdf_dispatcher_get_async_dispatcher(fdf_dispatcher_get_current_dispatcher()),
             driver.dispatcher_in_constructor());
+}
+
+// A driver started by hand (without the driver test fixtures). The peers of the node and outgoing
+// directory are kept open for the lifetime of the driver. The namespace's /svc is closed before the
+// logger is created, so the driver gets a no-op logger, which is enough to tell instances apart.
+class LoggingTestDriver2 : public fdf::DriverBase2 {
+ public:
+  LoggingTestDriver2() : fdf::DriverBase2("logging_test_driver2") {}
+
+  // Initializes the driver as the driver host would before calling Start.
+  void Init() {
+    auto [node_client, node_server] = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+    auto [svc_client, svc_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    auto [outgoing_client, outgoing_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    node_ = std::move(node_server);
+    outgoing_ = std::move(outgoing_client);
+
+    std::vector<fuchsia_component_runner::ComponentNamespaceEntry> incoming;
+    incoming.emplace_back(fuchsia_component_runner::ComponentNamespaceEntry{{
+        .path = "/svc",
+        .directory = std::move(svc_client),
+    }});
+    fuchsia_driver_framework::DriverStartArgs args;
+    args.node(std::move(node_client));
+    args.incoming(std::move(incoming));
+    args.outgoing_dir(std::move(outgoing_server));
+
+    fdf::DriverContext context(std::move(args));
+    // As in LoggerTest.CreateNoLogSink: with /svc closed, connecting to LogSink fails at once
+    // instead of waiting for a server.
+    svc_server.TakeChannel().reset();
+    DriverBaseInternalInit(
+        context, fdf::UnownedSynchronizedDispatcher(fdf_dispatcher_get_current_dispatcher()));
+  }
+
+ private:
+  fidl::ServerEnd<fuchsia_driver_framework::Node> node_;
+  fidl::ClientEnd<fuchsia_io::Directory> outgoing_;
+};
+
+// Several instances of one driver colocated in a driver host share the global logger that FDF_LOG
+// uses. Destroying one instance must leave the global set to a live sibling's logger rather than
+// clearing it, or the siblings' next FDF_LOG asserts.
+TEST(DriverBase2Test, ColocatedInstancesKeepGlobalLogger) {
+  fdf_testing::DriverRuntime runtime;
+  ASSERT_FALSE(fdf::Logger::HasGlobalInstance());
+
+  auto first = std::make_unique<LoggingTestDriver2>();
+  auto second = std::make_unique<LoggingTestDriver2>();
+  auto third = std::make_unique<LoggingTestDriver2>();
+  first->Init();
+  second->Init();
+  third->Init();
+  // The most recently started instance's logger is the global one.
+  EXPECT_EQ(fdf::Logger::GlobalInstance(), &third->logger());
+
+  // Destroying an instance whose logger is not the global one leaves the global alone.
+  first.reset();
+  ASSERT_TRUE(fdf::Logger::HasGlobalInstance());
+  EXPECT_EQ(fdf::Logger::GlobalInstance(), &third->logger());
+
+  // Destroying the instance whose logger is the global one hands the global to a survivor.
+  third.reset();
+  ASSERT_TRUE(fdf::Logger::HasGlobalInstance());
+  EXPECT_EQ(fdf::Logger::GlobalInstance(), &second->logger());
+  FDF_LOG(INFO, "logging after a sibling was destroyed");
+
+  // The last instance to go clears it.
+  second.reset();
+  EXPECT_FALSE(fdf::Logger::HasGlobalInstance());
+}
+
+// Destroying a DriverBase2 that was never initialized (and therefore never registered a logger)
+// must not clear or replace an externally installed global logger.
+TEST(DriverBase2Test, UninitializedDestructionPreservesExternalGlobalLogger) {
+  fdf_testing::DriverRuntime runtime;
+  ASSERT_FALSE(fdf::Logger::HasGlobalInstance());
+
+  fdf::Logger external_logger;
+  fdf::Logger::SetGlobalInstance(&external_logger);
+  auto clear_global_logger = fit::defer([] { fdf::Logger::SetGlobalInstance(nullptr); });
+
+  {
+    LoggingTestDriver2 uninitialized;
+    ASSERT_FALSE(uninitialized.has_logger());
+  }
+
+  ASSERT_TRUE(fdf::Logger::HasGlobalInstance());
+  EXPECT_EQ(fdf::Logger::GlobalInstance(), &external_logger);
 }
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
@@ -323,44 +413,39 @@ class InspectHealthCheckDriver2 : public fdf::DriverBase2 {
         return;
       case fuchsia_driver_framework::HealthCheckRequest::kDeep:
         completer(fit::ok(fuchsia_driver_framework::HealthCheckResponse{{
-            .diagnostics =
-                std::vector<fuchsia_driver_framework::HealthDiagnosticItem>{
-                    {{.key = "pipe_state",
-                      .value = fuchsia_driver_framework::HealthDiagnosticValue::WithStringValue(
-                          "stalled")}},
-                    {{.key = "drift_ns",
-                      .value = fuchsia_driver_framework::HealthDiagnosticValue::WithIntValue(-42)}},
-                    {{.key = "vsync_count",
-                      .value =
-                          fuchsia_driver_framework::HealthDiagnosticValue::WithUintValue(100u)}},
-                    {{.key = "panel_powered",
-                      .value =
-                          fuchsia_driver_framework::HealthDiagnosticValue::WithBoolValue(true)}},
-                    {{.key = "last_vsync",
-                      .value = fuchsia_driver_framework::HealthDiagnosticValue::WithTimestamp(
-                          zx::time_boot(123456789))}},
-                },
-            .conditions =
-                std::vector<fuchsia_driver_framework::HealthCondition>{
-                    {{
-                        .status = fuchsia_driver_framework::HealthStatus::kUnhealthy,
-                        .reason_code = "VSYNC_STALLED",
-                        .message = "No VSYNC interrupt in 500ms",
-                        .diagnostics =
-                            std::vector<fuchsia_driver_framework::HealthDiagnosticItem>{
-                                {{.key = "stall_ms",
-                                  .value = fuchsia_driver_framework::HealthDiagnosticValue::
-                                      WithUintValue(500u)}},
-                            },
-                        .first_observed = zx::time_boot(1000),
-                        .last_observed = zx::time_boot(2000),
-                        .occurrence_count = 3,
-                    }},
-                    {{
-                        .status = fuchsia_driver_framework::HealthStatus::kDegraded,
-                        .reason_code = "TE_JITTER",
-                    }},
-                },
+            .diagnostics = std::vector<fuchsia_driver_framework::HealthDiagnosticItem>{
+                {{.key = "pipe_state",
+                  .value =
+                      fuchsia_driver_framework::HealthDiagnosticValue::WithStringValue("stalled")}},
+                {{.key = "drift_ns",
+                  .value = fuchsia_driver_framework::HealthDiagnosticValue::WithIntValue(-42)}},
+                {{.key = "vsync_count",
+                  .value = fuchsia_driver_framework::HealthDiagnosticValue::WithUintValue(100u)}},
+                {{.key = "panel_powered",
+                  .value = fuchsia_driver_framework::HealthDiagnosticValue::WithBoolValue(true)}},
+                {{.key = "last_vsync",
+                  .value = fuchsia_driver_framework::HealthDiagnosticValue::WithTimestamp(
+                      zx::time_boot(123456789))}},
+            },
+            .conditions = std::vector<fuchsia_driver_framework::HealthCondition>{
+                {{
+                    .status = fuchsia_driver_framework::HealthStatus::kUnhealthy,
+                    .reason_code = "VSYNC_STALLED",
+                    .message = "No VSYNC interrupt in 500ms",
+                    .diagnostics = std::vector<fuchsia_driver_framework::HealthDiagnosticItem>{
+                        {{.key = "stall_ms",
+                          .value = fuchsia_driver_framework::HealthDiagnosticValue::WithUintValue(
+                              500u)}},
+                    },
+                    .first_observed = zx::time_boot(1000),
+                    .last_observed = zx::time_boot(2000),
+                    .occurrence_count = 3,
+                }},
+                {{
+                    .status = fuchsia_driver_framework::HealthStatus::kDegraded,
+                    .reason_code = "TE_JITTER",
+                }},
+            },
         }}));
         return;
       default:

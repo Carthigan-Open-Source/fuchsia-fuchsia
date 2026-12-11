@@ -572,7 +572,8 @@ class FakeProxyTarget:
             "proxy_generation", self._description.proxy_generation
         )
         entry_fields.setdefault("boot_id", self._description.boot_id)
-        self._audit.append(AuditEntry(seq=seq, **entry_fields))  # type: ignore[arg-type]
+        # pyrefly: ignore[bad-argument-type]
+        self._audit.append(AuditEntry(seq=seq, **entry_fields))
         return seq
 
     async def describe(self) -> ProxyDescription:

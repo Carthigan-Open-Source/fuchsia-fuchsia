@@ -12,12 +12,12 @@ use assert_matches::assert_matches;
 use either::Either;
 use ip_test_macro::ip_test;
 use net_declare::{net_ip_v4, net_ip_v6, net_mac};
-use net_types::ip::{AddrSubnet, Ip, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr, Mtu};
+use net_types::ip::{AddrSubnet, GenericOverIp, Ip, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr, Mtu};
 use net_types::{LinkLocalAddr, SpecifiedAddr, UnicastAddr, Witness, ZonedAddr};
 use test_case::test_case;
 
 use netstack3_base::testutil::{
-    FakeInstant, FakeTimerCtxExt, TestIpExt, WithFakeFrameContext, assert_empty,
+    FakeInstant, FakeTimerCtxExt, TestAddrs, TestIpExt, WithFakeFrameContext, assert_empty,
 };
 use netstack3_base::{
     FrameDestination, InstantContext as _, IpAddressId as _, IpDeviceAddr, LocalAddressError,
@@ -38,7 +38,7 @@ use netstack3_hashmap::HashSet;
 use netstack3_ip::device::{
     AddIpAddrSubnetError, AddressRemovedReason, CommonAddressConfig, CommonAddressProperties,
     DadTimerId, IPV4_DAD_ANNOUNCE_NUM, IpAddressState, IpDeviceConfiguration,
-    IpDeviceConfigurationUpdate, IpDeviceEvent, IpDeviceFlags, IpDeviceHandler,
+    IpDeviceConfigurationUpdate, IpDeviceEvent, IpDeviceFlags, IpDeviceHandler, IpDeviceIpExt,
     IpDeviceStateContext, Ipv4AddrConfig, Ipv4DadAddressInfo, Ipv4DeviceConfigurationUpdate,
     Ipv4DeviceTimerId, Ipv6DeviceConfigurationUpdate, Ipv6DeviceContext, Ipv6DeviceHandler,
     Ipv6DeviceTimerId, Ipv6NetworkLearnedParameters, Lifetime, PreferredLifetime, RsTimerId,
@@ -991,7 +991,7 @@ fn add_ipv4_addr_with_dad(order: Ipv4DadTestOrder) {
             ipv4_addr_subnet.addr(),
             Ipv4DadAddressInfo::SourceAddr
         ),
-        Some(IpAddressState::Assigned),
+        IpAddressState::Assigned,
     );
     assert_eq!(
         bindings_ctx.take_events()[..],
@@ -1137,6 +1137,136 @@ fn notify_on_dad_failure_ipv4(case: Ipv4DadFailureTestCase, expect_conflict: boo
     // Disable device and take all events to cleanup references.
     assert_eq!(ctx.test_api().set_ip_device_enabled::<Ipv4>(&device_id, false), true);
     let _ = ctx.bindings_ctx.take_events();
+}
+
+// Regression test for https://fxbug.dev/587977752: receiving a conflicting ARP
+// packet while IPv4 is disabled does not remove unavailable addresses.
+#[test_case(net_ip_v4!("192.168.0.1"), net_ip_v4!("192.168.0.2"), false; "conflicting_source")]
+#[test_case(Ipv4::UNSPECIFIED_ADDRESS, net_ip_v4!("192.168.0.1"), true; "conflicting_probe")]
+fn arp_packet_ignored_when_ipv4_disabled(
+    sender_addr: Ipv4Addr,
+    target_addr: Ipv4Addr,
+    is_probe: bool,
+) {
+    let mut ctx = FakeCtx::new_with_builder(StackStateBuilder::default());
+
+    let TestAddrs { local_mac, remote_mac, local_ip: _, remote_ip: _, subnet: _ } =
+        Ipv4::TEST_ADDRS;
+    let ethernet_device_id =
+        ctx.core_api().device::<EthernetLinkDevice>().add_device_with_default_state(
+            EthernetCreationProperties {
+                tx_offload_spec: Default::default(),
+                mac: local_mac,
+                max_frame_size: MaxEthernetFrameSize::from_mtu(Ipv4::MINIMUM_LINK_MTU.get())
+                    .unwrap(),
+            },
+            DEFAULT_INTERFACE_METRIC,
+        );
+    let device_id = ethernet_device_id.into();
+
+    // Add an IPv4 address while IPv4 is disabled so it stays unavailable.
+    let ipv4_addr_subnet = AddrSubnet::new(net_ip_v4!("192.168.0.1"), 24).unwrap();
+    ctx.core_api()
+        .device_ip::<Ipv4>()
+        .add_ip_addr_subnet(&device_id, ipv4_addr_subnet.clone())
+        .expect("failed to add IPv4 Address");
+    assert_eq!(
+        ctx.bindings_ctx.take_events()[..],
+        [DispatchedEvent::IpDeviceIpv4(IpDeviceEvent::AddressAdded {
+            device: device_id.downgrade(),
+            addr: ipv4_addr_subnet.clone(),
+            state: IpAddressState::Unavailable,
+            valid_until: Lifetime::Infinite,
+            preferred_lifetime: PreferredLifetime::preferred_forever(),
+        })]
+    );
+
+    let (mut core_ctx, bindings_ctx) = ctx.contexts();
+    assert_eq!(
+        netstack3_ip::device::on_arp_packet(
+            &mut core_ctx,
+            bindings_ctx,
+            &device_id,
+            remote_mac,
+            remote_mac,
+            sender_addr,
+            target_addr,
+            is_probe,
+        ),
+        false
+    );
+
+    assert_eq!(bindings_ctx.take_events()[..], []);
+    assert_matches!(
+        IpDeviceStateContext::<Ipv4, _>::get_address_id(
+            &mut core_ctx,
+            &device_id,
+            ipv4_addr_subnet.addr(),
+        ),
+        Ok(_)
+    );
+}
+
+// Regression test for https://fxbug.dev/587977752: receiving a DAD packet while
+// IP is disabled reports Unavailable without removing the address.
+#[netstack3_macros::context_ip_bounds(I, FakeBindingsCtx)]
+#[ip_test(I)]
+fn dad_packet_ignored_when_ip_disabled<I: TestIpExt + IpExt>() {
+    let mut ctx = FakeCtx::new_with_builder(StackStateBuilder::default());
+
+    let TestAddrs { local_mac, local_ip, subnet, remote_mac: _, remote_ip: _ } = I::TEST_ADDRS;
+    let ethernet_device_id =
+        ctx.core_api().device::<EthernetLinkDevice>().add_device_with_default_state(
+            EthernetCreationProperties {
+                tx_offload_spec: Default::default(),
+                mac: local_mac,
+                max_frame_size: IPV6_MIN_IMPLIED_MAX_FRAME_SIZE,
+            },
+            DEFAULT_INTERFACE_METRIC,
+        );
+    let device_id = ethernet_device_id.into();
+
+    let addr_subnet = AddrSubnet::new(local_ip.get(), subnet.prefix()).expect("valid subnet");
+    ctx.core_api()
+        .device_ip::<I>()
+        .add_ip_addr_subnet(&device_id, addr_subnet)
+        .expect("failed to add IP address");
+    assert_eq!(
+        ctx.bindings_ctx.take_events()[..],
+        [DispatchedEvent::from(IpDeviceEvent::<_, I, _>::AddressAdded {
+            device: device_id.clone(),
+            addr: addr_subnet,
+            state: IpAddressState::Unavailable,
+            valid_until: Lifetime::Infinite,
+            preferred_lifetime: PreferredLifetime::preferred_forever(),
+        })]
+    );
+
+    #[derive(GenericOverIp)]
+    #[generic_over_ip(I, Ip)]
+    struct DadPacketData<'a, I: IpDeviceIpExt>(I::ReceivedPacketData<'a>);
+
+    let (mut core_ctx, bindings_ctx) = ctx.contexts();
+    let DadPacketData(packet_data) = I::map_ip_out(
+        (),
+        |()| DadPacketData(Ipv4DadAddressInfo::SourceAddr),
+        |()| DadPacketData(None),
+    );
+    assert_eq!(
+        IpDeviceHandler::<I, _>::handle_received_dad_packet(
+            &mut core_ctx,
+            bindings_ctx,
+            &device_id,
+            addr_subnet.addr(),
+            packet_data,
+        ),
+        IpAddressState::Unavailable,
+    );
+    assert_eq!(bindings_ctx.take_events()[..], []);
+    assert_matches!(
+        IpDeviceStateContext::<I, _>::get_address_id(&mut core_ctx, &device_id, addr_subnet.addr()),
+        Ok(_)
+    );
 }
 
 fn receive_ipv4_packet(ctx: &mut FakeCtx, device_id: &DeviceId<FakeBindingsCtx>) {
@@ -1443,7 +1573,7 @@ fn ipv4_dad_conflict_with_dad_disabled() {
             ipv4_addr_subnet.addr(),
             Ipv4DadAddressInfo::SourceAddr
         ),
-        Some(IpAddressState::Assigned),
+        IpAddressState::Assigned,
     );
     assert_eq!(bindings_ctx.take_events()[..], []);
 
@@ -1554,7 +1684,7 @@ fn notify_on_dad_failure_ipv6() {
             assigned_addr.addr(),
             None
         ),
-        Some(IpAddressState::Tentative),
+        IpAddressState::Tentative,
     );
 
     assert_eq!(

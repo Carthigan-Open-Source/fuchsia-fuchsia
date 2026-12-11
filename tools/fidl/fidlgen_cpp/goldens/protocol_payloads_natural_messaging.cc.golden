@@ -57,6 +57,12 @@ constexpr inline uint64_t kMainProtocol_TwoWayLocalWithError_Ordinal = 289855911
 constexpr inline ::fidl::MessageDynamicFlags kMainProtocol_TwoWayLocalWithError_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
 
 [[maybe_unused]]
+constexpr inline uint64_t kMainProtocol_TwoWayAliasWithError_Ordinal = 282935723361652603lu;
+
+[[maybe_unused]]
+constexpr inline ::fidl::MessageDynamicFlags kMainProtocol_TwoWayAliasWithError_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+
+[[maybe_unused]]
 constexpr inline uint64_t kMainProtocol_OnLocal_Ordinal = 5135782819583756313lu;
 
 [[maybe_unused]]
@@ -212,6 +218,35 @@ fidl::internal::NaturalClientImpl<::test_protocolpayloads::MainProtocol>::TwoWay
       });
 }
 // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
+
+::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::Response(::fit::result<uint32_t, ::test_protocolpayloads::LocalStructPayload> v) : result(std::move(v)) {}
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult fidl::internal::ResponseMessageConverter<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::IntoDomainObject(const ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& m) {
+  if (m.is_error()) {
+    return DomainObject::WithErr(m.error_value());
+  } else {
+    return DomainObject::WithResponse(std::move(m.value()));
+  }
+}
+
+// api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+
+::fidl::internal::NaturalThenable<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>
+fidl::internal::NaturalClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayAliasWithError(const ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& request) const {
+  return ::fidl::internal::NaturalThenable<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(
+      &client_base(), {}, &::fidl::internal::ChannelTransport::VTable, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_DynamicFlags,
+      [request = request](NaturalMessageEncoder& encoder) mutable {
+        encoder.EncodeBody(request);
+        return ZX_OK;
+      },
+      [](
+          ::fidl::internal::ThenableBase* base,
+          ::fidl::internal::NaturalMessageEncoder& encoder,
+          ::fidl::internal::ResponseContext* response_context) {
+        ::fidl::OutgoingMessage msg = encoder.GetMessage();
+        return base->SendTwoWay(msg, response_context);
+      });
+}
+// api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
 
 ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayImport>::Response(::test_protocolpayloads_imported::ImportStructPayload v) : ImportStructPayload(std::move(v)) {}
 
@@ -426,6 +461,20 @@ fidl::internal::NaturalSyncClientImpl<::test_protocolpayloads::MainProtocol>::Tw
       msg.Call(_client_end().handle(), response_storage.view()), nullptr);
 }
 // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
+
+// api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+
+::fidl::Result<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>
+fidl::internal::NaturalSyncClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayAliasWithError(const ::fidl::Request<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& request) {
+  ::fidl::internal::NaturalMessageEncoder encoder{
+      &::fidl::internal::ChannelTransport::VTable, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_DynamicFlags};
+  encoder.EncodeBody(request);
+  ::fidl::OutgoingMessage msg = encoder.GetMessage();
+  ::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>> response_storage;
+  return ::fidl::internal::DecodeResponseAndFoldError<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(
+      msg.Call(_client_end().handle(), response_storage.view()), nullptr);
+}
+// api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
 
 // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayImport
 
@@ -712,6 +761,15 @@ void fidl::internal::NaturalCompleterBase<::test_protocolpayloads::MainProtocol:
   SendReply(&_encoded_message, ::fidl::internal::OutgoingTransportContext{});
 }
 
+void fidl::internal::NaturalCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::Reply(const ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& response) {
+  ::fidl::internal::NaturalMessageEncoder _encoder{
+      &::fidl::internal::ChannelTransport::VTable, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_DynamicFlags};
+  _encoder.EncodeBody(
+      ::fidl::internal::ResponseMessageConverter<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::IntoDomainObject(response));
+  ::fidl::OutgoingMessage _encoded_message = _encoder.GetMessage();
+  SendReply(&_encoded_message, ::fidl::internal::OutgoingTransportContext{});
+}
+
 void fidl::internal::NaturalCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayImport>::Reply(const ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayImport>& response) {
   ::fidl::internal::NaturalMessageEncoder _encoder{
       &::fidl::internal::ChannelTransport::VTable, ::test_protocolpayloads::kMainProtocol_TwoWayImport_Ordinal, ::test_protocolpayloads::kMainProtocol_TwoWayImport_DynamicFlags};
@@ -852,6 +910,22 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::NaturalServerDispatcher<
         },
     },
     {
+        ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal,
+        [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+           internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+          ::fit::result decoded = ::fidl::StandaloneDecode<::test_protocolpayloads::LocalStructPayload>(
+              std::move(msg), metadata);
+          if (decoded.is_error()) {
+            return decoded.error_value();
+          }
+          ::fidl::internal::NaturalCompleter<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::Sync completer(txn);
+          static_cast<::fidl::Server<::test_protocolpayloads::MainProtocol>*>(interface)->TwoWayAliasWithError(
+              decoded.value(),
+              completer);
+          return ::fidl::Status::Ok();
+        },
+    },
+    {
         ::test_protocolpayloads::kMainProtocol_OneWayImport_Ordinal,
         [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
            internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
@@ -950,7 +1024,7 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::NaturalServerDispatcher<
 };
 
 const ::fidl::internal::MethodEntry* fidl::internal::NaturalServerDispatcher<::test_protocolpayloads::MainProtocol>::entries_end_ =
-    &entries_[12];
+    &entries_[13];
 
 void fidl::internal::NaturalServerDispatcher<::test_protocolpayloads::MainProtocol>::Dispatch(::fidl::Server<::test_protocolpayloads::MainProtocol>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
                                                                                               internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {

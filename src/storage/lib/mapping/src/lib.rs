@@ -17,14 +17,14 @@ pub use file::{
     read_blob_metadata,
 };
 pub use fxfs_crypto::Cipher;
-pub use page_request::{NullPageRequest, PagePrecommit, PageRequest};
+pub use page_request::{DeliveryAlignment, NullPageRequest, PagePrecommit, PageRequest};
 pub use protocol::{
     CHILD_MAPPINGS_COMMAND, CLOSE_BLOB_COMMAND, DELIVERY_CHILD_DATA_COMMAND,
     DELIVERY_CHILD_INLINE_TAIL_COMMAND, DELIVERY_DATA_COMMAND, DELIVERY_FAIL_BLOB_COMMAND,
-    DELIVERY_REGISTER_BLOB_COMMAND, DELIVERY_VMO_SIZE, DeliveryCommand, ENCRYPTION_KEY_SIZE,
-    FSVERITY_MAPPINGS_COMMAND, MAPPING_VMO_SIZE, MAPPINGS_COMMAND, MAPPINGS_FLAG_ENCRYPTED,
-    MappingCommand, PENDING_COMMANDS_CAPACITY, PENDING_DELIVERY_COMMANDS_CAPACITY,
-    RawDeliveryCommand, RawMappingCommand,
+    DELIVERY_FAIL_RANGE_COMMAND, DELIVERY_REGISTER_BLOB_COMMAND, DELIVERY_VMO_SIZE,
+    DeliveryCommand, ENCRYPTION_KEY_SIZE, FSVERITY_MAPPINGS_COMMAND, MAPPING_VMO_SIZE,
+    MAPPINGS_COMMAND, MAPPINGS_FLAG_ENCRYPTED, MappingCommand, PENDING_COMMANDS_CAPACITY,
+    PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand, RawMappingCommand,
 };
 pub use reader::{ChildBlockService, read_buffer_from_extents};
 

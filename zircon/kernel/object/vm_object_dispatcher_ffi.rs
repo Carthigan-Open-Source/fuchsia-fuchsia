@@ -8,11 +8,9 @@ use super::handle::KernelHandle;
 use super::vm_object_dispatcher::{InitialMutability, VmObjectDispatcher, VmObjectDispatcherState};
 use crate::vm::stream_size_manager::StreamSizeManager;
 use crate::vm::vm_object::{VmObject, VmObjectChildObserver};
-use core::ffi::c_char;
 use core::mem::MaybeUninit;
 use fbl::RefPtr;
-use zx_status::Status;
-use zx_types::{ZX_MAX_NAME_LEN, zx_status_t};
+use zx_types::zx_status_t;
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
@@ -77,41 +75,4 @@ pub extern "C" fn rust_vm_object_dispatcher_get_vmo(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_vm_object_dispatcher_on_zero_child(disp: &VmObjectDispatcher) {
     disp.on_zero_child();
-}
-
-/// Invokes `on_zero_handles` on `disp`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_vm_object_dispatcher_on_zero_handles(disp: &VmObjectDispatcher) {
-    disp.on_zero_handles();
-}
-
-/// Gets the name of `disp` from C++.
-///
-/// # Safety
-///
-/// `out_name` must point to a valid writable buffer of `ZX_MAX_NAME_LEN` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_object_dispatcher_get_name(
-    disp: &VmObjectDispatcher,
-    out_name: *mut [u8; ZX_MAX_NAME_LEN],
-) -> zx_status_t {
-    // SAFETY: Caller guarantees `out_name` points to a valid `[u8; ZX_MAX_NAME_LEN]`.
-    let out = unsafe { &mut *out_name };
-    Status::result_into_raw(disp.get_name(out))
-}
-
-/// Sets the name of `disp` from C++.
-///
-/// # Safety
-///
-/// `name` must point to `len` initialized bytes whenever `len > 0`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_vm_object_dispatcher_set_name(
-    disp: &VmObjectDispatcher,
-    name: *const c_char,
-    len: usize,
-) -> zx_status_t {
-    // SAFETY: Caller guarantees `name` points to `len` initialized bytes whenever `len > 0`.
-    let name_bytes = unsafe { zr::slice_from_raw_parts(name.cast(), len) };
-    Status::result_into_raw(disp.set_name(name_bytes))
 }

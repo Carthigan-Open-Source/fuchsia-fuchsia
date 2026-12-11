@@ -3980,6 +3980,17 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                     + 'rustc_library(name = "my_plug_args")\n'
                     + 'json_merge(name = "my_plug_config")\n'
                 )
+
+            def _ms_git_show(ref, ws_path, default=""):
+                try:
+                    return subprocess.check_output(
+                        ["git", "-C", tmpdir, "show", f"{ref}:{ws_path}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except Exception:
+                    return default
+
             ms_ns = {
                 "ast": ast,
                 "json": json,
@@ -3987,6 +3998,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 "subprocess": subprocess,
                 "workdir": tmpdir,
                 "change_base": "HEAD",
+                "git_show": _ms_git_show,
                 "findings": [],
                 "_emit": lambda findings, cat, sev, file, line, msg, rem="": findings.append(
                     {"category": cat, "file": file, "message": msg}
@@ -6560,6 +6572,112 @@ class BazelMinimalityPreexistingTodoTest(unittest.TestCase):
             ]
             self.assertEqual(len(todo_hits), 1, todo_hits)
             self.assertEqual(todo_hits[0]["line"], 5)
+
+    def test_nested_repo_minimality_and_shac_allowlist_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(tmpdir, {".gitignore": "/vendor/\n"})
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            allow_repo_rel = (
+                "build/bazel/shac/allowlists/"
+                "bazel_package_default_visibility.json"
+            )
+            allow_ws_rel = f"vendor/acme/{allow_repo_rel}"
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    allow_repo_rel: json.dumps(
+                        {
+                            "entries": [
+                                {
+                                    "path": "foo/other/BUILD.bazel",
+                                    "bug": "https://fxbug.dev/570203009",
+                                },
+                                {
+                                    "path": "foo/demo/BUILD.bazel",
+                                    "bug": "https://fxbug.dev/570203009",
+                                },
+                            ]
+                        },
+                        indent=4,
+                    )
+                    + "\n",
+                    "foo/demo/BUILD.bazel": (
+                        HEADER
+                        + 'package(default_visibility = ["//:__subpackages__"])\n'
+                    ),
+                },
+            )
+            allow_abs = os.path.join(sub_repo, allow_repo_rel)
+            with open(allow_abs, "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "entries": [
+                                {
+                                    "path": "foo/other/BUILD.bazel",
+                                    "bug": "https://fxbug.dev/570203009",
+                                },
+                            ]
+                        },
+                        indent=4,
+                    )
+                    + "\n"
+                )
+            with open(
+                os.path.join(sub_repo, "foo/demo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'package(default_applicable_licenses = ["//:license"])\n'
+                )
+
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "vendor/acme/foo/demo",
+                    "PLANTER_TARGET_DIRS": "vendor/acme/foo/demo",
+                    "PLANTER_CHANGE_BASE": sub_base,
+                }
+            )
+            out_ok = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            self.assertEqual(
+                [
+                    h
+                    for h in out_ok
+                    if h["category"]
+                    in (
+                        "out_of_scope_package_modified",
+                        "build_directory_modification_forbidden",
+                    )
+                ],
+                [],
+                out_ok,
+            )
+
+            # Removing an out-of-scope entry from vendor/acme allowlist must be rejected.
+            with open(allow_abs, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"entries": []}, indent=4) + "\n")
+            out_bad = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            self.assertTrue(
+                any(
+                    h["category"] == "out_of_scope_package_modified"
+                    and h["file"] == allow_ws_rel
+                    for h in out_bad
+                ),
+                out_bad,
+            )
 
 
 class DanglingLocalGnDepTest(unittest.TestCase):

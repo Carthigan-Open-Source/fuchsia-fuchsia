@@ -164,7 +164,7 @@ void FlatlandDisplay::SetContent(
   child_added = transform_graph_.AddChild(root_transform_, link_to_child_->parent_transform_handle);
   FX_DCHECK(child_added);
 
-  auto uber_struct = std::make_unique<UberStruct>();
+  auto uber_struct = std::make_shared<UberStruct>();
   uber_struct->debug_name = "FlatlandDisplay";
 
   // TODO(https://fxbug.dev/42156567): given this fixed topology, we probably don't need to use

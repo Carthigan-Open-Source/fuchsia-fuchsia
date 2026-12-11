@@ -45,6 +45,9 @@ const DEFAULT_JOIN_AUTH_ASSOC_FAILURE_TIMEOUT: u32 = 60; // beacon intervals
 /// link up state. We abort and notify of a connection result if we exceed this
 /// count.
 const MAX_REASSOCIATIONS_WITHOUT_LINK_UP: u32 = 5;
+/// IEEE 802.11-2020 12.5.2.4: two Michael MIC failures within 60 seconds trigger TKIP
+/// countermeasures.
+const MIC_FAILURE_WINDOW: zx::BootDuration = zx::BootDuration::from_seconds(60);
 
 const IDLE_STATE: &str = "IdleState";
 const DISCONNECTING_STATE: &str = "DisconnectingState";
@@ -1193,6 +1196,96 @@ impl Associated {
         }
     }
 
+    fn on_michael_mic_failure(
+        self,
+        ind: fidl_mlme::MichaelMicFailureIndication,
+        state_change_ctx: &mut Option<StateChangeContext>,
+        context: &mut Context,
+    ) -> Result<Self, Box<Disconnecting>> {
+        let bssid = self.latest_ap_state.bssid;
+        let peer_bssid = Bssid::from(ind.peer_sta_address);
+        if peer_bssid != bssid {
+            info!(
+                "Ignoring MichaelMicFailureInd from unexpected BSSID {} (expected {})",
+                peer_bssid, bssid
+            );
+            return Ok(self);
+        }
+
+        let eapol_key_type = match ind.key_type {
+            fidl_mlme::KeyType::Pairwise => eapol::KeyType::PAIRWISE,
+            fidl_mlme::KeyType::Group => eapol::KeyType::GROUP_SMK,
+            other => {
+                info!("Ignoring MichaelMicFailureInd with unexpected key type {:?}", other);
+                return Ok(self);
+            }
+        };
+
+        let (link_state, counted) =
+            self.link_state.on_michael_mic_failure(eapol_key_type, &self.latest_ap_state, context);
+        let associated = Self { link_state, ..self };
+        if !counted {
+            return Ok(associated);
+        }
+
+        // IEEE 802.11-2020 12.5.2.4: trigger countermeasures if a second failure occurs within
+        // 60 seconds of the previous one.
+        let now = context.timer.boot_now();
+        if context.last_mic_failure_time.is_some_and(|t| now - t <= MIC_FAILURE_WINDOW) {
+            warn!(
+                "Second Michael MIC failure within 60s on {:?} key for {}; triggering TKIP countermeasures",
+                ind.key_type, bssid
+            );
+            context.last_mic_failure_time = None;
+            Err(Box::new(associated.start_tkip_countermeasures(state_change_ctx, context)))
+        } else {
+            warn!(
+                "Michael MIC failure on {:?} key for {}; starting 60s countermeasure window",
+                ind.key_type, bssid
+            );
+            context.last_mic_failure_time = Some(now);
+            Ok(associated)
+        }
+    }
+
+    fn start_tkip_countermeasures(
+        mut self,
+        state_change_ctx: &mut Option<StateChangeContext>,
+        context: &mut Context,
+    ) -> Disconnecting {
+        // IEEE 802.11-2020 12.5.2.4: tear down the link and deauthenticate with MIC_FAILURE.
+        let bssid = self.latest_ap_state.bssid;
+        // The second report is best effort: one still queued behind a pending EAPOL confirm is
+        // dropped with the supplicant here, and the deauth is not held for its transmission.
+        let (_, _, link_lease) = self.link_state.disconnect();
+        let disconnecting_lease =
+            context.power_manager.take_wake_lease(DISCONNECTING_WAKE_LEASE).or(link_lease);
+        let wake_lease =
+            disconnecting_lease.as_ref().and_then(wlan_power_manager::WakeLease::duplicate_token);
+        let disconnect_source = fidl_sme::DisconnectSource::Mlme(fidl_sme::DisconnectCause {
+            mlme_event_name: fidl_sme::DisconnectMlmeEventName::MichaelMicFailureIndication,
+            reason_code: fidl_ieee80211::ReasonCode::MicFailure,
+        });
+        let info = fidl_sme::DisconnectInfo { is_sme_reconnecting: false, disconnect_source };
+        self.connect_txn_sink.send(ConnectTransactionEvent::OnDisconnect { info, wake_lease });
+        let _ = state_change_ctx.replace(StateChangeContext::Disconnect {
+            msg: "TKIP countermeasures triggered by Michael MIC failures".to_string(),
+            disconnect_source,
+        });
+        send_deauthenticate_request_with_reason(
+            &bssid,
+            fidl_ieee80211::ReasonCode::MicFailure,
+            &context.mlme_sink,
+        );
+        let timeout = context.timer.schedule(event::DeauthenticateTimeout);
+        Disconnecting {
+            cfg: self.cfg,
+            action: PostDisconnectAction::None,
+            _timeout: Some(timeout),
+            wake_lease: disconnecting_lease,
+        }
+    }
+
     fn disconnect(self, context: &mut Context, action: PostDisconnectAction) -> Disconnecting {
         let (_, _, _sme_wake_lease) = self.link_state.disconnect();
         send_deauthenticate_request(&self.latest_ap_state.bssid, &context.mlme_sink);
@@ -1650,6 +1743,13 @@ impl ClientState {
                     ) {
                         Ok(roaming) => transition.to(roaming).into(),
                         Err(disconnecting) => transition.to(disconnecting).into(),
+                    }
+                }
+                MlmeEvent::OnMichaelMicFailure { ind } => {
+                    let (transition, associated) = state.release_data();
+                    match associated.on_michael_mic_failure(ind, &mut state_change_ctx, context) {
+                        Ok(associated) => transition.to(associated).into(),
+                        Err(disconnecting) => transition.to(*disconnecting).into(),
                     }
                 }
                 _ => state.into(),
@@ -2720,9 +2820,9 @@ mod tests {
     };
     use wlan_common::test_utils::fake_stas::IesOverrides;
     use wlan_common::{fake_bss_description, timer};
-    use wlan_rsn::NegotiatedProtection;
     use wlan_rsn::key::exchange::Key;
     use wlan_rsn::rsna::SecAssocStatus;
+    use wlan_rsn::{MichaelMicFailureOutcome, NegotiatedProtection};
 
     use crate::MlmeStream;
     use crate::client::event::RsnaCompletionTimeout;
@@ -2856,12 +2956,21 @@ mod tests {
         // (mlme->sme) Send an EapolInd, mock supplicant with completion status
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
+        // The connecting wake lease is forwarded to both SetCtrlPort and OnConnectResult.
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let set_ctrl_port_lease = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
+        assert!(set_ctrl_port_lease.is_some());
         assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
+        // Still held by SetCtrlPort after OnConnectResult is consumed.
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        drop(set_ctrl_port_lease);
         assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
@@ -2947,7 +3056,11 @@ mod tests {
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let _ = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
         assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
@@ -3015,7 +3128,11 @@ mod tests {
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let _ = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
         assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
@@ -3255,7 +3372,11 @@ mod tests {
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let _ = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
         assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
@@ -6779,7 +6900,11 @@ mod tests {
         // 4. Handshake complete -> LinkUp
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let _ = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
 
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
@@ -6977,20 +7102,24 @@ mod tests {
 
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let state = on_eapol_ind(state, &mut h, selected_bssid, &suppl_mock, vec![update]);
-        expect_set_ctrl_port(
-            &mut h.mlme_stream,
-            selected_bssid,
-            fidl_mlme::ControlledPortState::Open,
-        );
 
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
+        // The roaming wake lease is forwarded to both SetCtrlPort and OnRoamResult.
         assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+        let set_ctrl_port_lease = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            selected_bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
+        assert!(set_ctrl_port_lease.is_some());
         assert_matches!(
             connect_txn_stream.try_recv(),
             Ok(ConnectTransactionEvent::OnRoamResult { wake_lease: Some(_), .. })
         );
+        assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+        drop(set_ctrl_port_lease);
         assert!(h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
     }
 
@@ -7302,10 +7431,17 @@ mod tests {
         );
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
-        // Completing RSNA still forwards a duplicate of SME's own lease on OnConnectResult.
+        // Completing RSNA transfers SME's own lease to SetCtrlPort and forwards a duplicate on
+        // OnConnectResult.
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        let set_ctrl_port_lease = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
+        assert!(set_ctrl_port_lease.is_some());
         assert_matches!(
             connect_txn_stream.try_recv(),
             Ok(ConnectTransactionEvent::OnConnectResult {
@@ -7314,6 +7450,8 @@ mod tests {
                 wake_lease: Some(_),
             })
         );
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        drop(set_ctrl_port_lease);
         assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
     }
 
@@ -7442,6 +7580,209 @@ mod tests {
         );
     }
 
+    #[test]
+    fn michael_mic_failure_triggers_countermeasures() {
+        let mut h = TestHelper::new_with_fake_time();
+        let t0 = fuchsia_async::MonotonicInstant::from_nanos(0);
+        h.executor.set_fake_time(t0);
+
+        let (supplicant, suppl_mock) = mock_psk_supplicant();
+        let (cmd, mut connect_txn_stream) =
+            connect_command_wpa2_ciphers(supplicant, cipher::CIPHER_TKIP, cipher::CIPHER_TKIP);
+        let bssid = cmd.bss.bssid;
+        let state = link_up_state(cmd);
+
+        // First failure at t = 0s sends the EAPOL report, transitions to LinkUpReconfiguring with
+        // a response timeout failsafe and rekey wake lease, and records the failure time.
+        let state = state.on_mlme_event(
+            create_mic_failure_ind(bssid, fidl_mlme::KeyType::Pairwise),
+            &mut h.context,
+        );
+        expect_eapol_req(&mut h.mlme_stream, bssid);
+        expect_stream_empty(&mut h.mlme_stream, "unexpected extra mlme req on first MIC failure");
+        assert_matches!(
+            h.time_stream.try_recv(),
+            Ok((_, timer::Event { event: Event::RsnaResponseTimeout(_), .. }, _))
+        );
+        expect_stream_empty(
+            &mut connect_txn_stream,
+            "unexpected connect txn event on first MIC failure",
+        );
+        assert_matches!(&state, ClientState::Associated(s) => {
+            assert_matches!(&s.link_state, LinkState::LinkUpReconfiguring(_));
+        });
+        assert_eq!(*h.fake_power_manager.calls.lock(), vec![EAPOL_REKEY_WAKE_LEASE]);
+        assert!(!h.fake_power_manager.is_lease_dropped(EAPOL_REKEY_WAKE_LEASE));
+        assert_eq!(h.context.last_mic_failure_time, Some(zx::BootInstant::from_nanos(0)));
+        assert_eq!(suppl_mock.michael_mic_failure_key_types(), vec![eapol::KeyType::PAIRWISE]);
+
+        // Advance monotonic time by 1s and boot-to-mono offset by 60s (simulating suspend) so boot
+        // time is 61s. Because the 60s window runs on boot time, this failure is outside the
+        // window: sends a report without deauthenticating or acquiring another wake lease, and
+        // updates last_mic_failure_time.
+        h.executor.set_fake_time(t0 + fuchsia_async::MonotonicDuration::from_seconds(1));
+        h.executor.set_fake_boot_to_mono_offset(zx::BootDuration::from_seconds(60));
+        let state = state.on_mlme_event(
+            create_mic_failure_ind(bssid, fidl_mlme::KeyType::Pairwise),
+            &mut h.context,
+        );
+        expect_eapol_req(&mut h.mlme_stream, bssid);
+        expect_stream_empty(&mut h.mlme_stream, "unexpected deauth at 61s");
+        expect_stream_empty(&mut connect_txn_stream, "unexpected connect txn event at 61s");
+        assert_matches!(&state, ClientState::Associated(_));
+        assert_eq!(*h.fake_power_manager.calls.lock(), vec![EAPOL_REKEY_WAKE_LEASE]);
+        assert_eq!(
+            h.context.last_mic_failure_time,
+            Some(zx::BootInstant::from_nanos(0) + zx::BootDuration::from_seconds(61)),
+        );
+
+        // Advance monotonic time to 61s (boot time 121s, exactly 60s later, inside the inclusive
+        // window): sends the report, then deauthenticates with MicFailure and holds the
+        // sme-disconnecting wake lease.
+        h.executor.set_fake_time(t0 + fuchsia_async::MonotonicDuration::from_seconds(61));
+        let state = state.on_mlme_event(
+            create_mic_failure_ind(bssid, fidl_mlme::KeyType::Pairwise),
+            &mut h.context,
+        );
+        expect_eapol_req(&mut h.mlme_stream, bssid);
+        expect_deauth_req(&mut h.mlme_stream, bssid, fidl_ieee80211::ReasonCode::MicFailure);
+        assert_matches!(
+            connect_txn_stream.try_recv(),
+            Ok(ConnectTransactionEvent::OnDisconnect { info, wake_lease: Some(_) }) => {
+                assert!(!info.is_sme_reconnecting);
+                assert_eq!(
+                    info.disconnect_source,
+                    fidl_sme::DisconnectSource::Mlme(fidl_sme::DisconnectCause {
+                        mlme_event_name:
+                            fidl_sme::DisconnectMlmeEventName::MichaelMicFailureIndication,
+                        reason_code: fidl_ieee80211::ReasonCode::MicFailure,
+                    }),
+                );
+            }
+        );
+        assert_matches!(&state, ClientState::Disconnecting(_));
+        assert_eq!(
+            *h.fake_power_manager.calls.lock(),
+            vec![EAPOL_REKEY_WAKE_LEASE, DISCONNECTING_WAKE_LEASE],
+        );
+        assert!(!h.fake_power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
+        assert_eq!(h.context.last_mic_failure_time, None);
+    }
+
+    #[test_case(
+        link_up_state(connect_command_wpa2_ciphers(mock_psk_supplicant().0, cipher::CIPHER_TKIP, cipher::CIPHER_TKIP).0),
+        Some(Bssid::from([9; 6]));
+        "wrong_bssid"
+    )]
+    #[test_case(
+        {
+            let (supplicant, suppl_mock) = mock_psk_supplicant();
+            suppl_mock.set_on_michael_mic_failure_result(Ok((
+                MichaelMicFailureOutcome::Ignored,
+                vec![],
+            )));
+            link_up_state(connect_command_wpa2(supplicant).0)
+        },
+        None;
+        "supplicant_ignored"
+    )]
+    #[test_case(
+        establishing_rsna_state(connect_command_wpa2_ciphers(mock_psk_supplicant().0, cipher::CIPHER_TKIP, cipher::CIPHER_TKIP).0),
+        None;
+        "establishing_rsna"
+    )]
+    #[test_case(
+        link_up_state(connect_command_one().0),
+        None;
+        "open"
+    )]
+    fn michael_mic_failure_ignored(state: ClientState, bssid_override: Option<Bssid>) {
+        let mut h = TestHelper::new_with_fake_time();
+        let ap_bssid =
+            assert_matches!(&state, ClientState::Associated(s) => s.latest_ap_state.bssid);
+        let ind_bssid = bssid_override.unwrap_or(ap_bssid);
+        let state = state.on_mlme_event(
+            create_mic_failure_ind(ind_bssid, fidl_mlme::KeyType::Pairwise),
+            &mut h.context,
+        );
+        assert_matches!(&state, ClientState::Associated(_));
+        assert_eq!(h.context.last_mic_failure_time, None);
+        expect_stream_empty(&mut h.mlme_stream, "unexpected mlme request on ignored MIC failure");
+    }
+
+    #[test_case(
+        |s| connect_command_wpa2_ciphers(s, cipher::CIPHER_CCMP_128, cipher::CIPHER_TKIP),
+        fidl_mlme::KeyType::Group,
+        eapol::KeyType::GROUP_SMK;
+        "mixed_mode_group"
+    )]
+    #[test_case(
+        connect_command_wpa1,
+        fidl_mlme::KeyType::Pairwise,
+        eapol::KeyType::PAIRWISE;
+        "wpa1_pairwise"
+    )]
+    #[test_case(
+        connect_command_wpa1,
+        fidl_mlme::KeyType::Group,
+        eapol::KeyType::GROUP_SMK;
+        "wpa1_group"
+    )]
+    fn michael_mic_failure_key_type_mapping(
+        make_cmd: fn(MockSupplicant) -> (ConnectCommand, ConnectTransactionStream),
+        mlme_key_type: fidl_mlme::KeyType,
+        expected_eapol_key_type: eapol::KeyType,
+    ) {
+        let mut h = TestHelper::new_with_fake_time();
+        h.executor.set_fake_time(fuchsia_async::MonotonicInstant::from_nanos(0));
+        let (supplicant, suppl_mock) = mock_psk_supplicant();
+        let (cmd, _connect_txn_stream) = make_cmd(supplicant);
+        let bssid = cmd.bss.bssid;
+        let state = link_up_state(cmd);
+
+        let state =
+            state.on_mlme_event(create_mic_failure_ind(bssid, mlme_key_type), &mut h.context);
+        expect_eapol_req(&mut h.mlme_stream, bssid);
+        assert_matches!(&state, ClientState::Associated(_));
+        assert_eq!(h.context.last_mic_failure_time, Some(zx::BootInstant::from_nanos(0)));
+        assert_eq!(suppl_mock.michael_mic_failure_key_types(), vec![expected_eapol_key_type]);
+    }
+
+    #[test]
+    fn michael_mic_failure_report_errors_still_counted() {
+        let mut h = TestHelper::new_with_fake_time();
+        h.executor.set_fake_time(fuchsia_async::MonotonicInstant::from_nanos(0));
+
+        let (supplicant, suppl_mock) = mock_psk_supplicant();
+        suppl_mock.set_on_michael_mic_failure_result(Err(format_err!("simulated report error")));
+        let (cmd, _connect_txn_stream) =
+            connect_command_wpa2_ciphers(supplicant, cipher::CIPHER_TKIP, cipher::CIPHER_TKIP);
+        let bssid = cmd.bss.bssid;
+        let state = link_up_state(cmd);
+
+        // First failure: building the report fails, but the failure is still counted.
+        let state = state.on_mlme_event(
+            create_mic_failure_ind(bssid, fidl_mlme::KeyType::Pairwise),
+            &mut h.context,
+        );
+        expect_stream_empty(&mut h.mlme_stream, "unexpected eapol req when report returns Err");
+        assert_matches!(&state, ClientState::Associated(_));
+        assert_eq!(h.context.last_mic_failure_time, Some(zx::BootInstant::from_nanos(0)));
+
+        // Second failure inside the window: the supplicant returns no frame (as when the
+        // report is queued behind a pending EAPOL confirm), but countermeasures still run.
+        suppl_mock
+            .set_on_michael_mic_failure_result(Ok((MichaelMicFailureOutcome::Reported, vec![])));
+        let state = state.on_mlme_event(
+            create_mic_failure_ind(bssid, fidl_mlme::KeyType::Pairwise),
+            &mut h.context,
+        );
+        expect_deauth_req(&mut h.mlme_stream, bssid, fidl_ieee80211::ReasonCode::MicFailure);
+        expect_stream_empty(&mut h.mlme_stream, "unexpected eapol req when report sink is empty");
+        assert_eq!(h.context.last_mic_failure_time, None);
+        assert_disconnecting(state);
+    }
+
     // Helper functions and data structures for tests
     struct TestHelper {
         mlme_stream: MlmeStream,
@@ -7481,6 +7822,7 @@ mod tests {
                 )),
                 security_support: fake_security_support(),
                 power_manager: fake_power_manager.clone(),
+                last_mic_failure_time: None,
             };
             TestHelper {
                 mlme_stream,
@@ -7541,6 +7883,15 @@ mod tests {
         }
     }
 
+    fn create_mic_failure_ind(bssid: Bssid, key_type: fidl_mlme::KeyType) -> MlmeEvent {
+        MlmeEvent::OnMichaelMicFailure {
+            ind: fidl_mlme::MichaelMicFailureIndication {
+                peer_sta_address: bssid.to_array(),
+                key_type,
+            },
+        }
+    }
+
     fn exchange_deauth(state: ClientState, h: &mut TestHelper) -> ClientState {
         // (sme->mlme) Expect a DeauthenticateRequest
         let peer_sta_address = assert_matches!(
@@ -7559,11 +7910,12 @@ mod tests {
         mlme_stream: &mut MlmeStream,
         bssid: Bssid,
         state: fidl_mlme::ControlledPortState,
-    ) {
-        assert_matches!(mlme_stream.try_recv(), Ok(MlmeRequest::SetCtrlPort(req)) => {
+    ) -> Option<wlan_power_manager::WakeLease> {
+        assert_matches!(mlme_stream.try_recv(), Ok(MlmeRequest::SetCtrlPort { req, wake_lease }) => {
             assert_eq!(&req.peer_sta_address, bssid.as_array());
             assert_eq!(req.state, state);
-        });
+            wake_lease
+        })
     }
 
     fn expect_deauth_req(
@@ -7730,6 +8082,25 @@ mod tests {
             }),
             authentication: Authentication { protocol: Protocol::Wpa2Personal, credentials },
         };
+        (cmd, connect_txn_stream)
+    }
+
+    fn connect_command_wpa2_ciphers(
+        supplicant: MockSupplicant,
+        pairwise: cipher::Cipher,
+        group: cipher::Cipher,
+    ) -> (ConnectCommand, ConnectTransactionStream) {
+        let (mut cmd, connect_txn_stream) = connect_command_wpa2(supplicant);
+        let rsne = Rsne {
+            group_data_cipher_suite: Some(group),
+            pairwise_cipher_suites: vec![pairwise],
+            ..Rsne::wpa2_rsne()
+        };
+        let Protection::Rsna(rsna) = &mut cmd.protection else {
+            panic!("connect_command_wpa2 must build RSNA protection");
+        };
+        rsna.negotiated_protection =
+            NegotiatedProtection::from_rsne(&rsne, None).expect("invalid NegotiatedProtection");
         (cmd, connect_txn_stream)
     }
 

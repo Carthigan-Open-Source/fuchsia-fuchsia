@@ -847,13 +847,12 @@ pub trait IpDeviceHandler<I: IpDeviceIpExt, BC>: DeviceIdContext<AnyDevice> {
     /// Handles a received Duplicate Address Detection Packet.
     ///
     /// Takes action in response to a received DAD packet for the given address.
-    /// Returns the assignment state of the address on the given interface, if
-    /// there was one before any action was taken. That is, this method returns
+    /// Returns the assignment state of the address on the given interface
+    /// before any action was taken. That is, this method returns
     /// `IpAddressState::Tentative` when the address was tentatively assigned
-    /// (and now removed), `IpAddressState::Assigned` if the address was
-    /// assigned (and possibly removed), `IpAddressState::Unassigned` if the
-    /// address was uninitialized, and `None` if the address wasn't associated
-    /// with the interface
+    /// (and possibly removed), `IpAddressState::Assigned` if the address was
+    /// assigned (and possibly removed), and `IpAddressState::Unavailable` if
+    /// the address was uninitialized or not associated with the interface.
     ///
     /// For IPv4, a DAD packet is either an ARP request or response. For IPv6 a
     /// DAD packet is either a Neighbor Solicitation or a Neighbor
@@ -864,7 +863,7 @@ pub trait IpDeviceHandler<I: IpDeviceIpExt, BC>: DeviceIdContext<AnyDevice> {
         device_id: &Self::DeviceId,
         addr: SpecifiedAddr<I::Addr>,
         packet_data: I::ReceivedPacketData<'_>,
-    ) -> Option<IpAddressState>;
+    ) -> IpAddressState;
 }
 
 impl<
@@ -889,20 +888,20 @@ impl<
         device_id: &Self::DeviceId,
         addr: SpecifiedAddr<I::Addr>,
         packet_data: I::ReceivedPacketData<'_>,
-    ) -> Option<IpAddressState> {
+    ) -> IpAddressState {
         let addr_id = match self.get_address_id(device_id, addr) {
             Ok(o) => o,
-            Err(NotFoundError) => return None,
+            Err(NotFoundError) => return IpAddressState::Unavailable,
         };
 
-        let orig_state =
+        let (orig_state, removal_reason) =
             match self.with_ip_device_configuration(device_id, |_config, mut core_ctx| {
                 core_ctx.handle_incoming_packet(bindings_ctx, device_id, &addr_id, packet_data)
             }) {
                 DadIncomingPacketResult::Assigned { should_remove } => {
                     if !should_remove {
                         // Return `Assigned` without removing the address.
-                        return Some(IpAddressState::Assigned);
+                        return IpAddressState::Assigned;
                     } else {
                         // Otherwise fall through to address removal.
 
@@ -914,7 +913,10 @@ impl<
                         //
                         // For now we don't reset any TCP connections, but in
                         // the future may decide it's appropriate to do so.
-                        IpAddressState::Assigned
+                        //
+                        // Conflicts while assigned are part of ongoing conflict
+                        // detection and are considered forfeits.
+                        (IpAddressState::Assigned, AddressRemovedReason::Forfeited)
                     }
                 }
                 DadIncomingPacketResult::Tentative { meta } => {
@@ -962,27 +964,17 @@ impl<
 
                         // Return `Tentative` without removing the address if the
                         // probe is looped back.
-                        return Some(IpAddressState::Tentative);
+                        return IpAddressState::Tentative;
                     } else {
                         // Otherwise fall through to address removal.
-                        IpAddressState::Tentative
+                        (IpAddressState::Tentative, AddressRemovedReason::DadFailed)
                     }
                 }
-                DadIncomingPacketResult::Uninitialized => IpAddressState::Unavailable,
+                DadIncomingPacketResult::Uninitialized => return IpAddressState::Unavailable,
             };
 
         // If we're here, we've had a conflicting packet and we should remove the
         // address.
-        let removal_reason = match orig_state {
-            // Conflicts while assigned are part of ongoing conflict detection
-            // and are considered forfeits.
-            IpAddressState::Assigned => AddressRemovedReason::Forfeited,
-            // Conflicts while tentative or unavailable are considered DAD
-            // failures.
-            IpAddressState::Tentative | IpAddressState::Unavailable => {
-                AddressRemovedReason::DadFailed
-            }
-        };
         match del_ip_addr(
             self,
             bindings_ctx,
@@ -992,11 +984,11 @@ impl<
         ) {
             Ok(result) => {
                 bindings_ctx.defer_removal_result(result);
-                Some(orig_state)
+                orig_state
             }
             Err(NotFoundError) => {
                 // We may have raced with user removal of this address.
-                None
+                IpAddressState::Unavailable
             }
         }
     }
@@ -1951,7 +1943,7 @@ where
             Ipv4DadAddressInfo::SourceAddr,
         );
         match sender_addr_state {
-            None => {}
+            IpAddressState::Unavailable => {}
             // As Per RFC 5227 section 2.4:
             //   At any time, if a host receives an ARP packet (Request *or*
             //   Reply) where the 'sender IP address' is (one of) the host's own
@@ -1960,7 +1952,7 @@ where
             //   interface addresses, then this is a conflicting ARP packet,
             //   indicating some other host also thinks it is validly using this
             //   address.
-            Some(state) => {
+            state @ (IpAddressState::Assigned | IpAddressState::Tentative) => {
                 info!(
                     "DAD received conflicting ARP packet (sender) for {sender_addr} \
                     (state={state:?}). arp_sha={sender_hwaddr:?}, frame_src={frame_src:?}"
@@ -1987,11 +1979,11 @@ where
             Ipv4DadAddressInfo::TargetAddr,
         );
         let assigned = match target_addr_state {
-            None => false,
+            IpAddressState::Unavailable => false,
             // Unlike the sender_addr, it's not concerning to receive an
             // ARP packet whose target_addr is assigned to us.
-            Some(IpAddressState::Assigned) => true,
-            Some(state @ (IpAddressState::Tentative | IpAddressState::Unavailable)) => {
+            IpAddressState::Assigned => true,
+            state @ IpAddressState::Tentative => {
                 info!(
                     "DAD received conflicting ARP packet (target) for {target_addr} \
                     (state={state:?}). arp_sha={sender_hwaddr:?}, frame_src={frame_src:?}"

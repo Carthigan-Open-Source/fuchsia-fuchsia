@@ -139,6 +139,27 @@
       static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>, body) == sizeof(fidl_message_header_t));
 
   [[maybe_unused]]
+  constexpr uint64_t kMainProtocol_TwoWayAliasWithError_Ordinal = 282935723361652603lu;
+
+  [[maybe_unused]]
+  constexpr ::fidl::MessageDynamicFlags kMainProtocol_TwoWayAliasWithError_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+    static_assert(sizeof(::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>)
+        == ::fidl::TypeTraits<::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>>::kPrimarySize);
+    static_assert(offsetof(::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, header) == 0);
+      static_assert(offsetof(::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, body) == sizeof(fidl_message_header_t));
+
+    static_assert(sizeof(::test_protocolpayloads::wire::LocalStructPayload)
+        == ::fidl::TypeTraits<::test_protocolpayloads::wire::LocalStructPayload>::kPrimarySize);
+          static_assert(offsetof(::test_protocolpayloads::wire::LocalStructPayload, a) == 0);
+          static_assert(offsetof(::test_protocolpayloads::wire::LocalStructPayload, b) == 4);
+      static_assert(sizeof(::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>)
+          == ::fidl::TypeTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>>::kPrimarySize);
+      static_assert(sizeof(::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>)
+          == ::fidl::TypeTraits<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>>::kPrimarySize);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, header) == 0);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, body) == sizeof(fidl_message_header_t));
+
+  [[maybe_unused]]
   constexpr uint64_t kMainProtocol_OnLocal_Ordinal = 5135782819583756313lu;
 
   [[maybe_unused]]
@@ -630,6 +651,74 @@
 
   ::fidl::WireUnownedResult<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>(result) {}
 
+::fidl::WireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireResult(
+    ::fidl::UnownedClientEnd<::test_protocolpayloads::MainProtocol> client,
+    ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>* request
+) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+    ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>> handle_storage;
+    ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(
+        outgoing.Call(client.handle(), handle_storage.view(bytes_.view()), fidl::CallOptions{})
+    );
+    SetStatus(::fidl::internal::StatusFromResult(decoded));
+      if (ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+}
+
+::fidl::WireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(result) {}
+
+    ::fidl::WireUnownedResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireUnownedResult(::fidl::UnownedClientEnd<::test_protocolpayloads::MainProtocol> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>* request) {
+      constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>();
+      ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+      if (!allocation.is_ok()) {
+        SetStatus(allocation.error_value());
+        return;
+      }
+      uint8_t* buffer = allocation->data;constexpr uint32_t request_byte_capacity = ::fidl::MaxSizeInChannel<
+            ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::MessageDirection::kSending>();
+        uint8_t* request_bytes = buffer;
+        static_assert(buffer_size > request_byte_capacity);
+        uint32_t response_byte_capacity = buffer_size - request_byte_capacity;
+        uint8_t* response_bytes = &buffer[request_byte_capacity];
+
+      ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>> request_message(
+          request_bytes, request_byte_capacity, request);
+      auto& outgoing = request_message.GetOutgoingMessage();
+        ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>> handle_storage;
+        ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(
+            outgoing.Call(
+                client_end.handle(),
+                handle_storage.view(fidl::BufferSpan(response_bytes, response_byte_capacity))
+            )
+        );
+        SetStatus(::fidl::internal::StatusFromResult(decoded));
+          if (ok()) {
+            decoded_ = std::move(decoded.value());
+            ExtractValueFromDecoded(decoded_.pointer());
+          }
+    }
+    ::fidl::WireUnownedResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireUnownedResult(::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>* response)
+        : ::fidl::BaseWireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(fidl::Status::Ok()), decoded_(response) {
+      ExtractValueFromDecoded(decoded_.pointer());
+    }
+
+    ::fidl::WireUnownedResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireUnownedResult(
+        ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>>>&& decoded,
+        ::fidl::internal::MessageStorageViewBase* storage_view
+    ) : ::fidl::BaseWireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(::fidl::internal::StatusFromResult(decoded)) {
+      if (decoded.is_ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+    }
+
+  ::fidl::WireUnownedResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(result) {}
+
 ::fidl::WireResult<::test_protocolpayloads::MainProtocol::OneWayImport>::WireResult(
     ::fidl::UnownedClientEnd<::test_protocolpayloads::MainProtocol> client,
     ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::OneWayImport>* request
@@ -1066,6 +1155,16 @@
 
   // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
 
+  // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+
+  ::fidl::internal::WireThenable<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> fidl::internal::WireWeakAsyncClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayAliasWithError(uint32_t a, uint32_t b) {
+    ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> _request{ a, b };
+    return ::fidl::internal::WireThenable<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>{
+        _client_base(), ::fidl::WriteOptions{}, ::fidl::internal::AllowUnownedInputRef{}, &_request};
+  }
+
+  // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
+
   // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayImport
 
   ::fidl::internal::WireThenable<::test_protocolpayloads::MainProtocol::TwoWayImport> fidl::internal::WireWeakAsyncClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayImport(int32_t a) {
@@ -1222,6 +1321,17 @@
 
 // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
 
+// api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+
+::fidl::internal::WireBufferThenable<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> fidl::internal::WireWeakAsyncBufferClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayAliasWithError(uint32_t a, uint32_t b) {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>();
+  ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> _request{ a, b };
+  return ::fidl::internal::WireBufferThenable<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>{
+      _client_base(), ::fidl::WriteOptions{}, _allocator(), _buffer_size, &_request};
+}
+
+// api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
+
 // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayImport
 
 ::fidl::internal::WireBufferThenable<::test_protocolpayloads::MainProtocol::TwoWayImport> fidl::internal::WireWeakAsyncBufferClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayImport(int32_t a) {
@@ -1317,6 +1427,19 @@
   }
 
   // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
+
+  // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+
+  ::fidl::WireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>
+  fidl::internal::WireWeakSyncClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayAliasWithError(uint32_t a, uint32_t b) {
+    return _client_base()->MakeSyncCallWith(
+        [&] (std::shared_ptr<::fidl::internal::AnyTransport> _transport) {
+          ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> _request{ a, b };
+          return ::fidl::WireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(::fidl::UnownedClientEnd<::test_protocolpayloads::MainProtocol>(_transport->get<::fidl::internal::ChannelTransport>()), &_request);
+        });
+  }
+
+  // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
 
   // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayImport
 
@@ -1543,6 +1666,22 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::t
         return ::fidl::Status::Ok();
       },
     },
+    { ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal,
+      [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+         internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+        ::fit::result decoded = ::fidl::StandaloneInplaceDecode<::test_protocolpayloads::wire::LocalStructPayload>(
+            std::move(msg), metadata);
+        if (unlikely(!decoded.is_ok())) {
+          return decoded.error_value();
+        }
+        ::fidl::internal::WireCompleter<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::Sync completer(txn);
+        reinterpret_cast<::fidl::WireServer<::test_protocolpayloads::MainProtocol>*>(interface)->TwoWayAliasWithError(
+            decoded.value().pointer(),
+            completer
+        );
+        return ::fidl::Status::Ok();
+      },
+    },
     { ::test_protocolpayloads::kMainProtocol_OneWayImport_Ordinal,
       [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
          internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
@@ -1642,7 +1781,7 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::t
 };
 
 const ::fidl::internal::MethodEntry* fidl::internal::WireServerDispatcher<::test_protocolpayloads::MainProtocol>::entries_end_ =
-    &entries_[12];
+    &entries_[13];
 
 ::fidl::DispatchResult fidl::internal::WireServerDispatcher<::test_protocolpayloads::MainProtocol>::TryDispatch(
     ::fidl::WireServer<::test_protocolpayloads::MainProtocol>* impl, ::fidl::IncomingHeaderAndMessage& msg,
@@ -1929,6 +2068,88 @@ return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayLocalWithError
   void
   fidl::internal::WireBufferCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>::ReplyError(uint32_t error) {
     return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayLocalWithErrorResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::Reply(::fit::result<uint32_t, ::test_protocolpayloads::wire::LocalStructPayload*> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::WithResponse(::fidl::ObjectView<::test_protocolpayloads::wire::LocalStructPayload>::FromExternal(result.value())));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult MainProtocolTwoWayAliasWithErrorResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> _response{ MainProtocolTwoWayAliasWithErrorResult };
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::ChannelTransport> _response_message{
+      ::fidl::internal::AllowUnownedInputRef{}, &_response};
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+  void
+  fidl::internal::WireCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::ReplySuccess(uint32_t a, uint32_t b) {
+    ::test_protocolpayloads::wire::LocalStructPayload _response = ::test_protocolpayloads::wire::LocalStructPayload {
+  .a = std::move(a),
+  .b = std::move(b),
+};
+return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::WithResponse(::fidl::ObjectView<::test_protocolpayloads::wire::LocalStructPayload>::FromExternal(&_response)));
+  }
+
+  void
+  fidl::internal::WireCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::ReplyError(uint32_t error) {
+    return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::Reply(::fit::result<uint32_t, ::test_protocolpayloads::wire::LocalStructPayload*> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::WithResponse(::fidl::ObjectView<::test_protocolpayloads::wire::LocalStructPayload>::FromExternal(result.value())));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult MainProtocolTwoWayAliasWithErrorResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> _response{ MainProtocolTwoWayAliasWithErrorResult };
+  constexpr uint32_t _buffer_size = ::fidl::ServerReplyBufferSizeInChannel<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    ::fidl::OutgoingMessage _failure{_allocation.error_value()};
+    return _core()->SendReply(&_failure, ::fidl::internal::OutgoingTransportContext());
+  }
+  ::fidl::internal::UnownedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::ChannelTransport> _response_message(
+      _allocation->data, _buffer_size, &_response);
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+
+fidl::internal::WireCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply)
+: CompleterBase(transaction, owned, expects_reply),
+  WireCompleterImpl(this) {}
+fidl::internal::WireCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireCompleterBase(WireCompleterBase&& other) noexcept
+    : CompleterBase(std::move(other)), WireCompleterImpl(this) {}
+
+::fidl::internal::WireCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>& fidl::internal::WireCompleterBase<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::operator=(WireCompleterBase&& other) noexcept {
+  CompleterBase::operator=(std::move(other));
+  WireCompleterImpl::_set_core(this);
+  return *this;
+}
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::ReplySuccess(uint32_t a, uint32_t b) {
+    ::test_protocolpayloads::wire::LocalStructPayload _response = ::test_protocolpayloads::wire::LocalStructPayload {
+  .a = std::move(a),
+  .b = std::move(b),
+};
+return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::WithResponse(::fidl::ObjectView<::test_protocolpayloads::wire::LocalStructPayload>::FromExternal(&_response)));
+  }
+
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::ReplyError(uint32_t error) {
+    return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::WithErr(std::move(error)));
   }
 
 void
@@ -2572,6 +2793,80 @@ return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorR
   template
   struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
+  ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::TransactionalRequest() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_DynamicFlags);
+  }
+
+    ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::TransactionalRequest(uint32_t a, uint32_t b)
+    : body(::test_protocolpayloads::wire::LocalStructPayload { a, b } ) {
+      ::fidl::InitTxnHeader(&this->header, 0, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_DynamicFlags);
+    }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+    WireCodingTraits<::test_protocolpayloads::wire::LocalStructPayload, WireCodingConstraintEmpty, IsRecursive>::Encode(
+        encoder, &value->body, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    WireCodingTraits<::test_protocolpayloads::wire::LocalStructPayload, WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+    ::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::WireResponse(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult MainProtocolTwoWayAliasWithErrorResult) : ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult(MainProtocolTwoWayAliasWithErrorResult){}
+
+    ::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::TransactionalResponse(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult MainProtocolTwoWayAliasWithErrorResult)
+    : body(::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(MainProtocolTwoWayAliasWithErrorResult)) {
+      ::fidl::InitTxnHeader(&this->header, 0, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_DynamicFlags);
+    }
+  ::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>::TransactionalResponse() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test_protocolpayloads::kMainProtocol_TwoWayAliasWithError_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    internal::WireEncoder* encoder, ::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+      encoder, value, position, recursion_depth);
+  }
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+      decoder, position, recursion_depth);
+  }
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+    WireCodingTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, WireCodingConstraintEmpty, IsRecursive>::Encode(
+        encoder, &value->body, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    WireCodingTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
     ::fidl::internal::TransactionalEvent<::test_protocolpayloads::MainProtocol::OnLocal>::TransactionalEvent(uint32_t a, uint32_t b)
     : body{ a, b } {
       ::fidl::InitTxnHeader(&this->header, 0, ::test_protocolpayloads::kMainProtocol_OnLocal_Ordinal, ::test_protocolpayloads::kMainProtocol_OnLocal_DynamicFlags);
@@ -3136,6 +3431,28 @@ return MakeReply(::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorR
       }
 
       // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
+
+      // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+
+      ::fidl::WireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>
+      fidl::internal::WireSyncClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayAliasWithError(uint32_t a, uint32_t b) {
+        ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> _request{ a, b };
+        return ::fidl::WireResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(
+          ::fidl::UnownedClientEnd<::test_protocolpayloads::MainProtocol>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
+
+      // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+
+      ::fidl::WireUnownedResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>
+      fidl::internal::WireSyncBufferClientImpl<::test_protocolpayloads::MainProtocol>::TwoWayAliasWithError(uint32_t a, uint32_t b) {
+        ::fidl::internal::TransactionalRequest<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> _request{ a, b };
+        return ::fidl::WireUnownedResult<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>(
+          ::fidl::UnownedClientEnd<::test_protocolpayloads::MainProtocol>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
 
       // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.OneWayImport
 

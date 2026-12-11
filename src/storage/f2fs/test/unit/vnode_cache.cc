@@ -14,11 +14,21 @@
 namespace f2fs {
 namespace {
 
+// It looks up |name| in |dir| and opens it. It gives nullptr when |dir| does not have |name|.
+fbl::RefPtr<fs::Vnode> LookupAndOpen(Dir &dir, std::string_view name) {
+  fbl::RefPtr<fs::Vnode> vnode;
+  if (dir.Lookup(name, &vnode) != ZX_OK) {
+    return nullptr;
+  }
+  EXPECT_EQ(vnode->Open(nullptr), ZX_OK);
+  return vnode;
+}
+
 class VnodeCacheTest : public F2fsTest {
  protected:
   VnodeCacheTest()
       : F2fsTest(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 0)),
-        dir_(env_.CreateDir(root(), "dir")) {}
+        dir_(root().CreateDir("dir")) {}
 
   Dir &dir() { return *dir_; }
 
@@ -42,7 +52,7 @@ class VnodeCacheTest : public F2fsTest {
     return dirty_vnode_count;
   }
 
-  OpenVnode<Dir> dir_;
+  TestDir dir_;
 };
 
 TEST_F(VnodeCacheTest, Basic) {
@@ -54,13 +64,13 @@ TEST_F(VnodeCacheTest, Basic) {
 
   // create a, b, c, d, e in test
   for (auto iter : child_set) {
-    FileTester::CreateChild(test_dir_ptr, S_IFDIR, iter);
+    dir_.CreateChild(S_IFDIR, iter);
   }
 
   // check if {a, b, c, d, e} vnodes are in both containers.
   for (auto iter : child_set) {
     fbl::RefPtr<fs::Vnode> vn;
-    FileTester::Lookup(test_dir_ptr, iter, &vn);
+    vn = LookupAndOpen(*test_dir_ptr, iter);
     ASSERT_TRUE(vn);
     VnodeF2fs *raw_vnode = reinterpret_cast<VnodeF2fs *>(vn.get());
     ASSERT_TRUE(raw_vnode->IsDirty());
@@ -79,7 +89,7 @@ TEST_F(VnodeCacheTest, Basic) {
   ASSERT_TRUE(fs().GetVCache().IsDirtyListEmpty());
   for (auto iter : child_set) {
     fbl::RefPtr<fs::Vnode> vn;
-    FileTester::Lookup(test_dir_ptr, iter, &vn);
+    vn = LookupAndOpen(*test_dir_ptr, iter);
     ASSERT_TRUE(vn);
     VnodeF2fs *raw_vnode = reinterpret_cast<VnodeF2fs *>(vn.get());
     ASSERT_FALSE(raw_vnode->IsDirty());
@@ -89,9 +99,9 @@ TEST_F(VnodeCacheTest, Basic) {
   }
 
   // remove "b" and "d".
-  FileTester::DeleteChild(test_dir_ptr, "b");
+  dir_.DeleteDir("b");
   deleted_child_set.push_back("b");
-  FileTester::DeleteChild(test_dir_ptr, "d");
+  dir_.DeleteDir("d");
   deleted_child_set.push_back("d");
 
   // free nids for b and d.
@@ -102,7 +112,7 @@ TEST_F(VnodeCacheTest, Basic) {
   for (auto iter : child_set) {
     fbl::RefPtr<fs::Vnode> vn;
     auto child = find(deleted_child_set.begin(), deleted_child_set.end(), iter);
-    FileTester::Lookup(test_dir_ptr, iter, &vn);
+    vn = LookupAndOpen(*test_dir_ptr, iter);
     if (child != deleted_child_set.end()) {
       ASSERT_FALSE(vn);
       ino_t ino = child_ino_set.at(i);
@@ -182,10 +192,10 @@ TEST_F(VnodeCacheTest, VnodeActivation) {
   Dir *test_dir_ptr = &dir();
 
   std::string child_name = "file";
-  FileTester::CreateChild(test_dir_ptr, S_IFDIR, child_name);
+  dir_.CreateChild(S_IFDIR, child_name);
 
   fbl::RefPtr<fs::Vnode> test_vnode;
-  FileTester::Lookup(test_dir_ptr, child_name, &test_vnode);
+  test_vnode = LookupAndOpen(*test_dir_ptr, child_name);
   fbl::RefPtr<VnodeF2fs> test_f2fs_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(test_vnode));
   ASSERT_TRUE(test_f2fs_vnode->IsActive());
   ASSERT_EQ(test_f2fs_vnode->GetNameView().compare(child_name), 0);
@@ -224,10 +234,10 @@ TEST_F(VnodeCacheTest, PageUseAfterFree) {
   Dir *test_dir_ptr = &dir();
 
   std::string child_name = "uaf_dir";
-  FileTester::CreateChild(test_dir_ptr, S_IFDIR, child_name);
+  dir_.CreateChild(S_IFDIR, child_name);
 
   fbl::RefPtr<fs::Vnode> test_vnode;
-  FileTester::Lookup(test_dir_ptr, child_name, &test_vnode);
+  test_vnode = LookupAndOpen(*test_dir_ptr, child_name);
   fbl::RefPtr<VnodeF2fs> test_f2fs_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(test_vnode));
 
   LockedPage locked_page;
@@ -283,10 +293,10 @@ TEST_F(VnodeCacheTest, PageDowngradeDeadlockAvoidance) {
   Dir *test_dir_ptr = &dir();
 
   std::string child_name = "deadlock_dir";
-  FileTester::CreateChild(test_dir_ptr, S_IFDIR, child_name);
+  dir_.CreateChild(S_IFDIR, child_name);
 
   fbl::RefPtr<fs::Vnode> test_vnode;
-  FileTester::Lookup(test_dir_ptr, child_name, &test_vnode);
+  test_vnode = LookupAndOpen(*test_dir_ptr, child_name);
   fbl::RefPtr<VnodeF2fs> test_f2fs_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(test_vnode));
 
   LockedPage locked_page;

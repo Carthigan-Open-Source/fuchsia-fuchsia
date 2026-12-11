@@ -16,6 +16,11 @@
 namespace forensics::feedback {
 
 // Creates the AttachmentProvider that owns the system logs Feedback keeps from prior boots.
+//
+// Callers don't need to know how many previous boots are retained:
+//  * with one, the previous boot's logs are served from a single file in /tmp.
+//  * with more, the previous boots' logs and startup annotations are served from per-boot
+//    directories in /cache.
 std::unique_ptr<AttachmentProvider> MakePreviousBootLogs(async_dispatcher_t* dispatcher,
                                                          timekeeper::Clock* clock,
                                                          const PersistedLogsConfig& config);

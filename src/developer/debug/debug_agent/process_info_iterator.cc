@@ -7,13 +7,15 @@
 #include "src/developer/debug/debug_agent/backtrace_utils.h"
 #include "src/developer/debug/debug_agent/component_manager.h"
 #include "src/developer/debug/debug_agent/debug_agent.h"
-#include "src/developer/debug/debug_agent/debugged_process.h"
+#include "src/developer/debug/debug_agent/debugged_thread.h"
+#include "src/developer/debug/debug_agent/process_handle.h"
 #include "src/developer/debug/debug_agent/system_interface.h"
+#include "src/developer/debug/debug_agent/thread_handle.h"
 
 namespace debug_agent {
 
 ProcessInfoIterator::ProcessInfoIterator(
-    fxl::WeakPtr<DebugAgent> debug_agent, std::vector<DebuggedProcess*> processes,
+    fxl::WeakPtr<DebugAgent> debug_agent, std::vector<std::unique_ptr<ProcessHandle>> processes,
     std::optional<fuchsia_debugger::ThreadDetailsInterest> interest)
     : debug_agent_(std::move(debug_agent)),
       interest_(std::move(interest)),
@@ -22,16 +24,25 @@ ProcessInfoIterator::ProcessInfoIterator(
   // filter or DebugAgent isn't actually attached to anything will return an error to the client
   // when they call |GetNext|.
   if (!processes_.empty()) {
-    current_process_ = processes_[process_index_];
-    if (current_process_) {
-      current_process_->PopulateCurrentThreads();
-      current_process_threads_ = current_process_->GetThreads();
-      auto component_info =
-          debug_agent_->system_interface().GetComponentManager().FindComponentInfo(
-              current_process_->process_handle());
-      if (!component_info.empty()) {
-        current_moniker_ = component_info[0].moniker;
-      }
+    SetCurrentProcess(0);
+  }
+}
+
+ProcessInfoIterator::~ProcessInfoIterator() = default;
+
+void ProcessInfoIterator::SetCurrentProcess(size_t index) {
+  process_index_ = index;
+  current_process_ = processes_[process_index_].get();
+  FX_DCHECK(current_process_);
+  current_process_threads_ = current_process_->GetChildThreads();
+  thread_index_ = 0;
+
+  current_moniker_.clear();
+  if (debug_agent_) {
+    auto component_info =
+        debug_agent_->system_interface().GetComponentManager().FindComponentInfo(*current_process_);
+    if (!component_info.empty()) {
+      current_moniker_ = component_info[0].moniker;
     }
   }
 }
@@ -57,55 +68,34 @@ void ProcessInfoIterator::GetNext(GetNextCompleter::Sync& completer) {
 
   auto& info = response.info().emplace_back();
 
-  info.process(current_process_->koid());
+  info.process(current_process_->GetKoid());
   info.moniker(current_moniker_);
-  info.thread(current_thread_->koid());
+  info.thread(current_thread_->GetKoid());
 
-  {
-    // Suspend the thread while we gather all the requested data.
-    auto suspend_handle = current_thread_->InternalSuspend(true);
-
-    if (CaptureBacktrace()) {
-      info.details().backtrace(GetBacktraceMarkupForThread(current_process_->process_handle(),
-                                                           current_thread_->thread_handle()));
-    }
+  if (CaptureBacktrace()) {
+    // Suspend the thread while capturing its backtrace.
+    auto suspend_handle = current_thread_->Suspend();
+    current_thread_->WaitForSuspension(DebuggedThread::DefaultSuspendDeadline());
+    info.details().backtrace(GetBacktraceMarkupForThread(*current_process_, *current_thread_));
   }
 
   completer.Reply(fit::success(std::move(response)));
 }
 
 bool ProcessInfoIterator::Advance() {
-  if (thread_index_ == current_process_threads_.size()) {
-    // The check for empty here is to ensure we have valid behavior if we somehow get into the case
-    // where the calling code doesn't bail out before calling this function with an empty vector of
-    // processes.
-    if (processes_.empty() || process_index_ + 1 == processes_.size()) {
-      return false;
-    }
-
-    // Move on to the next process. This is a prefix operator since we initialized
-    // |current_process_| in the constructor.
-    current_process_ = processes_[++process_index_];
-    FX_DCHECK(current_process_);
-    current_process_->PopulateCurrentThreads();
-    current_process_threads_ = current_process_->GetThreads();
-
-    // Reset the thread index for the new process.
-    thread_index_ = 0;
-
-    // Update component moniker information.
-    auto component_info = debug_agent_->system_interface().GetComponentManager().FindComponentInfo(
-        current_process_->process_handle());
-
-    FX_DCHECK(!component_info.empty());
-
-    // Report the first matching moniker.
-    current_moniker_ = component_info[0].moniker;
+  if (processes_.empty()) {
+    return false;
   }
 
-  // Grab this thread and advance the index.
-  current_thread_ = current_process_threads_[thread_index_++];
+  while (thread_index_ == current_process_threads_.size()) {
+    if (process_index_ + 1 >= processes_.size()) {
+      current_thread_ = nullptr;
+      return false;
+    }
+    SetCurrentProcess(process_index_ + 1);
+  }
 
+  current_thread_ = current_process_threads_[thread_index_++].get();
   return true;
 }
 

@@ -111,6 +111,74 @@ class ExampleUseOfErrorSyntaxCallWhichMayFailResponse:
         )
 
 
+@dataclass
+class ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse:
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse"
+    __fidl_raw_type__ = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 1)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 1)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        pass
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        return cls()
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(**{})
+
+
+@dataclass
+class ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse:
+    __fidl_kind__ = "struct"
+    __fidl_type__ = "ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse"
+    __fidl_raw_type__ = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Response"
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 1)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 1)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        pass
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        return cls()
+
+    # TODO(https://fxbug.dev/394421154): Assigning None (incorrectly) to each type is a consequence
+    # of needing to support creation of a "default object" before decoding.
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(**{})
+
+
 class ExampleUseOfErrorSyntaxCallWhichMayFailResult:
     _response: typing.Optional[ExampleUseOfErrorSyntaxCallWhichMayFailResponse]
     _err: typing.Optional[int]
@@ -273,6 +341,324 @@ class ExampleUseOfErrorSyntaxCallWhichMayFailResult:
         return cls(_empty=())
 
 
+class ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult:
+    _response: typing.Optional[None]
+    _err: typing.Optional[
+        int | fidl_test_errorsyntax_parent.ParentFlexibleError
+    ]
+
+    __fidl_kind__ = "union"
+    __fidl_type__ = "ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult"
+    __fidl_raw_type__ = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result"
+    _is_result = True
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, type(self)):
+            return False
+        if self.response != other.response:
+            return False
+        if self.err != other.err:
+            return False
+        return True
+
+    def __repr__(self) -> str:
+        """Returns the union repr in the format <'foo.bar.baz/FooUnion' object({value})>
+
+        If {value} is not set, will write None."""
+        variant = ""
+        if self.response:
+            variant = f"response={self.response!r}"
+        if self.err:
+            variant = f"err={self.err!r}"
+        return f"<'{self.__fidl_type__}' object({variant})>"
+
+    def __init__(
+        self,
+        response: typing.Optional[None] = _UNDEFINED,
+        err: typing.Optional[
+            int | fidl_test_errorsyntax_parent.ParentFlexibleError
+        ] = _UNDEFINED,
+        _empty: typing.Optional[tuple[()]] = None,
+    ):
+        object.__init__(self)
+        if _empty is not None:
+            return
+
+        number_of_variants = 0
+        variants = []
+
+        if response is not _UNDEFINED:
+            self._response = response
+            variants.append("response")
+            number_of_variants += 1
+        if err is not _UNDEFINED:
+            if err is not None:
+                self._err = err
+                variants.append("err")
+                number_of_variants += 1
+        if number_of_variants > 1:
+            raise TypeError(
+                f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
+            )
+
+    @property
+    def response(self) -> None | None:
+        return getattr(self, "_response", None)
+
+    @property
+    def err(
+        self,
+    ) -> int | fidl_test_errorsyntax_parent.ParentFlexibleError | None:
+        return getattr(self, "_err", None)
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        if hasattr(self, "_response"):
+            encoder.write_uint64(1, _offset)
+            encoder.write_envelope(
+                getattr(self, "_response"),
+                _offset + 8,
+                ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse._encode,
+                1,
+                True,
+            )
+            return
+        if hasattr(self, "_err"):
+            encoder.write_uint64(2, _offset)
+            encoder.write_envelope(
+                getattr(self, "_err"),
+                _offset + 8,
+                fidl_test_errorsyntax_parent.ParentFlexibleError._encode,
+                4,
+                True,
+            )
+            return
+        encoder.write_inline(_offset, b"\x00" * 16)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        ordinal = decoder.read_uint64(_offset)
+        if ordinal == 0:
+            return cls(_empty=())
+        if ordinal == 1:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: None,
+                1,
+            )
+            return cls(response=val)
+        if ordinal == 2:
+            val = decoder.read_envelope(
+                _offset + 8,
+                fidl_test_errorsyntax_parent.ParentFlexibleError._decode,
+                4,
+            )
+            return cls(err=val)
+
+        # Skip unknown envelope
+        decoder.skip_envelope(_offset + 8)
+        raise ValueError(f"Unknown union ordinal {ordinal}")
+
+    def unwrap(self) -> None:
+        """Returns the response if result does not contain an error. Otherwise, raises an exception."""
+        try:
+            if (
+                hasattr(self, "_framework_err")
+                and self._framework_err is not None
+            ):
+                raise AssertionError(
+                    f"{self.__fidl_raw_type__} framework error {self._framework_err}"
+                )
+        except AttributeError:
+            pass
+        try:
+            if hasattr(self, "_err") and self._err is not None:
+                raise AssertionError(
+                    f"{self.__fidl_raw_type__} error {self._err}"
+                )
+        except AttributeError:
+            pass
+
+        assert (
+            not hasattr(self, "_response") or self._response is None
+        ), f"Failed to unwrap {self.__fidl_raw_type__}. Response value present when it should be None: {self._response}"
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(_empty=())
+
+
+class ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult:
+    _response: typing.Optional[None]
+    _err: typing.Optional[int | fidl_test_errorsyntax_parent.ParentStrictError]
+
+    __fidl_kind__ = "union"
+    __fidl_type__ = "ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult"
+    __fidl_raw_type__ = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Result"
+    _is_result = True
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, type(self)):
+            return False
+        if self.response != other.response:
+            return False
+        if self.err != other.err:
+            return False
+        return True
+
+    def __repr__(self) -> str:
+        """Returns the union repr in the format <'foo.bar.baz/FooUnion' object({value})>
+
+        If {value} is not set, will write None."""
+        variant = ""
+        if self.response:
+            variant = f"response={self.response!r}"
+        if self.err:
+            variant = f"err={self.err!r}"
+        return f"<'{self.__fidl_type__}' object({variant})>"
+
+    def __init__(
+        self,
+        response: typing.Optional[None] = _UNDEFINED,
+        err: typing.Optional[
+            int | fidl_test_errorsyntax_parent.ParentStrictError
+        ] = _UNDEFINED,
+        _empty: typing.Optional[tuple[()]] = None,
+    ):
+        object.__init__(self)
+        if _empty is not None:
+            return
+
+        number_of_variants = 0
+        variants = []
+
+        if response is not _UNDEFINED:
+            self._response = response
+            variants.append("response")
+            number_of_variants += 1
+        if err is not _UNDEFINED:
+            if err is not None:
+                self._err = err
+                variants.append("err")
+                number_of_variants += 1
+        if number_of_variants > 1:
+            raise TypeError(
+                f"Exactly one variant must be specified for {self.__fidl_raw_type__}: {variants}"
+            )
+
+    @property
+    def response(self) -> None | None:
+        return getattr(self, "_response", None)
+
+    @property
+    def err(
+        self,
+    ) -> int | fidl_test_errorsyntax_parent.ParentStrictError | None:
+        return getattr(self, "_err", None)
+
+    # TODO(https://fxbug.dev/394421154): We should probably remove this method when we
+    # start making breaking changes.
+    def __getitem__(self, item: str):  # type: ignore
+        if not isinstance(item, str):
+            raise TypeError("Subscripted item must be a string")
+        return getattr(self, item)
+
+    def encode(self) -> tuple[bytes, list[typing.Any]]:
+        return fidl.encode_struct(self, type(self)._encode, 16)
+
+    @classmethod
+    def decode(cls, data: bytes, handles: list[typing.Any]) -> typing.Self:
+        return fidl.decode_struct(data, handles, cls._decode, 16)
+
+    def _encode(self, encoder: fidl.Encoder, _offset: int) -> None:
+        if hasattr(self, "_response"):
+            encoder.write_uint64(1, _offset)
+            encoder.write_envelope(
+                getattr(self, "_response"),
+                _offset + 8,
+                ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse._encode,
+                1,
+                True,
+            )
+            return
+        if hasattr(self, "_err"):
+            encoder.write_uint64(2, _offset)
+            encoder.write_envelope(
+                getattr(self, "_err"),
+                _offset + 8,
+                fidl_test_errorsyntax_parent.ParentStrictError._encode,
+                4,
+                True,
+            )
+            return
+        encoder.write_inline(_offset, b"\x00" * 16)
+
+    @classmethod
+    def _decode(cls, decoder: fidl.Decoder, _offset: int) -> typing.Self:
+        ordinal = decoder.read_uint64(_offset)
+        if ordinal == 0:
+            return cls(_empty=())
+        if ordinal == 1:
+            val = decoder.read_envelope(
+                _offset + 8,
+                lambda dec, off: None,
+                1,
+            )
+            return cls(response=val)
+        if ordinal == 2:
+            val = decoder.read_envelope(
+                _offset + 8,
+                fidl_test_errorsyntax_parent.ParentStrictError._decode,
+                4,
+            )
+            return cls(err=val)
+
+        # Skip unknown envelope
+        decoder.skip_envelope(_offset + 8)
+        raise ValueError(f"Unknown union ordinal {ordinal}")
+
+    def unwrap(self) -> None:
+        """Returns the response if result does not contain an error. Otherwise, raises an exception."""
+        try:
+            if (
+                hasattr(self, "_framework_err")
+                and self._framework_err is not None
+            ):
+                raise AssertionError(
+                    f"{self.__fidl_raw_type__} framework error {self._framework_err}"
+                )
+        except AttributeError:
+            pass
+        try:
+            if hasattr(self, "_err") and self._err is not None:
+                raise AssertionError(
+                    f"{self.__fidl_raw_type__} error {self._err}"
+                )
+        except AttributeError:
+            pass
+
+        assert (
+            not hasattr(self, "_response") or self._response is None
+        ), f"Failed to unwrap {self.__fidl_raw_type__}. Response value present when it should be None: {self._response}"
+
+    @classmethod
+    def make_default(cls) -> typing.Self:
+        return cls(_empty=())
+
+
 class ExampleUseOfErrorSyntaxServer(ServerBase, ABC):
     __fidl_kind__ = "server"
     library = "test.errorsyntax"
@@ -292,6 +678,22 @@ class ExampleUseOfErrorSyntaxServer(ServerBase, ABC):
             empty_response=False,
             has_result=True,
             response_identifier="test.errorsyntax/ExampleUseOfErrorSyntax_CallWhichMayFail_Result",
+        ),
+        3398785530965869816: MethodInfo(
+            name="call_with_parent_strict_error",
+            request_ident="",
+            requires_response=True,
+            empty_response=True,
+            has_result=True,
+            response_identifier="test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Result",
+        ),
+        3682426081548589097: MethodInfo(
+            name="call_with_parent_flexible_error",
+            request_ident="",
+            requires_response=True,
+            empty_response=True,
+            has_result=True,
+            response_identifier="test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result",
         ),
     }
 
@@ -326,6 +728,38 @@ class ExampleUseOfErrorSyntaxServer(ServerBase, ABC):
             typing.Any, typing.Any, CallWhichMayFailResponse
         ]
         | CallWhichMayFailResponse
+    ):
+        ...
+
+    CallWithParentStrictErrorResponse: typing.TypeAlias = typing.Union[
+        DomainError,
+        None,
+    ]
+
+    @abstractmethod
+    def call_with_parent_strict_error(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallWithParentStrictErrorResponse
+        ]
+        | CallWithParentStrictErrorResponse
+    ):
+        ...
+
+    CallWithParentFlexibleErrorResponse: typing.TypeAlias = typing.Union[
+        DomainError,
+        None,
+    ]
+
+    @abstractmethod
+    def call_with_parent_flexible_error(
+        self,
+    ) -> (
+        collections.abc.Coroutine[
+            typing.Any, typing.Any, CallWithParentFlexibleErrorResponse
+        ]
+        | CallWithParentFlexibleErrorResponse
     ):
         ...
 
@@ -372,6 +806,38 @@ class ExampleUseOfErrorSyntaxClient(FidlClient):
         )
         return ret
 
+    def call_with_parent_strict_error(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any,
+        typing.Any,
+        ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult,
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            3398785530965869816,
+            "test.errorsyntax",
+            msg,
+            ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult,
+        )
+        return ret
+
+    def call_with_parent_flexible_error(
+        self,
+    ) -> collections.abc.Coroutine[
+        typing.Any,
+        typing.Any,
+        ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult,
+    ]:
+        msg = None
+        ret = self._send_two_way_fidl_request(
+            3682426081548589097,
+            "test.errorsyntax",
+            msg,
+            ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult,
+        )
+        return ret
+
 
 class ExampleUseOfErrorSyntaxEventHandler(EventHandlerBase, ABC):
     __fidl_kind__ = "event_handler"
@@ -393,4 +859,14 @@ fidl.register_method(
     3757408930698888354,
     ExampleUseOfErrorSyntaxCallWhichMayFailRequest,
     ExampleUseOfErrorSyntaxCallWhichMayFailResult,
+)
+fidl.register_method(
+    3398785530965869816,
+    None,
+    ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult,
+)
+fidl.register_method(
+    3682426081548589097,
+    None,
+    ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult,
 )

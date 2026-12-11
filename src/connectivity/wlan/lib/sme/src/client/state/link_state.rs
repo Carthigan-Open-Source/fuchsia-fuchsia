@@ -12,9 +12,10 @@ use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
 use fidl_fuchsia_wlan_mlme as fidl_mlme;
 use fuchsia_inspect_contrib::inspect_log;
 use ieee80211::{Bssid, MacAddr, MacAddrBytes, WILDCARD_BSSID};
-use log::{error, warn};
+use log::{error, info, warn};
 use wlan_common::bss::BssDescription;
 use wlan_common::timer::EventHandle;
+use wlan_rsn::MichaelMicFailureOutcome;
 use wlan_rsn::key::Tk;
 use wlan_rsn::key::exchange::Key;
 use wlan_rsn::rsna::{self, SecAssocStatus, SecAssocUpdate};
@@ -149,12 +150,16 @@ impl EstablishingRsna {
     }
 
     /// Establish the RSNA if all conditions are met.
-    fn try_establish(self, bss: &BssDescription, context: &mut Context) -> RsnaProgressed {
+    fn try_establish(mut self, bss: &BssDescription, context: &mut Context) -> RsnaProgressed {
         if self.handshake_complete && self.pending_key_ids.is_empty() {
-            context.mlme_sink.send(MlmeRequest::SetCtrlPort(fidl_mlme::SetControlledPortRequest {
-                peer_sta_address: bss.bssid.to_array(),
-                state: fidl_mlme::ControlledPortState::Open,
-            }));
+            let wake_lease = self.wake_lease.take();
+            context.mlme_sink.send(MlmeRequest::SetCtrlPort {
+                req: fidl_mlme::SetControlledPortRequest {
+                    peer_sta_address: bss.bssid.to_array(),
+                    state: fidl_mlme::ControlledPortState::Open,
+                },
+                wake_lease,
+            });
 
             let now = now();
             RsnaProgressed::Complete(LinkUp { protection: self.into_protection(), since: now })
@@ -470,6 +475,58 @@ impl LinkState {
         self.on_eapol_event(eapol_conf, process_eapol_conf, None, bss, state_change_msg, context)
     }
 
+    /// IEEE 802.11-2020 12.5.2.4: sends a Michael MIC Failure Report while the link is up.
+    /// Returns the new link state and whether the failure counts toward TKIP countermeasures.
+    pub fn on_michael_mic_failure(
+        self,
+        key_type: eapol::KeyType,
+        bss: &BssDescription,
+        context: &mut Context,
+    ) -> (Self, bool) {
+        match self {
+            Self::LinkUp(state) => {
+                let (transition, mut state) = state.release_data();
+                let (Protection::Rsna(rsna) | Protection::LegacyWpa(rsna)) = &mut state.protection
+                else {
+                    return (transition.to(state).into(), false);
+                };
+                let (status, counted) =
+                    process_michael_mic_failure(context, rsna, bss.bssid, key_type);
+                let RsnaStatus::Progressed { ap_responsive, eapol_conf_pending: true, .. } = status
+                else {
+                    return (transition.to(state).into(), counted);
+                };
+                let reconfiguring = LinkUpReconfiguring {
+                    link_up: state,
+                    completion_timeout: ap_responsive,
+                    eapol_conf_pending: true,
+                    pending_key_ids: Default::default(),
+                    wake_lease: context.power_manager.take_wake_lease(EAPOL_REKEY_WAKE_LEASE),
+                };
+                (transition.to(reconfiguring).into(), counted)
+            }
+            Self::LinkUpReconfiguring(state) => {
+                let (transition, mut state) = state.release_data();
+                let (Protection::Rsna(rsna) | Protection::LegacyWpa(rsna)) =
+                    &mut state.link_up.protection
+                else {
+                    return (transition.to(state).into(), false);
+                };
+                let (status, counted) =
+                    process_michael_mic_failure(context, rsna, bss.bssid, key_type);
+                if let RsnaStatus::Progressed { ap_responsive, eapol_conf_pending, .. } = status {
+                    state.eapol_conf_pending |= eapol_conf_pending;
+                    state.completion_timeout = ap_responsive.or(state.completion_timeout);
+                }
+                (transition.to(state).into(), counted)
+            }
+            Self::Init(_) | Self::EstablishingRsna(_) => {
+                info!("Ignoring MichaelMicFailureInd from {} while RSNA link is not up", bss.bssid);
+                (self, false)
+            }
+        }
+    }
+
     #[allow(clippy::result_large_err)] // TODO(https://fxbug.dev/401255153)
     pub fn on_set_keys_conf(
         self,
@@ -710,6 +767,23 @@ fn process_eapol_conf(
             process_rsna_updates(context, Some(Bssid::from(eapol_conf.dst_addr)), update_sink, None)
         }
     }
+}
+
+fn process_michael_mic_failure(
+    context: &mut Context,
+    rsna: &mut Rsna,
+    bssid: Bssid,
+    key_type: eapol::KeyType,
+) -> (RsnaStatus, bool) {
+    let mut update_sink = rsna::UpdateSink::default();
+    match rsna.supplicant.on_michael_mic_failure(&mut update_sink, key_type) {
+        Ok(MichaelMicFailureOutcome::Ignored) => return (RsnaStatus::Unchanged, false),
+        Ok(MichaelMicFailureOutcome::Reported) => {}
+        Err(e) => error!("Failed to build Michael MIC failure report: {}", e),
+    }
+    let ap_responsive =
+        (!update_sink.is_empty()).then(|| context.timer.schedule(event::RsnaResponseTimeout {}));
+    (process_rsna_updates(context, Some(bssid), update_sink, ap_responsive), true)
 }
 
 fn process_rsna_retransmission_timeout(

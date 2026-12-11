@@ -102,11 +102,6 @@ pub static CLASS_NAME_TO_SERVICE: phf::Map<&'static str, ServiceEntry> = phf_map
         service_name: "fuchsia.hardware.pin.DebugService",
         member_name: "device",
     },
-    "gpu" => ServiceEntry {
-        state: State::Devfs,
-        service_name: "fuchsia.gpu.magma.Service",
-        member_name: "device",
-    },
     "hrtimer" => ServiceEntry {
         state: State::DevfsAndService,
         service_name: "fuchsia.hardware.hrtimer.Service",
@@ -286,7 +281,6 @@ pub static TRANSITION_ALLOWLIST: phf::Set<&'static str> = phf_set! {
     "goldfish-pipe",
     "goldfish-sync",
     "gpio",
-    "gpu",
     "gpu-dependency-injection",
     "gpu-performance-counters",
     "gpu-thermal",

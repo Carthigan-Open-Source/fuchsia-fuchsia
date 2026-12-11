@@ -8,6 +8,10 @@ load(
     "fx_component_manifest",
 )
 load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
+)
+load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
@@ -80,6 +84,14 @@ fx_component(
         "//src/ui:__subpackages__",
     ],
     deps = [":fake_clock_svc_packaged_bin"],
+)
+
+# Useful for subpackaging in tests.
+fx_package(
+    name = "pkg",
+    package_name = "fake_clock",
+    testonly = True,
+    components = [":svc"],
 )
 
 fx_unittest_package(

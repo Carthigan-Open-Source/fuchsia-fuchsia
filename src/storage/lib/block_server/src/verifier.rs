@@ -6,9 +6,10 @@ use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
 #[cfg(test)]
 use mapping::BlobRegistration as _;
 use mapping::{
-    DeliveryCommand, DeliveryHandler, PENDING_DELIVERY_COMMANDS_CAPACITY, PagePrecommit,
-    PageRequest, RawDeliveryCommand,
+    DeliveryAlignment, DeliveryCommand, DeliveryHandler, PENDING_DELIVERY_COMMANDS_CAPACITY,
+    PagePrecommit, PageRequest, RawDeliveryCommand,
 };
+#[cfg(test)]
 use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
@@ -21,11 +22,11 @@ use vmo_fifo::{OwnedPayloadBuffer, SyncSender};
 // page-in reservations.
 const REGISTER_BLOB_HEADROOM_BYTES: usize = 512 * 1024;
 const MIN_CAPACITY_FOR_HEADROOM_BYTES: usize = 1024 * 1024;
-// When incremental flushing is enabled (`flush_alignment == Some(align)`), flush decompressed data
-// to the verifier queue every 32 KiB (rounded up to a multiple of `align`) so Merkle verification
-// overlaps with decompressing the remainder of a 128 KiB readahead window, while keeping per-chunk
-// FIFO overhead low and allowing the verifier to coalesce contiguous chunks into a single
-// `zx_pager_supply_pages` syscall.
+// When incremental flushing is enabled (`DeliveryAlignment::Incremental(align)`), flush
+// decompressed data to the verifier queue every 32 KiB (rounded up to a multiple of `align`) so
+// Merkle verification overlaps with decompressing the remainder of a 128 KiB readahead window,
+// while keeping per-chunk FIFO overhead low and allowing the verifier to coalesce contiguous chunks
+// into a single `zx_pager_supply_pages` syscall.
 const VERIFICATION_FLUSH_THRESHOLD: usize = 32 * 1024;
 
 /// Manages data verification and page supply via the delivery queue VMO.
@@ -61,6 +62,21 @@ impl Verifier {
             log::error!(error:?; "Verifier::reserve_payload failed");
             ChunkedArchiveError::IntegrityError
         })
+    }
+
+    fn fail_range(&self, key: u64, range: Range<u64>, status: zx::Status) {
+        let max_chunk = page_size().align_down(u32::MAX as u64);
+        let mut offset = range.start;
+        while offset < range.end {
+            let len = std::cmp::min(range.end - offset, max_chunk) as u32;
+            let cmd =
+                DeliveryCommand::FailRange { key, target_offset: offset, length: len, status };
+            if let Err(error) = self.sender.push(RawDeliveryCommand::from(cmd)) {
+                log::warn!(error:?, key, offset, len, status:?; "Failed to push FailRange command");
+                break;
+            }
+            offset += len as u64;
+        }
     }
 
     /// Registers a blob's Merkle tree leaf hashes with the verifier via the delivery queue.
@@ -118,6 +134,7 @@ impl DeliveryHandler for Verifier {
         Buffer {
             verifier: Arc::clone(self),
             key,
+            original_range: original_range.clone(),
             read_range: original_range,
             total_len: 0,
             read_alignment: 0,
@@ -125,8 +142,9 @@ impl DeliveryHandler for Verifier {
             committed_len: 0,
             delivered_len: 0,
             payload: None,
-            child_target: None,
+            child_target_offset: None,
             trace_flow_id: 0,
+            failure_status: None,
         }
     }
 
@@ -141,15 +159,17 @@ impl DeliveryHandler for Verifier {
         Buffer {
             verifier: Arc::clone(self),
             key: child_key,
-            read_range: parent_byte_range.clone(),
+            original_range: parent_byte_range.clone(),
+            read_range: parent_byte_range,
             total_len: 0,
             read_alignment: 0,
             flush_threshold: usize::MAX,
             committed_len: 0,
             delivered_len: 0,
             payload: None,
-            child_target: Some(ChildTarget { child_target_offset, parent_byte_range }),
+            child_target_offset: Some(child_target_offset),
             trace_flow_id: 0,
+            failure_status: None,
         }
     }
 
@@ -213,55 +233,48 @@ impl DeliveryHandler for Verifier {
     }
 }
 
-/// Target metadata for a [`Buffer`] servicing a page request on a child file mapped over a
-/// parent blob.
-#[derive(Debug)]
-struct ChildTarget {
-    /// Starting page-aligned logical byte offset in the child VMO for this request.
-    child_target_offset: u64,
-    /// Byte range in the parent blob corresponding to this child extent slice.
-    parent_byte_range: Range<u64>,
-}
-
 /// Implementation of [`PageRequest`] for verifier deliveries that writes directly into reserved
 /// `delivery_vmo` pages and forwards chunks via the delivery queue without bounce-buffering.
 #[derive(Debug)]
 pub struct Buffer {
     verifier: Arc<Verifier>,
     key: u64,
+    original_range: Range<u64>,
     read_range: Range<u64>,
     total_len: usize,
-    // Alignment boundary at which intermediate chunks are flushed to the verifier queue (`0` when
-    // intermediate flushing is disabled).
+    // Verification chunk alignment (`0` when unset or not page-aligned), used for both incremental
+    // flushes and drop-time flushes of complete committed chunks.
     read_alignment: usize,
     // Precomputed byte threshold at which intermediate `read_alignment` chunks are flushed to the
-    // verifier queue (`usize::MAX` if intermediate flushing is disabled or `read_alignment` is not
-    // a multiple of `page_size`).
+    // verifier queue (`usize::MAX` if incremental flushing is disabled).
     flush_threshold: usize,
     // Bytes committed into `self.payload` so far via calls to [`DataBuffer::commit`].
     committed_len: usize,
     // Bytes delivered to the verifier queue so far.
     delivered_len: usize,
     payload: Option<OwnedPayloadBuffer<RawDeliveryCommand>>,
-    child_target: Option<ChildTarget>,
+    // Starting page-aligned logical byte offset in the child VMO when servicing a child file
+    // mapped over a parent blob (`original_range` holds the corresponding parent byte range).
+    child_target_offset: Option<u64>,
     trace_flow_id: u64,
+    failure_status: Option<zx::Status>,
 }
 
 impl Buffer {
     fn make_delivery_command(
-        child_target: Option<&ChildTarget>,
+        child_target_offset: Option<u64>,
+        original_range: &Range<u64>,
         key: u64,
         chunk_offset: u64,
         aligned_size: usize,
         payload_offset: u32,
     ) -> DeliveryCommand {
-        if let Some(target) = child_target {
+        if let Some(base_child_offset) = child_target_offset {
             let chunk_end = chunk_offset + aligned_size as u64;
-            let slice_start = std::cmp::max(chunk_offset, target.parent_byte_range.start);
-            let slice_end = std::cmp::min(chunk_end, target.parent_byte_range.end);
+            let slice_start = std::cmp::max(chunk_offset, original_range.start);
+            let slice_end = std::cmp::min(chunk_end, original_range.end);
             let in_chunk_offset = (slice_start - chunk_offset) as u32;
-            let child_target_offset =
-                target.child_target_offset + (slice_start - target.parent_byte_range.start);
+            let child_target_offset = base_child_offset + (slice_start - original_range.start);
             let child_length = (slice_end.saturating_sub(slice_start)) as u32;
             DeliveryCommand::ChildData {
                 parent_offset: chunk_offset,
@@ -295,7 +308,8 @@ impl Buffer {
         }
         let payload_offset = payload.offset();
         let cmd = Self::make_delivery_command(
-            self.child_target.as_ref(),
+            self.child_target_offset,
+            &self.original_range,
             self.key,
             offset,
             aligned_size,
@@ -306,9 +320,31 @@ impl Buffer {
                 aligned_size,
                 RawDeliveryCommand::from(cmd).with_trace_flow_id(trace_flow_id),
             )
-            .map_err(|_| ChunkedArchiveError::IntegrityError)?;
+            .map_err(|_| ChunkedArchiveError::CommitError)?;
         self.delivered_len += size;
         Ok(())
+    }
+
+    fn undelivered_target_range(&self) -> Option<Range<u64>> {
+        if self.payload.is_some() && self.delivered_len >= self.total_len {
+            return None;
+        }
+        let delivered_end = self.read_range.start + self.delivered_len as u64;
+        let fail_start = std::cmp::max(delivered_end, self.original_range.start);
+        let fail_end = self.original_range.end;
+        if fail_start >= fail_end {
+            return None;
+        }
+        let (raw_start, raw_end) = if let Some(child_target_offset) = self.child_target_offset {
+            let child_start = child_target_offset + (fail_start - self.original_range.start);
+            (child_start, child_start + (fail_end - fail_start))
+        } else {
+            (fail_start, fail_end)
+        };
+        let ps = page_size();
+        let aligned_start = ps.align_down(raw_start);
+        let aligned_end = ps.align_up(raw_end)?;
+        (aligned_start < aligned_end).then_some(aligned_start..aligned_end)
     }
 }
 
@@ -360,7 +396,7 @@ impl PageRequest for Buffer {
     fn prepare(
         &mut self,
         read_range: Range<u64>,
-        flush_alignment: Option<NonZero<usize>>,
+        delivery_alignment: DeliveryAlignment,
     ) -> Result<(), ChunkedArchiveError> {
         assert!(self.payload.is_none(), "prepare must only be called once");
         self.read_range = read_range;
@@ -369,11 +405,20 @@ impl PageRequest for Buffer {
         // Intermediate prefix flushes via `OwnedPayloadBuffer::commit_prefix` and
         // `DeliveryCommand::Data` must be page-aligned; only the final chunk of a request may have
         // an unaligned tail that gets zero-padded to a page boundary.
-        if let Some(align) = flush_alignment.map(NonZero::get)
+        let (align, flush_incremental) = match delivery_alignment {
+            DeliveryAlignment::None => (None, false),
+            DeliveryAlignment::OnFailureOnly(align) => (Some(align.get()), false),
+            DeliveryAlignment::Incremental(align) => (Some(align.get()), true),
+        };
+        if let Some(align) = align
             && page_size().is_aligned(align as u64)
         {
             self.read_alignment = align;
-            self.flush_threshold = VERIFICATION_FLUSH_THRESHOLD.next_multiple_of(align);
+            self.flush_threshold = if flush_incremental {
+                VERIFICATION_FLUSH_THRESHOLD.next_multiple_of(align)
+            } else {
+                usize::MAX
+            };
         } else {
             self.read_alignment = 0;
             self.flush_threshold = usize::MAX;
@@ -408,21 +453,19 @@ impl PageRequest for Buffer {
 
     fn split_at(&mut self, mid: u64) -> Self {
         assert!(self.payload.is_none(), "split_at must be called before prepare");
-        assert!(mid > self.read_range.start && mid < self.read_range.end);
-        let head_range = self.read_range.start..mid;
-        let head_child_target = self.child_target.as_mut().map(|target| {
-            let head_target = ChildTarget {
-                child_target_offset: target.child_target_offset,
-                parent_byte_range: head_range.clone(),
-            };
-            target.child_target_offset += mid - head_range.start;
-            target.parent_byte_range.start = mid;
-            head_target
+        assert!(mid > self.original_range.start && mid < self.original_range.end);
+        let head_range = self.original_range.start..mid;
+        let head_child_target_offset = self.child_target_offset.as_mut().map(|offset| {
+            let head_offset = *offset;
+            *offset += mid - head_range.start;
+            head_offset
         });
+        self.original_range.start = mid;
         self.read_range.start = mid;
         Buffer {
             verifier: Arc::clone(&self.verifier),
             key: self.key,
+            original_range: head_range.clone(),
             read_range: head_range,
             read_alignment: 0,
             flush_threshold: usize::MAX,
@@ -430,8 +473,44 @@ impl PageRequest for Buffer {
             committed_len: 0,
             delivered_len: 0,
             payload: None,
-            child_target: head_child_target,
+            child_target_offset: head_child_target_offset,
             trace_flow_id: 0,
+            failure_status: self.failure_status,
+        }
+    }
+
+    fn set_failure_status(&mut self, status: zx::Status) {
+        self.failure_status = Some(status);
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // Only emit `FailRange` when `set_failure_status` was explicitly set; normal
+        // cancellation or out-of-range drops leave `failure_status` as `None` to avoid poisoning
+        // live blobs.
+        if let Some(status) = self.failure_status {
+            // Flush any complete verification-aligned chunks committed before the failure so
+            // healthy pages (including `original_range` on a trailing readahead error) are
+            // delivered instead of discarded.
+            if self.payload.is_some() && self.read_alignment > 0 {
+                let undelivered = self.committed_len - self.delivered_len;
+                let to_deliver = (undelivered / self.read_alignment) * self.read_alignment;
+                let chunk_start = self.read_range.start + self.delivered_len as u64;
+                let chunk_end = chunk_start + to_deliver as u64;
+                let overlaps_target = self.child_target_offset.is_none()
+                    || (chunk_start < self.original_range.end
+                        && chunk_end > self.original_range.start);
+                if to_deliver > 0 && overlaps_target {
+                    let trace_flow_id = std::mem::take(&mut self.trace_flow_id);
+                    let _ = self.deliver_chunk(to_deliver, trace_flow_id);
+                }
+            }
+            if let Some(range) = self.undelivered_target_range() {
+                // Release any reserved payload buffer before pushing the header-only failure.
+                self.payload = None;
+                self.verifier.fail_range(self.key, range, status);
+            }
         }
     }
 }
@@ -439,7 +518,7 @@ impl PageRequest for Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mapping::{DELIVERY_DATA_COMMAND, TARGET_READ_AHEAD_SIZE};
+    use mapping::{DELIVERY_CHILD_DATA_COMMAND, DELIVERY_DATA_COMMAND, TARGET_READ_AHEAD_SIZE};
     use test_case::test_case;
 
     #[fuchsia::test]
@@ -455,7 +534,7 @@ mod tests {
         let key = 42u64;
 
         let mut request = verifier.get_page_request(key, 0..8192);
-        request.prepare(0..8192, None).expect("prepare");
+        request.prepare(0..8192, DeliveryAlignment::None).expect("prepare");
 
         // Fill first page (4096 bytes) with 0xAA
         let page1_data = vec![0xAAu8; 4096];
@@ -501,7 +580,7 @@ mod tests {
         let key = 43u64;
 
         let mut request = verifier.get_page_request(key, 0..5000);
-        request.prepare(0..5000, None).expect("prepare");
+        request.prepare(0..5000, DeliveryAlignment::None).expect("prepare");
 
         let data = vec![0xCCu8; 5000];
 
@@ -546,7 +625,12 @@ mod tests {
         let key = 44u64;
 
         let mut request = verifier.get_page_request(key, 0..total_size as u64);
-        request.prepare(0..total_size as u64, NonZero::new(read_alignment)).expect("prepare");
+        request
+            .prepare(
+                0..total_size as u64,
+                DeliveryAlignment::Incremental(NonZero::new(read_alignment).unwrap()),
+            )
+            .expect("prepare");
 
         let chunk = vec![0x55u8; zstd_chunk_size];
         let chunks_per_read = read_alignment / zstd_chunk_size;
@@ -589,8 +673,8 @@ mod tests {
 
         let key = 46u64;
         let mut request = verifier.get_page_request(key, 0..8192);
-        request.prepare(0..4096, None).expect("first prepare");
-        let _ = request.prepare(0..8192, None);
+        request.prepare(0..4096, DeliveryAlignment::None).expect("first prepare");
+        let _ = request.prepare(0..8192, DeliveryAlignment::None);
     }
 
     #[fuchsia::test]
@@ -621,7 +705,7 @@ mod tests {
 
         let verifier = Arc::new(Verifier::new(delivery_queue).unwrap());
         let mut request = verifier.get_page_request(key, 0..8192);
-        request.prepare(0..8192, None).expect("prepare");
+        request.prepare(0..8192, DeliveryAlignment::None).expect("prepare");
 
         let page1_data = vec![0xAAu8; 4096];
         request.mut_ptr_slice().subslice_mut(0..4096).copy_from_slice(&page1_data);
@@ -680,9 +764,14 @@ mod tests {
         let key = 45u64;
 
         let mut request = verifier.get_page_request(key, 0..total_size as u64);
-        // With `flush_alignment == NonZero::new(16 KiB)`, `flush_threshold` rounds up to 32 KiB
+        // With `Incremental(16 KiB)`, `flush_threshold` rounds up to 32 KiB
         // (`VERIFICATION_FLUSH_THRESHOLD`).
-        request.prepare(0..total_size as u64, NonZero::new(sub_chunk_size)).expect("prepare");
+        request
+            .prepare(
+                0..total_size as u64,
+                DeliveryAlignment::Incremental(NonZero::new(sub_chunk_size).unwrap()),
+            )
+            .expect("prepare");
 
         let sub_chunk = vec![0x55u8; sub_chunk_size];
         let mut base_payload_offset = None;
@@ -706,8 +795,15 @@ mod tests {
         }
     }
 
+    #[test_case(DeliveryAlignment::None; "none")]
+    #[test_case(
+        DeliveryAlignment::OnFailureOnly(NonZero::new(32 * 1024).unwrap());
+        "on_failure_only"
+    )]
     #[fuchsia::test]
-    fn test_verifier_buffer_no_incremental_flush_when_disabled() {
+    fn test_verifier_buffer_no_incremental_flush_when_disabled(
+        delivery_alignment: DeliveryAlignment,
+    ) {
         let total_size = TARGET_READ_AHEAD_SIZE as usize;
         let chunk_size = 32 * 1024;
         let delivery_queue = zx::Vmo::create(total_size as u64 * 2 + 65536).unwrap();
@@ -722,10 +818,10 @@ mod tests {
 
         let mut request =
             verifier.get_page_request(key, 0..total_size as u64).with_trace_flow_id(999);
-        request.prepare(0..total_size as u64, None).expect("prepare");
+        request.prepare(0..total_size as u64, delivery_alignment).expect("prepare");
 
         // Committing the first three 32 KiB chunks must not wake the verifier early when
-        // `flush_alignment` is `None`.
+        // incremental flushing is disabled.
         for i in 0..3 {
             request.mut_ptr_slice().subslice_mut(0..chunk_size).fill(i as u8 + 1);
             request.commit(chunk_size).expect("commit intermediate chunk");
@@ -762,8 +858,9 @@ mod tests {
         // both.
         let mut req_a = verifier.get_page_request(100, 0..(3 * page) as u64);
         let mut req_b = verifier.get_page_request(200, 0..(3 * page) as u64);
-        req_a.prepare(0..(3 * page) as u64, NonZero::new(3 * page)).expect("prepare req_a");
-        req_b.prepare(0..(3 * page) as u64, NonZero::new(3 * page)).expect("prepare req_b");
+        let three_pages = DeliveryAlignment::Incremental(NonZero::new(3 * page).unwrap());
+        req_a.prepare(0..(3 * page) as u64, three_pages).expect("prepare req_a");
+        req_b.prepare(0..(3 * page) as u64, three_pages).expect("prepare req_b");
         req_a.precommit().run();
         req_b.precommit().run();
 
@@ -777,7 +874,7 @@ mod tests {
 
         // Prepare `req_c` in the freed 3 pages, write to it, then drop `req_c` uncommitted.
         let mut req_c = verifier.get_page_request(300, 0..(3 * page) as u64);
-        req_c.prepare(0..(3 * page) as u64, NonZero::new(3 * page)).expect("prepare req_c");
+        req_c.prepare(0..(3 * page) as u64, three_pages).expect("prepare req_c");
         req_c.mut_ptr_slice().fill(0xCC);
         drop(req_c);
 
@@ -811,7 +908,7 @@ mod tests {
         let len = 1024 * 1024usize;
         let read_alignment = 128 * 1024usize;
         let mut req = verifier.get_page_request(601, 0..len as u64);
-        req.prepare(0..len as u64, None).expect("prepare 1 MiB request");
+        req.prepare(0..len as u64, DeliveryAlignment::None).expect("prepare 1 MiB request");
         req.precommit().run();
 
         let leaves = [[0xABu8; 32]; 4];
@@ -879,7 +976,9 @@ mod tests {
         // carries the page-fault flow ID (`1003`).
         let mut child_req =
             verifier.get_child_page_request(child_key, 4096, 8192..45056).with_trace_flow_id(1003);
-        child_req.prepare(0..65536, NonZero::new(32768)).expect("prepare child_req");
+        child_req
+            .prepare(0..65536, DeliveryAlignment::Incremental(NonZero::new(32768).unwrap()))
+            .expect("prepare child_req");
         child_req.mut_ptr_slice().subslice_mut(0..32768).fill(0xEE);
         child_req.commit(32768).expect("commit child_req chunk 0");
         child_req.mut_ptr_slice().fill(0xEE);
@@ -1219,5 +1318,270 @@ mod tests {
             DeliveryCommand::try_from(*msg).expect("decode FailBlob failed"),
             DeliveryCommand::FailBlob { key: 42, status: zx::Status::IO_DATA_INTEGRITY }
         );
+    }
+
+    #[fuchsia::test]
+    fn test_verifier_buffer_drop_with_failure_status_pushes_fail_range() {
+        let delivery_queue = zx::Vmo::create(512 * 1024).expect("create VMO failed");
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle"),
+            PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("Receiver::new failed");
+
+        let verifier = Arc::new(Verifier::new(delivery_queue).expect("Verifier::new failed"));
+
+        // 1. Split buffer: dropping prepared head emits `FailRange` for `0..4096`; committed tail
+        // delivers `Data` for `4096..8192` and emits no `FailRange`.
+        let mut tail = verifier.get_page_request(42, 0..8192);
+        tail.set_failure_status(zx::Status::IO_DATA_INTEGRITY);
+        let mut head = tail.split_at(4096);
+        head.prepare(0..4096, DeliveryAlignment::None).expect("prepare head failed");
+        drop(head);
+
+        let msg = receiver.claim().expect("claim head FailRange failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*msg).expect("decode head FailRange failed"),
+            DeliveryCommand::FailRange {
+                key: 42,
+                target_offset: 0,
+                length: 4096,
+                status: zx::Status::IO_DATA_INTEGRITY,
+            }
+        );
+        drop(msg);
+
+        tail.prepare(4096..8192, DeliveryAlignment::None).expect("prepare tail failed");
+        tail.mut_ptr_slice().fill(0xAA);
+        tail.commit(4096).expect("commit tail failed");
+        drop(tail);
+
+        let data_msg = receiver.claim().expect("claim tail Data failed");
+        assert_eq!(data_msg.opcode, DELIVERY_DATA_COMMAND);
+        drop(data_msg);
+
+        // 2. Unprepared `Buffer` dropped with `zx::Status::IO` emits `FailRange` for its
+        // `original_range`.
+        let mut io_err = verifier.get_page_request(43, 0..4096);
+        io_err.set_failure_status(zx::Status::IO);
+        drop(io_err);
+        let io_msg = receiver.claim().expect("claim IO FailRange failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*io_msg).expect("decode IO FailRange failed"),
+            DeliveryCommand::FailRange {
+                key: 43,
+                target_offset: 0,
+                length: 4096,
+                status: zx::Status::IO,
+            }
+        );
+        drop(io_msg);
+
+        // 3. Partial incremental flush: committing 32 KiB delivers `0..32768`; dropping the rest
+        // fails only `32768..65536`.
+        let align_32k = DeliveryAlignment::Incremental(NonZero::new(32768).unwrap());
+        let mut partial = verifier.get_page_request(44, 0..65536);
+        partial.prepare(0..65536, align_32k).expect("prepare partial failed");
+        partial.mut_ptr_slice().subslice_mut(0..32768).fill(0xBB);
+        partial.commit(32768).expect("commit partial failed");
+        partial.set_failure_status(zx::Status::IO);
+        drop(partial);
+
+        let partial_data = receiver.claim().expect("claim partial Data failed");
+        assert_eq!(partial_data.opcode, DELIVERY_DATA_COMMAND);
+        drop(partial_data);
+        let partial_fail = receiver.claim().expect("claim partial FailRange failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*partial_fail).expect("decode partial FailRange failed"),
+            DeliveryCommand::FailRange {
+                key: 44,
+                target_offset: 32768,
+                length: 32768,
+                status: zx::Status::IO,
+            }
+        );
+        drop(partial_fail);
+
+        // 4. Speculative readahead beyond `original_range`: once `0..32768` covers
+        // `original_range` (`0..4096`), failing in the trailing readahead emits no `FailRange`.
+        let mut readahead = verifier.get_page_request(45, 0..4096);
+        readahead.prepare(0..65536, align_32k).expect("prepare readahead failed");
+        readahead.mut_ptr_slice().subslice_mut(0..32768).fill(0xCC);
+        readahead.commit(32768).expect("commit readahead failed");
+        readahead.set_failure_status(zx::Status::IO);
+        drop(readahead);
+
+        let readahead_data = receiver.claim().expect("claim readahead Data failed");
+        assert_eq!(readahead_data.opcode, DELIVERY_DATA_COMMAND);
+        drop(readahead_data);
+        assert!(receiver.is_empty());
+
+        // 5. Child VMO partial incremental flush: `0..32768` parent flush delivers child
+        // `4096..28672`, so drop emits `FailRange` for `28672..40960` (`length: 12288`).
+        let mut child = verifier.get_child_page_request(46, 4096, 8192..45056);
+        child.prepare(0..65536, align_32k).expect("prepare child failed");
+        child.mut_ptr_slice().subslice_mut(0..32768).fill(0xDD);
+        child.commit(32768).expect("commit child failed");
+        child.set_failure_status(zx::Status::IO);
+        drop(child);
+
+        let child_data = receiver.claim().expect("claim ChildData failed");
+        assert_eq!(child_data.opcode, DELIVERY_CHILD_DATA_COMMAND);
+        drop(child_data);
+        let child_fail = receiver.claim().expect("claim child FailRange failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*child_fail).expect("decode child FailRange failed"),
+            DeliveryCommand::FailRange {
+                key: 46,
+                target_offset: 28672,
+                length: 12288,
+                status: zx::Status::IO,
+            }
+        );
+        drop(child_fail);
+
+        // 6. Plain drop without a failure status must not emit `FailRange`.
+        let plain_drop = verifier.get_page_request(47, 0..4096);
+        drop(plain_drop);
+        assert!(receiver.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_verifier_buffer_drop_flushes_committed_verified_chunks() {
+        let delivery_queue = zx::Vmo::create(512 * 1024).expect("create VMO failed");
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_queue.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle"),
+            PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("Receiver::new failed");
+
+        let verifier = Arc::new(Verifier::new(delivery_queue).expect("Verifier::new failed"));
+
+        // 1. `OnFailureOnly(32 KiB)` (e.g. ZSTD / raw reads): committing the first 32 KiB stays
+        // buffered until a trailing readahead failure drops the buffer, flushing `0..32768` so
+        // `original_range` (`0..4096`) is delivered with no `FailRange`.
+        let on_failure_32k = DeliveryAlignment::OnFailureOnly(NonZero::new(32 * 1024).unwrap());
+        let mut zstd_readahead = verifier.get_page_request(51, 0..4096).with_trace_flow_id(777);
+        zstd_readahead.prepare(0..131072, on_failure_32k).expect("prepare zstd failed");
+        zstd_readahead.mut_ptr_slice().subslice_mut(0..32768).fill(0xAA);
+        zstd_readahead.commit(32768).expect("commit zstd chunk failed");
+        assert!(receiver.is_empty());
+        zstd_readahead.set_failure_status(zx::Status::IO_DATA_INTEGRITY);
+        drop(zstd_readahead);
+
+        let msg = receiver.claim().expect("claim flushed ZSTD chunk failed");
+        assert_eq!(msg.trace_flow_id, 777);
+        assert_eq!(
+            DeliveryCommand::try_from(*msg).expect("decode flushed ZSTD chunk failed"),
+            DeliveryCommand::Data { key: 51, target_offset: 0, length: 32768, offset: msg.offset }
+        );
+        drop(msg);
+        assert!(receiver.is_empty());
+
+        // 2. Partial trailing block (`32 KiB + 4 KiB` committed with `32 KiB` alignment): flushes
+        // the complete `0..32768` chunk and emits `FailRange` for `32768..65536`.
+        let mut partial_tail = verifier.get_page_request(52, 0..65536);
+        partial_tail.prepare(0..131072, on_failure_32k).expect("prepare partial_tail failed");
+        partial_tail.mut_ptr_slice().subslice_mut(0..36864).fill(0xBB);
+        partial_tail.commit(36864).expect("commit partial_tail failed");
+        assert!(receiver.is_empty());
+        partial_tail.set_failure_status(zx::Status::IO);
+        drop(partial_tail);
+
+        let data_msg = receiver.claim().expect("claim partial_tail Data failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*data_msg).expect("decode partial_tail Data failed"),
+            DeliveryCommand::Data {
+                key: 52,
+                target_offset: 0,
+                length: 32768,
+                offset: data_msg.offset,
+            }
+        );
+        drop(data_msg);
+        let fail_msg = receiver.claim().expect("claim partial_tail FailRange failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*fail_msg).expect("decode partial_tail FailRange failed"),
+            DeliveryCommand::FailRange {
+                key: 52,
+                target_offset: 32768,
+                length: 32768,
+                status: zx::Status::IO,
+            }
+        );
+        drop(fail_msg);
+
+        // 3. Sub-threshold `Incremental(16 KiB)` (LZ4 with chunk_size < 32 KiB): committing 16 KiB
+        // stays buffered below the 32 KiB threshold, then flushes on drop with no `FailRange`.
+        let incr_16k = DeliveryAlignment::Incremental(NonZero::new(16 * 1024).unwrap());
+        let mut lz4_sub = verifier.get_page_request(53, 0..4096);
+        lz4_sub.prepare(0..65536, incr_16k).expect("prepare lz4_sub failed");
+        lz4_sub.mut_ptr_slice().subslice_mut(0..16384).fill(0xCC);
+        lz4_sub.commit(16384).expect("commit lz4_sub failed");
+        assert!(receiver.is_empty());
+        lz4_sub.set_failure_status(zx::Status::IO_DATA_INTEGRITY);
+        drop(lz4_sub);
+
+        let sub_msg = receiver.claim().expect("claim lz4_sub Data failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*sub_msg).expect("decode lz4_sub Data failed"),
+            DeliveryCommand::Data {
+                key: 53,
+                target_offset: 0,
+                length: 16384,
+                offset: sub_msg.offset,
+            }
+        );
+        drop(sub_msg);
+        assert!(receiver.is_empty());
+
+        // 4. Incomplete chunk (< `read_alignment`): committing 4 KiB with 8 KiB alignment does
+        // not deliver unverified partial data and emits `FailRange` for `0..8192`.
+        let on_failure_8k = DeliveryAlignment::OnFailureOnly(NonZero::new(8192).unwrap());
+        let mut unverified_partial = verifier.get_page_request(54, 0..8192);
+        unverified_partial.prepare(0..16384, on_failure_8k).expect("prepare 8k failed");
+        unverified_partial.mut_ptr_slice().subslice_mut(0..4096).fill(0xDD);
+        unverified_partial.commit(4096).expect("commit 4k failed");
+        unverified_partial.set_failure_status(zx::Status::IO);
+        drop(unverified_partial);
+
+        let fail_8k = receiver.claim().expect("claim 8k FailRange failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*fail_8k).expect("decode 8k FailRange failed"),
+            DeliveryCommand::FailRange {
+                key: 54,
+                target_offset: 0,
+                length: 8192,
+                status: zx::Status::IO,
+            }
+        );
+        drop(fail_8k);
+        assert!(receiver.is_empty());
+
+        // 5. Child request with `OnFailureOnly(32 KiB)`: buffered `0..32768` parent chunk flushes
+        // as `ChildData` for child `4096..28672` and fails only the remaining `28672..40960`.
+        let mut child = verifier.get_child_page_request(55, 4096, 8192..45056);
+        child.prepare(0..65536, on_failure_32k).expect("prepare child failed");
+        child.mut_ptr_slice().subslice_mut(0..32768).fill(0xEE);
+        child.commit(32768).expect("commit child failed");
+        assert!(receiver.is_empty());
+        child.set_failure_status(zx::Status::IO);
+        drop(child);
+
+        let child_data = receiver.claim().expect("claim child Data failed");
+        assert_eq!(child_data.opcode, DELIVERY_CHILD_DATA_COMMAND);
+        drop(child_data);
+        let child_fail = receiver.claim().expect("claim child FailRange failed");
+        assert_eq!(
+            DeliveryCommand::try_from(*child_fail).expect("decode child FailRange failed"),
+            DeliveryCommand::FailRange {
+                key: 55,
+                target_offset: 28672,
+                length: 12288,
+                status: zx::Status::IO,
+            }
+        );
+        drop(child_fail);
+        assert!(receiver.is_empty());
     }
 }

@@ -27,7 +27,7 @@ use starnix_core::fs::fuchsia::create_fuchsia_pipe;
 use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use starnix_core::task::{CurrentTask, ExitStatus, Kernel, ProcessEntryRef};
 use starnix_core::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-use starnix_core::vfs::file_server::serve_file_at;
+use starnix_core::vfs::file_server::serve_file_at_with_flags;
 use starnix_core::vfs::socket::VsockSocket;
 use starnix_core::vfs::{FdFlags, FileHandle};
 use starnix_logging::{log_error, log_warn};
@@ -46,8 +46,14 @@ pub fn expose_root(
     system_task: &CurrentTask,
     server_end: ServerEnd<fio::DirectoryMarker>,
 ) -> Result<(), Error> {
-    let root_file = system_task.open_file("/".into(), OpenFlags::RDONLY)?;
-    serve_file_at(server_end.into_channel().into(), system_task, &root_file, Credentials::root())?;
+    let root_file = system_task.open_file("/".into(), OpenFlags::RDONLY | OpenFlags::DIRECTORY)?;
+    serve_file_at_with_flags(
+        server_end.into_channel().into(),
+        system_task,
+        &root_file,
+        Credentials::root(),
+        fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE | fio::PERM_WRITABLE,
+    )?;
     Ok(())
 }
 
@@ -859,5 +865,75 @@ mod tests {
 
         let (server_res, ()) = futures::join!(server_fut, client_fut);
         server_res.expect("server failed");
+    }
+
+    #[fuchsia::test]
+    async fn expose_root_test() {
+        spawn_kernel_and_run(async |current_task| {
+            let (root_proxy, root_server) =
+                fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            expose_root(current_task, root_server).expect("expose_root");
+
+            let flags = root_proxy
+                .get_flags()
+                .await
+                .expect("get_flags fidl")
+                .map_err(zx::Status::err_from_raw)
+                .expect("get_flags");
+            assert!(
+                flags.contains(
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE | fio::PERM_WRITABLE
+                ),
+                "expected writable directory flags from expose_root, got {flags:?}"
+            );
+
+            let (file_proxy, file_server) = fidl::endpoints::create_proxy::<fio::FileMarker>();
+            root_proxy
+                .open(
+                    "expose_root_test_file",
+                    fio::PERM_READABLE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::FLAG_MUST_CREATE
+                        | fio::Flags::PROTOCOL_FILE,
+                    &fio::Options::default(),
+                    file_server.into_channel(),
+                )
+                .expect("open file fidl");
+            let written = file_proxy
+                .write(b"ok")
+                .await
+                .expect("write fidl")
+                .map_err(zx::Status::err_from_raw)
+                .expect("write file");
+            assert_eq!(written, 2);
+
+            let (cloned_proxy, cloned_server) =
+                fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            root_proxy.clone(cloned_server.into_channel().into()).expect("clone root fidl");
+            let cloned_flags = cloned_proxy
+                .get_flags()
+                .await
+                .expect("cloned get_flags fidl")
+                .map_err(zx::Status::err_from_raw)
+                .expect("cloned get_flags");
+            assert!(
+                cloned_flags.contains(
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE | fio::PERM_WRITABLE
+                ),
+                "expected cloned expose_root to preserve writable directory flags, got {cloned_flags:?}"
+            );
+
+            let reopened = current_task
+                .open_file("/expose_root_test_file".into(), OpenFlags::RDONLY)
+                .expect("reopen created file via Starnix VFS");
+            let mut buf = VecOutputBuffer::new(16);
+            assert_eq!(reopened.read(current_task, &mut buf).expect("read reopened"), 2);
+            assert_eq!(buf.data(), b"ok");
+            drop(reopened);
+            let _ = file_proxy.close().await;
+            let _ = cloned_proxy.close().await;
+            let _ = root_proxy.close().await;
+        })
+        .await;
     }
 }

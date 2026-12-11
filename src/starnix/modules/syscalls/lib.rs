@@ -5,4 +5,5 @@
 #![recursion_limit = "512"]
 
 pub mod misc;
+pub mod mm;
 pub mod reboot;

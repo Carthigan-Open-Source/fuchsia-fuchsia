@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
@@ -117,6 +118,22 @@ host_py_test(
     srcs = ["compile_fx_python_stdlib_zip_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":compile_fx_python_stdlib_zip"],
+)
+
+# @bazel2gn:skip
+copy_file(
+    name = "verify_fx_host_tool",
+    src = "verify_fx_host_tool.sh",
+    out = "verify_fx_host_tool_runner.sh",
+    is_executable = True,
+    visibility = ["//build/bazel/rules/host:__pkg__"],
+)
+
+host_py_test(
+    name = "verify_fx_host_tool_test",
+    srcs = ["verify_fx_host_tool_test.py"],
+    data = ["verify_fx_host_tool.sh"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
 py_library(

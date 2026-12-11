@@ -96,6 +96,12 @@
         "name": "fuchsia.io/AdvisoryLockingAdvisoryLockRequest"
     },
     {
+        "kind": "const",
+        "name": "fuchsia.io/DIRENT_HEADER_SIZE",
+        "type": "uint64",
+        "value": "10"
+    },
+    {
         "kind": "protocol/member",
         "name": "fuchsia.io/Directory.AdvisoryLock",
         "strictness": "strict",

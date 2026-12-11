@@ -172,24 +172,32 @@ fit::result<int, ssize_t> ScopedAuditDaemon::ReceiveMessage(void* buf, size_t le
   return ReceiveNetlinkMessage(fd_, buf, len, wait);
 }
 
-fit::result<int, std::string> ScopedAuditDaemon::ReceiveUserAvcMessage() {
+fit::result<int, audit_utils::AuditRecord> ScopedAuditDaemon::ReceiveRecord(bool wait) {
   alignas(struct nlmsghdr) char buf[NETLINK_BUF_SIZE]{};
-  struct nlmsghdr nlh{};
-  ssize_t bytes_received = 0;
-  do {
-    auto recv_res = ReceiveMessage(buf, sizeof(buf));
-    if (recv_res.is_error()) {
-      return recv_res.take_error();
-    }
-    if (recv_res.value() < static_cast<ssize_t>(NLMSG_HDRLEN)) {
-      return fit::error(EINVAL);
-    }
-    bytes_received = recv_res.value();
-    memcpy(&nlh, buf, sizeof(nlh));
-  } while (nlh.nlmsg_type != AUDIT_USER_AVC);
+  auto recv_res = ReceiveMessage(buf, sizeof(buf), wait);
+  if (recv_res.is_error()) {
+    return recv_res.take_error();
+  }
+  if (recv_res.value() < static_cast<ssize_t>(NLMSG_HDRLEN)) {
+    return fit::error(EINVAL);
+  }
+  const auto* nlh = reinterpret_cast<const struct nlmsghdr*>(buf);
+  return fit::ok(audit_utils::AuditRecord{
+      .type = nlh->nlmsg_type,
+      .payload = std::string(ExtractAuditMessage(nlh, recv_res.value())),
+  });
+}
 
-  return fit::ok(std::string(
-      ExtractAuditMessage(reinterpret_cast<const struct nlmsghdr*>(buf), bytes_received)));
+fit::result<int, std::string> ScopedAuditDaemon::ReceiveUserAvcMessage() {
+  while (true) {
+    auto record = ReceiveRecord();
+    if (record.is_error()) {
+      return record.take_error();
+    }
+    if (record->type == AUDIT_USER_AVC) {
+      return fit::ok(std::move(record->payload));
+    }
+  }
 }
 
 // Helper to query the current audit status from the kernel via AUDIT_GET.
@@ -246,7 +254,8 @@ fit::result<int, audit_utils::audit_status> GetAuditStatus(int fd) {
 }
 
 // Helper to send a user-space audit message (e.g., from an AVC denial).
-fit::result<int> SendUserAuditMessage(int fd, int seq, const std::string& message_text, bool ack) {
+fit::result<int> SendUserAuditMessage(int fd, int seq, const std::string& message_text, bool ack,
+                                      uint16_t msg_type) {
   const size_t payload_len = message_text.length() + 1;
   const size_t buf_len = NLMSG_SPACE(payload_len);
   std::vector<char> buf(buf_len);
@@ -255,7 +264,7 @@ fit::result<int> SendUserAuditMessage(int fd, int seq, const std::string& messag
 
   auto* nlh = reinterpret_cast<struct nlmsghdr*>(buf.data());
   nlh->nlmsg_len = NLMSG_LENGTH((int)payload_len);
-  nlh->nlmsg_type = AUDIT_USER_AVC;
+  nlh->nlmsg_type = msg_type;
   nlh->nlmsg_flags = NLM_F_REQUEST;
   if (ack) {
     nlh->nlmsg_flags |= NLM_F_ACK;

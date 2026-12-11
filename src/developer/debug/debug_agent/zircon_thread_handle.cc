@@ -119,6 +119,11 @@ bool ZirconThreadHandle::WaitForSuspension(TickTimePoint deadline) const {
   return WaitForSuspensionState(deadline, /*accept_exception=*/true);
 }
 
+// TODO(https://fxbug.dev/42071974): Remove WaitForSuspensionSignal() and the accept_exception
+// split once zircon asserts ZX_THREAD_SUSPENDED for threads blocked in exceptions. Every
+// production caller of WaitForSuspension() already holds a suspend token, so WaitForSuspension()
+// can wait directly for ZX_THREAD_SUSPENDED and OnThreadStarting() can call ClientSuspend(true)
+// before closing the start exception.
 bool ZirconThreadHandle::WaitForSuspensionSignal(TickTimePoint deadline) const {
   return WaitForSuspensionState(deadline, /*accept_exception=*/false);
 }
@@ -138,6 +143,7 @@ bool ZirconThreadHandle::WaitForSuspensionState(TickTimePoint deadline,
       std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count());
   constexpr zx::duration kPollInterval = zx::msec(10);
 
+  zx_signals_t wait_signals = ZX_THREAD_SUSPENDED | ZX_THREAD_TERMINATED;
   while (true) {
     State state = GetState();
     if (is_desired_state(state)) {
@@ -153,14 +159,22 @@ bool ZirconThreadHandle::WaitForSuspensionState(TickTimePoint deadline,
 
     zx::time slice_deadline = std::min(zx::deadline_after(kPollInterval), final_deadline);
     zx_signals_t observed = 0;
-    zx_status_t status =
-        thread_.wait_one(ZX_THREAD_SUSPENDED | ZX_THREAD_TERMINATED, slice_deadline, &observed);
-    if (status == ZX_OK && (observed & ZX_THREAD_TERMINATED)) {
-      return false;
+    zx_status_t status = thread_.wait_one(wait_signals, slice_deadline, &observed);
+    if (status == ZX_OK) {
+      if (observed & ZX_THREAD_TERMINATED) {
+        return false;
+      }
+      // Zircon can assert ZX_THREAD_SUSPENDED while a thread still reports a blocked exception
+      // state. Re-check GetState() at the top of the loop and wait only for ZX_THREAD_TERMINATED
+      // on the next slice so WaitForSuspensionState doesn't busy-spin on the level-triggered
+      // signal or fail before final_deadline expires.
+      wait_signals = ZX_THREAD_TERMINATED;
+      continue;
     }
-    if (status != ZX_ERR_TIMED_OUT || zx::clock::get_monotonic() >= final_deadline) {
+    if (status != ZX_ERR_TIMED_OUT) {
       return is_desired_state(GetState());
     }
+    wait_signals = ZX_THREAD_SUSPENDED | ZX_THREAD_TERMINATED;
   }
 }
 

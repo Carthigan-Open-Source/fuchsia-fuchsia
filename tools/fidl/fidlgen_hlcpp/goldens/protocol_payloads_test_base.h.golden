@@ -32,6 +32,9 @@ class MainProtocol_TestBase : public ::test::protocolpayloads::MainProtocol {
   void TwoWayLocalWithError(uint32_t a, uint32_t b, TwoWayLocalWithErrorCallback callback) override {
     NotImplemented_("TwoWayLocalWithError");
   }
+  void TwoWayAliasWithError(uint32_t a, uint32_t b, TwoWayAliasWithErrorCallback callback) override {
+    NotImplemented_("TwoWayAliasWithError");
+  }
   void OneWayImport(int32_t a) override {
     NotImplemented_("OneWayImport");
   }

@@ -7,7 +7,7 @@ using fuchsia.bluetooth as bt;
 using zx;
 
 /// An ISO data packet can be no larger than the maximum 12-bit unsigned integer.
-/// See Bluetooth Core Spec Version 6.0 | Vol 4, Part E, Section 5.4.5
+/// See Core Spec v6.0, Vol 4, Part E, Section 5.4.5
 @available(added=27)
 const MAX_ISO_PACKET_SIZE uint16 = 0x0FFF;
 

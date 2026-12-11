@@ -546,6 +546,188 @@ class BuildVerificationTest(unittest.TestCase):
         self.assertIn("build_failure_gn_build", cats, out)
         self.assertNotIn("preexisting_failure_gn_build", cats, out)
 
+    def test_nested_repo_shac_check_runs_fx_lint_from_git_root(self) -> None:
+        script = _CHECKS_DIR / "build_verification.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test-user"],
+                cwd=ws,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=ws,
+                check=True,
+            )
+            (ws / ".gitignore").write_text("/vendor/\n", encoding="utf-8")
+            (ws / "tools" / "devshell").mkdir(parents=True)
+            (ws / "tools" / "devshell" / "lint").write_text(
+                "##   --include-untracked\n", encoding="utf-8"
+            )
+            cwd_log = ws / "fx_cwd.log"
+            (ws / "scripts").mkdir()
+            (ws / "scripts" / "fx").write_text(
+                "#!/bin/bash\n"
+                f'echo "$1:$(pwd)" >> "{cwd_log}"\n'
+                'if [[ "$1" == lint && -n "${FAKE_LINT_OUT:-}" ]]; then\n'
+                '  printf "%s\\n" "$FAKE_LINT_OUT"\n'
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(ws / "scripts" / "fx", 0o755)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "root base"], cwd=ws, check=True
+            )
+
+            sub = ws / "vendor" / "acme"
+            (sub / "foo").mkdir(parents=True)
+            (sub / "other").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test-user"],
+                cwd=sub,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=sub,
+                check=True,
+            )
+            (sub / "foo" / "BUILD.gn").write_text(
+                'source_set("demo") {}\n', encoding="utf-8"
+            )
+            (sub / "foo" / "demo.cc").write_text(
+                "int demo() { return 0; }\n", encoding="utf-8"
+            )
+            (sub / "other" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "other")\n', encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", "sub base"], cwd=sub, check=True
+            )
+            sub_base = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=sub, text=True
+            ).strip()
+
+            (sub / "foo" / "BUILD.bazel").write_text(
+                'fx_cc_library(name = "demo", srcs = ["demo.cc"])\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=sub, check=True)
+            pkg_rel = "vendor/acme/foo"
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-q",
+                    "-m",
+                    f"[bazel_migration] //{pkg_rel}\n\n"
+                    f"Bazel-Migration-Target: //{pkg_rel}:demo\n"
+                    "Test: fx build\n"
+                    "Test: fx lint\n"
+                    "Change-Id: I1234567890abcdef1234567890abcdef12345678\n",
+                ],
+                cwd=sub,
+                check=True,
+            )
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            # 1. Dry-run notes that shac_check runs in vendor/acme.
+            dry_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=pkg_rel,
+                PLANTER_CHANGE_BASE=sub_base,
+                PLANTER_BUILD_DRY_RUN="1",
+            )
+            dry_out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=dry_env, text=True
+                )
+            )
+            shac_dry = [
+                f["message"]
+                for f in dry_out
+                if f["category"] == "build_dry_run"
+                and "shac_check would run" in f["message"]
+            ]
+            self.assertEqual(len(shac_dry), 1, dry_out)
+            self.assertIn("in `vendor/acme`", shac_dry[0])
+
+            # 2. Real run invokes `fx lint` from vendor/acme and `fx build`/`bazel` from ws.
+            # A repo-relative shac finding in the changed file maps to workspace-relative.
+            fail_env = dict(
+                base_env,
+                PLANTER_WORKDIR=str(ws),
+                PLANTER_TARGET_DIR=pkg_rel,
+                PLANTER_CHANGE_BASE=sub_base,
+                PLANTER_BUILD_NO_REUSE="1",
+                FAKE_LINT_OUT="[bazel_target_visibility/error] foo/BUILD.bazel(1): bad vis",
+            )
+            fail_out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=fail_env, text=True
+                )
+            )
+            logged = dict(
+                line.split(":", 1)
+                for line in cwd_log.read_text(encoding="utf-8").splitlines()
+                if ":" in line
+            )
+            self.assertEqual(
+                os.path.realpath(logged["lint"]),
+                os.path.realpath(str(sub)),
+                logged,
+            )
+            self.assertEqual(
+                os.path.realpath(logged["build"]),
+                os.path.realpath(str(ws)),
+                logged,
+            )
+            shac_errs = [
+                f
+                for f in fail_out
+                if f["category"] == "build_failure_shac_check"
+            ]
+            self.assertEqual(len(shac_errs), 1, fail_out)
+            self.assertEqual(
+                shac_errs[0]["file"], "vendor/acme/foo/BUILD.bazel"
+            )
+
+            # 3. Repo-relative shac finding in an untouched file is classified as preexisting.
+            pre_env = dict(
+                fail_env,
+                FAKE_LINT_OUT="[bazel_target_visibility/error] other/BUILD.bazel(1): unrelated",
+            )
+            pre_out = json.loads(
+                subprocess.check_output(
+                    ["bash", str(script)], env=pre_env, text=True
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "preexisting_failure_shac_check"
+                    for f in pre_out
+                ),
+                pre_out,
+            )
+            self.assertFalse(
+                any(
+                    f["category"] == "build_failure_shac_check" for f in pre_out
+                ),
+                pre_out,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

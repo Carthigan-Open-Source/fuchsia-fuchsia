@@ -42,6 +42,7 @@ if (is_fuchsia) {
       "//sdk/lib/component/outgoing/cpp",
       "//sdk/lib/sys/cpp",
       "//src/developer/adb/third_party/adb",
+      "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-syslog",
       "//zircon/system/ulib/sync:sync-cpp",
     ]
   }
@@ -65,6 +66,8 @@ if (is_fuchsia) {
       "service-manager.h",
       "state-controller.cc",
       "state-controller.h",
+      "usb-session.cc",
+      "usb-session.h",
     ]
     deps = [
       ":adb-config",
@@ -91,10 +94,14 @@ if (is_fuchsia) {
       "adb-test.cc",
       "adb.cc",
       "adb.h",
+      "fake-endpoint-server.h",
       "service-manager.cc",
       "service-manager.h",
       "state-controller.cc",
       "state-controller.h",
+      "usb-session-test.cc",
+      "usb-session.cc",
+      "usb-session.h",
     ]
     deps = [
       ":common",

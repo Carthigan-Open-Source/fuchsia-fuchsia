@@ -14,6 +14,7 @@ package_group(
     packages = [
         "//build/...",
         "//products/...",
+        "//src/bringup/bin/console-launcher/qemu-tests",
         "//src/devices/block/drivers/ufs/test/e2e",
         "//src/recovery/simulator",
         "//src/security/...",

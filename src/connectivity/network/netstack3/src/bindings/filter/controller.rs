@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::collections::{BTreeMap, HashMap, btree_map, hash_map};
+use std::collections::{HashMap, hash_map};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,6 +11,7 @@ use fidl_fuchsia_ebpf as febpf;
 use fidl_fuchsia_net_filter as fnet_filter;
 use fidl_fuchsia_net_filter_ext as fnet_filter_ext;
 use fidl_fuchsia_net_matchers_ext as fnet_matchers_ext;
+use litemap::LiteMap;
 use net_types::ip::{Ipv4, Ipv6};
 
 use super::CommitError;
@@ -205,7 +206,11 @@ impl From<&RoutineType> for fnet_filter_ext::RoutineType {
 #[derive(Debug, Clone)]
 pub(super) struct Routine {
     pub routine_type: RoutineType,
-    pub rules: BTreeMap<u32, Rule>,
+    // `Rule` is large and routines typically hold only a few rules, so a shrunk
+    // heap `LiteMap` avoids both `BTreeMap` leaf-node overhead and the
+    // `HashMap<String, Routine>` inline-slot bloat of a small-buffer map
+    // (which would bloat empty/sparse slots or spill back into `BTreeMap`).
+    pub rules: LiteMap<u32, Rule>,
 }
 
 impl Routine {
@@ -213,14 +218,29 @@ impl Routine {
         let Self { rules, routine_type: _ } = self;
         let routine_id = id.clone();
         rules
-            .into_keys()
-            .map(move |index| {
+            .into_iter()
+            .map(move |(index, _)| {
                 Event::Removed(fnet_filter_ext::ResourceId::Rule(fnet_filter_ext::RuleId {
                     routine: routine_id.clone(),
                     index,
                 }))
             })
             .chain(std::iter::once(Event::Removed(fnet_filter_ext::ResourceId::Routine(id))))
+    }
+
+    /// Shrinks the backing `Vec` of `self.rules` to exact fit after mutations.
+    ///
+    /// `LiteMap` grows its backing `Vec` exponentially on inserts, does not
+    /// shrink on removal, and does not expose `shrink_to_fit()` or `&mut Vec`.
+    /// `std::mem::take` swaps in an empty `LiteMap` (no heap allocation),
+    /// `shrink_to_fit()` trims excess capacity in place or reallocates only
+    /// when `capacity > len`, and `from_sorted_store_unchecked` moves the
+    /// still-sorted `Vec` back without copying or re-sorting (`unchecked` here
+    /// only skips the sortedness check and is safe Rust, not `unsafe`).
+    fn shrink_rules(&mut self) {
+        let mut rules = std::mem::take(&mut self.rules).into_tuple_vec();
+        rules.shrink_to_fit();
+        self.rules = LiteMap::from_sorted_store_unchecked(rules);
     }
 }
 
@@ -433,7 +453,12 @@ impl Validator {
             }
             .map_err(|e| CommitError::ErrorOnChange { index: i, error: e })?;
         }
-        let Self { namespaces } = self;
+        let Self { mut namespaces } = self;
+        for namespace in namespaces.values_mut() {
+            for routine in namespace.routines.values_mut() {
+                routine.shrink_rules();
+            }
+        }
         Ok((namespaces, events))
     }
 
@@ -471,7 +496,7 @@ impl Validator {
                 let routine_type = routine_type.into();
                 match namespace.routines.entry(name) {
                     hash_map::Entry::Vacant(entry) => {
-                        let _ = entry.insert(Routine { routine_type, rules: BTreeMap::default() });
+                        let _ = entry.insert(Routine { routine_type, rules: LiteMap::default() });
                     }
                     hash_map::Entry::Occupied(entry) => {
                         // Note that if `idempotent` is set, we allow a routine creation to succeed
@@ -527,10 +552,10 @@ impl Validator {
                     .rules
                     .entry(index)
                 {
-                    btree_map::Entry::Vacant(entry) => {
+                    litemap::Entry::Vacant(entry) => {
                         let _ = entry.insert(to_insert);
                     }
-                    btree_map::Entry::Occupied(entry) => {
+                    litemap::Entry::Occupied(entry) => {
                         // Note that if `idempotent` is set, we allow a rule creation to succeed
                         // when that routine already exists, as long as it has the same properties
                         // (matcher and action) as the one being added.
@@ -589,10 +614,10 @@ impl Validator {
                     return not_found_result(fnet_filter::CommitError::RoutineNotFound);
                 };
                 match routine.rules.entry(*index) {
-                    btree_map::Entry::Vacant(_) => {
+                    litemap::Entry::Vacant(_) => {
                         not_found_result(fnet_filter::CommitError::RuleNotFound)
                     }
-                    btree_map::Entry::Occupied(entry) => {
+                    litemap::Entry::Occupied(entry) => {
                         let _ = entry.remove();
                         Ok(vec![Event::Removed(fnet_filter_ext::ResourceId::Rule(id))])
                     }

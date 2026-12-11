@@ -8,14 +8,14 @@ use crate::reader::{
     read_aligned_range_with_precommit,
 };
 use crate::{
-    BLOCK_SIZE, ENCRYPTION_KEY_SIZE, Extents, MappingCommand, NullPageRequest, PageRequest,
-    RawMappingCommand,
+    BLOCK_SIZE, DeliveryAlignment, ENCRYPTION_KEY_SIZE, Extents, MappingCommand, NullPageRequest,
+    PageRequest, RawMappingCommand,
 };
 use anyhow::{Error, anyhow, bail};
 use blob_metadata::{BlobMetadata, BlobMetadataV53, BlobMetadataV64, MerkleLeaves};
 use byteorder::{LittleEndian, ReadBytesExt};
 use delivery_blob::compression::{
-    CompressionAlgorithm, CompressionInfo, DataBuffer, StreamingDecompressor,
+    ChunkedArchiveError, CompressionAlgorithm, CompressionInfo, DataBuffer, StreamingDecompressor,
 };
 use fsverity_merkle::MerkleVerifier;
 use fuchsia_sync::{Mutex, MutexGuard};
@@ -498,20 +498,23 @@ impl File {
             }
         });
 
-        // Only flush intermediate 32 KiB chunks when decompressing LZ4, where decompressing a
-        // chunk is faster than SHA-256 verification so `pkg-cache` verifies chunks in one
-        // continuous wake cycle. For ZSTD (where decompression is much slower than SHA-256) and
-        // raw/encrypted reads, wait until the full window is ready to avoid repeated wake/sleep
-        // cycles and partial-window supplies that trigger duplicate readahead faults.
-        let flush_alignment = match (self.transform(), &mode) {
-            (Transform::Compressed(info), Some(ReadMode::Decompress))
-                if info.compression_algorithm() == CompressionAlgorithm::Lz4 =>
-            {
-                NonZero::new(info.chunk_size() as usize)
-            }
-            _ => None,
+        // Only flush intermediate 32 KiB chunks incrementally when decompressing LZ4, where
+        // decompressing a chunk is faster than SHA-256 verification so `pkg-cache` verifies chunks
+        // in one continuous wake cycle. For ZSTD (where decompression is much slower than SHA-256)
+        // and raw/encrypted reads, keep buffering until the full window is ready (only flushing
+        // complete verification chunks on failure) to avoid repeated wake/sleep cycles.
+        let delivery_alignment = match NonZero::new(self.verification_alignment() as usize) {
+            Some(align) => match (self.transform(), &mode) {
+                (Transform::Compressed(info), Some(ReadMode::Decompress))
+                    if info.compression_algorithm() == CompressionAlgorithm::Lz4 =>
+                {
+                    DeliveryAlignment::Incremental(align)
+                }
+                _ => DeliveryAlignment::OnFailureOnly(align),
+            },
+            None => DeliveryAlignment::None,
         };
-        if page_request.prepare(read_range.clone(), flush_alignment).is_err() {
+        if page_request.prepare(read_range.clone(), delivery_alignment).is_err() {
             return;
         }
 
@@ -569,8 +572,8 @@ impl File {
                             trace_read_callback_flow(trace_flow_id, true);
                             if !is_cancelled(&error) {
                                 log::error!(error:?; "Failed to read blocks for mapped file");
+                                page_request.set_failure_status(zx::Status::IO);
                             }
-                            page_request.set_failure_status(zx::Status::IO);
                             return ControlFlow::Break(());
                         }
                     };
@@ -656,6 +659,7 @@ impl File {
                                     error:?;
                                     "Failed to read blocks for compressed mapped file"
                                 );
+                                decompressor.data_buffer_mut().set_failure_status(zx::Status::IO);
                             }
                             return ControlFlow::Break(());
                         }
@@ -672,7 +676,13 @@ impl File {
                     );
                     let push_res = decompressor.push(buffer.as_ptr_slice());
                     drop(buffer);
-                    if push_res.is_err() {
+                    if let Err(error) = push_res {
+                        if !matches!(error, ChunkedArchiveError::CommitError) {
+                            log::warn!(error:?; "Failed to decompress mapped file chunk");
+                            decompressor
+                                .data_buffer_mut()
+                                .set_failure_status(zx::Status::IO_DATA_INTEGRITY);
+                        }
                         return ControlFlow::Break(());
                     }
                     ControlFlow::Continue(())
@@ -2618,7 +2628,7 @@ pub mod tests {
     use bincode::Options;
     use blob_metadata::{BlobFormat, BlobFormatV64};
     use byteorder::WriteBytesExt;
-    use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveError, ChunkedArchiveOptions};
+    use delivery_blob::compression::{ChunkedArchive, ChunkedArchiveOptions};
     use fuchsia_async as fasync;
     use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
     use std::collections::VecDeque;
@@ -3634,7 +3644,7 @@ pub mod tests {
             fn prepare(
                 &mut self,
                 _range: Range<u64>,
-                _flush_alignment: Option<NonZero<usize>>,
+                _delivery_alignment: DeliveryAlignment,
             ) -> Result<(), ChunkedArchiveError> {
                 Ok(())
             }
@@ -4838,7 +4848,7 @@ pub mod tests {
             fn prepare(
                 &mut self,
                 read_range: Range<u64>,
-                _flush_alignment: Option<NonZero<usize>>,
+                _delivery_alignment: DeliveryAlignment,
             ) -> Result<(), ChunkedArchiveError> {
                 self.range = read_range;
                 Ok(())
@@ -4908,7 +4918,7 @@ pub mod tests {
             fn prepare(
                 &mut self,
                 read_range: Range<u64>,
-                _flush_alignment: Option<NonZero<usize>>,
+                _delivery_alignment: DeliveryAlignment,
             ) -> Result<(), ChunkedArchiveError> {
                 let len = (read_range.end - read_range.start) as usize;
                 assert!(len <= MAX_READ_BUFFER_SIZE, "prepared range {len} > 1 MiB");
@@ -5029,7 +5039,7 @@ pub mod tests {
             fn prepare(
                 &mut self,
                 _read_range: Range<u64>,
-                _flush_alignment: Option<NonZero<usize>>,
+                _delivery_alignment: DeliveryAlignment,
             ) -> Result<(), ChunkedArchiveError> {
                 Ok(())
             }
@@ -5126,7 +5136,7 @@ pub mod tests {
             fn prepare(
                 &mut self,
                 read_range: Range<u64>,
-                _flush_alignment: Option<NonZero<usize>>,
+                _delivery_alignment: DeliveryAlignment,
             ) -> Result<(), ChunkedArchiveError> {
                 let len = (read_range.end - read_range.start) as usize;
                 assert!(len <= MAX_READ_BUFFER_SIZE, "prepared child parent range {len} > 1 MiB");
@@ -7142,7 +7152,7 @@ pub mod tests {
         struct FlushAlignmentRecorder {
             range: Range<u64>,
             buf: Vec<u8>,
-            flush_alignment: Arc<Mutex<Option<Option<NonZero<usize>>>>>,
+            delivery_alignment: Arc<Mutex<Option<DeliveryAlignment>>>,
         }
 
         impl DataBuffer for FlushAlignmentRecorder {
@@ -7161,11 +7171,11 @@ pub mod tests {
             fn prepare(
                 &mut self,
                 read_range: Range<u64>,
-                flush_alignment: Option<NonZero<usize>>,
+                delivery_alignment: DeliveryAlignment,
             ) -> Result<(), ChunkedArchiveError> {
                 self.buf = vec![0u8; (read_range.end - read_range.start) as usize];
                 self.range = read_range;
-                *self.flush_alignment.lock() = Some(flush_alignment);
+                *self.delivery_alignment.lock() = Some(delivery_alignment);
                 Ok(())
             }
             fn split_at(&mut self, _mid: u64) -> Self {
@@ -7188,23 +7198,38 @@ pub mod tests {
                 FlushAlignmentRecorder {
                     range: 0..4096,
                     buf: Vec::new(),
-                    flush_alignment: recorded.clone(),
+                    delivery_alignment: recorded.clone(),
                 },
             );
             recorded.lock().expect("prepare was not called")
         };
 
-        assert_eq!(check_transform(Transform::None, &uncompressed), None);
+        assert_eq!(
+            check_transform(Transform::None, &uncompressed),
+            DeliveryAlignment::OnFailureOnly(
+                NonZero::new(DEFAULT_VERIFICATION_ALIGNMENT as usize).unwrap()
+            )
+        );
 
-        // Raw LZ4 chunks (`ReadMode::Raw`) perform no decompression and should also wait for the
-        // full window.
+        // Raw LZ4 chunks (`ReadMode::Raw`) perform no decompression and should only flush
+        // complete chunks on failure rather than incrementally.
         let raw_lz4 =
             CompressionInfo::new_lz4_with_raw_chunks(32768, 65536, 65536, &[0, 32768]).unwrap();
-        assert_eq!(check_transform(Transform::Compressed(raw_lz4), &uncompressed), None);
+        assert_eq!(
+            check_transform(Transform::Compressed(raw_lz4), &uncompressed),
+            DeliveryAlignment::OnFailureOnly(NonZero::new(32768).unwrap())
+        );
 
-        for (alg, expected) in
-            [(CompressionAlgorithm::Zstd, None), (CompressionAlgorithm::Lz4, NonZero::new(32768))]
-        {
+        for (alg, expected) in [
+            (
+                CompressionAlgorithm::Zstd,
+                DeliveryAlignment::OnFailureOnly(NonZero::new(32768).unwrap()),
+            ),
+            (
+                CompressionAlgorithm::Lz4,
+                DeliveryAlignment::Incremental(NonZero::new(32768).unwrap()),
+            ),
+        ] {
             let archive = ChunkedArchive::new(
                 &uncompressed,
                 ChunkedArchiveOptions::V3 { compression_algorithm: alg },
@@ -8460,5 +8485,131 @@ pub mod tests {
         let msg = receiver.claim().expect("claim failed");
         assert!(process_mapping_command(msg, &receiver, &parent_files).is_err());
         assert!(parent_files.get_file(203).is_none());
+    }
+
+    fn make_compressed_test_file(corrupt_first_byte: bool) -> (Arc<File>, Vec<u8>) {
+        const BLOB_LEN: usize = 64 * 1024;
+        let data: Vec<u8> = (0..BLOB_LEN).map(|i| ((i / 64) % 251) as u8).collect();
+        let archive = ChunkedArchive::new(
+            &data,
+            ChunkedArchiveOptions::V3 { compression_algorithm: CompressionAlgorithm::Lz4 },
+        )
+        .unwrap();
+
+        let mut compressed_offsets = Vec::new();
+        let mut compressed_data = Vec::new();
+        for (padding, chunk) in archive.chunks_with_padding() {
+            compressed_offsets.push(compressed_data.len() as u64);
+            compressed_data.extend_from_slice(padding);
+            compressed_data.extend_from_slice(&chunk.compressed_data);
+        }
+        let stored_size = compressed_data.len() as u64;
+        let stored_aligned = stored_size.next_multiple_of(BLOCK_SIZE);
+        compressed_data.resize(stored_aligned as usize, 0);
+        if corrupt_first_byte {
+            compressed_data[0] ^= 0xff;
+        }
+
+        let extents = Extents::try_new([Extent::new(0..stored_aligned, Some(0))], 0).unwrap();
+        let compression_info = CompressionInfo::new_lz4_with_raw_chunks(
+            archive.chunk_size() as u64,
+            BLOB_LEN as u64,
+            stored_size,
+            &compressed_offsets,
+        )
+        .unwrap();
+        let file = Arc::new(File::new(extents, BLOB_LEN as u64, compression_info.into()));
+        (file, compressed_data)
+    }
+
+    #[fuchsia::test]
+    fn test_read_compressed_corruption_sets_io_data_integrity() {
+        let (file, compressed_data) = make_compressed_test_file(true);
+        let service = FakeBlockService::new(compressed_data);
+
+        let (req, rx) = TestVecBuffer::new_with_range(0..4096);
+        file.read_range(&service, req);
+        assert_eq!(rx.failure_status(), Some(zx::Status::IO_DATA_INTEGRITY));
+    }
+
+    #[fuchsia::test]
+    fn test_read_compressed_block_error_sets_io() {
+        let (file, compressed_data) = make_compressed_test_file(false);
+        let service = DelayedBlockService::new(compressed_data);
+        service.fail_at_offset_with_status(0, zx::Status::NO_SPACE);
+
+        let (req, rx) = TestVecBuffer::new_with_range(0..4096);
+        file.read_range(&*service, req);
+        service.wait_and_trigger_sync();
+        assert_eq!(rx.failure_status(), Some(zx::Status::IO));
+    }
+
+    #[fuchsia::test]
+    fn test_read_canceled_leaves_failure_status_none() {
+        let raw_extents = Extents::try_new([Extent::new(0..BLOCK_SIZE, Some(0))], 0).unwrap();
+        let raw_file = Arc::new(File::new(raw_extents, BLOCK_SIZE, Transform::None));
+        let raw_service = DelayedBlockService::new(vec![0u8; BLOCK_SIZE as usize]);
+        raw_service.fail_at_offset_with_status(0, zx::Status::CANCELED);
+        let (raw_req, raw_rx) = TestVecBuffer::new_with_range(0..BLOCK_SIZE);
+        raw_file.read_range(&*raw_service, raw_req);
+        raw_service.wait_and_trigger_sync();
+        assert_eq!(raw_rx.failure_status(), None);
+
+        let (compressed_file, compressed_data) = make_compressed_test_file(false);
+        let compressed_service = DelayedBlockService::new(compressed_data);
+        compressed_service.fail_at_offset_with_status(0, zx::Status::CANCELED);
+        let (compressed_req, compressed_rx) = TestVecBuffer::new_with_range(0..4096);
+        compressed_file.read_range(&*compressed_service, compressed_req);
+        compressed_service.wait_and_trigger_sync();
+        assert_eq!(compressed_rx.failure_status(), None);
+    }
+
+    #[fuchsia::test]
+    fn test_read_compressed_commit_error_preserves_failure_status() {
+        struct FailingCommitRequest {
+            inner: TestVecBuffer,
+            commit_status: Option<zx::Status>,
+        }
+
+        impl DataBuffer for FailingCommitRequest {
+            fn range(&self) -> Range<u64> {
+                self.inner.range()
+            }
+            fn mut_ptr_slice(&mut self) -> MutPtrByteSlice<'_> {
+                self.inner.mut_ptr_slice()
+            }
+            fn commit(&mut self, _size: usize) -> Result<(), ChunkedArchiveError> {
+                if let Some(status) = self.commit_status {
+                    self.inner.set_failure_status(status);
+                }
+                Err(ChunkedArchiveError::CommitError)
+            }
+        }
+
+        impl PageRequest for FailingCommitRequest {
+            fn prepare(
+                &mut self,
+                read_range: Range<u64>,
+                delivery_alignment: DeliveryAlignment,
+            ) -> Result<(), ChunkedArchiveError> {
+                self.inner.prepare(read_range, delivery_alignment)
+            }
+            fn split_at(&mut self, mid: u64) -> Self {
+                Self { inner: self.inner.split_at(mid), commit_status: self.commit_status }
+            }
+            fn set_failure_status(&mut self, status: zx::Status) {
+                self.inner.set_failure_status(status);
+            }
+        }
+
+        let (file, compressed_data) = make_compressed_test_file(false);
+        let service = FakeBlockService::new(compressed_data);
+
+        for commit_status in [Some(zx::Status::NO_MEMORY), None] {
+            let (inner, rx) = TestVecBuffer::new_with_range(0..4096);
+            let req = FailingCommitRequest { inner, commit_status };
+            file.read_range(&service, req);
+            assert_eq!(rx.failure_status(), commit_status);
+        }
     }
 }

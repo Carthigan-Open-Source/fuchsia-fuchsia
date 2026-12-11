@@ -32,7 +32,6 @@ class PltUnwinder : public UnwinderBase {
                  fit::callback<void(Error, Registers)> cb);
 
   Error StepX64(Memory* stack, const Registers& current, Registers& next);
-  Error StepArm32(Memory* stack, const Registers& current, Registers& next);
   Error StepArm64(Memory* stack, const Registers& current, Registers& next);
   Error StepRiscv64(Memory* stack, const Registers& current, Registers& next);
 };

@@ -82,10 +82,12 @@ class ImageImporter {
   // Never returns null, even when the import is already known to fail, and
   // never runs `on_failure` inside `ImportImage()`. Instead `on_failure` is
   // posted at most once to `reply_dispatcher` when the collection, VMO index,
-  // dimensions, or GPU import fails (DESIGN.md#readiness), even if
+  // dimensions, or GPU import fails (DESIGN.md#owner-acts), even if
   // `ReleaseImage()` was already called, so the handler must not assume the
-  // image is still live. A release may instead stop an import before any
-  // failure is detected, and then `on_failure` never runs. `reply_dispatcher`
+  // image is still live. If the importer has already stopped
+  // (`ImportImageError::kStopped`), `ImportImage()` returns a failed, released
+  // image without invoking `on_failure`. A release may instead stop an import
+  // before any failure is detected, and then `on_failure` never runs. `reply_dispatcher`
   // and `on_failure` may each be null or empty when the caller needs no failure
   // notification. Because `on_failure` may be destroyed unrun on a worker or
   // when posting to a shut-down loop, everything it captures must be safe to

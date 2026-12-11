@@ -426,27 +426,6 @@ zx_status_t File::ConvertInlineData() {
   return ZX_OK;
 }
 
-zx_status_t File::WriteInline(const void *data, size_t len, size_t offset,
-                              size_t *out_actual) TA_NO_THREAD_SAFETY_ANALYSIS {
-  LockedPage inline_page;
-  if (zx_status_t ret = fs()->GetNodeManager().GetNodePage(Ino(), &inline_page); ret != ZX_OK) {
-    return ret;
-  }
-
-  inline_page.WaitOnWriteback();
-  inline_page->Write(data, InlineDataOffset() + offset, len);
-
-  SetFlag(InodeInfoFlag::kDataExist);
-  inline_page.SetDirty();
-
-  SetTime<Timestamps::ModificationTime>();
-  SetDirty();
-
-  *out_actual = len;
-
-  return ZX_OK;
-}
-
 zx_status_t File::TruncateInline(size_t len) {
   LockedPage inline_page;
   if (zx_status_t ret = fs()->GetNodeManager().GetNodePage(Ino(), &inline_page); ret != ZX_OK) {

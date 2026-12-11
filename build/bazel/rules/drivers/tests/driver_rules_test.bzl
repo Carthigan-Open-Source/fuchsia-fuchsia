@@ -586,6 +586,86 @@ driver_binary_info_test = analysistest.make(
     },
 )
 
+_RustDriverRustcArgvInfo = provider(
+    doc = "Captures Rustc action argv from a `rust_driver()`'s underlying `rustc_cdylib()` target.",
+    fields = {"argv": "List[str]: argv of the Rustc action."},
+)
+
+def _rust_driver_rustc_argv_aspect_impl(target, ctx):
+    rustc_actions = [a for a in target.actions if a.mnemonic == "Rustc"]
+    if rustc_actions:
+        return [_RustDriverRustcArgvInfo(argv = rustc_actions[0].argv)]
+    for attr_name in ("binary", "shared_library", "actual"):
+        dep = getattr(ctx.rule.attr, attr_name, None)
+        if dep == None:
+            continue
+        deps = dep if type(dep) == "list" else [dep]
+        for d in deps:
+            if _RustDriverRustcArgvInfo in d:
+                return [d[_RustDriverRustcArgvInfo]]
+    return []
+
+_rust_driver_rustc_argv_aspect = aspect(
+    doc = "Collects Rustc action argv across `driver_binary`, `fx_packaged_binary`, and `rustc_cdylib` wrappers.",
+    implementation = _rust_driver_rustc_argv_aspect_impl,
+    attr_aspects = ["binary", "shared_library", "actual"],
+    provides = [_RustDriverRustcArgvInfo],
+)
+
+def _rust_driver_soname_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    asserts.true(
+        env,
+        _RustDriverRustcArgvInfo in target,
+        "Expected _RustDriverRustcArgvInfo on {}.".format(target.label),
+    )
+    argv = target[_RustDriverRustcArgvInfo].argv if _RustDriverRustcArgvInfo in target else []
+    default_flag = "-Clink-arg=-Wl,-soname={}".format(ctx.attr.expected_default_soname)
+    driver_flag = "-Clink-arg=-Wl,-soname={}".format(ctx.attr.expected_driver_soname)
+
+    asserts.true(
+        env,
+        default_flag in argv,
+        "Expected default soname '{}' in Rustc argv for {}: {}".format(default_flag, target.label, argv),
+    )
+    asserts.true(
+        env,
+        driver_flag in argv,
+        "Expected driver soname '{}' in Rustc argv for {}: {}".format(driver_flag, target.label, argv),
+    )
+    if default_flag in argv and driver_flag in argv:
+        default_idx = argv.index(default_flag)
+        driver_idx = argv.index(driver_flag)
+        asserts.true(
+            env,
+            default_idx < driver_idx,
+            "Expected default soname '{}' (index {}) before driver soname '{}' (index {}).".format(
+                default_flag,
+                default_idx,
+                driver_flag,
+                driver_idx,
+            ),
+        )
+    return _end_or_fail_build(env)
+
+rust_driver_soname_test = analysistest.make(
+    _rust_driver_soname_test_impl,
+    doc = "Verifies that `rust_driver()` overrides `rustc_cdylib()`'s default SONAME with `binary_name`.",
+    extra_target_under_test_aspects = [_rust_driver_rustc_argv_aspect],
+    attrs = {
+        "expected_default_soname": attr.string(
+            doc = "Expected default SONAME emitted by `rustc_cdylib()`.",
+            mandatory = True,
+        ),
+        "expected_driver_soname": attr.string(
+            doc = "Expected driver SONAME emitted after the default by `rust_driver()`.",
+            mandatory = True,
+        ),
+    },
+)
+
 def _driver_component_info_test_impl(ctx):
     env = analysistest.begin(ctx)
     target = analysistest.target_under_test(env)

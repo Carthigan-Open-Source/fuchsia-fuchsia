@@ -42,6 +42,10 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
 
     async def test_adb_server_log_collected(self) -> None:
         """Verifies adb_server_N_log.txt is created in artifacts dir."""
+        asserts.skip_if(
+            self.adb.server_host_port is None,
+            "Skipping isolated ADB server log check when using shared server",
+        )
         log_dir = pathlib.Path(self.log_path) / "adb"
         server_logs = list(log_dir.glob("adb_server_*_log.txt"))
         asserts.assert_true(
@@ -59,11 +63,18 @@ class AdbTest(fuchsia_base_test.FuchsiaBaseTest):
     async def test_list_devices(self) -> None:
         """Test case for ADB.run(["devices", "-l"])."""
         output = self.adb.run(["devices", "-l"], include_serial=False)
-        serial = self.dut.ffx.serial_number
-        asserts.assert_regex(output, rf"{serial}\s+device\b")
+        # On TCP targets, `adb devices` lists `<host>:<port>`, not the
+        # hardware serial.
+        serial = self.adb.serial_number
+        # The serial can be a bracketed IPv6 `[host]:port`, so escape it.
+        asserts.assert_regex(output, rf"{re.escape(serial)}\s+device\b")
 
     async def test_restart_server(self) -> None:
         """Test case for ADB.restart_server()."""
+        asserts.skip_if(
+            self.adb.server_host_port is None,
+            "Skipping isolated ADB server restart check when using shared server",
+        )
         log_dir = pathlib.Path(self.log_path) / "adb"
         logs_before = set(log_dir.glob("adb_server_*_log.txt"))
 

@@ -10,14 +10,17 @@ Supported host operating systems:
 
 Assumptions:
 * This tool was built to be run locally. Remote workflows (i.e. where the Target
-  and Host are not colocated) are in limited support, and have the following
-  assumptions:
-    * You use a tool like `fssh tunnel` or `funnel` to forward the Target from
-      your local machine to the remote machine over a SSH tunnel
-    * Only one device is currently supported over the SSH tunnel.
-    * If the device reboots during the test, it may be necessary to re-run
-      the `fssh tunnel` command manually again in order to re-establish the
+  and Host are not colocated) are supported via remoting tools such as Cadmium
+  (see [Running tests over Cadmium](../README.md#running-tests-over-cadmium)) or
+  SSH tunnel tools (`fssh tunnel` / `funnel`).
+    * When using SSH tunnel tools (`fssh tunnel` / `funnel`), only one device is
+      supported over the SSH tunnel, and rebooting the device during a test may
+      require re-running the tunnel command manually to re-establish the
       appropriate port forwards.
+    * When using Cadmium, multiple targets and device reboots are handled
+      automatically over the bridged USB-VSOCK and TCP ADB transports (FFX,
+      Fuchsia Controller, and ADB over TCP are supported; Fastboot and Serial
+      transports are not yet supported over Cadmium).
 
 ## Contributing
 

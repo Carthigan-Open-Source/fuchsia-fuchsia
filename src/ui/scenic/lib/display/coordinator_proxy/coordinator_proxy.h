@@ -47,11 +47,11 @@ namespace display {
 // - Provides Inspect properties for monitoring API calls and cache behavior.
 //
 // Thread-safety: This class is thread-unsafe; concurrent access must be externally synchronized,
-// except for `SetOnFidlErrorCallback()`, `current_image_count()`, and asynchronous
-// `ImportImage()` error replies on `coordinator_`'s dispatcher, which lock internally. User
-// `on_complete` callbacks run on `coordinator_`'s dispatcher without holding any internal lock,
-// so any `CoordinatorProxy` access from a callback (other than `current_image_count()`) must be
-// externally synchronized.
+// except for `channel_handle()`, `SetOnFidlErrorCallback()`, `current_image_count()`, and
+// asynchronous `ImportImage()` error replies on `coordinator_`'s dispatcher, which lock
+// internally. User `on_complete` callbacks run on `coordinator_`'s dispatcher without holding any
+// internal lock, so any `CoordinatorProxy` access from a callback (other than `channel_handle()`,
+// `SetOnFidlErrorCallback()`, or `current_image_count()`) must be externally synchronized.
 //
 // Key limitations:
 // - Although the API appears to support multiple displays, the implementation
@@ -84,8 +84,11 @@ class CoordinatorProxy {
   // `ZX_HANDLE_INVALID` when constructed from a pre-bound `WireSharedClient` or after the FIDL
   // binding unbinds. The handle may be used only on the thread that pumps `coordinator_`'s
   // dispatcher, and it becomes `ZX_HANDLE_INVALID` once teardown completes, for any unbind
-  // reason, including `AsyncTeardown()`. Allows `ImageImporterImpl` to arm an `async::Wait`
-  // on main when pumping a separate reply loop without a dedicated reply thread.
+  // reason, including `AsyncTeardown()`. Callers watching the handle (such as
+  // `ImageImporterImpl` arming an `async::Wait` on main when pumping a separate reply loop)
+  // must cancel any pending wait before each pump of `coordinator_`'s dispatcher and re-check
+  // `channel_handle() != ZX_HANDLE_INVALID` before re-arming, because binding teardown closes the
+  // handle before `SetOnFidlErrorCallback()` runs (or without invoking it on `AsyncTeardown()`).
   zx_handle_t channel_handle() const;
 
   // Registers `callback` to run once when the FIDL binding fails: from
@@ -93,9 +96,10 @@ class CoordinatorProxy {
   // the caller's thread if the binding has already failed. User-initiated
   // `AsyncTeardown()` does not run it. At most one callback may be pending:
   // registering a non-null callback while another is pending is fatal, so clear
-  // it first with `nullptr`. Clearing does not wait for a callback already
-  // running on another thread. A proxy built from a pre-bound `WireSharedClient`
-  // has no event handler, so a callback registered on it never runs.
+  // it first with `nullptr`. Clearing (including in `~CoordinatorProxy()`) does
+  // not wait for a callback already running on another thread. A proxy built
+  // from a pre-bound `WireSharedClient` has no event handler, so a callback
+  // registered on it never runs.
   void SetOnFidlErrorCallback(fit::callback<void(fidl::UnbindInfo)> callback);
 
   // Corresponds to `fuchsia.hardware.display.Coordinator/ImportImage()`.

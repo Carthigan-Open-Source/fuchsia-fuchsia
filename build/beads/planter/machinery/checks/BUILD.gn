@@ -41,6 +41,7 @@ if (is_host) {
       "planter_check_lib.py",
       "rdeps_lib.py",
       "tests_json_parity.sh",
+      "verify_tests_json_parity.py",
     ]
     outputs = [ "$target_out_dir/check_scripts/{{source_file_part}}" ]
   }

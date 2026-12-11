@@ -55,6 +55,7 @@ load(
     "driver_package_info_test",
     "driver_sdk_platform_failure_test",
     "driver_unittest_package_dests_test",
+    "rust_driver_soname_test",
 )
 
 package(default_applicable_licenses = ["//:license"])
@@ -118,6 +119,7 @@ test_suite(
         ":rust_driver_assert_no_deps_failure_test",
         ":rust_driver_binary_info_test",
         ":rust_driver_component_info_test",
+        ":rust_driver_soname_test",
         ":rust_driver_unittest_package_info_test",
         "//build/bazel/rules/drivers/tests/board_dml:analysis_tests",
     ],
@@ -604,6 +606,13 @@ driver_binary_info_test(
     expected_binary_file_name = "test_rust_driver.so",
     expected_is_legacy_dfv1 = False,
     expected_is_rust = True,
+    target_under_test = ":test_rust_driver_bin",
+)
+
+rust_driver_soname_test(
+    name = "rust_driver_soname_test",
+    expected_default_soname = "libtest_rust_driver.so",
+    expected_driver_soname = "test_rust_driver.so",
     target_under_test = ":test_rust_driver_bin",
 )
 

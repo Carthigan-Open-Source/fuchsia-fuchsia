@@ -6,13 +6,22 @@ import asyncio
 import contextlib
 import dataclasses
 import ipaddress
+import itertools
 import json
 import math
 import os
+import re
 import tempfile
 import typing
-from collections.abc import Mapping, Sequence
-from typing import Literal
+import weakref
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from typing import Any, Literal
 
 import args
 import async_utils.command as command
@@ -35,9 +44,42 @@ DEFAULT_TIMEOUT = 5 * 60
 DEFAULT_PACKAGE_RESOLUTION_TIMEOUT = 2 * 60
 
 # Bounded timeout for target device discovery, address resolution, and ssh key lookups.
-_DEVICE_PROBE_TIMEOUT_SECONDS: float = 30.0
+_DEVICE_PROBE_TIMEOUT_SECONDS = 30.0
+_GEMINI_ANALYSIS_TIMEOUT_SECONDS = 60.0
+_ABORT_GRACE_PERIOD_SECONDS = 5.0
 
 _PackageResolutionKey = tuple[str, tuple[str, str | None, str | None]]
+_flags_output_counters: dict[tuple[int, str], Iterator[int]] = {}
+_HOSTNAME_LABEL_REGEX = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$"
+)
+
+
+def _validate_non_negative_timeout(value: float, name: str) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        raise ValueError(
+            f"{name} must be a non-negative finite number, got {value!r}"
+        )
+    return float(value)
+
+
+def _resolve_outdir_for_cwd(outdir: str, cwd: str | None) -> str:
+    if not outdir or not cwd or os.path.isabs(outdir):
+        return outdir
+    try:
+        return os.path.relpath(outdir, cwd)
+    except ValueError:
+        return os.path.abspath(outdir)
+
+
+def _next_flags_output_index(flags: args.Flags, artifact_dir: str) -> int:
+    key = (id(flags), artifact_dir)
+    counter = _flags_output_counters.get(key)
+    if counter is None:
+        counter = itertools.count()
+        weakref.finalize(flags, _flags_output_counters.pop, key, None)
+        _flags_output_counters[key] = counter
+    return next(counter)
 
 
 def _extract_package_resolve_url(package_url: str | None) -> str | None:
@@ -51,7 +93,7 @@ def _format_skip_message(
 ) -> str:
     """Format a human-readable skip reason from a skipped host test's output."""
     output_parts = tuple(
-        stripped
+        str(stripped)
         for stream in (output.stdout, output.stderr)
         if (stripped := stream.strip())
     )
@@ -63,7 +105,11 @@ def _format_skip_message(
 class TestExecutionError(Exception):
     """Base error type for test failures."""
 
-    def __init__(self, message: str, command_output: typing.Any = None):
+    def __init__(
+        self,
+        message: str,
+        command_output: command.CommandOutput | None = None,
+    ) -> None:
         super().__init__(message)
         self.command_output = command_output
 
@@ -121,6 +167,10 @@ class PackageResolutionCache:
     def __init__(self) -> None:
         self._resolved: set[_PackageResolutionKey] = set()
         self._in_flight: dict[_PackageResolutionKey, _InFlightResolution] = {}
+        self._output_index_counter = itertools.count()
+
+    def next_output_index(self) -> int:
+        return next(self._output_index_counter)
 
     async def resolve(
         self,
@@ -217,14 +267,38 @@ class PackageResolutionCache:
                 return True
             return False
 
+        def _consume_flight_exception_if_done() -> None:
+            if flight.task.done() and not flight.task.cancelled():
+                flight.task.exception()
+
+        waiter: asyncio.Future[
+            _PackageResolutionOutcome
+        ] = asyncio.get_running_loop().create_future()
+
+        def _forward_flight(
+            done_task: asyncio.Task[_PackageResolutionOutcome],
+        ) -> None:
+            if waiter.done():
+                return
+            if done_task.cancelled():
+                waiter.cancel()
+            elif (exc := done_task.exception()) is not None:
+                waiter.set_exception(exc)
+            else:
+                waiter.set_result(done_task.result())
+
+        if flight.task.done():
+            _forward_flight(flight.task)
+        else:
+            flight.task.add_done_callback(_forward_flight)
+
         try:
             if abort_signal is None:
-                return await asyncio.shield(flight.task)
+                return await waiter
 
-            shielded_task = asyncio.ensure_future(asyncio.shield(flight.task))
             abort_wait_task = asyncio.create_task(abort_signal.wait())
-            wait_futures: Sequence[asyncio.Future[typing.Any]] = (
-                shielded_task,
+            wait_futures: Sequence[asyncio.Future[Any]] = (
+                waiter,
                 abort_wait_task,
             )
             try:
@@ -237,43 +311,46 @@ class PackageResolutionCache:
                 if pending:
                     await asyncio.wait(pending)
             except asyncio.CancelledError:
-                if shielded_task.done() and not shielded_task.cancelled():
-                    shielded_task.exception()
-                shielded_task.cancel()
+                if waiter.done() and not waiter.cancelled():
+                    waiter.exception()
+                waiter.cancel()
                 abort_wait_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await abort_wait_task
                 raise
 
             if abort_signal.is_set():
-                if shielded_task.done() and not shielded_task.cancelled():
-                    # Retrieve any exception so asyncio does not warn about an
-                    # unretrieved Future exception when aborting.
-                    shielded_task.exception()
+                if waiter.done() and not waiter.cancelled():
+                    waiter.exception()
                 is_last = _release_waiter()
-                if is_last and not flight.task.done():
-                    flight.flight_abort.set()
-                    try:
-                        await flight.task
-                    except asyncio.CancelledError:
-                        pass
+                if is_last:
+                    if not flight.task.done():
+                        flight.flight_abort.set()
+                        with contextlib.suppress(
+                            Exception, asyncio.CancelledError
+                        ):
+                            await flight.task
+                    _consume_flight_exception_if_done()
                 raise TestAborted(f"Aborted resolving package {resolve_url}")
 
-            return shielded_task.result()
+            return waiter.result()
         except asyncio.CancelledError:
+            if waiter.done() and not waiter.cancelled():
+                waiter.exception()
+            waiter.cancel()
             is_last = _release_waiter()
-            if is_last and not flight.task.done():
-                flight.flight_abort.set()
-                flight.task.cancel()
-                try:
-                    await flight.task
-                except asyncio.CancelledError:
-                    pass
+            if is_last:
+                if not flight.task.done():
+                    flight.flight_abort.set()
+                    flight.task.cancel()
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await flight.task
+                _consume_flight_exception_if_done()
             raise
         finally:
+            flight.task.remove_done_callback(_forward_flight)
             _release_waiter()
 
-
-# Unique number suffix for output subdirectories.
-UNIQUE_OUTPUT_SUFFIX = 0
 
 _PROFILER_ATTACH_TIMEOUT_SECONDS = 60.0
 _PROFILER_STOP_TIMEOUT_SECONDS = 300.0
@@ -306,23 +383,25 @@ class TestExecution:
         run_suffix: int | None = None,
         device_env: environment.DeviceEnvironment | None = None,
         package_resolution_cache: PackageResolutionCache | None = None,
-    ):
+        *,
+        output_index_counter: Iterator[int] | None = None,
+    ) -> None:
         """Initialize the test execution wrapper.
 
         Args:
-            test (test_list_file.Test): Test to run.
-            exec_env (environment.ExecutionEnvironment): Execution environment.
-            flags (args.Flags): Command flags.
-            run_suffix (int, optional): If set, this is the unique
-                index of a single run of the referenced test.
-            device_env (environment.DeviceEnvironment, optional):
-                If set, this contains information on how to connect to
-                a device. Otherwise if this is a host test it may not
-                connect to a device.
-            package_resolution_cache (PackageResolutionCache, optional):
-                Shared run-scoped cache for coalescing package pre-resolution.
+            test: Test to run.
+            exec_env: Execution environment.
+            flags: Command flags.
+            run_suffix: If set, this is the unique index of a single run of the
+                referenced test.
+            device_env: If set, this contains information on how to connect to
+                a device. Otherwise if this is a host test it may not connect to
+                a device.
+            package_resolution_cache: Shared run-scoped cache for coalescing
+                package pre-resolution and scoping output directories.
+            output_index_counter: Optional explicit counter for output
+                subdirectory numbering.
         """
-        global UNIQUE_OUTPUT_SUFFIX
         self._test = test
         self._exec_env = exec_env
         self._flags = flags
@@ -332,10 +411,17 @@ class TestExecution:
         self._cached_host_runner: host_runner.HostTestRunner | None = None
         self._host_runner_resolved = False
         if self._flags.artifact_output_directory is not None:
+            if output_index_counter is not None:
+                output_index = next(output_index_counter)
+            elif package_resolution_cache is not None:
+                output_index = package_resolution_cache.next_output_index()
+            else:
+                output_index = _next_flags_output_index(
+                    self._flags, self._flags.artifact_output_directory
+                )
             self._outdir: str | None = os.path.join(
-                self._flags.artifact_output_directory, str(UNIQUE_OUTPUT_SUFFIX)
+                self._flags.artifact_output_directory, str(output_index)
             )
-            UNIQUE_OUTPUT_SUFFIX += 1
         else:
             self._outdir = None
 
@@ -371,11 +457,13 @@ class TestExecution:
         Returns:
             bool: True if the wrapped test is a pure host test, False otherwise.
         """
-        return bool(self._test.is_host_test())
+        return self._test.is_host_test()
 
     def command_line(
         self,
         extra_runner_args: Sequence[str] = (),
+        *,
+        timeout: float | None = None,
     ) -> list[str]:
         """Format the command line required to execute this test.
 
@@ -438,10 +526,10 @@ class TestExecution:
                     "--target-test-args=" + ",".join(self._flags.extra_args)
                 ]
 
-            timeout = self._calculate_timeout()
-            if timeout is not None:
+            calculated_timeout = self._calculate_timeout(timeout)
+            if calculated_timeout is not None:
                 extra_args += [
-                    "--timeout=" + str(math.ceil(timeout)),
+                    "--timeout=" + str(math.ceil(calculated_timeout)),
                 ]
 
             if self._exec_env.usb_socket_path:
@@ -532,25 +620,25 @@ class TestExecution:
             if self._flags.capture_syslog:
                 extra_args += ["--capture-syslog"]
 
-            timeout = self._calculate_timeout()
-            if timeout is not None:
+            calculated_timeout = self._calculate_timeout(timeout)
+            if calculated_timeout is not None:
                 extra_args += [
                     "--timeout",
-                    str(math.ceil(timeout)),
+                    str(math.ceil(calculated_timeout)),
                 ]
 
             suffix_args = (
-                ["--"] + self._flags.extra_args
+                ("--", *self._flags.extra_args)
                 if self._flags.extra_args
-                else []
+                else ()
             )
 
-            return (
-                exec_env.fx_cmd_line("ffx", "test", "run")
-                + extra_args
-                + [component_url]
-                + suffix_args
-            )
+            return [
+                *exec_env.fx_cmd_line("ffx", "test", "run"),
+                *extra_args,
+                component_url,
+                *suffix_args,
+            ]
         elif self._test.build.test.path:
             command_line = [self._test.build.test.path]
             if self._test.is_e2e_test() and self._device_env is not None:
@@ -661,18 +749,14 @@ class TestExecution:
         if not cmd:
             return None
 
-        env = self.environment() or {}
-        cwd = env.get("CWD")
+        base_env = self.environment() or {}
+        cwd = base_env.get("CWD")
 
         # mobly_driver (and potentially others) requires FUCHSIA_TEST_OUTDIR to be set.
         # We create a temporary directory for enumeration outputs.
         with tempfile.TemporaryDirectory() as temp_out_dir:
-            # Adjust temp_out_dir if CWD is set, mirroring execution.py logic
-            out_dir_val = temp_out_dir
-            if cwd and not os.path.isabs(out_dir_val):
-                out_dir_val = os.path.relpath(out_dir_val, cwd)
-
-            env["FUCHSIA_TEST_OUTDIR"] = out_dir_val
+            out_dir_val = _resolve_outdir_for_cwd(temp_out_dir, cwd)
+            env = base_env | {"FUCHSIA_TEST_OUTDIR": out_dir_val}
 
             output = await run_command(
                 *cmd,
@@ -684,7 +768,7 @@ class TestExecution:
                 abort_signal=abort_signal,
             )
 
-            if output and output.stdout:
+            if output is not None and output.return_code == 0 and output.stdout:
                 output.stdout = "\n".join(
                     host_runner.MoblyRunner().parse_list_output(
                         output.stdout, include_disabled=False
@@ -864,12 +948,21 @@ class TestExecution:
                 "Test does not support --test-filter; pass runner-specific arguments after '--' instead."
             )
 
+        if abort_signal is not None and abort_signal.is_set():
+            raise TestAborted(
+                "Aborted while enumerating test cases for filtering."
+            )
+
         enumeration_output = await self.enumerate_test_cases(
             recorder,
             parent,
             timeout=timeout,
             abort_signal=abort_signal,
         )
+        if abort_signal is not None and abort_signal.is_set():
+            raise TestAborted(
+                "Aborted while enumerating test cases for filtering."
+            )
         if enumeration_output is not None and enumeration_output.was_timeout:
             raise TestTimeout(
                 "Timed out while enumerating test cases for filtering."
@@ -931,6 +1024,7 @@ class TestExecution:
         flags: args.Flags,
         parent: event.Id,
         *,
+        timeout: float | None,
         abort_signal: asyncio.Event | None,
     ) -> None:
         """Pre-resolve a fuchsia-pkg:// test package before starting the test timeout."""
@@ -940,7 +1034,7 @@ class TestExecution:
         if abort_signal is not None and abort_signal.is_set():
             raise TestAborted(f"Aborted resolving package {resolve_url}")
 
-        resolution_timeout = self._calculate_package_resolution_timeout()
+        resolution_timeout = self._calculate_package_resolution_timeout(timeout)
         resolve_cmd = self._exec_env.fx_cmd_line(
             "ffx", "target", "package", "resolve", resolve_url
         )
@@ -1054,82 +1148,89 @@ class TestExecution:
         # We add a grace period when timing out in order to give the test itself time to time
         # out first. If it fails to terminate before the grace period expires, we terminate the
         # process.
-        timeout = self._calculate_timeout()
-        if timeout is not None:
-            timeout += self._flags.timeout_grace_period
+        base_timeout = self._calculate_timeout(timeout)
+        effective_timeout: float | None
+        if base_timeout is not None:
+            grace_period = _validate_non_negative_timeout(
+                flags.timeout_grace_period, "timeout_grace_period"
+            )
+            effective_timeout = base_timeout + grace_period
+        else:
+            effective_timeout = None
 
         extra_runner_args = await self._resolve_host_test_args(
+            recorder,
+            flags,
+            parent,
+            timeout=effective_timeout,
+            abort_signal=abort_signal,
+        )
+
+        command_args = self.command_line(
+            extra_runner_args=extra_runner_args, timeout=timeout
+        )
+        await self._resolve_test_package(
             recorder,
             flags,
             parent,
             timeout=timeout,
             abort_signal=abort_signal,
         )
+        if abort_signal is not None and abort_signal.is_set():
+            raise TestAborted(
+                "Aborted before starting profiler session."
+                if self._flags.profiler
+                else f"Aborted running test {self.name()}"
+            )
 
-        command = self.command_line(extra_runner_args=extra_runner_args)
-        await self._resolve_test_package(
-            recorder,
-            flags,
-            parent,
-            abort_signal=abort_signal,
-        )
-        env = self.environment() or {}
-
-        outdir = self._outdir
+        base_env = self.environment() or {}
         maybe_temp_dir: tempfile.TemporaryDirectory[str] | None = None
-        if not outdir:
-            maybe_temp_dir = tempfile.TemporaryDirectory()
-            outdir = maybe_temp_dir.name
-        if not os.path.exists(outdir):
-            os.makedirs(outdir)
-
-        # Update the outdir to match the current working directory for the test command (if any).
-        # Only do this if the output directory is a relative path, otherwise keep it as is.
-        cwd = env.get("CWD")
-        if cwd and not os.path.isabs(outdir):
-            outdir = os.path.relpath(outdir, cwd)
-
-        env.update(
-            {
-                "FUCHSIA_TEST_OUTDIR": outdir,
-            }
-        )
 
         try:
+            raw_outdir = self._outdir
+            if not raw_outdir:
+                maybe_temp_dir = tempfile.TemporaryDirectory()
+                raw_outdir = maybe_temp_dir.name
+            os.makedirs(raw_outdir, exist_ok=True)
+            resolved_outdir = _resolve_outdir_for_cwd(
+                raw_outdir, base_env.get("CWD")
+            )
+            env = base_env | {"FUCHSIA_TEST_OUTDIR": resolved_outdir}
+
             async with self._profile_session(
                 recorder, parent, abort_signal
             ) as profile_result:
                 output = await run_command(
-                    *command,
+                    *command_args,
                     recorder=recorder,
                     parent=parent,
                     print_verbatim=flags.output,
                     symbolizer_args=symbolizer_args,
                     env=env,
-                    timeout=timeout,
+                    timeout=effective_timeout,
                     abort_signal=abort_signal,
                 )
         finally:
             if maybe_temp_dir is not None:
-                files: list[str] = []
-                for prefix, _, names in os.walk(maybe_temp_dir.name):
-                    files.extend(
-                        [
+                try:
+                    files: list[str] = []
+                    for prefix, _, names in os.walk(maybe_temp_dir.name):
+                        files.extend(
                             os.path.relpath(
                                 os.path.join(prefix, n), maybe_temp_dir.name
                             )
                             for n in names
-                        ]
-                    )
-                if files:
-                    name_list = statusinfo.ellipsize(", ".join(files), 100)
-                    recorder.emit_instruction_message(
-                        f"Deleting {len(files)} files at {maybe_temp_dir.name}: {name_list}"
-                    )
-                    recorder.emit_instruction_message(
-                        "To keep these files, set --ffx-output-directory."
-                    )
-                maybe_temp_dir.cleanup()
+                        )
+                    if files:
+                        name_list = statusinfo.ellipsize(", ".join(files), 100)
+                        recorder.emit_instruction_message(
+                            f"Deleting {len(files)} files at {maybe_temp_dir.name}: {name_list}"
+                        )
+                        recorder.emit_instruction_message(
+                            "To keep these files, set --ffx-output-directory."
+                        )
+                finally:
+                    maybe_temp_dir.cleanup()
 
         if not output:
             raise TestFailed("Failed to run the test command")
@@ -1159,27 +1260,29 @@ class TestExecution:
                     f"\n{statusinfo.error_highlight(self._test.name(), style=flags.style)}:\n"
                 )
 
-            if flags.gemini_analysis is not None:
-                error_log_parts = []
-                if output.stdout:
-                    error_log_parts.append(output.stdout)
-                if output.stderr:
-                    error_log_parts.append(output.stderr)
-                if not output.stdout and not output.stderr:
-                    error_log_parts.append("<No command output>")
+            if (
+                flags.gemini_analysis is not None
+                and not isinstance(flags.gemini_analysis, bool)
+                and flags.gemini_analysis > 0
+            ):
+                if abort_signal is None or not abort_signal.is_set():
+                    raw_parts = tuple(
+                        s for s in (output.stdout, output.stderr) if s
+                    )
+                    error_log_parts = (
+                        raw_parts if raw_parts else ("<No command output>",)
+                    )
+                    error_log = "\n".join(error_log_parts)
+                    if not error_log.endswith("\n"):
+                        error_log += "\n"
 
-                error_log = "\n".join(error_log_parts)
-                if error_log and not error_log.endswith("\n"):
-                    error_log += "\n"
-
-                if error_log:
                     api_key = self._exec_env.gemini_api_key
-
                     if not api_key:
                         recorder.emit_warning_message(
                             "Gemini analysis skipped: GEMINI_API_KEY environment variable not set."
                         )
                     else:
+                        verbosity = min(max(flags.gemini_analysis, 1), 3)
                         # TODO(https://fxbug.dev/456511584): change gemini_analysis call to use a built binary
                         gemini_tool_path = os.path.join(
                             self._exec_env.fuchsia_dir,
@@ -1190,12 +1293,16 @@ class TestExecution:
                             "--gemini-model",
                             flags.gemini_model,
                             "--verbosity",
-                            str(flags.gemini_analysis),
+                            str(verbosity),
                             recorder=recorder,
                             parent=parent,
                             print_verbatim=True,
-                            input_bytes=error_log.encode(),
+                            input_bytes=error_log.encode(
+                                "utf-8", errors="replace"
+                            ),
                             env={"GEMINI_API_KEY": api_key},
+                            timeout=_GEMINI_ANALYSIS_TIMEOUT_SECONDS,
+                            abort_signal=abort_signal,
                         )
                         if not gemini_output or gemini_output.return_code != 0:
                             recorder.emit_warning_message(
@@ -1216,7 +1323,7 @@ class TestExecution:
 
             if output.was_timeout:
                 raise TestTimeout(
-                    f"Test exceeded runtime of {timeout} seconds",
+                    f"Test exceeded runtime of {effective_timeout} seconds",
                     command_output=output,
                 )
             else:
@@ -1272,28 +1379,52 @@ class TestExecution:
         """
         return self._test.is_pure_device_test()
 
-    def _calculate_timeout(self) -> float | None:
-        # Use the config/default timeout if not specified on the command line. If a zero timeout
-        # is specified, do not time out.
-        if self._flags.timeout is None:
-            if self._test.build.test.timeout_secs is not None:
-                return self._test.build.test.timeout_secs
-            else:
-                return DEFAULT_TIMEOUT
-        elif self._flags.timeout > 0:
-            return self._flags.timeout
-        else:
-            return None
+    def _calculate_timeout(
+        self, timeout_override: float | None
+    ) -> float | None:
+        # Use the config/default timeout if not specified on the command line or overridden.
+        # If a zero timeout is specified, do not time out.
+        raw_timeout = (
+            self._flags.timeout
+            if timeout_override is None
+            else timeout_override
+        )
+        if raw_timeout is not None:
+            validated = _validate_non_negative_timeout(raw_timeout, "timeout")
+            return validated if validated > 0 else None
+        configured_timeout = self._test.build.test.timeout_secs
+        if (
+            configured_timeout is not None
+            and not isinstance(configured_timeout, bool)
+            and math.isfinite(configured_timeout)
+            and configured_timeout > 0
+        ):
+            return configured_timeout
+        return DEFAULT_TIMEOUT
 
-    def _calculate_package_resolution_timeout(self) -> float | None:
+    def _calculate_package_resolution_timeout(
+        self, timeout_override: float | None
+    ) -> float | None:
         # Disable package resolution timeout when timeouts are explicitly disabled
-        # (e.g. --timeout=0 or during a debugging session).
-        if self._flags.timeout is not None and self._flags.timeout <= 0:
-            return None
+        # (e.g. --timeout=0, timeout=0 override, or during a debugging session).
+        raw_timeout = (
+            self._flags.timeout
+            if timeout_override is None
+            else timeout_override
+        )
+        if raw_timeout is not None:
+            validated = _validate_non_negative_timeout(raw_timeout, "timeout")
+            if validated == 0:
+                return None
         configured_timeout = (
             self._test.build.test.package_resolution_timeout_secs
         )
-        if configured_timeout is not None and configured_timeout > 0:
+        if (
+            configured_timeout is not None
+            and not isinstance(configured_timeout, bool)
+            and math.isfinite(configured_timeout)
+            and configured_timeout > 0
+        ):
             return configured_timeout
         return DEFAULT_PACKAGE_RESOLUTION_TIMEOUT
 
@@ -1306,7 +1437,7 @@ class TestExecution:
         recorder: event.EventRecorder,
         parent: event.Id,
         abort_signal: asyncio.Event | None,
-    ) -> typing.AsyncIterator[_ProfileSessionResult]:
+    ) -> AsyncGenerator[_ProfileSessionResult, None]:
         """Wrap a test execution in a background `ffx profiler attach` session."""
         result = _ProfileSessionResult()
         if not self._flags.profiler:
@@ -1333,11 +1464,12 @@ class TestExecution:
         stop_args = [*self._flags.profiler_stop_args]
         if "--print-stats" not in stop_args:
             stop_args.append("--print-stats")
+        profile_target_args: Sequence[str]
         if any(
             arg.split("=", 1)[0] in _PROFILER_TARGET_FLAGS
             for arg in attach_args
         ):
-            profile_target_args = []
+            profile_target_args = ()
         else:
             # test_pilot (a pure device test with a host path) launches the
             # component by its unhashed URL.
@@ -1351,7 +1483,7 @@ class TestExecution:
                 else self._get_component_url()
             )
             profile_target_args = (
-                ["--url", url] if url is not None else ["--system-wide"]
+                ("--url", url) if url is not None else ("--system-wide",)
             )
 
         attach_cmd = self._ffx_profiler(
@@ -1435,6 +1567,32 @@ class DeviceConfigError(Exception):
     """There was an error reading the device configuration"""
 
 
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+def _validate_ipv6_with_optional_scope(
+    raw_addr: str, raw_output: str, target_line: str
+) -> None:
+    if "%" in raw_addr:
+        base_ip, scope_id = raw_addr.split("%", 1)
+        if not scope_id or any(
+            ch.isspace() or ch in "%[]:/" for ch in scope_id
+        ):
+            raise DeviceConfigError(
+                f"Could not parse target address: {raw_output or target_line!r}.\n"
+                "Invalid or empty scope ID in IPv6 address."
+            )
+    else:
+        base_ip = raw_addr
+    try:
+        ipaddress.IPv6Address(base_ip)
+    except ValueError as e:
+        raise DeviceConfigError(
+            f"Invalid IPv6 address in target: {raw_addr!r}: {e}"
+        ) from e
+
+
 def _parse_device_address(
     target_line: str,
     raw_output: str = "",
@@ -1457,6 +1615,11 @@ def _parse_device_address(
         DeviceConfigError: If the address or port is invalid or cannot be parsed.
     """
     target_line = target_line.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in target_line):
+        raise DeviceConfigError(
+            f"Could not parse target address: {raw_output or target_line!r}.\n"
+            "Control characters are not allowed in target address."
+        )
     if ":" not in target_line:
         raise DeviceConfigError(
             f"Could not parse target address: {raw_output or target_line!r}.\n"
@@ -1474,38 +1637,18 @@ def _parse_device_address(
                 f"Return code: {return_code},\n"
                 f"Stderr: {stderr!r}"
             )
-        ip_inside = target_line[1:closing_bracket].strip()
-        if not ip_inside:
-            raise DeviceConfigError(
-                f"Could not parse target address: {raw_output or target_line!r}.\n"
-                f"Empty IPv6 address in brackets."
-            )
+        raw_inside = target_line[1:closing_bracket]
+        _validate_ipv6_with_optional_scope(raw_inside, raw_output, target_line)
 
-        base_ip = ip_inside
-        if "%" in ip_inside:
-            base_ip, scope_id = ip_inside.split("%", 1)
-            if not scope_id:
-                raise DeviceConfigError(
-                    f"Could not parse target address: {raw_output or target_line!r}.\n"
-                    f"Empty scope ID in IPv6 address."
-                )
-
-        try:
-            ipaddress.IPv6Address(base_ip)
-        except ValueError as e:
-            raise DeviceConfigError(
-                f"Invalid IPv6 address in target: {ip_inside!r}: {e}"
-            )
-
-        ip = target_line[0 : closing_bracket + 1]
+        ip = target_line[: closing_bracket + 1]
         remainder = target_line[closing_bracket + 1 :].strip()
         if remainder:
-            if not remainder.startswith(":") or len(remainder) == 1:
+            if not remainder.startswith(":"):
                 raise DeviceConfigError(
                     f"Could not parse target address: {raw_output or target_line!r}.\n"
                     f"Invalid or missing port after closing bracket."
                 )
-            port = remainder[1:].strip()
+            port = remainder[1:]
         else:
             port = "22"
     elif target_line.startswith(("usb:cid:", "vsock:cid:")):
@@ -1516,7 +1659,7 @@ def _parse_device_address(
         else:
             transport = "vsock"
             cid = target_line.removeprefix("vsock:cid:").strip()
-        if not (cid.isascii() and cid.isdigit()):
+        if not _is_ascii_digits(cid):
             raise DeviceConfigError(
                 f"Invalid CID in target address: {cid!r}.\n"
                 f"Expected non-negative integer."
@@ -1524,39 +1667,29 @@ def _parse_device_address(
         return environment.CidAddress(transport=transport, cid=int(cid))
     elif target_line.count(":") > 1:
         # Unbracketed IPv6 address without port (e.g. fe80::1 or fe80::1%eth0)
-        base_ip = target_line
-        if "%" in target_line:
-            base_ip, scope_id = target_line.split("%", 1)
-            if not scope_id:
-                raise DeviceConfigError(
-                    f"Could not parse target address: {raw_output or target_line!r}.\n"
-                    f"Empty scope ID in IPv6 address."
-                )
-        try:
-            ipaddress.IPv6Address(base_ip)
-        except ValueError as e:
-            raise DeviceConfigError(
-                f"Invalid IPv6 address in target: {target_line!r}: {e}"
-            )
+        _validate_ipv6_with_optional_scope(target_line, raw_output, target_line)
         ip = target_line
         port = "22"
     else:
         # IPv4 or hostname with port (e.g. 192.168.1.1:8022 or localhost:22)
-        last_colon_index = target_line.rfind(":")
-        ip = target_line[0:last_colon_index].strip()
-        port = target_line[last_colon_index + 1 :].strip()
-        if not ip:
+        ip_part, port_part = target_line.split(":", 1)
+        labels = ip_part.split(".")
+        if not all(_HOSTNAME_LABEL_REGEX.fullmatch(label) for label in labels):
             raise DeviceConfigError(
                 f"Could not parse target address: {raw_output or target_line!r}.\n"
-                f"Missing host/IP before colon."
+                "Invalid or missing host/IP before colon."
             )
-        if not port:
-            raise DeviceConfigError(
-                f"Could not parse target address: {raw_output or target_line!r}.\n"
-                f"Missing port after colon."
-            )
+        ip = ip_part
+        port = port_part
+        if all(_is_ascii_digits(label) for label in labels):
+            try:
+                ipaddress.IPv4Address(ip)
+            except ValueError as e:
+                raise DeviceConfigError(
+                    f"Invalid IPv4 address in target: {ip!r}: {e}"
+                ) from e
 
-    if not (port.isascii() and port.isdigit()) or not (1 <= int(port) <= 65535):
+    if not _is_ascii_digits(port) or not (1 <= int(port) <= 65535):
         raise DeviceConfigError(
             f"Invalid port in target address: {port!r}.\n"
             f"Expected integer between 1 and 65535."
@@ -1584,11 +1717,14 @@ async def get_device_environment_from_exec_env(
         recorder=recorder,
         timeout=_DEVICE_PROBE_TIMEOUT_SECONDS,
     )
-    if not target_output or target_output.return_code != 0:
+    if (
+        not target_output
+        or target_output.return_code != 0
+        or not (target_name := target_output.stdout.strip())
+    ):
         raise DeviceConfigError(
             "Failed to get the target name. Please ensure you have set a default target using 'fx set-device'. See 'fx set-device --help' for more details on target resolution."
         )
-    target_name = target_output.stdout.strip()
 
     ssh_output = await run_command(
         *exec_env.fx_cmd_line(
@@ -1639,11 +1775,9 @@ async def get_device_environment_from_exec_env(
         raise DeviceConfigError(
             f"Failed to get private ssh key: {msg}. Please check your ffx configuration by running 'ffx config get ssh.priv' or 'ffx config env'."
         )
-    ssh_path = ssh_key_output.stdout.strip()
-    # remove any double quotes around the path
-    ssh_path = ssh_path.replace('"', "")
+    ssh_path = ssh_key_output.stdout.strip().replace('"', "")
 
-    if not os.path.exists(ssh_path):
+    if not ssh_path or not os.path.isfile(ssh_path):
         raise DeviceConfigError(
             f"Path returned by 'ssh.priv' does not exist: {ssh_path}. Please check your ffx configuration by running 'ffx config get ssh.priv'. You can also check where config files are located by running 'ffx config env'."
         )
@@ -1663,7 +1797,7 @@ _CANCEL_KILL_TIMEOUT_SECONDS: float = 2.0
 
 async def _terminate_command_on_cancel(
     started: command.AsyncCommand,
-    callback: typing.Callable[[command.CommandEvent], None] | None = None,
+    callback: Callable[[command.CommandEvent], None] | None = None,
 ) -> int:
     """Terminate (and if needed kill) a running AsyncCommand on cancellation and await exit."""
     if getattr(started, "_done_iterating", False) is True:
@@ -1680,6 +1814,8 @@ async def _terminate_command_on_cancel(
     except (TimeoutError, asyncio.CancelledError):
         pass
     except (OSError, RuntimeError, command.AsyncCommandError):
+        with contextlib.suppress(OSError):
+            started.kill()
         return -1
 
     with contextlib.suppress(OSError):
@@ -1713,48 +1849,42 @@ async def run_command(
     quiet_mode: bool = False,
     input_bytes: bytes | None = None,
     do_not_log_output: bool = False,
-    on_event: typing.Callable[[command.CommandEvent], None] | None = None,
+    on_event: Callable[[command.CommandEvent], None] | None = None,
 ) -> command.CommandOutput | None:
     """Utility method to run a test command asynchronously.
 
     Args:
-        name (str): Command to run.
-        args (list[str]): Arguments to the command.
-        recorder (event.EventRecorder | None):
-            Recorder for events. Defaults to None.
-        parent (event.Id | None): Parent event ID for reporting.
-            Defaults to None.
-        print_verbatim (bool, optional): If set, record verbatim
-            output events for stdout and stderr. Defaults to False.
-        symbolize (bool, optional): If true, pipe output through
-            symbolizer. Defaults to False.
-        env (Mapping[str, str | None], optional):
-            Environment overrides to pass to the command. Keys mapped to
+        name: Command to run.
+        args: Arguments to the command.
+        recorder: Recorder for events. Defaults to None.
+        parent: Parent event ID for reporting. Defaults to None.
+        print_verbatim: If set, record verbatim output events for stdout and
+            stderr. Defaults to False.
+        symbolizer_args: If set, pipe output through symbolizer command.
+        env: Environment overrides to pass to the command. Keys mapped to
             `None` are unset from the child environment (logged as
             `"<UNSET>"` in start events). Defaults to None.
-        timeout (float, optional): The number of seconds to wait before timing out.
-        abort_signal (asyncio.Event, optional): If set, when the
-            event is signaled this command will attempt a graceful
-            termination.
-        quiet_mode (bool, optional): If set, this command will run
-            quietly in the background and will not announce cancellation or
-            clutter the running task list.
-        do_not_log_output (bool, optional): If set, this command will not log its output.
-            This is useful for noisy programs whose output may be too much for
-            downstream processing.
-        on_event (Callable[[command.CommandEvent], None] | None, optional):
-            If set, called synchronously for each streamed command event
+        timeout: Number of seconds to wait before timing out.
+        abort_signal: If set, when the event is signaled this command will
+            attempt a graceful termination.
+        quiet_mode: If set, this command will run quietly in the background and
+            will not announce cancellation or clutter the running task list.
+        input_bytes: Optional bytes to write to stdin.
+        do_not_log_output: If set, this command will not log its output.
+        on_event: If set, called synchronously for each streamed command event
             (stdout, stderr, termination), including buffered events drained
             while terminating on cancellation.
 
     Returns:
-        command.CommandOutput | None: The command output if it could
-            be executed, None otherwise.
+        The command output if it could be executed, None otherwise.
     """
     event_id: event.Id | None = None
     abort_task: asyncio.Task[None] | None = None
     started: command.AsyncCommand | None = None
-    termination_emitted = False
+    terminated_event_emitted = False
+    termination_error: str | None = None
+    termination_return_code = -1
+    cancelled = False
     if recorder is not None:
         logged_env = (
             {
@@ -1765,7 +1895,7 @@ async def run_command(
                 )
                 for k, v in env.items()
             }
-            if env
+            if env is not None
             else None
         )
         event_id = recorder.emit_program_start(
@@ -1773,7 +1903,7 @@ async def run_command(
         )
 
     def handle_event(current_event: command.CommandEvent) -> None:
-        nonlocal termination_emitted
+        nonlocal terminated_event_emitted
         if on_event is not None:
             on_event(current_event)
         if recorder is not None:
@@ -1798,10 +1928,15 @@ async def run_command(
                     stream=event.ProgramOutputStream.STDERR,
                     print_verbatim=print_verbatim,
                 )
-            if isinstance(current_event, command.TerminationEvent):
-                termination_emitted = True
+            if (
+                isinstance(current_event, command.TerminationEvent)
+                and not terminated_event_emitted
+            ):
+                terminated_event_emitted = True
                 recorder.emit_program_termination(
-                    event_id, current_event.return_code
+                    event_id,
+                    current_event.return_code,
+                    error="Command cancelled" if cancelled else None,
                 )
 
     try:
@@ -1815,51 +1950,60 @@ async def run_command(
         )
         started = cmd
 
-        async def handle_abort() -> None:
-            if abort_signal is not None:
+        if abort_signal is not None:
+
+            async def handle_abort() -> None:
                 await abort_signal.wait()
                 if recorder is not None and not quiet_mode:
                     recorder.emit_info_message(f"Aborting {name}...")
                 cmd.terminate()
                 runner_task = getattr(cmd, "_runner_task", None)
-                if runner_task is not None:
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.shield(runner_task),
-                            timeout=5.0,
-                        )
-                        return
-                    except asyncio.TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(5)
+                if not isinstance(runner_task, asyncio.Future):
+                    return
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(runner_task),
+                        timeout=_ABORT_GRACE_PERIOD_SECONDS,
+                    )
+                    return
+                except asyncio.TimeoutError:
+                    pass
                 if recorder is not None:
                     recorder.emit_warning_message(
                         f"{name} did not terminate in time, killing it"
                     )
                 cmd.kill()
 
-        abort_task = asyncio.Task(handle_abort())
+            abort_task = asyncio.create_task(handle_abort())
 
-        ret = await cmd.run_to_completion(callback=handle_event)
-        return ret
+        return await cmd.run_to_completion(callback=handle_event)
     except asyncio.CancelledError:
+        cancelled = True
+        termination_error = "Command cancelled"
         if abort_task is not None:
             abort_task.cancel()
-        return_code = -1
         if started is not None:
-            return_code = await _terminate_command_on_cancel(
+            termination_return_code = await _terminate_command_on_cancel(
                 started, callback=handle_event
             )
-        if recorder is not None and not termination_emitted:
-            assert event_id is not None
-            recorder.emit_program_termination(event_id, return_code)
         raise
     except command.AsyncCommandError as e:
-        if recorder is not None:
-            assert event_id is not None
-            recorder.emit_program_termination(event_id, -1, error=str(e))
+        termination_error = str(e)
         return None
+    except BaseException as e:
+        termination_error = str(e) or type(e).__name__
+        raise
     finally:
+        if (
+            recorder is not None
+            and not terminated_event_emitted
+            and termination_error is not None
+        ):
+            assert event_id is not None
+            recorder.emit_program_termination(
+                event_id, termination_return_code, error=termination_error
+            )
         if abort_task is not None:
             abort_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await abort_task

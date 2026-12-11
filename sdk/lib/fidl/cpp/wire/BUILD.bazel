@@ -167,6 +167,7 @@ idk_cc_source_library(
         "//src/devices/bin/driver_runtime:__pkg__",
         "//src/devices/cpu/bin/cpuctl:__pkg__",
         "//src/devices/lib/fidl:__pkg__",
+        "//src/devices/suspend/bin/suspendctl:__pkg__",
         "//src/graphics/display/lib/driver-framework-migration-utils/dispatcher:__pkg__",
         "//src/graphics/display/lib/driver-framework-migration-utils/metadata:__pkg__",
         "//src/lib/ddktl:__pkg__",

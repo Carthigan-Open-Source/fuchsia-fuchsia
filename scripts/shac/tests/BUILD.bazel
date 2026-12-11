@@ -14,6 +14,12 @@ host_shac_test(
 )
 
 host_shac_test(
+    name = "bazel_migration_fidl_test",
+    src = "bazel_migration_fidl_test.star",
+    data = ["//scripts/shac:starlark_files"],
+)
+
+host_shac_test(
     name = "bazel_migration_test",
     src = "bazel_migration_test.star",
     data = ["//scripts/shac:starlark_files"],

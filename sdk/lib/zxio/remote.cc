@@ -196,6 +196,9 @@ class DirentIteratorImpl {
       // Unterminated name of entry.
       char name[0];
     } __PACKED;
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+    static_assert(sizeof(dirent) == fio::wire::kDirentHeaderSize);
+#endif
 
     // Check if we can read the entry size.
     if (remaining_dirents_.size_bytes() < sizeof(dirent)) {

@@ -3,11 +3,25 @@
 // found in the LICENSE file.
 library fuchsia.usb.policy;
 
+using fuchsia.hardware.usb.connector;
 using fuchsia.hardware.usb.peripheral;
 using fuchsia.hardware.usb.policy;
 using zx;
 
 const MAX_DETAILS_LENGTH uint32 = 128;
+
+/// Maximum byte length of a port or controller identifier string (such as a driver moniker).
+const MAX_ID_LENGTH uint32 = 256;
+
+/// Maximum number of physical USB ports reported in a single health snapshot.
+const MAX_PORTS uint32 = 32;
+
+/// Maximum number of USB controllers reported in a single health snapshot.
+const MAX_CONTROLLERS uint32 = 32;
+
+/// Maximum number of attached USB host devices reported per xHCI controller.
+/// Matches the xHCI architectural limit of 255 device slots (1..=255).
+const MAX_HOST_DEVICES uint32 = 255;
 
 /// Status of the physical USB cable connection.
 type CableStatus = flexible enum {
@@ -70,20 +84,106 @@ type VsockHealth = table {
     5: driver_state string:32;
 };
 
-/// A snapshot of the USB controller's current status and health.
-type HealthReport = table {
+/// Health and runtime state for a physical USB port (such as a Type-C connector or PHY).
+type PortHealth = table {
+    /// Stable identifier for the port (for example, a board port name or driver moniker).
+    /// Omitted when no port identifier is available.
+    1: id string:MAX_ID_LENGTH;
+    /// Indicates whether the physical USB connection is attached ([CableStatus]).
+    /// Reports `CONNECTED` when `data_role` is `HOST` or when a peripheral controller is attached,
+    /// `DISCONNECTED` when unplugged or when `data_role` is `NONE` without an attached peripheral
+    /// controller (including data-less chargers), or omitted when attachment state is unknown.
+    2: cable_status CableStatus;
+    /// Current USB data role reported by [`fuchsia.hardware.usb.policy/RoleWatcher`].
+    /// Omitted when no role provider is connected or before the first update is received.
+    3: data_role fuchsia.hardware.usb.connector.DataRole;
+    /// Identifier of the active controller currently bound to this port, matching
+    /// [`ControllerHealth.id`], when known.
+    4: active_controller_id string:MAX_ID_LENGTH;
+};
+
+/// Health and runtime state for a USB peripheral controller and its function drivers.
+type PeripheralHealth = table {
     /// Describes the current state of the device as defined by the USB 2.0 spec.
+    /// Omitted when no peripheral policy controller is bound.
     1: state fuchsia.hardware.usb.policy.DeviceState;
     /// The address assigned to the USB device.
+    /// Omitted when no peripheral policy controller is bound.
     2: address uint8;
-    /// Indicates whether the USB physical cable / `VBUS` is attached ([CableStatus]).
-    3: cable_status CableStatus;
     /// Describes the health status of the ADB function subsystem ([AdbHealth]).
-    4: adb AdbHealth;
+    3: adb AdbHealth;
     /// Describes the health status of the CDC Ethernet function subsystem ([CdcEthernetHealth]).
-    5: cdc_ethernet CdcEthernetHealth;
+    4: cdc_ethernet CdcEthernetHealth;
     /// Describes the health status of the VSOCK function subsystem ([VsockHealth]).
-    6: vsock VsockHealth;
+    5: vsock VsockHealth;
+};
+
+/// Summary of a USB device enumerated by an xHCI host controller.
+type HostDeviceInfo = table {
+    /// The xHCI device slot identifier assigned to the device (1-based).
+    1: slot_id uint32;
+    /// The USB vendor identifier (`idVendor`) from the device descriptor.
+    2: vendor_id uint16;
+    /// The USB product identifier (`idProduct`) from the device descriptor.
+    3: product_id uint16;
+};
+
+/// Health and runtime statistics for an active xHCI host controller.
+type XhciHealth = table {
+    /// High-level availability status of the xHCI host controller. `CONNECTED` indicates the xHCI
+    /// driver is bound and initialized, regardless of whether any USB devices are attached.
+    1: status FunctionStatus;
+    /// Binary-coded decimal xHCI interface version (for example, `0x0110` for xHCI 1.10).
+    2: hci_version uint16;
+    /// Maximum number of root hub ports reported by `HCSPARAMS1`.
+    3: max_ports uint32;
+    /// Maximum number of device slots reported by `HCSPARAMS1`.
+    4: max_device_slots uint32;
+    /// Maximum number of interrupters reported by `HCSPARAMS1`.
+    5: max_interrupters uint32;
+    /// Whether the controller supports 64-bit addressing (`HCCPARAMS1.AC64`).
+    6: has_64_bit_addressing bool;
+    /// Device context size in bytes (32 or 64, from `HCCPARAMS1.CSZ`).
+    7: context_size_bytes uint32;
+    /// Sum of interrupt requests serviced across all active interrupters.
+    8: total_irqs uint64;
+    /// Sum of event TRBs processed across all active interrupters.
+    9: total_event_trbs uint64;
+    /// Sum of port status change events observed across all active interrupters.
+    10: port_status_change_events uint64;
+    /// Sum of host controller error or status events observed across all active interrupters.
+    11: host_controller_events uint64;
+    /// USB devices currently enumerated by the xHCI controller, ordered by `slot_id`.
+    12: devices vector<HostDeviceInfo>:MAX_HOST_DEVICES;
+};
+
+/// Controller-specific health details for a single USB controller.
+type ControllerDetails = flexible union {
+    /// Health and runtime state for a USB peripheral controller and its function drivers.
+    1: peripheral PeripheralHealth;
+    /// Health and runtime statistics for an xHCI host controller.
+    2: xhci XhciHealth;
+};
+
+/// Health and runtime state for a single USB controller (peripheral or host).
+type ControllerHealth = table {
+    /// Stable identifier for the controller (for example, a driver moniker).
+    /// Omitted when no controller identifier is available.
+    1: id string:MAX_ID_LENGTH;
+    /// Controller-specific health details ([ControllerDetails]).
+    2: details ControllerDetails;
+};
+
+/// A snapshot of the USB subsystem's current ports and controllers.
+type HealthReport = table {
+    /// Physical USB ports with cable attachment and/or data-role telemetry.
+    /// Omitted or empty on systems without port or cable telemetry (such as host-only boards
+    /// without a role provider).
+    1: ports vector<PortHealth>:MAX_PORTS;
+    /// Active USB controllers (zero, one, or multiple peripheral and/or host controllers).
+    /// Omitted or empty when no controller is active (for example, when disconnected in `NONE`
+    /// data role).
+    2: controllers vector<ControllerHealth>:MAX_CONTROLLERS;
 };
 
 /// Protocol for retrieving diagnostic and health information from the USB system.

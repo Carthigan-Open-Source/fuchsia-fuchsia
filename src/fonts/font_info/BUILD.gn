@@ -2,26 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/dist/resource.gni")
 import("//build/testing/host_test_data.gni")
-
-# bazel2gn does not translate resource() or fx_unittest_package(resources =
-# ...), so the GN copy of the test package is kept above the sentinel.
-resource("testdata") {
-  testonly = true
-  sources = [ "//src/fonts/test_data/SampleFont-Regular.ttf" ]
-  outputs = [ "data/{{source_file_part}}" ]
-}
-
-fuchsia_unittest_package("font_info_tests") {
-  package_name = "font_info_tests-gn"
-  component_name = "font_info_tests"
-  deps = [
-    ":font_info_test_bin",
-    ":testdata",
-  ]
-}
 
 if (is_host) {
   host_test_data("test_data") {
@@ -105,4 +86,19 @@ rustc_test("font_info_test_bin") {
   if (is_host) {
     data_deps = [ ":test_data" ]
   }
+}
+
+resource("testdata") {
+  testonly = true
+  sources = [ "//src/fonts/test_data/SampleFont-Regular.ttf" ]
+  outputs = [ "data/{{source_file_part}}" ]
+}
+
+fuchsia_unittest_package("font_info_tests") {
+  package_name = "font_info_tests-gn"
+  component_name = "font_info_tests"
+  deps = [
+    ":font_info_test_bin",
+    ":testdata",
+  ]
 }

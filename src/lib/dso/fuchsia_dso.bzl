@@ -150,19 +150,11 @@ def fuchsia_rust_dso(
     if target_compatible_with == None:
         target_compatible_with = ["@platforms//os:fuchsia"]
 
-    # Match GN's clang_toolchain `solink` behavior and `fx_cc_shared_library()`
-    # by setting `DT_SONAME` to `lib<out_name>.so` so `dlopen_vmo_vmar()` in
-    # `dso_runner` deduplicates pre-linked Rust DSOs (e.g. in `dso_runner_tests`)
-    # instead of loading a second instance.
-    out_name = output_name or kwargs.get("crate_name") or name.replace("-", "_")
-    soname_flag = ["-Clink-arg=-Wl,-soname=lib{}.so".format(out_name)]
-    all_rustc_flags = soname_flag + (rustc_flags or [])
-
     rustc_cdylib(
         name = name,
         output_name = output_name,
         deps = all_deps,
-        rustc_flags = all_rustc_flags,
+        rustc_flags = rustc_flags,
         target_compatible_with = target_compatible_with,
         **kwargs
     )

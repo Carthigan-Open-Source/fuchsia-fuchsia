@@ -22,6 +22,11 @@ package(default_applicable_licenses = ["//:license"])
 expect_includes(
     name = "client_includes",
     includes = ["meta/client.shard.cml"],
+    visibility = [
+        "//src/devices/tests/autobind:__pkg__",
+        "//src/devices/tests/devfs:__pkg__",
+        "//src/devices/tests/runtime-composite-test:__pkg__",
+    ],
 )
 
 fx_cc_binary(
@@ -62,5 +67,10 @@ fx_component(
     name = "simple_component",
     testonly = True,
     compiled_manifest = ":simple_component_manifest",
+    visibility = [
+        "//src/devices/tests/autobind:__pkg__",
+        "//src/devices/tests/devfs:__pkg__",
+        "//src/devices/tests/runtime-composite-test:__pkg__",
+    ],
     deps = [":simple_driver_test_realm_packaged_bin"],
 )

@@ -1,0 +1,68 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load(
+    "//tools/emulator/emulatortest:emulator_go_test.bzl",
+    "emulator_go_test",
+    "emulator_test_product_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# `runtests -n shell-permissions-test` looks for the test in /boot/test.
+fx_packaged_binary(
+    name = "shell-permissions-test-binary",
+    testonly = True,
+    binary = "//src/bringup/bin/console-launcher:shell-permissions-test",
+    binary_name = "shell-permissions-test",
+    install_root = "test/",
+)
+
+fx_packaged_binary(
+    name = "runtests-binary",
+    testonly = True,
+    binary = "//src/testing/runtests",
+    binary_name = "runtests",
+)
+
+fx_bootfs_files_package(
+    name = "bootfs",
+    package_name = "console_qemu_test.bootfs_files_package",
+    testonly = True,
+    resources = [
+        ":runtests-binary",
+        ":shell-permissions-test-binary",
+    ],
+)
+
+emulator_test_product_bundle(
+    name = "test_product_bundle",
+    bootfs_files_package = ":bootfs",
+    product_config_json = {
+        "platform": {
+            "build_type": "eng",
+            "development_support": {
+                "include_netsvc": True,
+            },
+            "feature_set_level": "bootstrap",
+            "storage": {
+                "filesystems": {
+                    "image_mode": "no_image",
+                },
+            },
+        },
+    },
+)
+
+emulator_go_test(
+    name = "console_qemu_test",
+    srcs = ["console_qemu_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)

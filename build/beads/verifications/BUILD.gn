@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/profile/config.gni")
 import("//build/python/python_action.gni")
 import("//build/python/python_binary.gni")
 import("//build/python/python_library.gni")
@@ -63,6 +64,10 @@ if (current_toolchain == default_toolchain) {
       "//build/beads/verifications/cc:beads_cc_example_lib(${_host_verification_toolchain})",
       "//build/beads/verifications/cc:beads_cc_example_shlib(${_fuchsia_verification_toolchain})",
       "//build/beads/verifications/cc:beads_cc_example_shlib(${_host_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_inst_bin(${default_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_inst_bin(${host_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_sanitizers_lib(${_host_verification_toolchain})",
       "//build/beads/verifications/cc:beads_cc_no_werror_lib(${_fuchsia_verification_toolchain})",
       "//build/beads/verifications/cc:beads_cc_no_werror_lib(${_host_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_example_bin(${_fuchsia_verification_toolchain})",
@@ -74,6 +79,8 @@ if (current_toolchain == default_toolchain) {
       "//build/beads/verifications/rust:beads_rust_example_lib(${_host_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_example_staticlib(${_fuchsia_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_example_staticlib(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_no_inst_bin(${default_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_no_inst_bin(${host_toolchain})",
       "//build/beads/verifications/rust:beads_rust_no_werror_lib(${_fuchsia_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_no_werror_lib(${_host_verification_toolchain})",
     ]
@@ -158,6 +165,7 @@ if (is_host) {
     ]
     inputs = [
       "${root_build_dir}/beads_toolchains.json",
+      "${root_build_dir}/gn_build_variables_for_bazel.json",
       "${root_build_dir}/ninja_outputs.json",
       "//build/bazel/starlark/expand_build_args_json.cquery",
       "//prebuilt/third_party/ninja/${host_platform}/ninja",
@@ -172,6 +180,7 @@ if (is_host) {
     deps = [
       ":example_targets(${default_toolchain})",
       "//:ninja_outputs_json(${default_toolchain})",
+      "//build/bazel:gn_build_variables_for_bazel(${default_toolchain})",
     ]
 
     # This action runs GN, Ninja, and Bazel queries, and it's very difficult
@@ -179,13 +188,99 @@ if (is_host) {
     hermetic_deps = false
   }
 
+  _verify_build_commands_supported = true
+  if (select_variant != []) {
+    _supported_fuchsia_variants = [
+      "asan",
+      "asan-sancov",
+      "asan-ubsan",
+      "coverage",
+      "coverage-rust",
+      "heapdump",
+      "hwasan",
+      "hwasan-ubsan",
+      "lto",
+      "novariant",
+      "profile",
+      "profile-rust",
+      "profile-use",
+      "profile-use-rust",
+      "thinlto",
+      "ubsan",
+      "ubsan-sancov",
+    ]
+    _supported_host_variants = [
+      "asan",
+      "asan-ubsan",
+      "coverage",
+      "coverage-rust",
+      "novariant",
+      "profile",
+      "profile-rust",
+      "profile-use",
+      "profile-use-rust",
+      "tsan",
+      "ubsan",
+      "ubsan-sancov",
+    ]
+    not_needed([
+                 "_supported_fuchsia_variants",
+                 "_supported_host_variants",
+               ])
+    _fuchsia_non_novariant_candidates = 0
+    _host_non_novariant_candidates = 0
+    foreach(selector, select_variant_canonical) {
+      if (defined(selector.fuchsia_toolchain_candidate)) {
+        if (selector.variant != "novariant") {
+          _fuchsia_non_novariant_candidates += 1
+          if (!defined(selector.host)) {
+            # Omitting `host` matches both Fuchsia and host targets in GN
+            # `variant_target()`, whereas Bazel leaves host unvarianted.
+            _verify_build_commands_supported = false
+          }
+        }
+        if (_supported_fuchsia_variants + [ selector.variant ] -
+            [ selector.variant ] == _supported_fuchsia_variants) {
+          _verify_build_commands_supported = false
+        }
+        if (selector.variant == "coverage" && profile_has_c_files &&
+            !profile_has_rust_files) {
+          # Bazel's cc_toolchain forwards -fprofile-instr-generate /
+          # -fcoverage-mapping to Rust links, whereas GN omits
+          # libclang_rt.profile.a when -Cinstrument-coverage is inactive.
+          _verify_build_commands_supported = false
+        }
+      } else if (defined(selector.host_toolchain_candidate)) {
+        if (selector.variant != "novariant") {
+          _host_non_novariant_candidates += 1
+        }
+        if (_supported_host_variants + [ selector.variant ] -
+            [ selector.variant ] == _supported_host_variants) {
+          _verify_build_commands_supported = false
+        }
+        if (selector.variant == "coverage" && profile_has_c_files &&
+            !profile_has_rust_files) {
+          # See Fuchsia coverage branch above.
+          _verify_build_commands_supported = false
+        }
+      } else {
+        # Target-scoped (including target-scoped novariant) or kernel/special
+        # selectors are out of scope.
+        _verify_build_commands_supported = false
+      }
+    }
+    if (_fuchsia_non_novariant_candidates > 1 ||
+        _host_non_novariant_candidates > 1) {
+      # Multi-selector fallthroughs (e.g. `["asan", "lto"]`) can redirect
+      # excluded targets in GN to a secondary variant Bazel does not model.
+      _verify_build_commands_supported = false
+    }
+  }
+
   group("tests") {
     testonly = true
     deps = [ ":verify_package_cutover_test" ]
-    if (select_variant == []) {
-      # Avoid running command comparison at build time in variant builds for
-      # now, as host Rust sanitizer variant flags are not yet forwarded to
-      # Bazel.
+    if (_verify_build_commands_supported) {
       deps += [ ":verify_build_commands_for_example" ]
     }
   }

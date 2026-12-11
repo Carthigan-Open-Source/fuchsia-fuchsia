@@ -186,6 +186,8 @@ pub mod natural {
         }
     }
 
+    pub type LocalStructPayloadAlias = crate::natural::LocalStructPayload;
+
     #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(C)]
     pub struct MainProtocolOneWayAnonRequest {
@@ -1422,6 +1424,9 @@ pub mod wire {
     impl ::fidl_next::IntoNatural for LocalStructPayload {
         type Natural = crate::natural::LocalStructPayload;
     }
+
+    /// The wire type corresponding to [`LocalStructPayloadAlias`](crate::natural::LocalStructPayloadAlias).
+    pub type LocalStructPayloadAlias = crate::wire::LocalStructPayload;
 
     /// The wire type corresponding to [`MainProtocolOneWayAnonRequest`].
     #[derive(Clone, Debug)]

@@ -413,7 +413,28 @@ pub(crate) mod testutil {
         }
 
         fn request_capacity(&mut self, size: usize) {
-            unimplemented!("capacity request for {size} not supported")
+            let Self { storage, head, len: _ } = self;
+            let old_capacity = storage.len();
+            assert!(
+                size >= old_capacity,
+                "shrinking test RingBuffer (from {old_capacity} to {size}) is not supported \
+                 because it could truncate out-of-order bytes in the vacant region"
+            );
+            if size == old_capacity {
+                return;
+            }
+            let mut new_storage = vec![0; size];
+            if old_capacity > 0 {
+                // Linearize from `head`, preserving both readable bytes and
+                // any out-of-order bytes written into the vacant region.
+                let first_len = old_capacity - *head;
+                new_storage[..first_len].copy_from_slice(&storage[*head..]);
+                if *head > 0 {
+                    new_storage[first_len..old_capacity].copy_from_slice(&storage[..*head]);
+                }
+            }
+            *storage = new_storage;
+            *head = 0;
         }
     }
 
@@ -680,7 +701,7 @@ pub(crate) mod testutil {
                 *b.0.as_ref().lock() = Some(buffers.clone());
             }
             let ClientBuffers { receive, send } = buffers;
-            (receive, TestSendBuffer::new(send, Default::default()))
+            (receive, TestSendBuffer::new(send, RingBuffer::new(buffer_sizes.send)))
         }
     }
 
@@ -770,9 +791,7 @@ pub(crate) mod testutil {
             Self::LEN
         }
 
-        fn request_capacity(&mut self, size: usize) {
-            unimplemented!("can't change capacity of infinite send buffer to {size}")
-        }
+        fn request_capacity(&mut self, _size: usize) {}
     }
 
     impl SendBuffer for InfiniteSendBuffer {
@@ -810,9 +829,7 @@ pub(crate) mod testutil {
             usize::MAX
         }
 
-        fn request_capacity(&mut self, size: usize) {
-            unimplemented!("can't change capacity of repeatable send buffer to {size}")
-        }
+        fn request_capacity(&mut self, _size: usize) {}
     }
 
     impl SendBuffer for RepeatingSendBuffer {
@@ -1240,6 +1257,45 @@ mod test {
             let mut dst = vec![core::mem::MaybeUninit::uninit(); copy_len];
             payload.partial_copy_uninit(offset, &mut dst);
         });
+    }
+
+    #[test]
+    fn ring_buffer_request_capacity_preserves_wrapped_and_ooo_bytes() {
+        let mut rb = RingBuffer::new(8);
+        // Advance head to 5 so subsequent writes wrap around storage.
+        assert_eq!(rb.enqueue_data(b"01234"), 5);
+        assert_eq!(rb.read_with(|_| 5), 5);
+        assert_eq!(rb.head, 5);
+
+        // Write 4 readable bytes wrapping around (indices 5, 6, 7, 0) and 2 OOO
+        // bytes at offset 1 (indices 2, 3), leaving a 1-byte gap at index 1.
+        assert_eq!(rb.enqueue_data(b"ABCD"), 4);
+        assert_eq!(rb.write_at(1, &&b"FG"[..]), 2);
+
+        // Grow capacity from 8 to 16; readable bytes AND OOO bytes must survive.
+        rb.request_capacity(16);
+        assert_eq!(rb.limits(), BufferLimits { capacity: 16, len: 4 });
+        assert_eq!(rb.write_at(0, &&b"E"[..]), 1);
+        rb.make_readable(3, false);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            rb.read_with(|slices| {
+                for s in slices {
+                    out.extend_from_slice(s);
+                }
+                out.len()
+            }),
+            7
+        );
+        assert_eq!(out, b"ABCDEFG");
+    }
+
+    #[test]
+    #[should_panic(expected = "shrinking test RingBuffer")]
+    fn ring_buffer_request_capacity_shrink_panics() {
+        let mut rb = RingBuffer::new(16);
+        rb.request_capacity(8);
     }
 
     mod ring_buffer {

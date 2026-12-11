@@ -1327,7 +1327,7 @@ impl States {
                     state.on_sme_set_keys(sta, req).await;
                     state.into()
                 }
-                MlmeReq::SetCtrlPort(req) => {
+                MlmeReq::SetCtrlPort { req, wake_lease: _wake_lease } => {
                     state.on_sme_set_controlled_port(sta, req).await;
                     state.into()
                 }
@@ -3655,13 +3655,16 @@ mod tests {
     }
 
     fn fake_set_ctrl_port_open(open: bool) -> wlan_sme::MlmeRequest {
-        wlan_sme::MlmeRequest::SetCtrlPort(fidl_mlme::SetControlledPortRequest {
-            peer_sta_address: BSSID.to_array(),
-            state: match open {
-                true => fidl_mlme::ControlledPortState::Open,
-                false => fidl_mlme::ControlledPortState::Closed,
+        wlan_sme::MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
+                peer_sta_address: BSSID.to_array(),
+                state: match open {
+                    true => fidl_mlme::ControlledPortState::Open,
+                    false => fidl_mlme::ControlledPortState::Closed,
+                },
             },
-        })
+            wake_lease: None,
+        }
     }
 
     #[fuchsia::test(allow_stalls = false)]

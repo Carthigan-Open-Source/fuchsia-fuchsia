@@ -575,6 +575,54 @@ TEST(AllocatorTest, TwoInodePtrsDontBlock) {
   ASSERT_TRUE(inode2.is_ok());
 }
 
+TEST(AllocatorTest, MultipleLiveInodePtrsBlockGrow) {
+  MockSpaceManager space_manager;
+  RawBitmap block_map;
+  fzl::ResizeableVmoMapper node_map;
+  ASSERT_EQ(node_map.CreateAndMap(kBlobfsBlockSize, "node map"), ZX_OK);
+  std::unique_ptr<IdAllocator> nodes_bitmap = {};
+  ASSERT_EQ(IdAllocator::Create(0, &nodes_bitmap), ZX_OK);
+  Allocator allocator(&space_manager, std::move(block_map), std::move(node_map),
+                      std::move(nodes_bitmap));
+
+  auto inode1 = allocator.GetNode(0);
+  ASSERT_TRUE(inode1.is_ok());
+  std::atomic<bool> done(false);
+  std::thread thread([&]() {
+    ASSERT_EQ(allocator.GrowNodeMap(kBlobfsBlockSize * 5), ZX_OK);
+    done.store(true);
+  });
+
+  // Sleeping is usually bad in tests, but this is a halting problem.
+  zx::nanosleep(zx::deadline_after(zx::msec(50)));
+  EXPECT_FALSE(done.load());
+
+  // Out-of-range lookups should fail while GrowNodeMap is blocked and must not leak
+  // live_inode_ptrs_.
+  constexpr uint32_t kGrownNodeIndex = static_cast<uint32_t>(kBlobfsInodesPerBlock * 4);
+  EXPECT_EQ(allocator.GetNode(kGrownNodeIndex).status_value(), ZX_ERR_INVALID_ARGS);
+
+  // Acquiring a second InodePtr from the same thread while GrowNodeMap is waiting must not block.
+  auto inode2 = allocator.GetNode(1);
+  EXPECT_TRUE(inode2.is_ok());
+
+  // Dropping only the first pointer must keep GrowNodeMap blocked.
+  inode1.value().reset();
+  zx::nanosleep(zx::deadline_after(zx::msec(50)));
+  EXPECT_FALSE(done.load());
+
+  // Dropping the final pointer should unblock GrowNodeMap.
+  if (inode2.is_ok()) {
+    inode2.value().reset();
+  }
+  thread.join();
+  EXPECT_TRUE(done.load());
+
+  // Verify the node map actually grew.
+  auto grown_inode = allocator.GetNode(kGrownNodeIndex);
+  ASSERT_TRUE(grown_inode.is_ok());
+}
+
 TEST(AllocatorTest, FreedBlocksAreReservedUntilTransactionCommits) {
   constexpr uint32_t kBlockSize = 512;
   constexpr uint32_t kNumBlocks = 200 * kBlobfsBlockSize / kBlockSize;

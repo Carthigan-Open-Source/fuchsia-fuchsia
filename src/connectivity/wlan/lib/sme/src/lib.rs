@@ -48,8 +48,8 @@ impl Config {
     }
 }
 
-/// Installs the process-global redactor requested by wlandevicemonitor, so that the MAC 
-/// addresses,BSSIDs and SSIDs the SME formats in logs and Inspect are redacted the same way 
+/// Installs the process-global redactor requested by wlandevicemonitor, so that the MAC
+/// addresses,BSSIDs and SSIDs the SME formats in logs and Inspect are redacted the same way
 /// as in other components.
 ///
 /// The redactor is process-global, so this affects every SME in the driver host. It must be
@@ -88,7 +88,10 @@ pub enum MlmeRequest {
     Disassociate(fidl_mlme::DisassociateRequest),
     Eapol(fidl_mlme::EapolRequest),
     SetKeys(fidl_mlme::SetKeysRequest),
-    SetCtrlPort(fidl_mlme::SetControlledPortRequest),
+    SetCtrlPort {
+        req: fidl_mlme::SetControlledPortRequest,
+        wake_lease: Option<wlan_power_manager::WakeLease>,
+    },
     Start(fidl_mlme::StartRequest),
     Stop(fidl_mlme::StopRequest),
     GetIfaceStats(responder::Responder<fidl_mlme::GetIfaceStatsResponse>),
@@ -155,7 +158,7 @@ impl MlmeRequest {
             Self::Disassociate(_) => "Disassociate",
             Self::Eapol(_) => "Eapol",
             Self::SetKeys(_) => "SetKeys",
-            Self::SetCtrlPort(_) => "SetCtrlPort",
+            Self::SetCtrlPort { .. } => "SetCtrlPort",
             Self::Start(_) => "Start",
             Self::Stop(_) => "Stop",
             Self::GetIfaceStats(_) => "GetIfaceStats",

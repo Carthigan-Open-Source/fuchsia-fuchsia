@@ -7,13 +7,15 @@
 #include "fidl/fuchsia.debugger/cpp/fidl.h"
 #include "src/developer/debug/debug_agent/debug_agent.h"
 #include "src/developer/debug/debug_agent/debugged_process.h"
-#include "src/developer/debug/ipc/protocol.h"
+#include "src/developer/debug/debug_agent/process_handle.h"
 
 namespace debug_agent {
 
 MinidumpIterator::MinidumpIterator(fxl::WeakPtr<DebugAgent> debug_agent,
-                                   std::vector<DebuggedProcess*> processes)
+                                   std::vector<std::unique_ptr<ProcessHandle>> processes)
     : processes_(std::move(processes)), debug_agent_(std::move(debug_agent)) {}
+
+MinidumpIterator::~MinidumpIterator() = default;
 
 void MinidumpIterator::GetNext(GetNextCompleter::Sync& completer) {
   FX_CHECK(debug_agent_);
@@ -38,21 +40,24 @@ void MinidumpIterator::GetNext(GetNextCompleter::Sync& completer) {
   // |current_process_| should always be valid after |Advance| returns true.
   FX_DCHECK(current_process_);
 
-  debug_ipc::SaveMinidumpReply reply;
-  debug_agent_->OnSaveMinidump({.process_koid = current_process_->koid()}, &reply);
+  std::vector<DebuggedThread*> threads;
+  if (DebuggedProcess* debugged = debug_agent_->GetDebuggedProcess(current_process_->GetKoid())) {
+    threads = debugged->GetThreads();
+  }
 
-  if (reply.status.has_error()) {
-    LOGS(Warn) << reply.status.message();
+  std::vector<uint8_t> core_data;
+  if (auto status = current_process_->SaveMinidump(threads, &core_data); status.has_error()) {
+    LOGS(Warn) << status.message();
     completer.Reply(fit::error(fuchsia_debugger::MinidumpError::kInternalError));
     return;
   }
 
-  if (auto status = zx::vmo::create(reply.core_data.size(), 0, &vmo); status != ZX_OK) {
+  if (auto status = zx::vmo::create(core_data.size(), 0, &vmo); status != ZX_OK) {
     completer.Reply(fit::error(fuchsia_debugger::MinidumpError::kInternalError));
     return;
   }
 
-  if (auto status = vmo.write(reply.core_data.data(), 0, reply.core_data.size()); status != ZX_OK) {
+  if (auto status = vmo.write(core_data.data(), 0, core_data.size()); status != ZX_OK) {
     completer.Reply(fit::error(fuchsia_debugger::MinidumpError::kInternalError));
     return;
   }
@@ -67,9 +72,7 @@ bool MinidumpIterator::Advance() {
     return false;
   }
 
-  // Grab the process at the current index and move along, at this point we know that
-  // processes_[index_] is a valid pointer (the process might not be around anymore).
-  current_process_ = processes_[index_++];
+  current_process_ = processes_[index_++].get();
   return true;
 }
 

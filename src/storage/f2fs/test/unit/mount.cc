@@ -47,7 +47,7 @@ void MountTestDisableExt(F2fsTestEnv &env, bool is_cold) {
     std::string name = "test.";
     name += ext_item;
     // create regular files with cold file extensions
-    OpenVnode<File> file = env.CreateFile(env.root(), name);
+    TestFile file = env.root().CreateFile(name);
     ASSERT_TRUE(file);
     ASSERT_EQ(file->IsColdFile(), is_cold);
   }
@@ -102,7 +102,7 @@ void TestSegmentType(F2fs *fs, Dir *root_dir, std::string_view name, bool is_dir
 
 void MountTestActiveLogs(F2fsTestEnv &env) {
   F2fs *fs = &env.fs();
-  Dir *root_dir = &env.root();
+  Dir *root_dir = env.root().get();
   const MountOptions &options = env.mount_options();
   const char *filenames[] = {"dir", "warm.exe", "cold.mp4"};
   std::vector<CursegType> results(3, CursegType::kNoCheckType);

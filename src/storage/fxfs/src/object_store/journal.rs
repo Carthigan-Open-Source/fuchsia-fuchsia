@@ -48,7 +48,7 @@ use crate::object_store::object_manager::ObjectManager;
 use crate::object_store::object_record::{AttributeKey, ObjectKey, ObjectKeyData, ObjectValue};
 use crate::object_store::transaction::{
     AllocatorMutation, LockKey, Mutation, MutationV56, MutationV57, MutationV59, MutationV61,
-    MutationV62, MutationV63, MutationV65, MutationV66, ObjectMutationIterator,
+    MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, ObjectMutationIterator,
     ObjectStoreMutation, Options, ReservationOptions, TRANSACTION_MAX_JOURNAL_USAGE, Transaction,
     lock_keys,
 };
@@ -174,16 +174,16 @@ pub struct JournalCheckpointV32 {
     pub version: Version,
 }
 
-pub type JournalRecord = JournalRecordV66;
+pub type JournalRecord = JournalRecordV68;
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum JournalRecordV66 {
+pub enum JournalRecordV68 {
     EndBlock,
     Mutation {
         object_id: u64,
-        mutation: MutationV66,
+        mutation: MutationV68,
     },
 
     /// Commits records in the transaction.
@@ -215,6 +215,20 @@ pub enum JournalRecordV66 {
 
     /// Commits records in a transaction that borrows metadata space, recording the total bytes
     /// currently held in `ObjectManager::metadata_reservation` (`M_total`).
+    CommitBorrowed(u64),
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Migrate, Clone, Debug, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(JournalRecordV68)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum JournalRecordV66 {
+    EndBlock,
+    Mutation { object_id: u64, mutation: MutationV66 },
+    Commit,
+    Discard(u64),
+    DidFlushDevice(u64),
+    DataChecksums(u64, Range<u64>, crate::checksum::ChecksumsV38, bool),
     CommitBorrowed(u64),
 }
 
@@ -2389,6 +2403,11 @@ impl Journal {
     pub fn terminate(&self) {
         self.inner.lock().terminate(/*reason*/ None);
         self.reclaim_event.notify(usize::MAX);
+    }
+
+    /// Returns true if the journal has been terminated.
+    pub fn is_terminated(&self) -> bool {
+        self.inner.lock().terminate
     }
 }
 

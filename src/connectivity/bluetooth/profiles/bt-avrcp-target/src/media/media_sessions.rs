@@ -520,6 +520,7 @@ pub(crate) mod tests {
     use crate::tests::generate_empty_watch_notification;
 
     use assert_matches::assert_matches;
+    use core::task::Poll;
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_avrcp::{NotificationEvent, TargetHandlerMarker};
@@ -529,7 +530,6 @@ pub(crate) mod tests {
     use fuchsia_inspect_derive::WithInspect;
     use futures::FutureExt;
     use futures::future::join_all;
-    use futures::task::Poll;
     use std::cell::Cell;
     use std::pin::pin;
 

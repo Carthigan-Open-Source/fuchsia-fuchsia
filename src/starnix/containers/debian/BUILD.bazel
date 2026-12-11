@@ -15,6 +15,11 @@ load(":ext4_to_pkg.bzl", "ext4_to_pkg", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["meta/debian_container_with_user_volume_for_test.shard.cml"],
+    visibility = ["//src/starnix/tests/syscalls:__subpackages__"],
+)
+
 alias(
     name = "debian",
     actual = ":debian_package",

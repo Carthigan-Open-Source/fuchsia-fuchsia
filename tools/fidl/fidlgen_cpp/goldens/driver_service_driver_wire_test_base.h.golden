@@ -18,6 +18,16 @@ class WireTestBase<::test_driverservice::SomeDriverProtocol> : public ::fdf::Wir
   virtual ~WireTestBase<::test_driverservice::SomeDriverProtocol>() = default;
   virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
 };
+
+template <>
+class WireTestBase<::test_driverservice::AnotherDriverProtocol> : public ::fdf::WireServer<::test_driverservice::AnotherDriverProtocol> {
+ public:
+  virtual ~WireTestBase<::test_driverservice::AnotherDriverProtocol>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+  virtual void handle_unknown_method(::fidl::UnknownMethodMetadata<::test_driverservice::AnotherDriverProtocol> metadata, UnknownMethodCompleter::Sync& completer) override {
+    NotImplemented_("handle_unknown_method", completer);
+  }
+};
 #pragma clang diagnostic pop
 
 }  // namespace testing

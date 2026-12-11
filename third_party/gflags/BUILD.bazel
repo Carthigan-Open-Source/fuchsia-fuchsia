@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Keep manually synchronized with BUILD.gn.
+
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = [":license"])
+
+license(
+    name = "license",
+    license_kinds = ["@rules_license//licenses/spdx:BSD-3-Clause"],
+    license_text = "src/COPYING.txt",
+    package_name = "gflags",
+)
+
+# LINT.IfChange
+fx_cc_library(
+    name = "gflags",
+    srcs = [
+        "src/include/config.h",
+        "src/src/gflags.cc",
+        "src/src/gflags_completions.cc",
+        "src/src/gflags_reporting.cc",
+        "src/src/mutex.h",
+        "src/src/util.h",
+    ],
+    hdrs = [
+        "src/include/gflags/gflags.h",
+        "src/include/gflags/gflags_completions.h",
+        "src/include/gflags/gflags_declare.h",
+        "src/include/gflags/gflags_gflags.h",
+    ],
+    copts = [
+        "-Wno-conversion",
+        "-Wno-implicit-fallthrough",
+    ],
+    includes = ["src/include"],
+    visibility = [
+        "//third_party/glog:__pkg__",
+        "@cobalt//:__subpackages__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)

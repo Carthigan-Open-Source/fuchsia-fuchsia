@@ -24,6 +24,17 @@ test_driverhandle_HandlesInProtocolSendHandlesRequestOutOfLine {
 test_driverhandle_HandlesInProtocolSendHandlesRequestHandles {
     void void
 } [packed]
+test_driverhandle_OptionalDriverEndsInLine {
+    client flags[fidl_handle_presence, int32]
+    server flags[fidl_handle_presence, int32]
+} [packed]
+test_driverhandle_OptionalDriverEndsOutOfLine {
+    void void
+} [packed]
+test_driverhandle_OptionalDriverEndsHandles {
+    client zx_chan_test_driverhandle_DriverProtocol_client
+    server zx_chan_test_driverhandle_DriverProtocol_server
+} [packed]
 test_driverhandle_ServerEndWrapperInLine {
     value flags[fidl_handle_presence, int32]
 } [packed]
@@ -33,6 +44,14 @@ test_driverhandle_ServerEndWrapperOutOfLine {
 test_driverhandle_ServerEndWrapperHandles {
     value zx_chan_test_driverhandle_DriverProtocol_server
 } [packed]
+
+
+
+resource zx_chan_test_driverhandle_ChannelProtocol_client[zx_chan]
+resource zx_chan_test_driverhandle_ChannelProtocol_server[zx_chan]
+
+zx_channel_create$test_driverhandle_ChannelProtocol(options const[0], out0 ptr[out, zx_chan_test_driverhandle_ChannelProtocol_client], out1 ptr[out, zx_chan_test_driverhandle_ChannelProtocol_server])
+fdio_service_connect$test_driverhandle_ChannelProtocol(path ptr[in, string["/svc/"]], handle zx_chan_test_driverhandle_ChannelProtocol_server)
 
 
 

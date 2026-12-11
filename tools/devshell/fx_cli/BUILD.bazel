@@ -45,6 +45,7 @@ fx_script_host_tool(
     name = "registry",
     data = [":runtime_files"],
     script = "registry.py",
+    verify_args = ["list"],
     visibility = ["//tools/devshell:__subpackages__"],
 )
 

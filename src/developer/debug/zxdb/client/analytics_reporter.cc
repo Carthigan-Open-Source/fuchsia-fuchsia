@@ -33,19 +33,9 @@ void AnalyticsReporter::ReportSessionStarted() const {
   Analytics::IfEnabledSendEvent(session_, std::move(session_started));
 }
 
-void AnalyticsReporter::ReportSessionConnected(bool is_minidump, bool local_agent) const {
+void AnalyticsReporter::ReportSessionConnected(SessionConnected::RemoteType remote_type) const {
   auto connected = std::make_unique<SessionConnected>(session_id_);
-
-  // Check for minidump first, since this will also set System::Where to local and we want to
-  // differentiate between a locally running DebugAgent and a minidump.
-  if (is_minidump) {
-    connected->SetRemoteType(SessionConnected::RemoteType::kMinidump);
-  } else if (local_agent) {
-    connected->SetRemoteType(SessionConnected::RemoteType::kLocalAgent);
-  } else {
-    connected->SetRemoteType(SessionConnected::RemoteType::kRemoteAgent);
-  }
-
+  connected->SetRemoteType(remote_type);
   Analytics::IfEnabledSendEvent(session_, std::move(connected));
 }
 

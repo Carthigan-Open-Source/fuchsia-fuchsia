@@ -26,29 +26,32 @@ import("//build/sdk/config.gni")
 #     `exclude_toolchain_tags` to refuse instrumentation (e.g.
 #     `//build/toolchain/fuchsia:x64-novariant-shared`).
 #
-# Bazel builds shared libraries that match the builder toolchain only, and the
-# corresponding GN action invoking Bazel must be in the `default_toolchain`.
+# Bazel builds shared libraries for the builder toolchain by default, and also
+# exposes a transitioned `.novariant` target (with all variant features
+# stripped) for `${target_toolchain}-novariant-shared` when a global Fuchsia
+# variant is active, so GN `novariant` targets and Bazel targets using
+# `exclude_toolchain_tags` share the same uninstrumented shared library blobs.
 # When no global Fuchsia variant is active
-# (`fuchsia_default_variant_toolchain == target_toolchain`), the `novariant`
-# shared toolchain (`${target_toolchain}-novariant-shared`) has the same
-# uninstrumented configuration as `${target_toolchain}-shared`, so
-# `bazel_shared_library()` imports the Bazel-built library in both toolchains.
-# In all other `-shared` toolchains (e.g. the novariant toolchain when a global
-# variant is active, or toolchains for per-target `select_variant` entries),
-# the library must still be built by GN.
+# (`fuchsia_default_variant_toolchain == target_toolchain`), both
+# `${target_toolchain}-shared` and `${target_toolchain}-novariant-shared` copy
+# from the single uninstrumented Bazel target. In all other `-shared`
+# toolchains (e.g. per-target `select_variant` entries), the library must still
+# be built by GN.
 #
-# Importing a library requires two GN targets, which are expected to be defined
-# with the same base name as the regular GN shared library target, e.g.
+# Importing a library uses two templates, wrapped by `bazel_shared_library()`,
+# defined alongside the regular GN shared library target, e.g.
 # `//sdk/lib/fdio:fdio`:
 #
 #   * In `default_toolchain`, `bazel_shared_library_copy_outputs()` defines a
 #     target that builds the Bazel library and copies its outputs into the
 #     builder toolchain's `root_out_dir`, using the exact same file layout as
-#     GN's `solink` tool.
+#     GN's `solink` tool (plus a `.novariant` copy target for
+#     `${target_toolchain}-novariant-shared` when a global Fuchsia variant is
+#     active).
 #
-#   * In the builder toolchain, `bazel_shared_library_import()` replaces the
-#     GN `shared_library()` target, and provides the same link inputs and
-#     metadata (binaries, debug symbols, distribution entries, etc).
+#   * In the matching `-shared` toolchains, `bazel_shared_library_import()`
+#     replaces the GN `shared_library()` target, and provides the same link
+#     inputs and metadata (binaries, debug symbols, distribution entries, etc).
 #
 # In the `default_toolchain` (e.g. `//build/toolchain/fuchsia:x64`), the regular
 # `shared_library()` template from //build/config/BUILDCONFIG.gn redirects to
@@ -59,21 +62,23 @@ import("//build/sdk/config.gni")
 
 # The GN toolchains in which Bazel-built shared libraries replace GN-built ones.
 #
-# When `select_variant` is non-empty without a global Fuchsia variant (e.g.
-# kernel-only variants like `kasan-sancov`/`kubsan`, or per-target fuzzing
-# variants), `//build/config/BUILDCONFIG.gn` appends a catch-all `novariant`
-# selector that redirects uninstrumented Fuchsia shared libraries to
-# `${target_toolchain}-novariant-shared`, while explicit `$shlib_toolchain`
-# targets still use `${target_toolchain}-shared`. Both toolchains match Bazel's
-# uninstrumented Fuchsia configuration, so import the Bazel-built library in
-# both.
+# When `select_variant` is non-empty, `//build/config/BUILDCONFIG.gn` appends a
+# catch-all `novariant` selector that redirects uninstrumented Fuchsia shared
+# libraries (including targets with `exclude_toolchain_tags`) to
+# `${target_toolchain}-novariant-shared`. When no global Fuchsia variant is
+# active, both `${target_toolchain}-shared` and
+# `${target_toolchain}-novariant-shared` share the default Bazel build; when a
+# global Fuchsia variant is active, `${target_toolchain}-novariant-shared`
+# imports the transitioned `<bazel_target>.novariant` build instead.
 # LINT.IfChange(novariant_shared_toolchain)
+_has_global_fuchsia_variant =
+    fuchsia_default_variant_toolchain != target_toolchain
+_novariant_shared_toolchain = "${target_toolchain}-novariant-shared"
+
 bazel_shared_library_builder_toolchains =
     [ "${fuchsia_default_variant_toolchain}-shared" ]
-if (fuchsia_default_variant_toolchain == target_toolchain &&
-    select_variant_canonical != []) {
-  bazel_shared_library_builder_toolchains +=
-      [ "${target_toolchain}-novariant-shared" ]
+if (select_variant_canonical != []) {
+  bazel_shared_library_builder_toolchains += [ _novariant_shared_toolchain ]
 }
 
 # LINT.ThenChange(//build/config/BUILDCONFIG.gn:novariant_selector,
@@ -104,15 +109,19 @@ use_bazel_shared_libraries_in_current_toolchain =
 # Parameters
 #
 #   bazel_target (required)
-#     A Bazel label to a `shared_library_gn_outputs()` target, see
-#     //build/bazel/rules/cc/shared_library.bzl. The target must be in the same
-#     Bazel package as the `cc_shared_library()` that it wraps. Relative labels
-#     are resolved relative to the current directory.
+#     A Bazel label to a `shared_library_gn_outputs()` target (or its
+#     `.novariant` subtarget), see //build/bazel/rules/cc/shared_library.bzl.
+#     Relative labels are resolved relative to the current directory.
 #     Type: Bazel label string.
 #
 #   output_name (required)
 #     The name of the library, without the `lib` prefix or `.so` suffix.
 #     Type: string
+#
+#   toolchains (required)
+#     The list of GN shared toolchains whose `root_out_dir`s to copy outputs
+#     into.
+#     Type: list of toolchain label strings.
 #
 #   deps, testonly, visibility
 #     Usual GN meaning.
@@ -122,6 +131,7 @@ template("bazel_shared_library_copy_outputs") {
          "This template can only be called in the default toolchain.")
   assert(defined(invoker.bazel_target), "bazel_target must be defined.")
   assert(defined(invoker.output_name), "output_name must be defined.")
+  assert(defined(invoker.toolchains), "toolchains must be defined.")
 
   _lib_name = "lib${invoker.output_name}.so"
 
@@ -149,7 +159,7 @@ template("bazel_shared_library_copy_outputs") {
 
     # LINT.IfChange(gn_outputs)
     copy_outputs = []
-    foreach(_toolchain, bazel_shared_library_builder_toolchains) {
+    foreach(_toolchain, invoker.toolchains) {
       _out_dir =
           rebase_path(get_label_info(":any(${_toolchain})", "root_out_dir"),
                       root_build_dir)
@@ -161,17 +171,17 @@ template("bazel_shared_library_copy_outputs") {
         },
         {
           # The unstripped library.
-          bazel = "{{BAZEL_TARGET_OUT_DIR}}/${_lib_name}"
+          bazel = "{{BAZEL_TARGET_OUT_PATH}}/lib.unstripped/${_lib_name}"
           ninja = "${_out_dir}/lib.unstripped/${_lib_name}"
         },
         {
-          bazel = "{{BAZEL_TARGET_OUT_DIR}}/link_stub/${_lib_name}"
+          bazel = "{{BAZEL_TARGET_OUT_PATH}}/link_stub/${_lib_name}"
           ninja = "${_out_dir}/link_stub/${_lib_name}"
         },
         {
           # This unstripped IFS file matches the one generated by GN's `solink`.
           bazel =
-              "{{BAZEL_TARGET_OUT_DIR}}/lib${invoker.output_name}.full_ifs.ifs"
+              "{{BAZEL_TARGET_OUT_PATH}}/lib${invoker.output_name}.full_ifs.ifs"
           ninja = "${_out_dir}/lib${invoker.output_name}.ifs"
         },
       ]
@@ -460,6 +470,7 @@ template("bazel_shared_library") {
   }
 
   _copy_outputs_target = "${target_name}.bazel_shared_library"
+  _novariant_copy_outputs_target = "${_copy_outputs_target}.novariant"
 
   if (bazel_shared_library_copies_enabled &&
       current_toolchain == default_toolchain) {
@@ -470,10 +481,30 @@ template("bazel_shared_library") {
                                "testonly",
                              ])
       output_name = _output_name
+      if (_has_global_fuchsia_variant) {
+        toolchains = [ "${fuchsia_default_variant_toolchain}-shared" ]
+      } else {
+        toolchains = bazel_shared_library_builder_toolchains
+      }
       visibility = [
         ":${_main_target}",
         ":${_main_target}.build_id",
       ]
+    }
+    if (_has_global_fuchsia_variant) {
+      _bazel_target_label =
+          get_label_info(invoker.bazel_target, "label_no_toolchain")
+
+      bazel_shared_library_copy_outputs(_novariant_copy_outputs_target) {
+        forward_variables_from(invoker, [ "testonly" ])
+        bazel_target = "${_bazel_target_label}.novariant"
+        output_name = _output_name
+        toolchains = [ _novariant_shared_toolchain ]
+        visibility = [
+          ":${_main_target}",
+          ":${_main_target}.build_id",
+        ]
+      }
     }
   } else {
     not_needed([
@@ -504,12 +535,22 @@ template("bazel_shared_library") {
       if (defined(invoker.check_includes_strict)) {
         check_includes_strict = invoker.check_includes_strict
       }
-      copy_outputs_target = ":${_copy_outputs_target}"
+      if (_has_global_fuchsia_variant &&
+          current_toolchain == _novariant_shared_toolchain) {
+        copy_outputs_target = ":${_novariant_copy_outputs_target}"
+        not_needed([ "_copy_outputs_target" ])
+      } else {
+        copy_outputs_target = ":${_copy_outputs_target}"
+        not_needed([ "_novariant_copy_outputs_target" ])
+      }
       output_name = _output_name
     }
     not_needed(invoker, "*")
   } else {
-    not_needed([ "_copy_outputs_target" ])
+    not_needed([
+                 "_copy_outputs_target",
+                 "_novariant_copy_outputs_target",
+               ])
     not_needed(invoker, [ "bazel_target" ])
 
     shared_library(target_name) {

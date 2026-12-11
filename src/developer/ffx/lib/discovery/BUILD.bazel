@@ -30,7 +30,6 @@ rustc_library(
     visibility = [
         "//src/developer/ffx:__subpackages__",
         "//src/developer/fuchsia-controller:__pkg__",
-        "//tools/funnel:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_common",

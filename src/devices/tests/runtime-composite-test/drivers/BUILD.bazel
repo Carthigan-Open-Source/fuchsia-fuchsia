@@ -66,6 +66,7 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
     name = "root",
     component_name = "root-driver",
     dml = ":root-driver-dml",
+    visibility = ["//src/devices/tests/runtime-composite-test:__pkg__"],
     deps = [
         ":root-driver",
         ":root-driver-bind",
@@ -112,6 +113,7 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
     name = "leaf",
     component_name = "leaf-driver",
     dml = ":leaf-driver-dml",
+    visibility = ["//src/devices/tests/runtime-composite-test:__pkg__"],
     deps = [
         ":leaf-driver",
         ":leaf-driver-bind",
@@ -157,6 +159,7 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
 deprecated_do_not_use_legacy_dfv1_driver_component(
     name = "composite",
     dml = ":composite-driver-dml",
+    visibility = ["//src/devices/tests/runtime-composite-test:__pkg__"],
     deps = [
         ":composite-bind",
         ":composite-driver",

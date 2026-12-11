@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
@@ -104,19 +105,11 @@ TEST(CpPayloadTest, ReadWrite) {
   MkfsOnLargeFakeDev(&bc);
 
   // 1. Create f2fs and root dir
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  F2fsTestEnv env(std::move(bc));
+  const TestDir& root_dir = env.root();
 
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir;
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  zx::result test_file = root_dir->Create("test", fs::CreationType::kFile);
-  ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
-  fbl::RefPtr<File> test_file_vn = fbl::RefPtr<File>::Downcast(*std::move(test_file));
+  TestFile test_file_vn = root_dir.CreateFile("test");
+  ASSERT_TRUE(test_file_vn);
 
   // 2. Write random data
   char buf[kBlockSize];
@@ -124,32 +117,26 @@ TEST(CpPayloadTest, ReadWrite) {
   for (size_t i = 0; i < kBlockSize; ++i) {
     buf[i] = static_cast<char>(rand());
   }
-  FileTester::AppendToFile(test_file_vn.get(), buf, kBlockSize);
+  test_file_vn.Append(buf, kBlockSize);
 
   // 3. Reopen
-  ASSERT_EQ(test_file_vn->Close(), ZX_OK);
-  test_file_vn = nullptr;
-  fs->SyncFs();
+  test_file_vn.Close();
+  env.fs().SyncFs();
 
-  fbl::RefPtr<fs::Vnode> lookup_vn;
-  FileTester::Lookup(root_dir.get(), "test", &lookup_vn);
-  test_file_vn = fbl::RefPtr<File>::Downcast(std::move(lookup_vn));
+  test_file_vn = root_dir.OpenFile("test");
+  ASSERT_TRUE(test_file_vn);
 
   // 4. Read and Verify
-  FileTester::ReadFromFile(test_file_vn.get(), read_buf, kBlockSize, 0);
+  test_file_vn.ReadAt(read_buf, kBlockSize, 0);
   ASSERT_EQ(std::memcmp(read_buf, buf, kBlockSize), 0);
 
   // 5. Make orphan
-  FileTester::AppendToFile(test_file_vn.get(), buf, kBlockSize);
-  FileTester::DeleteChild(root_dir.get(), "test", false);
-  fs->SyncFs();
-  ASSERT_EQ(test_file_vn->Close(), ZX_OK);
-  test_file_vn = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  test_file_vn.Append(buf, kBlockSize);
+  root_dir.DeleteFile("test");
+  env.fs().SyncFs();
+  test_file_vn.Close();
+  env.PowerCut();
 
-  // 6. Fsck
-  ASSERT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  // 6. |env| runs fsck when it goes out of scope.
 }
 }  // namespace f2fs

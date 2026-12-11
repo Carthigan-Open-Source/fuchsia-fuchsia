@@ -11,6 +11,8 @@
 #![warn(clippy::unimplemented)]
 
 use anyhow::{Error, format_err};
+use diagnostics_reader::{ArchiveReader, DiagnosticsHierarchy, Property, RetryConfig};
+use fidl_fuchsia_diagnostics as fdiagnostics;
 use fidl_fuchsia_hardware_power_charger as fcharger;
 use fidl_fuchsia_hardware_power_usb as fusb_power;
 use fidl_fuchsia_hardware_usb_peripheral as peripheral;
@@ -30,7 +32,7 @@ use futures::channel::mpsc as fmpsc;
 use futures::future::{Fuse, FusedFuture};
 use futures::{FutureExt, StreamExt};
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use std::collections::VecDeque;
 use std::sync::Arc;
 mod controller;
@@ -39,6 +41,12 @@ use fuchsia_component::server::ServiceFs;
 
 const DEFAULT_SERIAL_NUMBER: &str = "12345678";
 const GET_CONFIG_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(500);
+const XHCI_BATCH_RETRIEVAL_TIMEOUT_SECONDS: i64 = 1;
+const INSPECT_SNAPSHOT_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(1500);
+// `usb-xhci` runs inside a platform driver collection and publishes its Inspect under tree name
+// `"xhci"` via `DriverContext::CreateInspector`. Filtering on both collection moniker and tree name
+// avoids snapshotting unrelated components or lazy Inspect nodes across the system.
+const XHCI_INSPECT_SELECTOR: &str = r"bootstrap/*-drivers\:*:[name=xhci]root/usb-xhci";
 
 const USB_CLASS_COMMUNICATIONS: u8 = 2;
 const USB_CLASS_CDC_DATA: u8 = 10;
@@ -967,8 +975,319 @@ fn collate_function_health(
     (adb, cdc_ethernet, vsock)
 }
 
-async fn build_health_report(shared_state: &Arc<UsbPolicySharedState>) -> usb_policy::HealthReport {
-    let controller = shared_state.get_controller();
+fn inspect_uint(node: &DiagnosticsHierarchy, name: &str) -> Option<u64> {
+    node.properties.iter().find_map(|prop| match prop {
+        Property::Uint(k, v) if k == name => Some(*v),
+        Property::Int(k, v) if k == name => u64::try_from(*v).ok(),
+        _ => None,
+    })
+}
+
+fn inspect_bool(node: &DiagnosticsHierarchy, name: &str) -> Option<bool> {
+    node.properties.iter().find_map(|prop| match prop {
+        Property::Bool(k, v) if k == name => Some(*v),
+        _ => None,
+    })
+}
+
+fn inspect_hex_u16(node: &DiagnosticsHierarchy, name: &str) -> Option<u16> {
+    node.properties.iter().find_map(|prop| match prop {
+        Property::String(k, v) if k == name => {
+            let trimmed = v.trim();
+            let hex = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u16::from_str_radix(hex, 16).ok()
+        }
+        _ => None,
+    })
+}
+
+fn parse_xhci_health_from_hierarchy(
+    hierarchy: &DiagnosticsHierarchy,
+) -> Option<usb_policy::XhciHealth> {
+    let xhci_node =
+        if hierarchy.name == "usb-xhci" { hierarchy } else { hierarchy.get_child("usb-xhci")? };
+
+    let hci_version = inspect_uint(xhci_node, "hci_version").and_then(|v| u16::try_from(v).ok());
+    let max_ports = inspect_uint(xhci_node, "max_ports").and_then(|v| u32::try_from(v).ok());
+    let max_device_slots =
+        inspect_uint(xhci_node, "max_device_slots").and_then(|v| u32::try_from(v).ok());
+    let max_interrupters =
+        inspect_uint(xhci_node, "max_interrupters").and_then(|v| u32::try_from(v).ok());
+    let has_64_bit_addressing = inspect_bool(xhci_node, "has_64_bit_addressing");
+    let context_size_bytes =
+        inspect_uint(xhci_node, "context_size_bytes").and_then(|v| u32::try_from(v).ok());
+
+    let mut saw_interrupter = false;
+    let mut total_irqs = 0u64;
+    let mut total_event_trbs = 0u64;
+    let mut port_status_change_events = 0u64;
+    let mut host_controller_events = 0u64;
+    let mut devices = std::collections::BTreeMap::new();
+
+    for child in &xhci_node.children {
+        if child.name.strip_prefix("Interrupter ").is_some_and(|s| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
+        }) {
+            saw_interrupter = true;
+            total_irqs = total_irqs.saturating_add(inspect_uint(child, "Total IRQs").unwrap_or(0));
+            total_event_trbs = total_event_trbs
+                .saturating_add(inspect_uint(child, "Total Event TRBs").unwrap_or(0));
+            if let Some(events) = child.get_child("Events") {
+                port_status_change_events = port_status_change_events
+                    .saturating_add(inspect_uint(events, "PortStatusChangeEvent").unwrap_or(0));
+                host_controller_events = host_controller_events
+                    .saturating_add(inspect_uint(events, "HostControllerEvent").unwrap_or(0));
+            }
+        } else if let Some(slot_id) = child
+            .name
+            .strip_prefix("Device ")
+            .filter(|s| {
+                !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+            })
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|id| (1..=usb_policy::MAX_HOST_DEVICES).contains(id))
+        {
+            devices.entry(slot_id).or_insert_with(|| usb_policy::HostDeviceInfo {
+                slot_id: Some(slot_id),
+                vendor_id: inspect_hex_u16(child, "Vendor ID"),
+                product_id: inspect_hex_u16(child, "Product ID"),
+                ..Default::default()
+            });
+        }
+    }
+
+    if hci_version.is_none()
+        && max_ports.is_none()
+        && max_device_slots.is_none()
+        && max_interrupters.is_none()
+        && has_64_bit_addressing.is_none()
+        && context_size_bytes.is_none()
+        && !saw_interrupter
+        && devices.is_empty()
+    {
+        return None;
+    }
+
+    Some(usb_policy::XhciHealth {
+        status: Some(usb_policy::FunctionStatus::Connected),
+        hci_version,
+        max_ports,
+        max_device_slots,
+        max_interrupters,
+        has_64_bit_addressing,
+        context_size_bytes,
+        total_irqs: saw_interrupter.then_some(total_irqs),
+        total_event_trbs: saw_interrupter.then_some(total_event_trbs),
+        port_status_change_events: saw_interrupter.then_some(port_status_change_events),
+        host_controller_events: saw_interrupter.then_some(host_controller_events),
+        devices: Some(devices.into_values().collect()),
+        ..Default::default()
+    })
+}
+
+fn truncate_id_bytes(id: &str) -> String {
+    let max_bytes = usb_policy::MAX_ID_LENGTH as usize;
+    if id.len() <= max_bytes {
+        return id.to_string();
+    }
+    let mut end = max_bytes;
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    id[..end].to_string()
+}
+
+fn collect_xhci_controllers<'a>(
+    snapshots: impl IntoIterator<Item = (&'a str, &'a DiagnosticsHierarchy)>,
+) -> Vec<usb_policy::ControllerHealth> {
+    let mut controllers: Vec<(&'a str, usb_policy::XhciHealth)> = snapshots
+        .into_iter()
+        .filter_map(|(moniker, payload)| {
+            let health = parse_xhci_health_from_hierarchy(payload)?;
+            Some((moniker, health))
+        })
+        .collect();
+    controllers.sort_by(|(moniker_a, health_a), (moniker_b, health_b)| {
+        let a_count = health_a.devices.as_ref().map_or(0, Vec::len);
+        let b_count = health_b.devices.as_ref().map_or(0, Vec::len);
+        b_count.cmp(&a_count).then_with(|| moniker_a.cmp(moniker_b))
+    });
+    controllers.truncate(usb_policy::MAX_CONTROLLERS as usize);
+    controllers
+        .into_iter()
+        .map(|(moniker, health)| usb_policy::ControllerHealth {
+            id: (!moniker.is_empty()).then(|| truncate_id_bytes(moniker)),
+            details: Some(usb_policy::ControllerDetails::Xhci(health)),
+            ..Default::default()
+        })
+        .collect()
+}
+
+async fn fetch_xhci_controllers_with_archive(
+    archive: Option<fdiagnostics::ArchiveAccessorProxy>,
+) -> Vec<usb_policy::ControllerHealth> {
+    let snapshot_fut = async {
+        let mut reader = ArchiveReader::inspect();
+        if let Some(proxy) = archive {
+            reader.with_archive(proxy);
+        }
+        reader
+            .add_selector(XHCI_INSPECT_SELECTOR)
+            .retry(RetryConfig::never())
+            .with_batch_retrieval_timeout_seconds(XHCI_BATCH_RETRIEVAL_TIMEOUT_SECONDS);
+        reader.snapshot().await
+    };
+    // With RetryConfig::never(), an unrouted optional ArchiveAccessor fails with
+    // ConnectToArchive, or StreamDiagnostics/GetNextCall(ClientChannelClosed).
+    let snapshots = match snapshot_fut
+        .map(Some)
+        .on_timeout(fuchsia_async::MonotonicInstant::after(INSPECT_SNAPSHOT_TIMEOUT), || None)
+        .await
+    {
+        Some(Ok(snapshots)) => snapshots,
+        Some(Err(e)) => {
+            match &e {
+                diagnostics_reader::Error::ConnectToArchive(_) => {
+                    debug!(
+                        "ArchiveAccessor unavailable for xHCI Inspect ({XHCI_INSPECT_SELECTOR}): {e:?}"
+                    );
+                }
+                diagnostics_reader::Error::StreamDiagnostics(fidl_err)
+                | diagnostics_reader::Error::GetNextCall(fidl_err)
+                    if fidl_err.is_closed() =>
+                {
+                    debug!(
+                        "ArchiveAccessor closed for xHCI Inspect ({XHCI_INSPECT_SELECTOR}): {e:?}"
+                    );
+                }
+                _ => {
+                    warn!("Failed to snapshot xHCI Inspect ({XHCI_INSPECT_SELECTOR}): {e:?}");
+                }
+            }
+            return Vec::new();
+        }
+        None => {
+            warn!("Timed out snapshotting xHCI Inspect ({XHCI_INSPECT_SELECTOR})");
+            return Vec::new();
+        }
+    };
+    collect_xhci_controllers(snapshots.iter().filter_map(|s| {
+        if let Some(errors) = s.metadata.errors.as_ref().filter(|e| !e.is_empty()) {
+            warn!("xHCI Inspect snapshot for {} reported errors: {errors:?}", s.moniker);
+        }
+        s.payload.as_ref().map(|payload| (s.moniker.as_str(), payload))
+    }))
+}
+
+async fn fetch_xhci_controllers() -> Vec<usb_policy::ControllerHealth> {
+    fetch_xhci_controllers_with_archive(None).await
+}
+
+fn build_ports(
+    cable_status: Option<usb_policy::CableStatus>,
+    data_role: Option<DataRole>,
+) -> Option<Vec<usb_policy::PortHealth>> {
+    if cable_status.is_none() && data_role.is_none() {
+        return None;
+    }
+    Some(vec![usb_policy::PortHealth { cable_status, data_role, ..Default::default() }])
+}
+
+fn opt_controllers(
+    mut controllers: Vec<usb_policy::ControllerHealth>,
+) -> Option<Vec<usb_policy::ControllerHealth>> {
+    if controllers.is_empty() {
+        return None;
+    }
+    controllers.truncate(usb_policy::MAX_CONTROLLERS as usize);
+    Some(controllers)
+}
+
+async fn build_health_report_with_deps<FXhci, FXhciFut, FGetCfg, FGetCfgFut>(
+    shared_state: &Arc<UsbPolicySharedState>,
+    fetch_xhci: FXhci,
+    get_configuration: FGetCfg,
+) -> usb_policy::HealthReport
+where
+    FXhci: FnOnce() -> FXhciFut,
+    FXhciFut: futures::Future<Output = Vec<usb_policy::ControllerHealth>>,
+    FGetCfg: FnOnce() -> FGetCfgFut,
+    FGetCfgFut: futures::Future<
+            Output = Result<
+                (peripheral::DeviceDescriptor, Vec<Vec<peripheral::FunctionDescriptor>>),
+                zx::Status,
+            >,
+        >,
+{
+    let mut active_role = shared_state.policy_inspect().active_role();
+    if active_role == Some(DataRole::Host) {
+        let xhci_controllers = fetch_xhci().await;
+        return usb_policy::HealthReport {
+            ports: build_ports(Some(usb_policy::CableStatus::Connected), active_role),
+            controllers: opt_controllers(xhci_controllers),
+            ..Default::default()
+        };
+    }
+
+    let mut controller = shared_state.get_controller();
+    if controller.is_none() && active_role == Some(DataRole::None) {
+        let xhci_controllers = fetch_xhci().await;
+        return usb_policy::HealthReport {
+            ports: build_ports(Some(usb_policy::CableStatus::Disconnected), active_role),
+            controllers: opt_controllers(xhci_controllers),
+            ..Default::default()
+        };
+    }
+
+    let (xhci_controllers, config_result) =
+        if controller.is_none() && active_role != Some(DataRole::Device) {
+            // Boards like VIM3 pair dwc2 + usb-peripheral with xhci and have no RoleService or
+            // policy.Service. Query xhci and peripheral configuration concurrently so dual-controller
+            // boards preserve peripheral functions alongside xhci, while host-only boards fall back
+            // to xhci-only if configuration is unavailable.
+            let (fetched_xhci, fetched_config) = futures::join!(fetch_xhci(), get_configuration());
+            // Re-read after awaiting so a peripheral controller or role update that arrived
+            // concurrently is reflected consistently with the returned report.
+            active_role = shared_state.policy_inspect().active_role();
+            controller = shared_state.get_controller();
+
+            if active_role == Some(DataRole::Host) {
+                return usb_policy::HealthReport {
+                    ports: build_ports(Some(usb_policy::CableStatus::Connected), active_role),
+                    controllers: opt_controllers(fetched_xhci),
+                    ..Default::default()
+                };
+            }
+            if controller.is_none() && active_role == Some(DataRole::None) {
+                return usb_policy::HealthReport {
+                    ports: build_ports(Some(usb_policy::CableStatus::Disconnected), active_role),
+                    controllers: opt_controllers(fetched_xhci),
+                    ..Default::default()
+                };
+            }
+            let xhci_controllers =
+                if active_role == Some(DataRole::Device) { Vec::new() } else { fetched_xhci };
+            if controller.is_none()
+                && !xhci_controllers.is_empty()
+                && matches!(fetched_config, Err(zx::Status::UNAVAILABLE | zx::Status::TIMED_OUT))
+            {
+                return usb_policy::HealthReport {
+                    ports: build_ports(None, active_role),
+                    controllers: opt_controllers(xhci_controllers),
+                    ..Default::default()
+                };
+            }
+            (xhci_controllers, fetched_config)
+        } else {
+            (Vec::new(), get_configuration().await)
+        };
+
     let (dev_state, address) = if let Some(state) = &controller {
         let current_state = state.get_state();
         (Some(current_state.device_state), Some(current_state.address))
@@ -987,7 +1306,7 @@ async fn build_health_report(shared_state: &Arc<UsbPolicySharedState>) -> usb_po
         }
     });
 
-    let (adb, cdc_ethernet, vsock) = match handle_get_configuration().await {
+    let (adb, cdc_ethernet, vsock) = match config_result {
         Ok((_device_desc, config_descriptors)) => {
             collate_function_health(&config_descriptors, is_attached, is_configured)
         }
@@ -1013,15 +1332,40 @@ async fn build_health_report(shared_state: &Arc<UsbPolicySharedState>) -> usb_po
         }
     };
 
+    let mut controllers = Vec::with_capacity(1 + xhci_controllers.len());
+    controllers.push(usb_policy::ControllerHealth {
+        details: Some(usb_policy::ControllerDetails::Peripheral(usb_policy::PeripheralHealth {
+            state: dev_state,
+            address,
+            adb: Some(adb),
+            cdc_ethernet: Some(cdc_ethernet),
+            vsock: Some(vsock),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    controllers.extend(xhci_controllers);
+
     usb_policy::HealthReport {
-        state: dev_state,
-        address,
-        cable_status,
-        adb: Some(adb),
-        cdc_ethernet: Some(cdc_ethernet),
-        vsock: Some(vsock),
+        ports: build_ports(cable_status, active_role),
+        controllers: opt_controllers(controllers),
         ..Default::default()
     }
+}
+
+async fn build_health_report_with_xhci<F, Fut>(
+    shared_state: &Arc<UsbPolicySharedState>,
+    fetch_xhci: F,
+) -> usb_policy::HealthReport
+where
+    F: FnOnce() -> Fut,
+    Fut: futures::Future<Output = Vec<usb_policy::ControllerHealth>>,
+{
+    build_health_report_with_deps(shared_state, fetch_xhci, handle_get_configuration).await
+}
+
+async fn build_health_report(shared_state: &Arc<UsbPolicySharedState>) -> usb_policy::HealthReport {
+    build_health_report_with_xhci(shared_state, fetch_xhci_controllers).await
 }
 
 async fn run_health_server(
@@ -1584,12 +1928,27 @@ mod tests {
             Ok(r) => r,
             Err(e) => return Err(format_err!("Health report error: {:?}", e)),
         };
-        assert_eq!(report.state, Some(DeviceState::Attached));
-        assert_eq!(report.address, Some(42));
-        assert_eq!(report.cable_status, Some(usb_policy::CableStatus::Connected));
-        assert!(report.adb.is_some());
-        assert!(report.cdc_ethernet.is_some());
-        assert!(report.vsock.is_some());
+        let port = report
+            .ports
+            .as_deref()
+            .and_then(|ports| ports.first())
+            .ok_or_else(|| format_err!("expected port health"))?;
+        let peripheral = report
+            .controllers
+            .as_deref()
+            .and_then(|controllers| {
+                controllers.iter().find_map(|c| match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+        assert_eq!(peripheral.state, Some(DeviceState::Attached));
+        assert_eq!(peripheral.address, Some(42));
+        assert_eq!(port.cable_status, Some(usb_policy::CableStatus::Connected));
+        assert!(peripheral.adb.is_some());
+        assert!(peripheral.cdc_ethernet.is_some());
+        assert!(peripheral.vsock.is_some());
         Ok(())
     }
 
@@ -1613,9 +1972,24 @@ mod tests {
             Ok(r) => r,
             Err(e) => return Err(format_err!("Health report error: {:?}", e)),
         };
-        assert_eq!(report.state, Some(DeviceState::Configured));
-        assert_eq!(report.address, Some(22));
-        assert_eq!(report.cable_status, Some(usb_policy::CableStatus::Connected));
+        let port = report
+            .ports
+            .as_deref()
+            .and_then(|ports| ports.first())
+            .ok_or_else(|| format_err!("expected port health"))?;
+        let peripheral = report
+            .controllers
+            .as_deref()
+            .and_then(|controllers| {
+                controllers.iter().find_map(|c| match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+        assert_eq!(peripheral.state, Some(DeviceState::Configured));
+        assert_eq!(peripheral.address, Some(22));
+        assert_eq!(port.cable_status, Some(usb_policy::CableStatus::Connected));
         Ok(())
     }
 
@@ -1639,9 +2013,24 @@ mod tests {
             Ok(r) => r,
             Err(e) => return Err(format_err!("Health report error: {:?}", e)),
         };
-        assert_eq!(report.state, Some(DeviceState::NotAttached));
-        assert_eq!(report.address, Some(0));
-        assert_eq!(report.cable_status, Some(usb_policy::CableStatus::Disconnected));
+        let port = report
+            .ports
+            .as_deref()
+            .and_then(|ports| ports.first())
+            .ok_or_else(|| format_err!("expected port health"))?;
+        let peripheral = report
+            .controllers
+            .as_deref()
+            .and_then(|controllers| {
+                controllers.iter().find_map(|c| match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+        assert_eq!(peripheral.state, Some(DeviceState::NotAttached));
+        assert_eq!(peripheral.address, Some(0));
+        assert_eq!(port.cable_status, Some(usb_policy::CableStatus::Disconnected));
         Ok(())
     }
 
@@ -1684,9 +2073,19 @@ mod tests {
             Ok(r) => r,
             Err(e) => return Err(format_err!("Health report error: {:?}", e)),
         };
-        assert_eq!(report.state, None);
-        assert_eq!(report.address, None);
-        assert_eq!(report.cable_status, None);
+        let peripheral = report
+            .controllers
+            .as_deref()
+            .and_then(|controllers| {
+                controllers.iter().find_map(|c| match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+        assert_eq!(peripheral.state, None);
+        assert_eq!(peripheral.address, None);
+        assert_eq!(report.ports, None);
         Ok(())
     }
 
@@ -5537,5 +5936,1044 @@ mod tests {
         });
         assert!(exec.run_until_stalled(&mut check_host).is_ready());
         Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_parse_xhci_health_from_hierarchy() {
+        let empty = DiagnosticsHierarchy::new_root();
+        assert_eq!(parse_xhci_health_from_hierarchy(&empty), None);
+
+        let empty_xhci = DiagnosticsHierarchy::new(
+            "root",
+            vec![],
+            vec![DiagnosticsHierarchy::new("usb-xhci", vec![], vec![])],
+        );
+        assert_eq!(parse_xhci_health_from_hierarchy(&empty_xhci), None);
+
+        let xhci = DiagnosticsHierarchy::new(
+            "usb-xhci",
+            vec![
+                Property::Uint("hci_version".to_string(), 0x0110),
+                Property::Uint("max_ports".to_string(), 4),
+                Property::Uint("max_device_slots".to_string(), 32),
+                Property::Uint("max_interrupters".to_string(), 2),
+                Property::Bool("has_64_bit_addressing".to_string(), true),
+                Property::Uint("context_size_bytes".to_string(), 64),
+            ],
+            vec![
+                DiagnosticsHierarchy::new(
+                    "Interrupter 0",
+                    vec![
+                        Property::Uint("Total IRQs".to_string(), 100),
+                        Property::Uint("Total Event TRBs".to_string(), 250),
+                    ],
+                    vec![DiagnosticsHierarchy::new(
+                        "Events",
+                        vec![
+                            Property::Uint("PortStatusChangeEvent".to_string(), 3),
+                            Property::Uint("HostControllerEvent".to_string(), 1),
+                        ],
+                        vec![],
+                    )],
+                ),
+                DiagnosticsHierarchy::new(
+                    "Interrupter 1",
+                    vec![
+                        Property::Uint("Total IRQs".to_string(), 25),
+                        Property::Uint("Total Event TRBs".to_string(), 50),
+                    ],
+                    vec![],
+                ),
+                DiagnosticsHierarchy::new(
+                    "Device 10",
+                    vec![
+                        Property::String("Vendor ID".to_string(), "18d1".to_string()),
+                        Property::String("Product ID".to_string(), "4ee7".to_string()),
+                    ],
+                    vec![],
+                ),
+                DiagnosticsHierarchy::new(
+                    "Device 2",
+                    vec![
+                        Property::String("Vendor ID".to_string(), "0x046d".to_string()),
+                        Property::String("Product ID".to_string(), "0xc52b".to_string()),
+                    ],
+                    vec![],
+                ),
+            ],
+        );
+        let root = DiagnosticsHierarchy::new("root", vec![], vec![xhci]);
+        let parsed = parse_xhci_health_from_hierarchy(&root);
+        assert_eq!(
+            parsed,
+            Some(usb_policy::XhciHealth {
+                status: Some(usb_policy::FunctionStatus::Connected),
+                hci_version: Some(0x0110),
+                max_ports: Some(4),
+                max_device_slots: Some(32),
+                max_interrupters: Some(2),
+                has_64_bit_addressing: Some(true),
+                context_size_bytes: Some(64),
+                total_irqs: Some(125),
+                total_event_trbs: Some(300),
+                port_status_change_events: Some(3),
+                host_controller_events: Some(1),
+                devices: Some(vec![
+                    usb_policy::HostDeviceInfo {
+                        slot_id: Some(2),
+                        vendor_id: Some(0x046d),
+                        product_id: Some(0xc52b),
+                        ..Default::default()
+                    },
+                    usb_policy::HostDeviceInfo {
+                        slot_id: Some(10),
+                        vendor_id: Some(0x18d1),
+                        product_id: Some(0x4ee7),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_xhci_inspect_selector_is_valid() -> anyhow::Result<()> {
+        use selectors::SelectorExt as _;
+
+        let selector = selectors::parse_verbose(XHCI_INSPECT_SELECTOR)?;
+        for matching_moniker in [
+            "bootstrap/boot-drivers:dev.sys.platform.xhci",
+            "bootstrap/base-drivers:dev.sys.pci.00_14_0",
+            "bootstrap/full-drivers:xhci",
+        ] {
+            let moniker = diagnostics_data::ExtendedMoniker::parse_str(matching_moniker)?;
+            assert!(
+                moniker.match_against_selectors_and_tree_name("xhci", [&selector]).next().is_some(),
+                "expected {matching_moniker} with tree xhci to match {XHCI_INSPECT_SELECTOR}"
+            );
+            assert!(
+                moniker.match_against_selectors_and_tree_name("root", [&selector]).next().is_none(),
+                "expected {matching_moniker} with tree root to be rejected"
+            );
+        }
+
+        for unrelated_moniker in
+            ["core/usb-policy", "bootstrap/usb-policy", "bootstrap/boot-drivers"]
+        {
+            let moniker = diagnostics_data::ExtendedMoniker::parse_str(unrelated_moniker)?;
+            assert!(
+                moniker.match_against_selectors_and_tree_name("xhci", [&selector]).next().is_none(),
+                "expected unrelated moniker {unrelated_moniker} to be rejected"
+            );
+        }
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_parse_xhci_health_rejects_invalid_slots_hex_and_overflow() {
+        let mut children = vec![
+            DiagnosticsHierarchy::new("Device 0", vec![], vec![]),
+            DiagnosticsHierarchy::new("Device 01", vec![], vec![]),
+            DiagnosticsHierarchy::new("Device +1", vec![], vec![]),
+            DiagnosticsHierarchy::new("Device 256", vec![], vec![]),
+            DiagnosticsHierarchy::new("Device foo", vec![], vec![]),
+            DiagnosticsHierarchy::new(
+                "Interrupter bar",
+                vec![Property::Uint("Total IRQs".to_string(), 99)],
+                vec![],
+            ),
+            DiagnosticsHierarchy::new(
+                "Interrupter +0",
+                vec![Property::Uint("Total IRQs".to_string(), 88)],
+                vec![],
+            ),
+        ];
+        // Insert valid slots in descending order, including duplicate slot 1 and mixed hex inputs,
+        // verifying deduplication and sorting retain slot 255 without exceeding MAX_HOST_DEVICES.
+        for slot in (1..=usb_policy::MAX_HOST_DEVICES).rev() {
+            let (vid, pid) = match slot {
+                1 => (" 0X18D1 ", " 4ee7 "),
+                2 => ("+18d1", "0x+1000"),
+                3 => ("zzzz", "0x10000"),
+                _ => ("18d1", "0001"),
+            };
+            children.push(DiagnosticsHierarchy::new(
+                format!("Device {slot}"),
+                vec![
+                    Property::String("Vendor ID".to_string(), vid.to_string()),
+                    Property::String("Product ID".to_string(), pid.to_string()),
+                ],
+                vec![],
+            ));
+        }
+        // Push a duplicate slot 1 to exceed MAX_HOST_DEVICES (256 total valid nodes); deduplication
+        // must keep the first slot 1 entry and preserve slot 255.
+        children.push(DiagnosticsHierarchy::new(
+            "Device 1",
+            vec![
+                Property::String("Vendor ID".to_string(), "18d1".to_string()),
+                Property::String("Product ID".to_string(), "ffff".to_string()),
+            ],
+            vec![],
+        ));
+
+        let xhci = DiagnosticsHierarchy::new(
+            "usb-xhci",
+            vec![
+                Property::Uint("hci_version".to_string(), u64::from(u16::MAX) + 1),
+                Property::Uint("max_ports".to_string(), u64::from(u32::MAX) + 1),
+                Property::Int("max_device_slots".to_string(), -5),
+            ],
+            children,
+        );
+        let root = DiagnosticsHierarchy::new("root", vec![], vec![xhci]);
+        let Some(parsed) = parse_xhci_health_from_hierarchy(&root) else {
+            panic!("expected Some(XhciHealth)");
+        };
+        assert_eq!(parsed.hci_version, None);
+        assert_eq!(parsed.max_ports, None);
+        assert_eq!(parsed.max_device_slots, None);
+        assert_eq!(parsed.total_irqs, None);
+        let Some(devices) = parsed.devices else {
+            panic!("expected devices list");
+        };
+        assert_eq!(devices.len(), usb_policy::MAX_HOST_DEVICES as usize);
+        assert_eq!(
+            devices.first(),
+            Some(&usb_policy::HostDeviceInfo {
+                slot_id: Some(1),
+                vendor_id: Some(0x18d1),
+                product_id: Some(0x4ee7),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            devices.get(1),
+            Some(&usb_policy::HostDeviceInfo {
+                slot_id: Some(2),
+                vendor_id: None,
+                product_id: None,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            devices.get(2),
+            Some(&usb_policy::HostDeviceInfo {
+                slot_id: Some(3),
+                vendor_id: None,
+                product_id: None,
+                ..Default::default()
+            })
+        );
+        assert_eq!(devices.last().and_then(|d| d.slot_id), Some(usb_policy::MAX_HOST_DEVICES));
+    }
+
+    fn single_port(report: &usb_policy::HealthReport) -> Option<&usb_policy::PortHealth> {
+        match report.ports.as_deref() {
+            Some([port]) => Some(port),
+            _ => None,
+        }
+    }
+
+    fn peripheral_health(
+        report: &usb_policy::HealthReport,
+    ) -> Option<&usb_policy::PeripheralHealth> {
+        report.controllers.as_deref()?.iter().find_map(|c| match c.details.as_ref() {
+            Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+            _ => None,
+        })
+    }
+
+    fn xhci_controllers(
+        report: &usb_policy::HealthReport,
+    ) -> Vec<(Option<&str>, &usb_policy::XhciHealth)> {
+        report
+            .controllers
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|c| match c.details.as_ref() {
+                Some(usb_policy::ControllerDetails::Xhci(x)) => Some((c.id.as_deref(), x)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn xhci_controller(id: &str, health: usb_policy::XhciHealth) -> usb_policy::ControllerHealth {
+        usb_policy::ControllerHealth {
+            id: Some(id.to_string()),
+            details: Some(usb_policy::ControllerDetails::Xhci(health)),
+            ..Default::default()
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_collect_xhci_controllers_orders_all_and_enforces_fidl_bounds() {
+        let idle_a = DiagnosticsHierarchy::new(
+            "root",
+            vec![],
+            vec![DiagnosticsHierarchy::new(
+                "usb-xhci",
+                vec![Property::Uint("hci_version".to_string(), 0x0100)],
+                vec![],
+            )],
+        );
+        let idle_b = DiagnosticsHierarchy::new(
+            "root",
+            vec![],
+            vec![DiagnosticsHierarchy::new(
+                "usb-xhci",
+                vec![Property::Uint("hci_version".to_string(), 0x0120)],
+                vec![],
+            )],
+        );
+        let busy = DiagnosticsHierarchy::new(
+            "root",
+            vec![],
+            vec![DiagnosticsHierarchy::new(
+                "usb-xhci",
+                vec![Property::Uint("hci_version".to_string(), 0x0110)],
+                vec![DiagnosticsHierarchy::new(
+                    "Device 1",
+                    vec![
+                        Property::String("Vendor ID".to_string(), "18d1".to_string()),
+                        Property::String("Product ID".to_string(), "a001".to_string()),
+                    ],
+                    vec![],
+                )],
+            )],
+        );
+
+        let collected = collect_xhci_controllers([
+            ("bootstrap/boot-drivers:b", &idle_b),
+            ("bootstrap/boot-drivers:a", &idle_a),
+            ("bootstrap/boot-drivers:c", &busy),
+        ]);
+        assert_eq!(collected.len(), 3);
+        let summary: Vec<(Option<&str>, Option<u16>)> = collected
+            .iter()
+            .map(|c| {
+                let ver = match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Xhci(x)) => x.hci_version,
+                    _ => None,
+                };
+                (c.id.as_deref(), ver)
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some("bootstrap/boot-drivers:c"), Some(0x0110)),
+                (Some("bootstrap/boot-drivers:a"), Some(0x0100)),
+                (Some("bootstrap/boot-drivers:b"), Some(0x0120)),
+            ]
+        );
+
+        // Long UTF-8 moniker is truncated on a character boundary to <= MAX_ID_LENGTH bytes.
+        let long_utf8 =
+            format!("{}\u{00e9}tail", "a".repeat(usb_policy::MAX_ID_LENGTH as usize - 1));
+        let truncated = collect_xhci_controllers([(long_utf8.as_str(), &idle_a)]);
+        assert_eq!(truncated.len(), 1);
+        let truncated_id = truncated.first().and_then(|c| c.id.as_deref()).unwrap_or("");
+        assert_eq!(truncated_id.len(), usb_policy::MAX_ID_LENGTH as usize - 1);
+        assert!(truncated_id.bytes().all(|b| b == b'a'));
+
+        // More than MAX_CONTROLLERS snapshots are capped to MAX_CONTROLLERS.
+        let many_monikers: Vec<String> = (0..(usb_policy::MAX_CONTROLLERS + 4))
+            .map(|i| format!("bootstrap/boot-drivers:xhci-{i:02}"))
+            .collect();
+        let capped = collect_xhci_controllers(many_monikers.iter().map(|m| (m.as_str(), &idle_a)));
+        assert_eq!(capped.len(), usb_policy::MAX_CONTROLLERS as usize);
+        assert_eq!(
+            capped.first().and_then(|c| c.id.as_deref()),
+            Some("bootstrap/boot-drivers:xhci-00")
+        );
+    }
+
+    fn assert_xhci_stream_parameters(stream_parameters: &fdiagnostics::StreamParameters) {
+        assert_eq!(stream_parameters.stream_mode, Some(fdiagnostics::StreamMode::Snapshot));
+        assert_eq!(stream_parameters.data_type, Some(fdiagnostics::DataType::Inspect));
+        assert_eq!(
+            stream_parameters.client_selector_configuration,
+            Some(fdiagnostics::ClientSelectorConfiguration::Selectors(vec![
+                fdiagnostics::SelectorArgument::RawSelector(XHCI_INSPECT_SELECTOR.to_string()),
+            ]))
+        );
+        assert_eq!(
+            stream_parameters
+                .performance_configuration
+                .as_ref()
+                .and_then(|p| p.batch_retrieval_timeout_seconds),
+            Some(XHCI_BATCH_RETRIEVAL_TIMEOUT_SECONDS)
+        );
+        assert_eq!(
+            stream_parameters
+                .performance_configuration
+                .as_ref()
+                .and_then(|p| p.max_aggregate_content_size_bytes),
+            None
+        );
+    }
+
+    fn spawn_fake_xhci_archive(
+        json_payload: &'static str,
+    ) -> (fdiagnostics::ArchiveAccessorProxy, fasync::Task<()>) {
+        let (proxy, mut stream) = create_proxy_and_stream::<fdiagnostics::ArchiveAccessorMarker>();
+        let task = fasync::Task::local(async move {
+            while let Some(Ok(req)) = stream.next().await {
+                if let fdiagnostics::ArchiveAccessorRequest::StreamDiagnostics {
+                    stream_parameters,
+                    result_stream,
+                    ..
+                } = req
+                {
+                    assert_xhci_stream_parameters(&stream_parameters);
+                    let mut iter_stream = result_stream.into_stream();
+                    let mut sent = false;
+                    while let Some(Ok(iter_req)) = iter_stream.next().await {
+                        match iter_req {
+                            fdiagnostics::BatchIteratorRequest::WaitForReady { responder } => {
+                                let _ = responder.send();
+                            }
+                            fdiagnostics::BatchIteratorRequest::GetNext { responder } => {
+                                if sent {
+                                    let _ = responder.send(Ok(Vec::new()));
+                                    continue;
+                                }
+                                sent = true;
+                                let bytes = json_payload.as_bytes();
+                                let Ok(vmo) = zx::Vmo::create(bytes.len() as u64) else {
+                                    return;
+                                };
+                                if vmo.write(bytes, 0).is_err() {
+                                    return;
+                                }
+                                let buf =
+                                    fidl_fuchsia_mem::Buffer { vmo, size: bytes.len() as u64 };
+                                let _ = responder
+                                    .send(Ok(vec![fdiagnostics::FormattedContent::Json(buf)]));
+                            }
+                            fdiagnostics::BatchIteratorRequest::_UnknownMethod { .. } => {}
+                        }
+                    }
+                }
+            }
+        });
+        (proxy, task)
+    }
+
+    #[fuchsia::test]
+    async fn test_fetch_xhci_controllers_valid_closed_and_error_snapshots() {
+        let valid_json = r#"[{
+            "moniker": "bootstrap/boot-drivers:xhci",
+            "version": 1,
+            "data_source": "Inspect",
+            "metadata": { "component_url": "fuchsia-boot:///xhci", "name": "xhci", "timestamp": 0 },
+            "payload": {
+                "root": {
+                    "usb-xhci": {
+                        "hci_version": 272,
+                        "max_ports": 4,
+                        "max_device_slots": 32,
+                        "Device 1": { "Vendor ID": "18d1", "Product ID": "4ee7" }
+                    }
+                }
+            }
+        }]"#;
+        let (valid_proxy, _valid_task) = spawn_fake_xhci_archive(valid_json);
+        let parsed = fetch_xhci_controllers_with_archive(Some(valid_proxy)).await;
+        assert_eq!(
+            parsed,
+            vec![xhci_controller(
+                "bootstrap/boot-drivers:xhci",
+                usb_policy::XhciHealth {
+                    status: Some(usb_policy::FunctionStatus::Connected),
+                    hci_version: Some(0x0110),
+                    max_ports: Some(4),
+                    max_device_slots: Some(32),
+                    devices: Some(vec![usb_policy::HostDeviceInfo {
+                        slot_id: Some(1),
+                        vendor_id: Some(0x18d1),
+                        product_id: Some(0x4ee7),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            )]
+        );
+
+        // Closed ArchiveAccessor channel returns an empty vector cleanly.
+        let (closed_proxy, server_end) =
+            fidl::endpoints::create_proxy::<fdiagnostics::ArchiveAccessorMarker>();
+        drop(server_end);
+        assert!(fetch_xhci_controllers_with_archive(Some(closed_proxy)).await.is_empty());
+
+        // Closed BatchIterator channel returns an empty vector cleanly.
+        let (iter_drop_proxy, mut iter_drop_stream) =
+            create_proxy_and_stream::<fdiagnostics::ArchiveAccessorMarker>();
+        let _iter_drop_task = fasync::Task::local(async move {
+            if let Some(Ok(fdiagnostics::ArchiveAccessorRequest::StreamDiagnostics {
+                result_stream,
+                ..
+            })) = iter_drop_stream.next().await
+            {
+                drop(result_stream);
+            }
+        });
+        assert!(fetch_xhci_controllers_with_archive(Some(iter_drop_proxy)).await.is_empty());
+
+        // Snapshot with payload: None and metadata.errors logs and skips, returning empty alone or
+        // returning valid sibling snapshots when present.
+        let errored_only_json = r#"[{
+            "moniker": "bootstrap/boot-drivers:broken",
+            "version": 1,
+            "data_source": "Inspect",
+            "metadata": {
+                "component_url": "fuchsia-boot:///xhci",
+                "name": "xhci",
+                "timestamp": 0,
+                "errors": ["Timed out reading component"]
+            },
+            "payload": null
+        }]"#;
+        let (err_proxy, _err_task) = spawn_fake_xhci_archive(errored_only_json);
+        assert!(fetch_xhci_controllers_with_archive(Some(err_proxy)).await.is_empty());
+
+        let mixed_json = r#"[
+            {
+                "moniker": "bootstrap/boot-drivers:broken",
+                "version": 1,
+                "data_source": "Inspect",
+                "metadata": {
+                    "component_url": "fuchsia-boot:///xhci",
+                    "name": "xhci",
+                    "timestamp": 0,
+                    "errors": ["Read error"]
+                },
+                "payload": null
+            },
+            {
+                "moniker": "bootstrap/boot-drivers:healthy-a",
+                "version": 1,
+                "data_source": "Inspect",
+                "metadata": { "component_url": "fuchsia-boot:///xhci", "name": "xhci", "timestamp": 0 },
+                "payload": { "root": { "usb-xhci": { "hci_version": 256, "max_ports": 2 } } }
+            },
+            {
+                "moniker": "bootstrap/boot-drivers:healthy-b",
+                "version": 1,
+                "data_source": "Inspect",
+                "metadata": { "component_url": "fuchsia-boot:///xhci", "name": "xhci", "timestamp": 0 },
+                "payload": {
+                    "root": {
+                        "usb-xhci": {
+                            "hci_version": 272,
+                            "max_ports": 4,
+                            "Device 1": { "Vendor ID": "18d1", "Product ID": "4ee7" }
+                        }
+                    }
+                }
+            }
+        ]"#;
+        let (mixed_proxy, _mixed_task) = spawn_fake_xhci_archive(mixed_json);
+        let mixed_controllers = fetch_xhci_controllers_with_archive(Some(mixed_proxy)).await;
+        assert_eq!(mixed_controllers.len(), 2);
+        assert_eq!(
+            mixed_controllers.first().and_then(|c| c.id.as_deref()),
+            Some("bootstrap/boot-drivers:healthy-b")
+        );
+        assert_eq!(
+            mixed_controllers.get(1).and_then(|c| c.id.as_deref()),
+            Some("bootstrap/boot-drivers:healthy-a")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_fetch_xhci_controllers_timeout_returns_empty() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+
+        let (proxy, mut stream) = create_proxy_and_stream::<fdiagnostics::ArchiveAccessorMarker>();
+        let (parked_tx, mut parked_rx) = fmpsc::unbounded();
+        let _archive_task = fasync::Task::local(async move {
+            if let Some(Ok(fdiagnostics::ArchiveAccessorRequest::StreamDiagnostics {
+                stream_parameters,
+                result_stream,
+                ..
+            })) = stream.next().await
+            {
+                assert_xhci_stream_parameters(&stream_parameters);
+                let mut iter_stream = result_stream.into_stream();
+                while let Some(Ok(req)) = iter_stream.next().await {
+                    if let fdiagnostics::BatchIteratorRequest::GetNext { responder } = req {
+                        let _ = parked_tx.unbounded_send(responder);
+                    }
+                }
+            }
+        });
+
+        let mut fetch_fut = Box::pin(fetch_xhci_controllers_with_archive(Some(proxy)));
+        assert!(exec.run_until_stalled(&mut fetch_fut).is_pending());
+        let _parked_responder = match exec.run_until_stalled(&mut parked_rx.next()) {
+            Poll::Ready(Some(r)) => r,
+            other => panic!("expected parked GetNext responder, got {other:?}"),
+        };
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(
+            INSPECT_SNAPSHOT_TIMEOUT.into_nanos() - 1,
+        ));
+        assert!(!exec.wake_expired_timers());
+        assert!(exec.run_until_stalled(&mut fetch_fut).is_pending());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(
+            INSPECT_SNAPSHOT_TIMEOUT.into_nanos(),
+        ));
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut fetch_fut), Poll::Ready(Vec::new()));
+    }
+
+    fn test_peripheral_device_desc() -> peripheral::DeviceDescriptor {
+        peripheral::DeviceDescriptor {
+            bcd_usb: 0x0200,
+            b_device_class: 0,
+            b_device_sub_class: 0,
+            b_device_protocol: 0,
+            b_max_packet_size0: 64,
+            id_vendor: 0x18d1,
+            id_product: 0xa022,
+            bcd_device: 0x0100,
+            manufacturer: "Test".to_string(),
+            product: "Test".to_string(),
+            serial: "123".to_string(),
+            b_num_configurations: 1,
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_host_role_omits_peripheral_and_includes_xhci() {
+        let (controller_proxy, _) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        // Even if a stale peripheral controller is momentarily still present during role swap,
+        // Host role omits peripheral-only fields and avoids querying peripheral configuration.
+        let controller_state = Arc::new(controller::ControllerState::new(
+            controller_proxy,
+            DeviceState::Configured,
+            9,
+            &fuchsia_inspect::Node::default(),
+        ));
+        shared_state.set_controller(controller_state);
+        shared_state.policy_inspect().record_role_if_changed(DataRole::Host);
+
+        let fake_xhci = usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            hci_version: Some(0x0110),
+            max_ports: Some(2),
+            max_device_slots: Some(32),
+            devices: Some(vec![usb_policy::HostDeviceInfo {
+                slot_id: Some(1),
+                vendor_id: Some(0x18d1),
+                product_id: Some(0x4ee7),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let expected = fake_xhci.clone();
+
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async move { vec![xhci_controller("bootstrap/boot-drivers:xhci", fake_xhci)] },
+            || async { panic!("get_configuration must not be called in Host role") },
+        )
+        .await;
+        assert_eq!(single_port(&report).and_then(|p| p.data_role), Some(DataRole::Host));
+        assert_eq!(
+            single_port(&report).and_then(|p| p.cable_status),
+            Some(usb_policy::CableStatus::Connected)
+        );
+        assert_eq!(peripheral_health(&report), None);
+        assert_eq!(
+            xhci_controllers(&report),
+            vec![(Some("bootstrap/boot-drivers:xhci"), &expected)]
+        );
+
+        let unbound_report =
+            build_health_report_with_xhci(&shared_state, || async { Vec::new() }).await;
+        assert_eq!(single_port(&unbound_report).and_then(|p| p.data_role), Some(DataRole::Host));
+        assert_eq!(
+            single_port(&unbound_report).and_then(|p| p.cable_status),
+            Some(usb_policy::CableStatus::Connected)
+        );
+        assert_eq!(unbound_report.controllers, None);
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_none_role_without_controller_omits_peripheral_errors() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        shared_state.policy_inspect().record_role_if_changed(DataRole::None);
+
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async { Vec::new() },
+            || async { panic!("get_configuration must not be called in unbound None role") },
+        )
+        .await;
+        assert_eq!(single_port(&report).and_then(|p| p.data_role), Some(DataRole::None));
+        assert_eq!(
+            single_port(&report).and_then(|p| p.cable_status),
+            Some(usb_policy::CableStatus::Disconnected)
+        );
+        assert_eq!(report.controllers, None);
+
+        let fake_xhci = usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            hci_version: Some(0x0110),
+            ..Default::default()
+        };
+        let expected = fake_xhci.clone();
+        let report_with_xhci = build_health_report_with_xhci(&shared_state, || async move {
+            vec![xhci_controller("bootstrap/boot-drivers:xhci", fake_xhci)]
+        })
+        .await;
+        assert_eq!(single_port(&report_with_xhci).and_then(|p| p.data_role), Some(DataRole::None));
+        assert_eq!(
+            single_port(&report_with_xhci).and_then(|p| p.cable_status),
+            Some(usb_policy::CableStatus::Disconnected)
+        );
+        assert_eq!(peripheral_health(&report_with_xhci), None);
+        assert_eq!(
+            xhci_controllers(&report_with_xhci),
+            vec![(Some("bootstrap/boot-drivers:xhci"), &expected)]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_none_role_with_bound_controller_skips_xhci() {
+        let (controller_proxy, _) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let controller_state = Arc::new(controller::ControllerState::new(
+            controller_proxy,
+            DeviceState::NotAttached,
+            0,
+            &fuchsia_inspect::Node::default(),
+        ));
+        shared_state.set_controller(controller_state);
+        shared_state.policy_inspect().record_role_if_changed(DataRole::None);
+
+        let configs = vec![vec![peripheral::FunctionDescriptor {
+            interface_class: 255,
+            interface_subclass: 0x42,
+            interface_protocol: 0x01,
+        }]];
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async { panic!("fetch_xhci must not be called when controller is bound") },
+            || async move { Ok((test_peripheral_device_desc(), configs)) },
+        )
+        .await;
+        assert_eq!(single_port(&report).and_then(|p| p.data_role), Some(DataRole::None));
+        assert_eq!(
+            single_port(&report).and_then(|p| p.cable_status),
+            Some(usb_policy::CableStatus::Disconnected)
+        );
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.state),
+            Some(DeviceState::NotAttached)
+        );
+        assert_eq!(peripheral_health(&report).and_then(|p| p.address), Some(0));
+        assert_eq!(
+            peripheral_health(&report).and_then(|p| p.adb.as_ref()).and_then(|a| a.status),
+            Some(usb_policy::FunctionStatus::Disconnected)
+        );
+        assert!(xhci_controllers(&report).is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_host_only_and_dual_controller_without_role_service() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let fake_xhci_a = usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            hci_version: Some(0x0100),
+            max_ports: Some(4),
+            ..Default::default()
+        };
+        let fake_xhci_b = usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            hci_version: Some(0x0110),
+            max_ports: Some(2),
+            ..Default::default()
+        };
+        let expected_a = fake_xhci_a.clone();
+        let expected_b = fake_xhci_b.clone();
+
+        // Host-only fallback with multiple xHCI controllers: UNAVAILABLE and TIMED_OUT omit
+        // peripheral health and keep all xHCI controllers.
+        for status in [zx::Status::UNAVAILABLE, zx::Status::TIMED_OUT] {
+            let xhci_a = expected_a.clone();
+            let xhci_b = expected_b.clone();
+            let host_only_report = build_health_report_with_deps(
+                &shared_state,
+                || async move {
+                    vec![
+                        xhci_controller("bootstrap/boot-drivers:xhci-0", xhci_a),
+                        xhci_controller("bootstrap/boot-drivers:xhci-1", xhci_b),
+                    ]
+                },
+                || async move { Err(status) },
+            )
+            .await;
+            assert_eq!(host_only_report.ports, None);
+            assert_eq!(peripheral_health(&host_only_report), None);
+            assert_eq!(
+                xhci_controllers(&host_only_report),
+                vec![
+                    (Some("bootstrap/boot-drivers:xhci-0"), &expected_a),
+                    (Some("bootstrap/boot-drivers:xhci-1"), &expected_b),
+                ]
+            );
+        }
+
+        // Dual-controller board where usb-peripheral is bound but unconfigured (BAD_STATE) or
+        // failing (INTERNAL): preserve peripheral FunctionStatus::Error alongside xHCI.
+        for status in [zx::Status::BAD_STATE, zx::Status::INTERNAL] {
+            let dual_err_xhci = expected_a.clone();
+            let err_report =
+                build_health_report_with_deps(
+                    &shared_state,
+                    || async move {
+                        vec![xhci_controller("bootstrap/boot-drivers:xhci", dual_err_xhci)]
+                    },
+                    || async move { Err(status) },
+                )
+                .await;
+            assert_eq!(err_report.ports, None);
+            assert_eq!(
+                peripheral_health(&err_report).and_then(|p| p.adb.as_ref()).and_then(|a| a.status),
+                Some(usb_policy::FunctionStatus::Error)
+            );
+            assert_eq!(
+                peripheral_health(&err_report)
+                    .and_then(|p| p.cdc_ethernet.as_ref())
+                    .and_then(|c| c.status),
+                Some(usb_policy::FunctionStatus::Error)
+            );
+            assert_eq!(
+                peripheral_health(&err_report)
+                    .and_then(|p| p.vsock.as_ref())
+                    .and_then(|v| v.status),
+                Some(usb_policy::FunctionStatus::Error)
+            );
+            assert_eq!(
+                xhci_controllers(&err_report),
+                vec![(Some("bootstrap/boot-drivers:xhci"), &expected_a)]
+            );
+        }
+
+        // Dual-controller board (e.g. VIM3 with dwc2 + usb-peripheral + xhci and no RoleService):
+        // xhci present and peripheral config succeeds -> preserve both peripheral health and xhci.
+        let dual_xhci = expected_a.clone();
+        let configs = vec![vec![peripheral::FunctionDescriptor {
+            interface_class: 255,
+            interface_subclass: 0x42,
+            interface_protocol: 0x01,
+        }]];
+        let dual_report = build_health_report_with_deps(
+            &shared_state,
+            || async move { vec![xhci_controller("bootstrap/boot-drivers:xhci", dual_xhci)] },
+            || async move { Ok((test_peripheral_device_desc(), configs)) },
+        )
+        .await;
+        assert_eq!(dual_report.ports, None);
+        assert!(peripheral_health(&dual_report).is_some());
+        assert_eq!(peripheral_health(&dual_report).and_then(|p| p.state), None);
+        assert_eq!(peripheral_health(&dual_report).and_then(|p| p.address), None);
+        assert_eq!(
+            peripheral_health(&dual_report).and_then(|p| p.adb.as_ref()).and_then(|a| a.status),
+            Some(usb_policy::FunctionStatus::Disconnected)
+        );
+        assert_eq!(
+            peripheral_health(&dual_report)
+                .and_then(|p| p.cdc_ethernet.as_ref())
+                .and_then(|c| c.status),
+            Some(usb_policy::FunctionStatus::Disabled)
+        );
+        assert_eq!(
+            peripheral_health(&dual_report).and_then(|p| p.vsock.as_ref()).and_then(|v| v.status),
+            Some(usb_policy::FunctionStatus::Disabled)
+        );
+        assert_eq!(
+            xhci_controllers(&dual_report),
+            vec![(Some("bootstrap/boot-drivers:xhci"), &expected_a)]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_unknown_role_supports_host_only_and_dual_paths() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        shared_state.policy_inspect().record_role_if_changed(DataRole::unknown());
+
+        let fake_xhci = usb_policy::XhciHealth {
+            status: Some(usb_policy::FunctionStatus::Connected),
+            hci_version: Some(0x0110),
+            ..Default::default()
+        };
+        let expected_xhci = fake_xhci.clone();
+
+        let fallback_report = build_health_report_with_deps(
+            &shared_state,
+            || async move { vec![xhci_controller("bootstrap/boot-drivers:xhci", fake_xhci)] },
+            || async { Err(zx::Status::UNAVAILABLE) },
+        )
+        .await;
+        assert_eq!(
+            single_port(&fallback_report).and_then(|p| p.data_role),
+            Some(DataRole::unknown())
+        );
+        assert_eq!(single_port(&fallback_report).and_then(|p| p.cable_status), None);
+        assert_eq!(peripheral_health(&fallback_report), None);
+        assert_eq!(
+            xhci_controllers(&fallback_report),
+            vec![(Some("bootstrap/boot-drivers:xhci"), &expected_xhci)]
+        );
+
+        let configs = vec![vec![peripheral::FunctionDescriptor {
+            interface_class: 255,
+            interface_subclass: 0x42,
+            interface_protocol: 0x01,
+        }]];
+        let dual_xhci = expected_xhci.clone();
+        let dual_report = build_health_report_with_deps(
+            &shared_state,
+            || async move { vec![xhci_controller("bootstrap/boot-drivers:xhci", dual_xhci)] },
+            || async move { Ok((test_peripheral_device_desc(), configs)) },
+        )
+        .await;
+        assert_eq!(single_port(&dual_report).and_then(|p| p.data_role), Some(DataRole::unknown()));
+        assert!(peripheral_health(&dual_report).and_then(|p| p.adb.as_ref()).is_some());
+        assert_eq!(
+            xhci_controllers(&dual_report),
+            vec![(Some("bootstrap/boot-drivers:xhci"), &expected_xhci)]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_concurrent_role_transitions_during_fetch() {
+        // 1. Concurrent transition to Host while fetch_xhci returns empty discards peripheral errors.
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let state_for_xhci = shared_state.clone();
+        let report_host = build_health_report_with_deps(
+            &shared_state,
+            move || async move {
+                state_for_xhci.policy_inspect().record_role_if_changed(DataRole::Host);
+                Vec::new()
+            },
+            || async { Err(zx::Status::UNAVAILABLE) },
+        )
+        .await;
+        assert_eq!(single_port(&report_host).and_then(|p| p.data_role), Some(DataRole::Host));
+        assert_eq!(
+            single_port(&report_host).and_then(|p| p.cable_status),
+            Some(usb_policy::CableStatus::Connected)
+        );
+        assert_eq!(report_host.controllers, None);
+
+        // 2. Concurrent transition to unbound None while fetch_xhci returns empty discards errors.
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let state_for_xhci = shared_state.clone();
+        let report_none = build_health_report_with_deps(
+            &shared_state,
+            move || async move {
+                state_for_xhci.policy_inspect().record_role_if_changed(DataRole::None);
+                Vec::new()
+            },
+            || async { Err(zx::Status::UNAVAILABLE) },
+        )
+        .await;
+        assert_eq!(single_port(&report_none).and_then(|p| p.data_role), Some(DataRole::None));
+        assert_eq!(
+            single_port(&report_none).and_then(|p| p.cable_status),
+            Some(usb_policy::CableStatus::Disconnected)
+        );
+        assert_eq!(report_none.controllers, None);
+
+        // 3. Concurrent transition to Device clears xhci controllers and keeps peripheral health.
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        let state_for_xhci = shared_state.clone();
+        let report_device = build_health_report_with_deps(
+            &shared_state,
+            move || async move {
+                state_for_xhci.policy_inspect().record_role_if_changed(DataRole::Device);
+                vec![xhci_controller(
+                    "bootstrap/boot-drivers:xhci",
+                    usb_policy::XhciHealth {
+                        status: Some(usb_policy::FunctionStatus::Connected),
+                        ..Default::default()
+                    },
+                )]
+            },
+            || async { Err(zx::Status::UNAVAILABLE) },
+        )
+        .await;
+        assert_eq!(single_port(&report_device).and_then(|p| p.data_role), Some(DataRole::Device));
+        assert!(xhci_controllers(&report_device).is_empty());
+        assert_eq!(
+            peripheral_health(&report_device).and_then(|p| p.adb.as_ref()).and_then(|a| a.status),
+            Some(usb_policy::FunctionStatus::Error)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_health_report_device_role_skips_xhci_and_clear_restore() {
+        let shared_state = Arc::new(UsbPolicySharedState::new());
+        shared_state.policy_inspect().record_role_if_changed(DataRole::Device);
+        assert_eq!(shared_state.policy_inspect().active_role(), Some(DataRole::Device));
+
+        // Even while no peripheral controller is bound yet in Device role, fetch_xhci is skipped
+        // and peripheral health remains populated instead of collapsing to a host-only view.
+        let transient_report = build_health_report_with_deps(
+            &shared_state,
+            || async { panic!("fetch_xhci must not be called in Device role") },
+            || async { Err(zx::Status::UNAVAILABLE) },
+        )
+        .await;
+        assert_eq!(
+            single_port(&transient_report).and_then(|p| p.data_role),
+            Some(DataRole::Device)
+        );
+        assert!(xhci_controllers(&transient_report).is_empty());
+        assert!(peripheral_health(&transient_report).and_then(|p| p.adb.as_ref()).is_some());
+
+        let (controller_proxy, _) = create_proxy_and_stream::<fpolicy::ControllerMarker>();
+        let controller_state = Arc::new(controller::ControllerState::new(
+            controller_proxy,
+            DeviceState::Configured,
+            12,
+            &fuchsia_inspect::Node::default(),
+        ));
+        shared_state.set_controller(controller_state);
+
+        let report = build_health_report_with_deps(
+            &shared_state,
+            || async { panic!("fetch_xhci must not be called when controller is bound") },
+            || async { Err(zx::Status::UNAVAILABLE) },
+        )
+        .await;
+        assert_eq!(single_port(&report).and_then(|p| p.data_role), Some(DataRole::Device));
+        assert_eq!(
+            single_port(&report).and_then(|p| p.cable_status),
+            Some(usb_policy::CableStatus::Connected)
+        );
+        assert_eq!(peripheral_health(&report).and_then(|p| p.state), Some(DeviceState::Configured));
+        assert_eq!(peripheral_health(&report).and_then(|p| p.address), Some(12));
+        assert!(peripheral_health(&report).and_then(|p| p.adb.as_ref()).is_some());
+        assert!(peripheral_health(&report).and_then(|p| p.cdc_ethernet.as_ref()).is_some());
+        assert!(peripheral_health(&report).and_then(|p| p.vsock.as_ref()).is_some());
+        assert!(xhci_controllers(&report).is_empty());
+
+        shared_state.policy_inspect().clear_active_role();
+        assert_eq!(shared_state.policy_inspect().active_role(), None);
+        // Reconnecting with the same role restores active_role on the fast path.
+        shared_state.policy_inspect().record_role_if_changed(DataRole::Device);
+        assert_eq!(shared_state.policy_inspect().active_role(), Some(DataRole::Device));
     }
 }

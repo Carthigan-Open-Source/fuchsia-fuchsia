@@ -1616,6 +1616,58 @@ impl delivery::DeliveryQueueProvider for Cache {
         Ok(())
     }
 
+    fn fail_range(
+        &self,
+        key: u64,
+        target_offset: u64,
+        length: u32,
+        status: zx::Status,
+    ) -> Result<(), Error> {
+        let ps = page_size();
+        if !ps.is_aligned(target_offset) || !ps.is_aligned(length as u64) {
+            bail!("FailRange offset {target_offset} and length {length} must be page-aligned");
+        }
+
+        enum FailRangeTarget {
+            Parent(Arc<CachedBlob>, zx::Status),
+            Child(Arc<ChildVmo>),
+        }
+
+        let target = {
+            let state = self.state.lock();
+            match state.blob_states_by_key.get(&key) {
+                Some(BlobState::Ready { blob, .. }) => {
+                    Some(FailRangeTarget::Parent(blob.clone(), status))
+                }
+                Some(BlobState::Failed(failed)) => {
+                    Some(FailRangeTarget::Parent(failed.blob.clone(), failed.status))
+                }
+                Some(BlobState::Opening(_)) => bail!("FailRange received for opening blob {key}"),
+                None => {
+                    if let Some(child_vmo) = state.child_vmos.get(&key).cloned() {
+                        Some(FailRangeTarget::Child(child_vmo))
+                    } else if state.is_expired_key(key) {
+                        None
+                    } else {
+                        bail!("FailRange received for unknown key {key}");
+                    }
+                }
+            }
+        };
+
+        if let Some(target) = target {
+            let (vmo, len, fail_status) = match &target {
+                FailRangeTarget::Parent(blob, s) => (&blob.vmo, blob.len, *s),
+                FailRangeTarget::Child(child) => (&child.vmo, child.len, status),
+            };
+            let page_aligned_size = ps.align_up(len).unwrap();
+            let bounded_len =
+                std::cmp::min(length as u64, page_aligned_size.saturating_sub(target_offset));
+            self.report_pager_failure(vmo, target_offset..target_offset + bounded_len, fail_status);
+        }
+        Ok(())
+    }
+
     // Verifies the incoming parent chunk and supplies the requested slice to the child VMO.
     fn deliver_child_pages(&self, data: delivery::ChildData<'_>) -> Result<(), Error> {
         if let Some(delivery) = ChildPagesDelivery::new(self, data)? {
@@ -7360,6 +7412,198 @@ mod tests {
         fasync::unblock(move || chunk1_reader.join().expect("chunk1_reader panicked")).await;
 
         drop(vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fail_range_scopes_failure_without_poisoning_blob() {
+        let chunk_len = BLOCK_SIZE;
+        let env = TestEnv::new((chunk_len * 2) as u64).await;
+        let vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        let mut sender = env.delivery_sender();
+        env.register_blob(&mut sender, chunk_len as u32).await;
+
+        // Park readers on chunk 0 and chunk 1.
+        let chunk0_reader = spawn_reader_expect_error(&vmo, 0, chunk_len, zx::Status::IO);
+        env.wait_for_page_request(0..chunk_len as u64);
+
+        let vmo_chunk1 =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo failed");
+        let expected_chunk1 = env.blob_data[chunk_len..chunk_len * 2].to_vec();
+        let chunk1_reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; chunk_len];
+            vmo_chunk1.read(&mut buf, chunk_len as u64).expect("chunk 1 read failed");
+            assert_eq!(buf, expected_chunk1);
+        });
+        env.wait_for_page_request(chunk_len as u64..(chunk_len * 2) as u64);
+
+        // Failing chunk 0 via `FailRange` unblocks `chunk0_reader` with `IO` without poisoning
+        // the cached blob or failing chunk 1.
+        sender
+            .push(
+                DeliveryCommand::FailRange {
+                    key: TEST_VMO_KEY,
+                    target_offset: 0,
+                    length: chunk_len as u32,
+                    status: zx::Status::IO,
+                }
+                .into(),
+            )
+            .expect("push FailRange failed");
+        chunk0_reader.wait_and_verify().await;
+
+        // Blob remains `Ready`: subsequent `create_vmo` succeeds.
+        let vmo2 =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("reopen must succeed");
+
+        // Delivering chunk 1 completes `chunk1_reader`.
+        let mut payload1 = sender.reserve_payload(chunk_len).expect("reserve chunk 1 payload");
+        payload1.data().copy_from_slice(&env.blob_data[chunk_len..chunk_len * 2]);
+        let off1 = payload1.offset();
+        payload1
+            .commit(
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    target_offset: chunk_len as u64,
+                    length: chunk_len as u32,
+                    offset: off1,
+                }
+                .into(),
+            )
+            .expect("commit chunk 1 Data failed");
+        fasync::unblock(move || chunk1_reader.join().expect("chunk1_reader panicked")).await;
+
+        // Retrying chunk 0 generates a new page fault and succeeds once delivered.
+        let vmo2_dup = vmo2.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate vmo2");
+        let expected_chunk0 = env.blob_data[..chunk_len].to_vec();
+        let retry_reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; chunk_len];
+            vmo2_dup.read(&mut buf, 0).expect("retry chunk 0 read failed");
+            assert_eq!(buf, expected_chunk0);
+        });
+        env.wait_for_page_request(0..chunk_len as u64);
+
+        let mut payload0 = sender.reserve_payload(chunk_len).expect("reserve chunk 0 payload");
+        payload0.data().copy_from_slice(&env.blob_data[..chunk_len]);
+        let off0 = payload0.offset();
+        payload0
+            .commit(
+                DeliveryCommand::Data {
+                    key: TEST_VMO_KEY,
+                    target_offset: 0,
+                    length: chunk_len as u32,
+                    offset: off0,
+                }
+                .into(),
+            )
+            .expect("commit chunk 0 Data failed");
+        fasync::unblock(move || retry_reader.join().expect("retry_reader panicked")).await;
+
+        drop(vmo2);
+        drop(vmo);
+        env.teardown().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_fail_range_unblocks_child_vmo_range_without_poisoning_parent() {
+        let chunk_len = BLOCK_SIZE;
+        let env = TestEnv::new((chunk_len * 2) as u64).await;
+        let parent_vmo =
+            env.pager_and_verifier.create_vmo(&env.valid_root).await.expect("create_vmo failed");
+        let mut sender = env.delivery_sender();
+        env.register_blob(&mut sender, chunk_len as u32).await;
+
+        let child_port = zx::Port::create();
+        let child_key = env.pager_and_verifier.cache.state.lock().generate_key();
+        let child_vmo = env
+            .pager_and_verifier
+            .cache
+            .pager
+            .create_vmo(zx::VmoOptions::empty(), &child_port, child_key, (chunk_len * 2) as u64)
+            .expect("create child VMO failed");
+        let child_dup =
+            child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle failed");
+        env.pager_and_verifier.cache.register_child_vmo(
+            TEST_VMO_KEY,
+            child_key,
+            child_dup,
+            (chunk_len * 2) as u64,
+        );
+
+        let child0_reader =
+            spawn_reader_expect_error(&child_vmo, 0, chunk_len, zx::Status::IO_DATA_INTEGRITY);
+        wait_for_page_request(&child_port, child_key, 0..chunk_len as u64);
+
+        let child_vmo1 =
+            child_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate child_vmo");
+        let expected_chunk1 = env.blob_data[chunk_len..chunk_len * 2].to_vec();
+        let child1_reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; chunk_len];
+            child_vmo1.read(&mut buf, chunk_len as u64).expect("child chunk 1 read failed");
+            assert_eq!(buf, expected_chunk1);
+        });
+        wait_for_page_request(&child_port, child_key, chunk_len as u64..(chunk_len * 2) as u64);
+
+        sender
+            .push(
+                DeliveryCommand::FailRange {
+                    key: child_key,
+                    target_offset: 0,
+                    length: chunk_len as u32,
+                    status: zx::Status::IO_DATA_INTEGRITY,
+                }
+                .into(),
+            )
+            .expect("push FailRange failed");
+        child0_reader.wait_and_verify().await;
+
+        // Deliver child chunk 1 mapped over parent chunk 1 (`[chunk_len..chunk_len * 2)`).
+        let mut payload1 = sender.reserve_payload(chunk_len).expect("reserve child chunk 1");
+        payload1.data().copy_from_slice(&env.blob_data[chunk_len..chunk_len * 2]);
+        let off1 = payload1.offset();
+        payload1
+            .commit(
+                DeliveryCommand::ChildData {
+                    parent_offset: chunk_len as u64,
+                    offset: off1,
+                    length: chunk_len as u32,
+                    child_key,
+                    child_target_offset: chunk_len as u64,
+                    in_chunk_offset: 0,
+                    child_length: chunk_len as u32,
+                }
+                .into(),
+            )
+            .expect("commit child chunk 1 failed");
+        fasync::unblock(move || child1_reader.join().expect("child1_reader panicked")).await;
+
+        // Parent remains `Ready`.
+        let parent_reopen = env
+            .pager_and_verifier
+            .create_vmo(&env.valid_root)
+            .await
+            .expect("parent should remain Ready");
+
+        // Validate error and expired-key handling in `Cache::fail_range`.
+        let page = storage_units::page_size().get() as u32;
+        assert!(
+            env.pager_and_verifier.cache.fail_range(u64::MAX, 0, page, zx::Status::IO).is_err()
+        );
+        assert!(
+            env.pager_and_verifier.cache.fail_range(child_key, 1, page, zx::Status::IO).is_err()
+        );
+        assert!(env.pager_and_verifier.cache.fail_range(child_key, 0, 1, zx::Status::IO).is_err());
+
+        env.pager_and_verifier.cache.unregister_child_vmo(child_key);
+        env.pager_and_verifier
+            .cache
+            .fail_range(child_key, 0, page, zx::Status::IO)
+            .expect("expired child key should be ignored");
+
+        drop(parent_reopen);
+        drop(child_vmo);
+        drop(parent_vmo);
         env.teardown().await;
     }
 }

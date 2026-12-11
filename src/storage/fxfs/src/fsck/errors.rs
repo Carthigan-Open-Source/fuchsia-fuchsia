@@ -117,6 +117,7 @@ pub enum FsckWarning {
     GraveyardRecordForAbsentObject(u64, u64),
     InvalidObjectIdInStore(u64, Key, Value),
     LimitForNonExistentStore(u64, u64),
+    OrphanedAllocatedSize(u64, u64),
     OrphanedAttribute(u64, u64, AttributeId),
     OrphanedObject(u64, u64),
     OrphanedKeys(u64, u64),
@@ -150,6 +151,12 @@ impl FsckWarning {
             }
             FsckWarning::LimitForNonExistentStore(store_id, limit) => {
                 format!("Bytes limit of {limit} found for nonexistent store id {store_id}")
+            }
+            FsckWarning::OrphanedAllocatedSize(store_id, object_id) => {
+                format!(
+                    "Allocated size found for object {object_id} which doesn't exist in store \
+                    {store_id}"
+                )
             }
             FsckWarning::OrphanedAttribute(store_id, object_id, attribute_id) => {
                 format!(
@@ -216,6 +223,9 @@ impl FsckWarning {
             }
             FsckWarning::LimitForNonExistentStore(store_id, limit) => {
                 warn!(store_id, limit; "Found limit for non-existent owner store.");
+            }
+            FsckWarning::OrphanedAllocatedSize(store_id, oid) => {
+                warn!(store_id, oid; "Allocated size for missing object");
             }
             FsckWarning::OrphanedAttribute(store_id, oid, attribute_id) => {
                 warn!(store_id, oid, attribute_id; "Attribute for missing object");
@@ -948,6 +958,7 @@ mod tests {
             FsckWarning::GraveyardRecordForAbsentObject(10, 20),
             FsckWarning::InvalidObjectIdInStore(10, k, v),
             FsckWarning::LimitForNonExistentStore(10, 100),
+            FsckWarning::OrphanedAllocatedSize(10, 20),
             FsckWarning::OrphanedAttribute(10, 20, attr_id),
             FsckWarning::OrphanedObject(10, 20),
             FsckWarning::OrphanedKeys(10, 20),

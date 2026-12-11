@@ -5,6 +5,7 @@
 import("//build/python/python_binary.gni")
 import("//build/python/python_host_test.gni")
 import("//build/python/python_library.gni")
+import("//build/testing/host_test_data.gni")
 
 if (is_host) {
   # These modules import each other as top-level modules (e.g.
@@ -87,10 +88,33 @@ if (is_host) {
     libraries = common_libraries
   }
 
+  host_test_data("docs_contract_test_data") {
+    testonly = true
+    visibility = [ ":*" ]
+    sources = [
+      "//build/licenses/AGENTS.md",
+      "//build/licenses/README.md",
+      "//build/licenses/docs/architecture.md",
+      "//build/licenses/docs/designs/0000_prd.md",
+      "//build/licenses/docs/designs/README.md",
+      "//build/licenses/docs/ontology.md",
+      "//build/licenses/docs/users/overview.md",
+      "//build/licenses/python/README.md",
+      "//build/licenses/python/generated_licenses_spdx_tool.py",
+    ]
+    outputs = [ "${target_out_dir}/docs_contract_test/docs_contract_test_data/{{source_root_relative_dir}}/{{source_file_part}}" ]
+  }
+
+  python_host_test("docs_contract_test") {
+    main_source = "docs_contract_test.py"
+    test_data_deps = [ ":docs_contract_test_data" ]
+  }
+
   group("host_tests") {
     testonly = true
     deps = [
       ":collector_test",
+      ":docs_contract_test",
       ":file_access_test",
       ":gn_label_test",
       ":gn_license_metadata_test",

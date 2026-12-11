@@ -63,6 +63,7 @@ mod internal {
         pub(crate) inspect: Arc<inspect::SmeTree>,
         pub security_support: fidl_common::SecuritySupport,
         pub power_manager: Arc<dyn wlan_power_manager::SyncPowerManager>,
+        pub last_mic_failure_time: Option<zx::BootInstant>,
     }
 }
 
@@ -689,6 +690,7 @@ impl ClientSme {
                     inspect,
                     security_support,
                     power_manager,
+                    last_mic_failure_time: None,
                 },
             },
             MlmeSink::new(mlme_sink),

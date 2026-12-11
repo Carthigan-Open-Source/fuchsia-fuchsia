@@ -333,8 +333,11 @@ Builders can also include tests through a `product_bundle_test_group()` in
 `//bundles/buildbot`, which runs the tests it reaches against a specific
 product bundle instead of the builder's default one. A group reaches
 `bazel_test_suite()` targets through its `target_tests` and `host_tests`.
-Walking `target_tests` only keeps device tests, and walking `host_tests` only
-keeps host tests.
+Walking `target_tests` only keeps device tests and end-to-end host tests (host
+tests with a device environment, such as `python_mobly_test()`), and walking
+`host_tests` only keeps host tests. Like device tests, an end-to-end host test
+that's only reachable behind a `tests_barrier` outside every group is built,
+but doesn't run.
 
 ### Recommended layout
 
@@ -494,8 +497,30 @@ In practice:
 
 - **If Bazel can't express a test yet,** keep it in GN above the
   `## BAZEL2GN SENTINEL` and say why in a comment. Examples are e2e tests, tests
-  that need Ninja-generated inputs, `bootfs_test()`s, and
-  `sdk_cpp_unittest_package()`s that compile across multiple C++ standards.
+  that need Ninja-generated inputs, and `sdk_cpp_unittest_package()`s that
+  compile across multiple C++ standards.
+
+- **Migrate a `bootfs_test()` to `fx_bootfs_test()`.** BootFS tests are
+  installed only in the BootFS of the bringup `*_with_tests` products, so they
+  must reach `tests.json` only in those builds:
+
+  - Define an `fx_bootfs_test()` for the test binary in `BUILD.bazel`, visible
+    to `//src/bringup/tests:__pkg__`, and drop any `distribution_entries`
+    metadata workaround (`@bazel2gn:raw_attribute:metadata`) on the binary.
+  - Add it to `_BOOTFS_TESTS` in //src/bringup/tests/BUILD.bazel, which
+    installs it in BootFS.
+  - Export it to `tests.json` via a GN `bazel_test_suite()` in its own or an
+    ancestor `BUILD.gn` (suites only accept tests in or below their own
+    directory, so tests outside `//src/bringup/tests` cannot use
+    `//src/bringup/tests:bazel_bootfs_tests`), depend on that suite only from
+    `//src/bringup/tests:bootfs-tests` (not the area's `group("tests")`), and
+    add it to the `exclude_tests` of any suite whose `tests` pattern matches it,
+    such as `//src/bringup:bazel_tests`.
+  - Delete the GN `bootfs_test()` and remove it from
+    `//src/bringup/tests:bootfs-tests`. Delete `BUILD.gn` if no GN target
+    still depends on the directory (and drop any unused `gn_output_name`);
+    otherwise add `# @bazel2gn:skip` on the binary if nothing in GN uses it,
+    and rerun `fx bazel2gn`.
 
 - **Remove the GN copy with the library.** When the last GN user of a library
   migrates to Bazel, delete the GN definition of the library and its tests, and

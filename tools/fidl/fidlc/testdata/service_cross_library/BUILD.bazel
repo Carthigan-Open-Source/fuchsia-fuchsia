@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//tools/fidl/fidlc/testdata:fidl_golden_library.bzl", "fidl_golden_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange
+fidl_golden_library(
+    name = "test.servicecrosslibrary",
+    srcs = ["example.test.fidl"],
+    deps = [":test.servicecrosslibrary.imported"],
+)
+
+fidl_golden_library(
+    name = "test.servicecrosslibrary.imported",
+    srcs = ["imported.test.fidl"],
+)
+# LINT.ThenChange(BUILD.gn)

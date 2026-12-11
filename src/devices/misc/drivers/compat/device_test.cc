@@ -193,6 +193,93 @@ TEST_F(DeviceTest, RemoveChildren) {
   parent.parent().reset();
 }
 
+TEST_F(DeviceTest, SuspendClosesDevfsConnections) {
+  fdf_testing::TestNode node("root", dispatcher());
+  zx::result node_client = node.CreateNodeChannel();
+  ASSERT_EQ(ZX_OK, node_client.status_value());
+
+  zx_protocol_device_t ops{};
+  compat::Device device(compat::kDefaultDevice, &ops, nullptr, std::nullopt, logger(),
+                        dispatcher());
+  device.Bind({std::move(node_client.value()), dispatcher()});
+
+  // Open a devfs connection to the device.
+  auto [client, server] = fidl::Endpoints<fuchsia_device::Controller>::Create();
+  device.devfs_server().ServeDeviceFidl(server.TakeChannel());
+  ASSERT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(ZX_ERR_TIMED_OUT,
+            client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+
+  bool suspended = false;
+  device.executor().schedule_task(
+      device.SuspendOp().and_then([&suspended]() { suspended = true; }));
+  ASSERT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(suspended);
+
+  // Suspending the device must close its devfs connections, so that none of them can outlive the
+  // device.
+  EXPECT_EQ(ZX_OK,
+            client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+
+  device.Unbind();
+  ASSERT_TRUE(RunLoopUntilIdle());
+}
+
+TEST_F(DeviceTest, DestroyWithOpenDevfsConnection) {
+  fdf_testing::TestNode node("root", dispatcher());
+  zx::result node_client = node.CreateNodeChannel();
+  ASSERT_EQ(ZX_OK, node_client.status_value());
+
+  zx_protocol_device_t ops{};
+  auto device = std::make_unique<compat::Device>(compat::kDefaultDevice, &ops, nullptr,
+                                                 std::nullopt, logger(), dispatcher());
+  device->Bind({std::move(node_client.value()), dispatcher()});
+
+  auto [client, server] = fidl::Endpoints<fuchsia_device::Controller>::Create();
+  device->devfs_server().ServeDeviceFidl(server.TakeChannel());
+  ASSERT_TRUE(RunLoopUntilIdle());
+
+  device->Unbind();
+  device.reset();
+
+  // Messages sent after the device is destroyed must not be dispatched to it, and the connection
+  // is closed.
+  uint8_t message[sizeof(fidl_message_header_t)] = {};
+  client.channel().write(0, message, sizeof(message), nullptr, 0);
+  ASSERT_TRUE(RunLoopUntilIdle());
+  EXPECT_EQ(ZX_OK,
+            client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+}
+
+TEST_F(DeviceTest, CloseAllConnectionsCalledTwice) {
+  fdf_testing::TestNode node("root", dispatcher());
+  zx::result node_client = node.CreateNodeChannel();
+  ASSERT_EQ(ZX_OK, node_client.status_value());
+
+  zx_protocol_device_t ops{};
+  compat::Device device(compat::kDefaultDevice, &ops, nullptr, std::nullopt, logger(),
+                        dispatcher());
+  device.Bind({std::move(node_client.value()), dispatcher()});
+
+  auto [client, server] = fidl::Endpoints<fuchsia_device::Controller>::Create();
+  device.devfs_server().ServeDeviceFidl(server.TakeChannel());
+  ASSERT_TRUE(RunLoopUntilIdle());
+
+  // Both callbacks are called once the open connection has been torn down.
+  bool first_called = false;
+  bool second_called = false;
+  device.devfs_server().CloseAllConnections([&first_called]() { first_called = true; });
+  device.devfs_server().CloseAllConnections([&second_called]() { second_called = true; });
+  ASSERT_TRUE(RunLoopUntilIdle());
+  EXPECT_TRUE(first_called);
+  EXPECT_TRUE(second_called);
+  EXPECT_EQ(ZX_OK,
+            client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+
+  device.Unbind();
+  ASSERT_TRUE(RunLoopUntilIdle());
+}
+
 TEST_F(DeviceTest, AddChildWithProtoStrPropAndProtoId) {
   fdf_testing::TestNode node("root", dispatcher());
   zx::result node_client = node.CreateNodeChannel();
@@ -735,11 +822,10 @@ TEST_F(DeviceTest, AddDeviceFailureDoesNotRelease) {
   } context;
 
   zx_protocol_device_t child_ops{
-      .release =
-          [](void* ctx) {
-            auto c = static_cast<Context*>(ctx);
-            c->release_called = true;
-          },
+      .release = [](void* ctx) {
+        auto c = static_cast<Context*>(ctx);
+        c->release_called = true;
+      },
   };
 
   // Add a child device but make it fail by passing an invalid inspect VMO.
@@ -748,7 +834,7 @@ TEST_F(DeviceTest, AddDeviceFailureDoesNotRelease) {
       .name = "child",
       .ctx = &context,
       .ops = &child_ops,
-      .inspect_vmo = 0xDEADBEEF, // Invalid handle, but not ZX_HANDLE_INVALID
+      .inspect_vmo = 0xDEADBEEF,  // Invalid handle, but not ZX_HANDLE_INVALID
   };
   zx_device_t* child = nullptr;
   ASSERT_NE(ZX_OK, parent.Add(&args, &child));

@@ -118,17 +118,18 @@ def _with_overlaid_target_dirs(dirs):
 workdir = os.path.abspath(sys.argv[1])
 raw_dirs = sys.argv[2]
 change_base = sys.argv[3].strip() or "HEAD"
-# Include both GN-overlay paths and upstream-relocated package directories in scope.
-target_dirs = pcl.with_relocated_target_dirs(
-    workdir,
-    _with_overlaid_target_dirs(
-        [
-            norm_d
-            for d in re.split(r"[\s,]+", raw_dirs)
-            if (norm_d := _normalize_target_dir(d))
-        ]
-    ),
+_raw_target_dirs = _with_overlaid_target_dirs(
+    [
+        norm_d
+        for d in re.split(r"[\s,]+", raw_dirs)
+        if (norm_d := _normalize_target_dir(d))
+    ]
 )
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=_raw_target_dirs or None
+)
+# Include both GN-overlay paths and upstream-relocated package directories in scope.
+target_dirs = pcl.with_relocated_target_dirs(workdir, _raw_target_dirs)
 
 SHARED_BAZEL_RULE_PREFIXES = (
     "build/bazel/rules/",
@@ -158,7 +159,7 @@ def is_shared_bazel_rule_file(norm: str) -> bool:
 def git_lines(args):
     try:
         out = subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
         )
     except Exception:
         return []
@@ -168,10 +169,42 @@ def git_lines(args):
 def git_out(args):
     try:
         return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
         ).strip()
     except Exception:
         return ""
+
+
+def git_ws_lines(args):
+    return pcl.translate_repo_paths(git_lines(args), repo_prefix)
+
+
+def git_show_out(ref: str, ws_path: str) -> str:
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return ""
+    return git_out(["show", f"{ref}:{repo_rel}"])
+
+
+def git_show_lines(ref: str, ws_path: str):
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return []
+    return git_lines(["show", f"{ref}:{repo_rel}"])
+
+
+def git_diff_lines(ws_path: str, *diff_args):
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return []
+    return git_lines(["diff"] + list(diff_args) + ["--", repo_rel])
+
+
+def git_ls_tree_lines(ref: str, ws_path: str, *extra):
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return []
+    return git_lines(["ls-tree"] + list(extra) + [ref, "--", repo_rel])
 
 
 def _changed_code_lines(diff_lines):
@@ -189,7 +222,7 @@ def is_ancestor(anc: str, desc: str) -> bool:
         return False
     return (
         subprocess.run(
-            ["git", "-C", workdir, "merge-base", "--is-ancestor", anc, desc],
+            ["git", "-C", git_root, "merge-base", "--is-ancestor", anc, desc],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -216,7 +249,7 @@ def normalize_git_rev(rev: str) -> str:
         if base_sha and merge_base and base_sha != merge_base:
             is_anc = (
                 subprocess.run(
-                    ["git", "-C", workdir, "merge-base", "--is-ancestor", base_sha, merge_base],
+                    ["git", "-C", git_root, "merge-base", "--is-ancestor", base_sha, merge_base],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
@@ -228,7 +261,7 @@ def normalize_git_rev(rev: str) -> str:
         if base_sha and merge_base:
             in_head = (
                 subprocess.run(
-                    ["git", "-C", workdir, "merge-base", "--is-ancestor", base_sha, head_sha],
+                    ["git", "-C", git_root, "merge-base", "--is-ancestor", base_sha, head_sha],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
@@ -295,25 +328,36 @@ _env_changed = (
     if (_rebased_since_pin or _base_advanced)
     else os.environ.get("PLANTER_CHANGED_FILES")
 )
-untracked = [
-    f
-    for f in git_lines(["ls-files", "--others", "--exclude-standard"])
-    if not f.startswith("third_party/bazel_vendor/")
-    and "/__pycache__/" not in f
-    and not f.startswith("__pycache__/")
-    and not f.endswith(".pyc")
-    and ("/" in f or not re.fullmatch(r"CoderReport[\w.-]*\.json", f))
-]
+untracked = []
+for _raw_u in git_lines(["ls-files", "--others", "--exclude-standard"]):
+    if "/" not in _raw_u and re.fullmatch(r"CoderReport[\w.-]*\.json", _raw_u):
+        continue
+    _ws_u = pcl.to_workspace_path(_raw_u, repo_prefix)
+    if (
+        not _ws_u
+        or _ws_u.startswith("third_party/bazel_vendor/")
+        or "/__pycache__/" in _ws_u
+        or _ws_u.startswith("__pycache__/")
+        or _ws_u.endswith(".pyc")
+        or ("/" not in _ws_u and re.fullmatch(r"CoderReport[\w.-]*\.json", _ws_u))
+    ):
+        continue
+    untracked.append(_ws_u)
 if _env_changed is not None:
     changed = {
-        l.strip()
+        ws_l
         for l in _env_changed.splitlines()
         if l.strip()
-        and ("/" in l.strip() or not re.fullmatch(r"CoderReport[\w.-]*\.json", l.strip()))
+        and (
+            ws_l := pcl.normalize_workspace_path(
+                l.strip(), workdir, git_root=git_root, repo_prefix=repo_prefix
+            )
+        )
+        and ("/" in ws_l or not re.fullmatch(r"CoderReport[\w.-]*\.json", ws_l))
     }
     untracked = [f for f in untracked if f in changed]
 else:
-    changed = set(git_lines(["diff", "--name-only", change_base]))
+    changed = set(git_ws_lines(["diff", "--name-only", change_base]))
     changed.update(untracked)
 
 
@@ -511,10 +555,10 @@ def _has_only_collateral_bazel_edits(pkg_dir: str) -> bool:
         _collateral_edit_cache[pkg_dir] = False
         return False
     bfile = "BUILD.bazel"
-    base_src = git_out(["show", f"{change_base}:{pkg_dir}/{bfile}"])
+    base_src = git_show_out(change_base, f"{pkg_dir}/{bfile}")
     if not base_src:
         bfile = "BUILD"
-        base_src = git_out(["show", f"{change_base}:{pkg_dir}/{bfile}"])
+        base_src = git_show_out(change_base, f"{pkg_dir}/{bfile}")
     cur_path = os.path.join(workdir, pkg_dir, bfile)
     if not base_src or not os.path.isfile(cur_path):
         _collateral_edit_cache[pkg_dir] = False
@@ -613,7 +657,7 @@ def had_bazel_pkg_at_base(pkg: str) -> bool:
         refs.append("HEAD~1")
     for ref in refs:
         for bfile in ("BUILD.bazel", "BUILD"):
-            if git_lines(["ls-tree", "--name-only", ref, "--", f"{pkg}/{bfile}"]):
+            if git_ls_tree_lines(ref, f"{pkg}/{bfile}", "--name-only"):
                 return True
     return False
 
@@ -626,7 +670,7 @@ def was_unmigrated_dep_at_base(pkg: str, req_targets: set[str]) -> bool:
         return True
     base_names: set[str] = set()
     for bfile in ("BUILD.bazel", "BUILD"):
-        base_txt = "\n".join(git_lines(["show", f"{change_base}:{pkg}/{bfile}"]))
+        base_txt = "\n".join(git_show_lines(change_base, f"{pkg}/{bfile}"))
         if base_txt:
             base_names |= extract_bazel_target_names(base_txt, f"{pkg}/{bfile}")
     if not base_names:
@@ -810,17 +854,17 @@ def is_collateral_existing_bazel_edit(pkg: str) -> bool:
         return False
     rel_bz = f"{pkg}/BUILD.bazel"
     base_ref = change_base
-    base_txt = "\n".join(git_lines(["show", f"{base_ref}:{rel_bz}"]))
+    base_txt = "\n".join(git_show_lines(base_ref, rel_bz))
     if (not base_txt or not extract_bazel_target_names(base_txt, rel_bz)) and base_ref != "HEAD~1":
-        alt_txt = "\n".join(git_lines(["show", f"HEAD~1:{rel_bz}"]))
+        alt_txt = "\n".join(git_show_lines("HEAD~1", rel_bz))
         if alt_txt and extract_bazel_target_names(alt_txt, rel_bz):
             base_ref = "HEAD~1"
             base_txt = alt_txt
     if not base_txt or not extract_bazel_target_names(base_txt, rel_bz):
         return False
-    diff_lines = git_lines(["diff", "--unified=0", base_ref, "--", rel_bz])
+    diff_lines = git_diff_lines(rel_bz, "--unified=0", base_ref)
     if not diff_lines and base_ref == "HEAD":
-        diff_lines = git_lines(["diff", "--unified=0", "HEAD~1", "HEAD", "--", rel_bz])
+        diff_lines = git_diff_lines(rel_bz, "--unified=0", "HEAD~1", "HEAD")
     changed_lines = _changed_code_lines(diff_lines)
     if not changed_lines:
         return True
@@ -884,7 +928,7 @@ def migrated_dependency_packages():
         p for p in changed if os.path.isfile(os.path.join(workdir, p))
     }
     added = (
-        set(git_lines(["diff", "--name-only", "--diff-filter=AM", change_base]))
+        set(git_ws_lines(["diff", "--name-only", "--diff-filter=AM", change_base]))
         | set(untracked)
         | existing_changed
     )
@@ -953,7 +997,7 @@ def migrated_dependency_packages():
             cand_texts = []
             for fn in ("BUILD.gn", "BUILD.bazel"):
                 rel_f = f"{cand_pkg}/{fn}"
-                cand_texts.extend(git_lines(["show", f"{change_base}:{rel_f}"]))
+                cand_texts.extend(git_show_lines(change_base, rel_f))
                 try:
                     with open(os.path.join(workdir, rel_f), encoding="utf-8") as f:
                         cand_texts.append(f.read())
@@ -988,7 +1032,7 @@ transitive_dep_pkgs = collect_transitive_dep_pkgs(
     list(dict.fromkeys(list(target_dirs) + sorted(dependency_dirs)))
 )
 newly_added_files = (
-    set(git_lines(["diff", "--name-only", "--diff-filter=A", change_base]))
+    set(git_ws_lines(["diff", "--name-only", "--diff-filter=A", change_base]))
     | set(untracked)
     | {
         p
@@ -1059,7 +1103,7 @@ def references_in_scope_package_at_base(norm: str) -> bool:
                 candidates.append(alt)
     texts = []
     for cand in candidates:
-        base_txt = "\n".join(git_lines(["show", f"{change_base}:{cand}"]))
+        base_txt = "\n".join(git_show_lines(change_base, cand))
         if base_txt:
             texts.append(base_txt)
         try:
@@ -1209,7 +1253,7 @@ def is_surgical_upstream_dep_repair(norm: str) -> bool:
                 continue
     if not referenced_by_td:
         return False
-    base_bz = git_out(["show", f"{change_base}:{norm}"])
+    base_bz = git_show_out(change_base, norm)
     if not base_bz:
         return False
     try:
@@ -1308,7 +1352,7 @@ def is_relocated_in_scope_cml(norm: str) -> bool:
     refs = [change_base, "HEAD~1"] if change_base == "HEAD" else [change_base]
     for td in in_scope:
         for ref in refs:
-            gn_txt = "\n".join(git_lines(["show", f"{ref}:{td}/BUILD.gn"]))
+            gn_txt = "\n".join(git_show_lines(ref, f"{td}/BUILD.gn"))
             if not gn_txt:
                 continue
             code_gn = re.sub(r"#[^\n]*", "", gn_txt)
@@ -1337,7 +1381,7 @@ def is_relative_name_registration_edit(norm: str) -> bool:
             rel_names.add(td[len(gni_dir) + 1:])
     if not rel_names:
         return False
-    diff = git_lines(["diff", "--unified=0", change_base, "--", norm])
+    diff = git_diff_lines(norm, "--unified=0", change_base)
     edited = _changed_code_lines(diff)
     if not edited:
         return False
@@ -1422,25 +1466,25 @@ def is_host_os_constraints_upgrade_edit(norm: str) -> bool:
         return False
     pkg_d = os.path.dirname(norm).strip("/")
     base_ref = change_base
-    if not pkg_d or not git_lines(["ls-tree", "--name-only", base_ref, "--", norm]):
+    if not pkg_d or not git_ls_tree_lines(base_ref, norm, "--name-only"):
         if (
             not pkg_d
             or base_ref == "HEAD~1"
-            or not git_lines(["ls-tree", "--name-only", "HEAD~1", "--", norm])
+            or not git_ls_tree_lines("HEAD~1", norm, "--name-only")
         ):
             return False
         base_ref = "HEAD~1"
     eff_base = base_ref
-    diff = git_lines(["diff", "--unified=0", base_ref, "--", norm])
+    diff = git_diff_lines(norm, "--unified=0", base_ref)
     if not diff and base_ref == "HEAD":
-        diff = git_lines(["diff", "--unified=0", "HEAD~1", "HEAD", "--", norm])
+        diff = git_diff_lines(norm, "--unified=0", "HEAD~1", "HEAD")
         eff_base = "HEAD~1"
     edited = _changed_code_lines(diff)
     if not edited or not any(
         "HOST_CONSTRAINTS" in ln or "HOST_OS_CONSTRAINTS" in ln for ln in edited
     ):
         return False
-    base_src = git_out(["show", f"{eff_base}:{norm}"])
+    base_src = git_show_out(eff_base, norm)
     cur_abs = os.path.join(workdir, norm)
     if not base_src or "HOST_CONSTRAINTS" not in base_src or not os.path.isfile(cur_abs):
         return False
@@ -1458,12 +1502,12 @@ def is_allowed_bazel_rules_allowlist_removal(norm: str) -> bool:
     """Only removing allowlist entries from build/bazel/rules/rust/generate_unit_tests.bzl is allowed."""
     if norm not in ALLOWED_BAZEL_RULES_ALLOWLIST_FILES:
         return False
-    base_bzl = git_out(["show", f"{change_base}:{norm}"])
+    base_bzl = git_show_out(change_base, norm)
     if not base_bzl or not os.path.isfile(os.path.join(workdir, norm)):
         return False
     diff_lines = [
         dl
-        for dl in git_lines(["diff", "--unified=0", change_base, "--", norm])
+        for dl in git_diff_lines(norm, "--unified=0", change_base)
         if dl[:1] in ("+", "-") and not dl.startswith(("+++", "---"))
     ]
     if not diff_lines:
@@ -1569,7 +1613,7 @@ def is_allowed_non_hermetic_build_id_addition(norm: str) -> bool:
     """
     if norm != NON_HERMETIC_DEPS_FILE:
         return False
-    base_txt = git_out(["show", f"{change_base}:{norm}"])
+    base_txt = git_show_out(change_base, norm)
     if not base_txt:
         return False
     try:
@@ -1598,12 +1642,12 @@ def is_minor_string_list_bzl_or_gni_edit(norm: str) -> bool:
     """Allow only minor string-literal additions/removals in existing lists in .bzl/.gni files outside //build/."""
     if not norm.endswith((".bzl", ".gni")) or norm.startswith(("build/", "zircon/vdso/")):
         return False
-    base_txt = git_out(["show", f"{change_base}:{norm}"])
+    base_txt = git_show_out(change_base, norm)
     if not base_txt or not os.path.isfile(os.path.join(workdir, norm)):
         return False
     diff_lines = [
         dl
-        for dl in git_lines(["diff", "--unified=0", change_base, "--", norm])
+        for dl in git_diff_lines(norm, "--unified=0", change_base)
         if dl[:1] in ("+", "-") and not dl.startswith(("+++", "---"))
     ]
     if not diff_lines:
@@ -1649,9 +1693,9 @@ def is_collateral_upstream_gn_sync(pkg_dir: str) -> bool:
     gn_abs = os.path.join(workdir, pkg_dir, "BUILD.gn")
     if not os.path.isfile(gn_abs):
         return False
-    base_gn = git_out(["show", f"{change_base}:{pkg_dir}/BUILD.gn"])
+    base_gn = git_show_out(change_base, f"{pkg_dir}/BUILD.gn")
     if not base_gn and change_base != "HEAD~1":
-        base_gn = git_out(["show", f"HEAD~1:{pkg_dir}/BUILD.gn"])
+        base_gn = git_show_out("HEAD~1", f"{pkg_dir}/BUILD.gn")
     try:
         with open(gn_abs, encoding="utf-8") as f:
             cur_gn = f.read()
@@ -1732,7 +1776,7 @@ def is_required_bzl_visibility_allowlist_edit(norm: str) -> bool:
     if not is_shared_bazel_rule_file(norm):
         if "/private/" in f"/{norm}" or not _in_scope_loads_bzl(norm):
             return False
-    base_bzl = git_out(["show", f"{change_base}:{norm}"])
+    base_bzl = git_show_out(change_base, norm)
     if not base_bzl or "visibility(" not in base_bzl:
         return False
     try:
@@ -1920,7 +1964,7 @@ def is_local_repo_overlay_export_edit(norm: str) -> bool:
     repo_ref_re = re.compile(r"@@?" + re.escape(repo_name) + r"//")
     if not any(repo_ref_re.search(txt) for txt in _in_scope_starlark_texts()):
         return False
-    base_src = git_out(["show", f"{change_base}:{norm}"])
+    base_src = git_show_out(change_base, norm)
     if not base_src:
         return False
     try:
@@ -2043,7 +2087,7 @@ def is_owners_scoped_allowlist_split(norm: str) -> bool:
             or l.startswith(("+++", "---"))
             or not l[1:].strip()
             or l[1:].strip().startswith("#")
-            for l in git_lines(["diff", "-U0", change_base, "--", norm])
+            for l in git_diff_lines(norm, "-U0", change_base)
         )
     return False
 
@@ -2052,7 +2096,7 @@ def is_owners_scoped_allowlist_split(norm: str) -> bool:
 # migrated package at `change_base` (either directly via `//<pkg>` or through a
 # `@gn_targets//.../<pkg>` `bazel_input_*` bridge that must be cut over to Bazel).
 def _shared_bzl_references_in_scope_at_base(norm: str) -> bool:
-    base_txt = git_out(["show", f"{change_base}:{norm}"])
+    base_txt = git_show_out(change_base, norm)
     if not base_txt:
         return False
     in_scope = list(target_dirs) + sorted(dependency_dirs)
@@ -2090,9 +2134,9 @@ def is_gn_bridge_cutover_verification_test_edit(norm: str) -> bool:
     if not in_scope:
         return False
     base_ref = change_base
-    if not git_lines(["ls-tree", "--name-only", base_ref, "--", norm]):
-        if base_ref == "HEAD~1" or not git_lines(
-            ["ls-tree", "--name-only", "HEAD~1", "--", norm]
+    if not git_ls_tree_lines(base_ref, norm, "--name-only"):
+        if base_ref == "HEAD~1" or not git_ls_tree_lines(
+            "HEAD~1", norm, "--name-only"
         ):
             return False
         base_ref = "HEAD~1"
@@ -2115,7 +2159,7 @@ def is_gn_bridge_cutover_verification_test_edit(norm: str) -> bool:
     cutover_tds = []
     for td in matched_tds:
         td_bz_rel = f"{td}/BUILD.bazel"
-        base_td_bz = git_out(["show", f"{base_ref}:{td_bz_rel}"])
+        base_td_bz = git_show_out(base_ref, td_bz_rel)
         if not base_td_bz or not bridge_re.search(base_td_bz):
             continue
         try:
@@ -2127,9 +2171,9 @@ def is_gn_bridge_cutover_verification_test_edit(norm: str) -> bool:
             cutover_tds.append((base_td_bz, cur_td_bz))
     if not cutover_tds:
         return False
-    diff = git_lines(["diff", "--unified=0", base_ref, "--", norm])
+    diff = git_diff_lines(norm, "--unified=0", base_ref)
     if not diff and base_ref == "HEAD":
-        diff = git_lines(["diff", "--unified=0", "HEAD~1", "HEAD", "--", norm])
+        diff = git_diff_lines(norm, "--unified=0", "HEAD~1", "HEAD")
     removed = [
         ln[1:].strip()
         for ln in diff
@@ -2239,7 +2283,15 @@ def _is_blocked_third_party_source_tree(tp_rel: str) -> bool:
     if src_sub not in prefixes:
         prefixes.append(src_sub)
     for pref in prefixes:
-        if git_out(["ls-tree", "HEAD", "--", pref]).startswith("160000 "):
+        try:
+            ls_out = subprocess.check_output(
+                ["git", "-C", workdir, "ls-tree", "HEAD", "--", pref],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+        except Exception:
+            ls_out = ""
+        if ls_out.startswith("160000 "):
             return True
         if os.path.exists(os.path.join(workdir, pref, ".git")):
             return True
@@ -2523,7 +2575,7 @@ def is_allowed_scope(path: str) -> bool:
                     is_exports_files_only_bazel_pkg(pkg_dir)
                     or is_upstream_file_or_header_stub_pkg(pkg_dir)
                 )
-            base_gn = "\n".join(git_lines(["show", f"{change_base}:{pkg_dir}/BUILD.gn"]))
+            base_gn = "\n".join(git_show_lines(change_base, f"{pkg_dir}/BUILD.gn"))
             if base_gn and "BAZEL2GN SENTINEL" not in base_gn:
                 try:
                     with open(os.path.join(workdir, pkg_dir, "BUILD.gn"), encoding="utf-8") as f:
@@ -2756,7 +2808,7 @@ def count_authored_added_lines(norm: str) -> int:
         except OSError:
             cur_gn = ""
         if "BAZEL2GN SENTINEL" in cur_gn:
-            base_gn = "\n".join(git_lines(["show", f"{change_base}:{norm}"]))
+            base_gn = "\n".join(git_show_lines(change_base, norm))
             base_pre = re.split(
                 r"(?m)^##\s*BAZEL2GN SENTINEL", base_gn, maxsplit=1
             )[0].splitlines()
@@ -2777,7 +2829,7 @@ def count_authored_added_lines(norm: str) -> int:
             return 0
     return sum(
         1
-        for dl in git_lines(["diff", "--unified=0", change_base, "--", norm])
+        for dl in git_diff_lines(norm, "--unified=0", change_base)
         if dl.startswith("+") and not dl.startswith("+++")
     )
 
@@ -3806,14 +3858,14 @@ def check_cross_compiled_host_tool_deps():
                     bt_name = gn_tname
                 bridged_by_bt.setdefault(bt_name, (tmpl_name, gn_tname))
 
-        base_bz = git_out(["show", f"{change_base}:{rel_p}"])
+        base_bz = git_show_out(change_base, rel_p)
         base_flat = re.sub(r"\s+", "", base_bz)
         base_gn_raw = ""
         if p_dir and bridged_by_bt:
-            base_gn_raw = git_out(["show", f"{change_base}:{p_dir}/BUILD.gn"])
+            base_gn_raw = git_show_out(change_base, f"{p_dir}/BUILD.gn")
             if not base_gn_raw and not p_dir.startswith("build/secondary/"):
-                base_gn_raw = git_out(
-                    ["show", f"{change_base}:build/secondary/{p_dir}/BUILD.gn"]
+                base_gn_raw = git_show_out(
+                    change_base, f"build/secondary/{p_dir}/BUILD.gn"
                 )
         base_gn_clean = re.sub(r"#[^\n]*", "", base_gn_raw) if base_gn_raw else ""
         try:
@@ -3967,7 +4019,7 @@ for rel_path, full_path in bazel_files:
     pkg_dir = os.path.dirname(rel_path)
     # Whitespace-free copy of the file and per-target call slices at the change base:
     # pre-existing targets, attributes, and @bazel2gn annotations predate the change.
-    base_bazel_text = "\n".join(git_lines(["show", f"{change_base}:{rel_path}"]))
+    base_bazel_text = "\n".join(git_show_lines(change_base, rel_path))
     base_bazel_flat = re.sub(r"\s+", "", base_bazel_text)
     base_target_flats = {}
     base_redundant_lint_targets = set()
@@ -4006,10 +4058,10 @@ for rel_path, full_path in bazel_files:
             return True
         return re.sub(r"\s+", "", attr_snippet) in b_flat
 
-    base_gn_lines = git_lines(["show", f"{change_base}:{pkg_dir}/BUILD.gn"])
+    base_gn_lines = git_show_lines(change_base, f"{pkg_dir}/BUILD.gn")
     if not base_gn_lines and pkg_dir and not pkg_dir.startswith("build/secondary/"):
-        base_gn_lines = git_lines(
-            ["show", f"{change_base}:build/secondary/{pkg_dir}/BUILD.gn"]
+        base_gn_lines = git_show_lines(
+            change_base, f"build/secondary/{pkg_dir}/BUILD.gn"
         )
     base_gn_text = "\n".join(base_gn_lines)
     src_lines = source.splitlines()
@@ -4820,38 +4872,38 @@ for rel_path, full_path in bazel_files:
             )
             if len(other_refs) > 2:
                 continue
-            try:
-                ext_out = subprocess.check_output(
-                    [
-                        "git",
-                        "-C",
-                        workdir,
-                        "grep",
-                        "-l",
-                        "-F",
-                        f"//{pkg_dir}:{inner}",
-                        "--",
-                        "BUILD.gn",
-                        "BUILD.bazel",
-                        "*.gni",
-                        "*.bzl",
-                        "**/BUILD.gn",
-                        "**/BUILD.bazel",
-                    ],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
-            except Exception:
-                ext_out = ""
-            ext_files = [
-                f.strip().strip("/")
-                for f in ext_out.splitlines()
-                if f.strip().strip("/")
-                and not (
-                    f.strip().strip("/") == pkg_dir
-                    or f.strip().strip("/").startswith(pkg_dir + "/")
-                )
-            ]
+            ext_files = []
+            grep_repos = [(git_root, repo_prefix)]
+            if os.path.realpath(git_root) != os.path.realpath(workdir):
+                grep_repos.append((workdir, ""))
+            for grep_root, grep_pref in grep_repos:
+                try:
+                    ext_out = subprocess.check_output(
+                        [
+                            "git",
+                            "-C",
+                            grep_root,
+                            "grep",
+                            "-l",
+                            "-F",
+                            f"//{pkg_dir}:{inner}",
+                            "--",
+                            "BUILD.gn",
+                            "BUILD.bazel",
+                            "*.gni",
+                            "*.bzl",
+                            "**/BUILD.gn",
+                            "**/BUILD.bazel",
+                        ],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except Exception:
+                    ext_out = ""
+                for f in ext_out.splitlines():
+                    ws_f = pcl.to_workspace_path(f.strip().strip("/"), grep_pref)
+                    if ws_f and not (ws_f == pkg_dir or ws_f.startswith(pkg_dir + "/")):
+                        ext_files.append(ws_f)
             if ext_files:
                 continue
             _emit(findings, "redundant_forwarding_alias", "error", rel_path, alias_line, f"Target '{outer}' (`alias` to `:{inner}`) and '{inner}' (`{r_id}`) in "
@@ -5147,7 +5199,7 @@ for rel_path, full_path in bazel_files:
         prev_gn = gn_text
         if "## BAZEL2GN SENTINEL" in prev_gn or not prev_gn:
             for fallback_ref in ("HEAD~1", "origin/main"):
-                cand_gn = "\n".join(git_lines(["show", f"{fallback_ref}:{pkg_dir}/BUILD.gn"]))
+                cand_gn = "\n".join(git_show_lines(fallback_ref, f"{pkg_dir}/BUILD.gn"))
                 if cand_gn and "## BAZEL2GN SENTINEL" not in cand_gn:
                     prev_gn = cand_gn
                     break
@@ -5515,7 +5567,7 @@ for rel_path, full_path in bazel_files:
             _gn_rel = f"{pkg_dir}/BUILD.gn" if pkg_dir else "BUILD.gn"
             for fallback_ref in ("HEAD~1", "origin/main"):
                 cand_gn = "\n".join(
-                    git_lines(["show", f"{fallback_ref}:{_gn_rel}"])
+                    git_show_lines(fallback_ref, _gn_rel)
                 )
                 if cand_gn and "## BAZEL2GN SENTINEL" not in cand_gn:
                     prev_gn = cand_gn
@@ -6474,10 +6526,10 @@ for rel_path, full_path in bazel_files:
     # 5. GN read_file("<manifest>", "json") + foreach() expanded into static BUILD.bazel lists
     #    without LINT.IfChange / LINT.ThenChange(<manifest>) when <manifest> remains in the tree.
     pkg_dir = os.path.dirname(rel_path)
-    base_gn_lines = git_lines(["show", f"{change_base}:{pkg_dir}/BUILD.gn"])
+    base_gn_lines = git_show_lines(change_base, f"{pkg_dir}/BUILD.gn")
     if not base_gn_lines and pkg_dir and not pkg_dir.startswith("build/secondary/"):
-        base_gn_lines = git_lines(
-            ["show", f"{change_base}:build/secondary/{pkg_dir}/BUILD.gn"]
+        base_gn_lines = git_show_lines(
+            change_base, f"build/secondary/{pkg_dir}/BUILD.gn"
         )
     base_gn_text = "\n".join(base_gn_lines)
     if base_gn_text and not (pkg_dir not in target_dirs and base_bazel_flat):
@@ -7344,7 +7396,7 @@ def check_generated_vendor_build_hygiene():
                 cur_txt = f.read()
         except OSError:
             continue
-        base_txt = "\n".join(git_lines(["show", f"{change_base}:{norm}"]))
+        base_txt = "\n".join(git_show_lines(change_base, norm))
         has_manual_copyright = bool(
             copyright_re.search(cur_txt[:512])
             and not copyright_re.search(base_txt[:512])
@@ -7376,7 +7428,7 @@ def check_cml_shard_targets(starlark_files):
             st_tree = ast.parse(st_src, filename=rel)
         except Exception:
             continue
-        base_txt = "\n".join(git_lines(["show", f"{change_base}:{rel}"]))
+        base_txt = "\n".join(git_show_lines(change_base, rel))
         for node in ast.walk(st_tree):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
                 continue
@@ -7433,7 +7485,7 @@ def check_new_starlark_copyright_headers(starlark_files):
         if os.path.basename(norm) in ("BUILD.bazel", "BUILD") and os.path.isfile(os.path.join(workdir, norm)):
             rels.add(norm)
     for rel in sorted(rels - diffengine_owned):
-        if git_lines(["show", f"{change_base}:{rel}"]):
+        if git_show_lines(change_base, rel):
             continue  # Pre-existing files keep their original year.
         try:
             with open(os.path.join(workdir, rel), "r", encoding="utf-8") as f:
@@ -7515,7 +7567,7 @@ def _resolve_compiled_action_tool_output_name(cur_pkg, tool_lbl):
 # Audit compiled_action() target invocations in a BUILD / BUILD.bazel file.
 def _check_compiled_action_build_targets(rel, st_src, st_tree, loc_re):
     base_flat = re.sub(
-        r"\s+", "", "\n".join(git_lines(["show", f"{change_base}:{rel}"]))
+        r"\s+", "", "\n".join(git_show_lines(change_base, rel))
     )
     st_lines = st_src.splitlines()
     cur_pkg = os.path.dirname(rel).strip("/")
@@ -8581,7 +8633,7 @@ for rel in sorted(starlark_rels):
         st_tree = ast.parse(st_src, filename=rel)
     except Exception:
         continue
-    base_st_flat = re.sub(r"\s+", "", "".join(git_lines(["show", f"{change_base}:{rel}"])))
+    base_st_flat = re.sub(r"\s+", "", "".join(git_show_lines(change_base, rel)))
     loaded_symbols = {}
     for stmt in st_tree.body:
         if not (
@@ -8629,30 +8681,37 @@ def bzl_imported_by_gn(rel):
         return _gn_imported_bzl_cache[rel]
     base = os.path.basename(rel)
     found = False
-    try:
-        proc = subprocess.run(
-            ["git", "grep", "-l", "-E", r"import\(\"[^\"]*" + re.escape(base) + r"\"\)",
-             "--", "*.gni", "*.gn", "*/BUILD.gn"],
-            cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            timeout=60,
-        )
-        for gn_rel in proc.stdout.split():
-            try:
-                with open(os.path.join(workdir, gn_rel), "r", encoding="utf-8") as f:
-                    gn_txt = f.read()
-            except Exception:
-                continue
-            for m in re.finditer(r'import\("([^"]+)"\)', gn_txt):
-                p = m.group(1)
-                resolved = p[2:] if p.startswith("//") else os.path.normpath(
-                    os.path.join(os.path.dirname(gn_rel), p))
-                if resolved == rel:
-                    found = True
+    grep_repos = [(git_root, repo_prefix)]
+    if os.path.realpath(git_root) != os.path.realpath(workdir):
+        grep_repos.append((workdir, ""))
+    for grep_root, grep_pref in grep_repos:
+        try:
+            proc = subprocess.run(
+                ["git", "grep", "-l", "-E", r"import\(\"[^\"]*" + re.escape(base) + r"\"\)",
+                 "--", "*.gni", "*.gn", "*/BUILD.gn"],
+                cwd=grep_root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                timeout=60,
+            )
+            for raw_gn_rel in proc.stdout.split():
+                gn_rel = pcl.to_workspace_path(raw_gn_rel, grep_pref)
+                try:
+                    with open(os.path.join(workdir, gn_rel), "r", encoding="utf-8") as f:
+                        gn_txt = f.read()
+                except Exception:
+                    continue
+                for m in re.finditer(r'import\("([^"]+)"\)', gn_txt):
+                    p = m.group(1)
+                    resolved = p[2:] if p.startswith("//") else os.path.normpath(
+                        os.path.join(os.path.dirname(gn_rel), p))
+                    if resolved == rel:
+                        found = True
+                        break
+                if found:
                     break
-            if found:
-                break
-    except Exception:
-        found = False
+        except Exception:
+            pass
+        if found:
+            break
     _gn_imported_bzl_cache[rel] = found
     return found
 
@@ -8705,9 +8764,12 @@ def _preexisting_buildifier_warning_counts(fname: str) -> dict[tuple[str, str], 
     norm = fname.strip("/")
     if not norm or norm in newly_added_files or not buildifier_bin:
         return {}
+    repo_norm = pcl.to_repo_path(norm, repo_prefix)
+    if not repo_norm:
+        return {}
     try:
         show_proc = subprocess.run(
-            ["git", "-C", workdir, "show", f"{change_base}:{norm}"],
+            ["git", "-C", git_root, "show", f"{change_base}:{repo_norm}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -8752,9 +8814,12 @@ def _had_missing_module_docstring_at_base(rel: str) -> bool:
     norm = rel.strip("/")
     if not norm or norm in newly_added_files or norm.startswith("build/bazel_sdk/"):
         return False
+    repo_norm = pcl.to_repo_path(norm, repo_prefix)
+    if not repo_norm:
+        return False
     try:
         show_proc = subprocess.run(
-            ["git", "-C", workdir, "show", f"{change_base}:{norm}"],
+            ["git", "-C", git_root, "show", f"{change_base}:{repo_norm}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,

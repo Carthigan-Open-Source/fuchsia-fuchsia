@@ -124,7 +124,7 @@ rustc_test(
         "//src/storage/fxfs/make-blob-image",
         "//src/storage/fxfs/platform",
         "//src/storage/lib/blob_pager_and_verifier",
-        "//src/storage/lib/block_server",
+        "//src/storage/lib/block_server:block_server_testing",
         "//src/storage/lib/storage_device",
         "//src/sys/pkg/lib/fuchsia-hash",
         "//third_party/rust_crates/vendor:anyhow",

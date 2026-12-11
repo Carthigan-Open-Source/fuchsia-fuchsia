@@ -4,6 +4,7 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load(":cdylib_soname_test.bzl", "cdylib_soname_test_suite")
 load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
 load(":clippy_test.bzl", "clippy_test_suite")
 load(":dylib_link_boundary_test.bzl", "dylib_link_boundary_test_suite")
@@ -12,6 +13,10 @@ load(":transition_test.bzl", "transition_test_suite")
 load(":unit_test_build_flags_test.bzl", "unit_test_build_flags_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
+
+cdylib_soname_test_suite(
+    name = "cdylib_soname_tests",
+)
 
 cdylib_with_hdrs_test_suite(
     name = "cdylib_with_hdrs_tests",
@@ -69,6 +74,7 @@ filegroup(
 test_suite(
     name = "tests",
     tests = [
+        ":cdylib_soname_tests",
         ":cdylib_with_hdrs_tests",
         ":clippy_tests",
         ":dylib_link_boundary_tests",

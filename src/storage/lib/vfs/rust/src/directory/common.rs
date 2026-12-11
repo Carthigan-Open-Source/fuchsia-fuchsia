@@ -63,6 +63,10 @@ pub(crate) fn check_child_connection_flags(
     }
 }
 
+const DIRENT_HEADER_SIZE: usize = size_of::<u64>() + size_of::<u8>() + size_of::<u8>();
+#[cfg(fuchsia_api_level_at_least = "NEXT")]
+static_assertions::const_assert_eq!(DIRENT_HEADER_SIZE as u64, fio::DIRENT_HEADER_SIZE);
+
 /// A helper to generate binary encodings for the ReadDirents response.  This function will append
 /// an entry description as specified by `entry` and `name` to the `buf`, and would return `true`.
 /// In case this would cause the buffer size to exceed `max_bytes`, the buffer is then left
@@ -73,11 +77,9 @@ pub(crate) fn encode_dirent(
     entry: &EntryInfo,
     name: &str,
 ) -> bool {
-    const HEADER_SIZE: usize = size_of::<u64>() + size_of::<u8>() + size_of::<u8>();
-
     assert_eq_size!(u64, usize);
 
-    if buf.len() + HEADER_SIZE + name.len() > max_bytes as usize {
+    if buf.len() + DIRENT_HEADER_SIZE + name.len() > max_bytes as usize {
         return false;
     }
 
@@ -98,7 +100,7 @@ pub(crate) fn encode_dirent(
         "Expecting to be able to store MAX_FILENAME ({}) in one byte.",
         fio::MAX_NAME_LENGTH
     );
-    buf.reserve(HEADER_SIZE + name.len());
+    buf.reserve(DIRENT_HEADER_SIZE + name.len());
     buf.extend_from_slice(&entry.inode().to_le_bytes());
     buf.push(name.len() as u8);
     buf.push(entry.type_().into_primitive());

@@ -1092,7 +1092,6 @@ mod tests {
             ObjectKey::object(2),
             ObjectValue::file(
                 1,
-                0,
                 Timestamp::default(),
                 Timestamp::default(),
                 Timestamp::default(),
@@ -1110,7 +1109,6 @@ mod tests {
                     ObjectKey::object(1),
                     ObjectValue::file(
                         1,
-                        100,
                         Timestamp::default(),
                         Timestamp::default(),
                         Timestamp::default(),
@@ -1123,6 +1121,7 @@ mod tests {
                     ObjectKey::attribute(1, AttributeId::TEST_ID, AttributeKey::Attribute),
                     ObjectValue::attribute(100, false),
                 ),
+                Item::new(ObjectKey::allocated_size(1), ObjectValue::AllocatedSize(100)),
                 other_object.clone(),
             ],
             &[tombstone, other_object],
@@ -1927,9 +1926,9 @@ mod tests {
         // - Touching deletion bucket..(bucket + 4096) in L0 is inserted via `merge_into` (like
         //   `trim_some`): `merge_into` must NOT coalesce it across the 1MiB bucket boundary, so
         //   `minor_iter` elides it via the Bloom filter before `CoalescingIterator` runs.
-        // - Contiguous `Raw` and `Overwrite` extents within a 1MiB bucket coalesce across layers,
-        //   while non-contiguous `device_offset`, different `key_id`, mixed modes, and `Cow`
-        //   extents remain separate.
+        // - Contiguous `Raw`, `Overwrite`, and `Cow` extents within a 1MiB bucket coalesce across
+        //   layers, while non-contiguous `device_offset`, different `key_id`, mixed modes, and
+        //   `OverwritePartial` extents remain separate.
         let tree = LSMTree::new(merge, None);
         tree.insert(Item::new(
             ObjectKey::extent(object_id, attr_id, (bucket - 8192)..(bucket - 4096)),
@@ -1978,7 +1977,8 @@ mod tests {
                 VOLUME_DATA_KEY_ID,
             )),
         ))?;
-        // Contiguous Cow extents at 49152..53248 and 53248..57344 must NOT coalesce.
+        // Contiguous Cow extents at 49152..53248 and 53248..57344 coalesce with concatenated
+        // checksums.
         tree.insert(Item::new(
             ObjectKey::extent(object_id, attr_id, 49152..53248),
             ObjectValue::Extent(ExtentValue::with_checksum(
@@ -1992,6 +1992,23 @@ mod tests {
             ObjectValue::Extent(ExtentValue::with_checksum(
                 3145728 + 4096,
                 Checksums::fletcher(vec![2]),
+                VOLUME_DATA_KEY_ID,
+            )),
+        ))?;
+        // Contiguous OverwritePartial extents must NOT coalesce.
+        tree.insert(Item::new(
+            ObjectKey::extent(object_id, attr_id, 65536..69632),
+            ObjectValue::Extent(ExtentValue::blank_overwrite_extent(
+                4194304,
+                1,
+                VOLUME_DATA_KEY_ID,
+            )),
+        ))?;
+        tree.insert(Item::new(
+            ObjectKey::extent(object_id, attr_id, 69632..73728),
+            ObjectValue::Extent(ExtentValue::blank_overwrite_extent(
+                4194304 + 4096,
+                1,
                 VOLUME_DATA_KEY_ID,
             )),
         ))?;
@@ -2043,18 +2060,26 @@ mod tests {
                     )),
                 ),
                 Item::new(
-                    ObjectKey::extent(object_id, attr_id, 49152..53248),
+                    ObjectKey::extent(object_id, attr_id, 49152..57344),
                     ObjectValue::Extent(ExtentValue::with_checksum(
                         3145728,
-                        Checksums::fletcher(vec![1]),
+                        Checksums::fletcher(vec![1, 2]),
                         VOLUME_DATA_KEY_ID,
                     )),
                 ),
                 Item::new(
-                    ObjectKey::extent(object_id, attr_id, 53248..57344),
-                    ObjectValue::Extent(ExtentValue::with_checksum(
-                        3145728 + 4096,
-                        Checksums::fletcher(vec![2]),
+                    ObjectKey::extent(object_id, attr_id, 65536..69632),
+                    ObjectValue::Extent(ExtentValue::blank_overwrite_extent(
+                        4194304,
+                        1,
+                        VOLUME_DATA_KEY_ID,
+                    )),
+                ),
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 69632..73728),
+                    ObjectValue::Extent(ExtentValue::blank_overwrite_extent(
+                        4194304 + 4096,
+                        1,
                         VOLUME_DATA_KEY_ID,
                     )),
                 ),
@@ -2158,6 +2183,231 @@ mod tests {
             })
             .count();
         assert!(false_positives <= 4, "unexpectedly high false positives: {false_positives}/64");
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_cow_extent_coalescing() -> Result<(), Error> {
+        async fn collect_items(
+            tree: &LSMTree<ObjectKey, ObjectValue>,
+        ) -> Result<Vec<Item<ObjectKey, ObjectValue>>, Error> {
+            let layer_set = tree.layer_set();
+            let mut merger = layer_set.merger();
+            let mut iter = merger.query(Query::FullScan).await?;
+            let mut items = Vec::new();
+            while let Some(item) = iter.get() {
+                items.push(item.cloned());
+                iter.advance().await?;
+            }
+            Ok(items)
+        }
+
+        let object_id = 1;
+        let attr_id = AttributeId::TEST_ID;
+        let bucket = BlockSize::SIZE_1MIB.get();
+        let block = 4096u64;
+
+        // 1. 512 consecutive 4 KiB Cow writes across 0..2 MiB coalesce via `merge_into` into
+        //    two 1 MiB extents (splitting at the 1 MiB FuzzyHash bucket boundary) with exact
+        //    concatenated checksums, and fit in a 4 KiB-block persistent layer.
+        let tree = LSMTree::new(merge, None);
+        for i in 0..512u64 {
+            let offset = i * block;
+            let key = ObjectKey::extent(object_id, attr_id, offset..(offset + block));
+            let lower_bound = key.key_for_merge_into();
+            tree.merge_into(
+                Item::new(
+                    key,
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        bucket + offset,
+                        Checksums::fletcher(vec![i + 1]),
+                        VOLUME_DATA_KEY_ID,
+                    )),
+                ),
+                &lower_bound,
+            );
+        }
+        assert_eq!(tree.layer_set().sum_len(), 2);
+        let items = collect_items(&tree).await?;
+        assert_eq!(
+            items,
+            vec![
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 0..bucket),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        bucket,
+                        Checksums::fletcher((1..=256).collect()),
+                        VOLUME_DATA_KEY_ID,
+                    )),
+                ),
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, bucket..(2 * bucket)),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        2 * bucket,
+                        Checksums::fletcher((257..=512).collect()),
+                        VOLUME_DATA_KEY_ID,
+                    )),
+                ),
+            ]
+        );
+        // Verify the coalesced 1 MiB Cow records serialize into a 4 KiB-block persistent layer.
+        let object = Arc::new(FakeObject::new());
+        let write_handle =
+            FakeObjectHandle::new_with_block_size(object.clone(), BlockSize::SIZE_4KIB);
+        let mut writer = PersistentLayerWriter::<_, ObjectKey, ObjectValue>::new(
+            Writer::new(&write_handle).await,
+            Some(BloomFilterOptions { num_items: items.len() }),
+            BlockSize::SIZE_4KIB,
+        )
+        .await?;
+        for item in &items {
+            writer.write(item.as_item_ref()).await?;
+        }
+        writer.complete().await?;
+        let layer = PersistentLayer::<ObjectKey, ObjectValue>::open(
+            FakeObjectHandle::new_with_block_size(object, BlockSize::SIZE_4KIB),
+        )
+        .await?;
+        let mut layer_iter = layer.seek(std::ops::Bound::Unbounded).await?;
+        let mut read_back = Vec::new();
+        while let Some(item) = layer_iter.get() {
+            read_back.push(item.cloned());
+            layer_iter.advance().await?;
+        }
+        assert_eq!(read_back, items);
+
+        // 2. Small block size (512 B): cap concatenated checksums at (512 - 71) / 8 = 55 so each
+        //    record fits inside a single 512 B persistent layer block.
+        let small_tree = LSMTree::new(merge, None);
+        let small_block = 512u64;
+        for i in 0..60u64 {
+            let offset = i * small_block;
+            let key = ObjectKey::extent(object_id, attr_id, offset..(offset + small_block));
+            let lower_bound = key.key_for_merge_into();
+            small_tree.merge_into(
+                Item::new(
+                    key,
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        4096 + offset,
+                        Checksums::fletcher(vec![i + 1]),
+                        VOLUME_DATA_KEY_ID,
+                    )),
+                ),
+                &lower_bound,
+            );
+        }
+        assert_eq!(small_tree.layer_set().sum_len(), 2);
+        let small_items = collect_items(&small_tree).await?;
+        assert_eq!(
+            small_items,
+            vec![
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 0..(55 * small_block)),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        4096,
+                        Checksums::fletcher((1..=55).collect()),
+                        VOLUME_DATA_KEY_ID,
+                    )),
+                ),
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, (55 * small_block)..(60 * small_block)),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        4096 + 55 * small_block,
+                        Checksums::fletcher((56..=60).collect()),
+                        VOLUME_DATA_KEY_ID,
+                    )),
+                ),
+            ]
+        );
+        // Verify they serialize cleanly into a 512 B-block persistent layer.
+        let small_layer = write_persistent_layer(small_items.clone()).await;
+        let mut small_layer_iter = small_layer.seek(std::ops::Bound::Unbounded).await?;
+        let mut small_read_back = Vec::new();
+        while let Some(item) = small_layer_iter.get() {
+            small_read_back.push(item.cloned());
+            small_layer_iter.advance().await?;
+        }
+        assert_eq!(small_read_back, small_items);
+
+        // 3. Edge cases: both-empty checksums coalesce; empty + non-empty, different key_id,
+        //    discontiguous device_offset, mismatched granularity, and Cow + Raw stay separate.
+        let edge_tree = LSMTree::new(merge, None);
+        let edge_inputs = vec![
+            // Both empty checksums -> coalesce into 0..8192.
+            (0..4096, ExtentValue::with_checksum(0, Checksums::fletcher(Vec::new()), 0)),
+            (4096..8192, ExtentValue::with_checksum(4096, Checksums::fletcher(Vec::new()), 0)),
+            // Empty (0..8192) + non-empty (8192..12288) -> must NOT coalesce with 0..8192.
+            (8192..12288, ExtentValue::with_checksum(8192, Checksums::fletcher(vec![10]), 0)),
+            // Different key_id (contiguous device_offset, same 4 KiB/checksum granularity) -> must
+            // NOT coalesce with 8192..12288.
+            (12288..16384, ExtentValue::with_checksum(12288, Checksums::fletcher(vec![11]), 1)),
+            // Discontiguous device_offset (gap before 65536, same key_id and granularity) -> must
+            // NOT coalesce with 12288..16384.
+            (16384..20480, ExtentValue::with_checksum(65536, Checksums::fletcher(vec![12]), 1)),
+            // Different checksum granularity: 4 KiB/checksum vs 8 KiB/checksum (contiguous
+            // device_offset, same key_id) -> must NOT coalesce with 16384..20480.
+            (
+                20480..28672,
+                ExtentValue::with_checksum(65536 + 4096, Checksums::fletcher(vec![13]), 1),
+            ),
+            // Mixed Cow + Raw (contiguous device_offset, same key_id) -> must NOT coalesce.
+            (28672..32768, ExtentValue::new_raw(65536 + 12288, 1)),
+        ];
+        for (range, value) in edge_inputs {
+            let key = ObjectKey::extent(object_id, attr_id, range);
+            let lower_bound = key.key_for_merge_into();
+            edge_tree.merge_into(Item::new(key, ObjectValue::Extent(value)), &lower_bound);
+        }
+        let edge_items = collect_items(&edge_tree).await?;
+        assert_eq!(
+            edge_items,
+            vec![
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 0..8192),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        0,
+                        Checksums::fletcher(Vec::new()),
+                        0,
+                    )),
+                ),
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 8192..12288),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        8192,
+                        Checksums::fletcher(vec![10]),
+                        0,
+                    )),
+                ),
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 12288..16384),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        12288,
+                        Checksums::fletcher(vec![11]),
+                        1,
+                    )),
+                ),
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 16384..20480),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        65536,
+                        Checksums::fletcher(vec![12]),
+                        1,
+                    )),
+                ),
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 20480..28672),
+                    ObjectValue::Extent(ExtentValue::with_checksum(
+                        65536 + 4096,
+                        Checksums::fletcher(vec![13]),
+                        1,
+                    )),
+                ),
+                Item::new(
+                    ObjectKey::extent(object_id, attr_id, 28672..32768),
+                    ObjectValue::Extent(ExtentValue::new_raw(65536 + 12288, 1)),
+                ),
+            ]
+        );
         Ok(())
     }
 }

@@ -121,7 +121,18 @@ except ImportError:
     _rl = None
 
 workdir = os.path.abspath(sys.argv[1])
-target_dir = sys.argv[2].strip().strip("/")
+target_dir = (
+    pcl.normalize_target_dir(sys.argv[2], workdir=workdir)
+    if pcl is not None
+    else sys.argv[2].strip().strip("/")
+)
+git_root, repo_prefix = (
+    pcl.resolve_git_context(
+        workdir, target_dirs=[target_dir] if target_dir else None
+    )
+    if pcl is not None
+    else (workdir, "")
+)
 # Resolve change_base via planter_check_lib so rebased commits and committed
 # migration patchsets compare against the pre-migration base revision.
 change_base = (
@@ -245,29 +256,32 @@ def is_testonly_target(gn_text, name):
 # Check whether any build file outside `pkg` still references `//<pkg>:<target_name>`.
 def has_external_target_refs(pkg, target_name):
     pkg_base = os.path.basename(pkg)
-    try:
-        out = subprocess.check_output(
-            [
-                "git",
-                "-C",
-                workdir,
-                "grep",
-                "-l",
-                "-F",
-                f"{pkg_base}:{target_name}",
-                "--",
-                "BUILD.gn",
-                "BUILD.bazel",
-                "*.gni",
-                "*.bzl",
-                "**/BUILD.gn",
-                "**/BUILD.bazel",
-            ],
-            stderr=subprocess.DEVNULL,
-            text=True,
+    grep_args = [
+        "-l",
+        "-F",
+        f"{pkg_base}:{target_name}",
+        "--",
+        "BUILD.gn",
+        "BUILD.bazel",
+        "*.gni",
+        "*.bzl",
+        "**/BUILD.gn",
+        "**/BUILD.bazel",
+    ]
+    if pcl is not None:
+        hit_files = pcl.git_grep_ws_files(
+            workdir, grep_args, git_root=git_root, repo_prefix=repo_prefix
         )
-    except Exception:
-        return False
+    else:
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", git_root, "grep"] + grep_args,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            hit_files = [r.strip().strip("/") for r in out.splitlines() if r.strip()]
+        except Exception:
+            return False
     pat = re.compile(
         r'"@?(?://'
         + re.escape(pkg)
@@ -277,7 +291,7 @@ def has_external_target_refs(pkg, target_name):
         + re.escape(target_name)
         + r'(?:["(])'
     )
-    for rel in out.splitlines():
+    for rel in hit_files:
         rel = rel.strip().strip("/")
         if not rel or rel == pkg or rel.startswith(pkg + "/"):
             continue
@@ -436,17 +450,33 @@ def bazel_input_generator_migrated(
 
 
 def git_lines(args):
+    if pcl is not None:
+        return pcl.git_lines(git_root, args)
     try:
-        out = subprocess.check_output(["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True)
+        out = subprocess.check_output(
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
+        )
     except Exception:
         return []
     return [l.strip() for l in out.splitlines() if l.strip()]
 
 
+def git_ws_lines(args):
+    if pcl is not None:
+        return pcl.git_ws_lines(git_root, args, repo_prefix=repo_prefix)
+    return git_lines(args)
+
+
 def old_text(rel):
+    if pcl is not None:
+        return pcl.git_show(
+            git_root, change_base, rel, repo_prefix=repo_prefix, default=None
+        )
     try:
         return subprocess.check_output(
-            ["git", "-C", workdir, "show", f"{change_base}:{rel}"], stderr=subprocess.DEVNULL, text=True
+            ["git", "-C", git_root, "show", f"{change_base}:{rel}"],
+            stderr=subprocess.DEVNULL,
+            text=True,
         )
     except Exception:
         return None
@@ -934,18 +964,25 @@ def is_registration_only_bazel_pkg(pkg_dir):
     for ref in dict.fromkeys([change_base, "HEAD", "HEAD~1"]):
         if not ref:
             continue
-        try:
-            cand = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{ref}:{bazel_rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
+        if pcl is not None:
+            cand = pcl.git_show(
+                git_root, ref, bazel_rel, repo_prefix=repo_prefix, default=None
             )
-            if cand == cur_src and ref != "HEAD~1":
+            if cand is None:
                 continue
-            prev_src = cand
-            break
-        except Exception:
+        else:
+            try:
+                cand = subprocess.check_output(
+                    ["git", "-C", git_root, "show", f"{ref}:{bazel_rel}"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+            except Exception:
+                continue
+        if cand == cur_src and ref != "HEAD~1":
             continue
+        prev_src = cand
+        break
     if prev_src is None:
         _REG_ONLY_PKG_CACHE[pkg_dir] = False
         return False
@@ -1001,9 +1038,19 @@ EXCLUDED_GLOBAL_DIRS = (
 candidate_dirs = {target_dir} if target_dir else set()
 _env_changed = os.environ.get("PLANTER_CHANGED_FILES")
 changed_all = (
-    [l.strip() for l in _env_changed.splitlines() if l.strip()]
+    (
+        pcl.normalize_workspace_paths(
+            _env_changed.splitlines(),
+            workdir,
+            git_root=git_root,
+            repo_prefix=repo_prefix,
+        )
+        if pcl is not None
+        else [l.strip() for l in _env_changed.splitlines() if l.strip()]
+    )
     if _env_changed is not None
-    else git_lines(["diff", "--name-only", change_base]) + git_lines(["ls-files", "--others", "--exclude-standard"])
+    else git_ws_lines(["diff", "--name-only", change_base])
+    + git_ws_lines(["ls-files", "--others", "--exclude-standard"])
 )
 changed_set = set(changed_all)
 for p in changed_all:
@@ -1055,13 +1102,22 @@ def append_lost_lto_config_error(
 # base listed `//<pkg>:<name>($host_toolchain)` (in any spelling) and the current BUILD.gn has no
 # hand-written `host_test()` that depends on `:<name>` (or its backing `cc_test_executable`).
 def host_test_lost(pkg, name, after, extra_bin_names=()):
-    lines = git_lines(["grep", "-n", "-F", f":{name}($host_toolchain)", change_base, "--", "*.gn", "*.gni"])
+    grep_args = ["grep", "-n", "-F", f":{name}($host_toolchain)", change_base, "--", "*.gn", "*.gni"]
+    lines = [(l, repo_prefix) for l in git_lines(grep_args)]
+    if repo_prefix and pcl is not None:
+        outer_args = ["grep", "-n", "-F", f":{name}($host_toolchain)", "HEAD", "--", "*.gn", "*.gni"]
+        lines.extend((l, "") for l in pcl.git_lines(workdir, outer_args))
     host_ref = False
-    for l in lines:
+    for l, pref in lines:
         parts = l.split(":", 3)  # <rev>:<path>:<line>:<text>
         if len(parts) < 4:
             continue
-        ref_dir = os.path.dirname(parts[1])
+        ref_rel = (
+            pcl.to_workspace_path(parts[1], pref)
+            if pcl is not None and pref
+            else parts[1]
+        )
+        ref_dir = os.path.dirname(ref_rel)
         for m in re.finditer(r'"((?://)?[^":]*):' + re.escape(name) + r'\(\$host_toolchain\)"', parts[3]):
             target_dir = m.group(1)
             if target_dir.startswith("//"):
@@ -1162,9 +1218,17 @@ def check_renamed_cc_test_executable_lto_config(
 
 # Check whether `rel_path` existed in git at `ref` (fail closed on git error).
 def _git_path_exists_at_ref(ref, rel_path):
+    if pcl is not None:
+        return pcl.git_cat_file_exists(
+            git_root,
+            ref,
+            rel_path,
+            repo_prefix=repo_prefix,
+            default_on_error=True,
+        )
     try:
         res = subprocess.run(
-            ["git", "-C", workdir, "cat-file", "-e", f"{ref}:{rel_path}"],
+            ["git", "-C", git_root, "cat-file", "-e", f"{ref}:{rel_path}"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1394,10 +1458,21 @@ def _has_any_live_target_refs(pkg, target_name, after_gn, bazel_text, live_targe
     candidate_abs = set()
     if _rl is not None:
         candidate_abs.update(_rl.grep_checkout_files(workdir, pattern_args, file_globs))
+    elif pcl is not None:
+        for ws_rel in pcl.git_grep_ws_files(
+            workdir,
+            ["--untracked", "-l", "--fixed-strings"]
+            + pattern_args
+            + ["--"]
+            + file_globs,
+            git_root=git_root,
+            repo_prefix=repo_prefix,
+        ):
+            candidate_abs.add(os.path.join(workdir, ws_rel))
     else:
         try:
             proc = subprocess.run(
-                ["git", "-C", workdir, "grep", "--untracked", "-l", "--fixed-strings"]
+                ["git", "-C", git_root, "grep", "--untracked", "-l", "--fixed-strings"]
                 + pattern_args
                 + ["--"]
                 + file_globs,
@@ -1408,7 +1483,7 @@ def _has_any_live_target_refs(pkg, target_name, after_gn, bazel_text, live_targe
             )
             for line in proc.stdout.splitlines():
                 if line.strip():
-                    candidate_abs.add(os.path.join(workdir, line.strip()))
+                    candidate_abs.add(os.path.join(git_root, line.strip()))
         except OSError:
             return True
     # Also scan parent, immediate sibling, and immediate child build files to catch

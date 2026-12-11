@@ -89,6 +89,26 @@ struct HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhi
   static inline ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResponse Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Response&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> {
+  using HLCPPType = ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response;
+  static inline ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response> {
+  using NaturalType = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse;
+  static inline ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> {
+  using HLCPPType = ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response;
+  static inline ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response> {
+  using NaturalType = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse;
+  static inline ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult> {
   using HLCPPType = ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Result;
   static inline ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Result Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult&&);
@@ -97,6 +117,26 @@ template <>
 struct HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Result> {
   using NaturalType = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult;
   static inline ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Result&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> {
+  using HLCPPType = ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result;
+  static inline ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result> {
+  using NaturalType = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+  static inline ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> {
+  using HLCPPType = ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result;
+  static inline ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result> {
+  using NaturalType = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
+  static inline ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result&&);
 };
 
 ::test::errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailRequest NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailRequest>::Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailRequest&& value) {
@@ -119,6 +159,28 @@ struct HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhi
 ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResponse HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Response>::Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Response&& value) {
   return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResponse{{
       .value = ::fidl::HLCPPToNatural(std::move(value.value)),
+  }};
+}
+::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>::Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse&& value) {
+  ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response hlcpp;
+  hlcpp.__reserved = ::fidl::NaturalToHLCPP(std::move(value.__reserved()));
+  return hlcpp;
+}
+
+::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response>::Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Response&& value) {
+  return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse{{
+      .__reserved = ::fidl::HLCPPToNatural(std::move(value.__reserved)),
+  }};
+}
+::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>::Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse&& value) {
+  ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response hlcpp;
+  hlcpp.__reserved = ::fidl::NaturalToHLCPP(std::move(value.__reserved()));
+  return hlcpp;
+}
+
+::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response>::Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response&& value) {
+  return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse{{
+      .__reserved = ::fidl::HLCPPToNatural(std::move(value.__reserved)),
   }};
 }
 
@@ -148,6 +210,62 @@ struct HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhi
           ::fidl::HLCPPToNatural(std::move(value.err())));
     default:
       ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::errorsyntax::ExampleUseOfErrorSyntax_CallWhichMayFail_Result");
+  }
+}
+::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult>::Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult&& value) {
+  ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result hlcpp;
+  switch (value.Which()) {
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag::kResponse:
+      hlcpp.set_response(::fidl::NaturalToHLCPP(std::move(value.response().value())));
+      break;
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag::kErr:
+      hlcpp.set_err(::fidl::NaturalToHLCPP(std::move(value.err().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result>::Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result&& value) {
+  using _NaturalUnion = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+  switch (value.Which()) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kResponse:
+      return _NaturalUnion::WithResponse(
+          ::fidl::HLCPPToNatural(std::move(value.response())));
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result::Tag::kErr:
+      return _NaturalUnion::WithErr(
+          ::fidl::HLCPPToNatural(std::move(value.err())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentStrictError_Result");
+  }
+}
+::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result NaturalToHLCPPTraits<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult>::Convert(::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult&& value) {
+  ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result hlcpp;
+  switch (value.Which()) {
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag::kResponse:
+      hlcpp.set_response(::fidl::NaturalToHLCPP(std::move(value.response().value())));
+      break;
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag::kErr:
+      hlcpp.set_err(::fidl::NaturalToHLCPP(std::move(value.err().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult HLCPPToNaturalTraits<::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result>::Convert(::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result&& value) {
+  using _NaturalUnion = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
+  switch (value.Which()) {
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kResponse:
+      return _NaturalUnion::WithResponse(
+          ::fidl::HLCPPToNatural(std::move(value.response())));
+    case ::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result::Tag::kErr:
+      return _NaturalUnion::WithErr(
+          ::fidl::HLCPPToNatural(std::move(value.err())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::errorsyntax::ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result");
   }
 }
 

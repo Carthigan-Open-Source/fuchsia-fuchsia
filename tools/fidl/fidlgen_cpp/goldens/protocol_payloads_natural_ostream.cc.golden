@@ -91,6 +91,20 @@ std::ostream& fidl::ostream::Formatter<::test_protocolpayloads::MainProtocolTwoW
   }
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult>::Format(std::ostream& os, const ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult& value) {
+  os << "test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::";
+  switch (value.Which()) {
+    case ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kResponse:
+      os << "response(" << fidl::ostream::Formatted<::test_protocolpayloads::LocalStructPayload>(value.response().value()) << ")";
+      break;
+    case ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kErr:
+      os << "err(" << fidl::ostream::Formatted<uint32_t>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
 std::ostream& fidl::ostream::Formatter<::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult>::Format(std::ostream& os, const ::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult& value) {
   os << "test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult::";
   switch (value.Which()) {
@@ -146,6 +160,10 @@ std::ostream& operator<<(std::ostream& os, const ::test_protocolpayloads::LocalS
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult& value) {
   return fidl::ostream::Formatter<::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult& value) {
+  return fidl::ostream::Formatter<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult>::Format(os, value);
 }
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocolpayloads::MainProtocolOneWayAnonRequest& value) {

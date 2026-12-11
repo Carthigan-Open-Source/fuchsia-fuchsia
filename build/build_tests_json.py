@@ -727,6 +727,29 @@ def build_tests_json(
             TestEntryKey.from_test(test), TestEntries()
         ).update_with(test)
 
+    # Ungrouped Bazel E2E host tests run against their own `product_bundle`,
+    # or the builder's default product bundle, so check that this build
+    # assembles their own. Build-only ones don't run. The loop above resolved
+    # their environments in place, since `tests` holds the same dicts.
+    #
+    # TODO(https://fxbug.dev/585649932): Also fail if one doesn't set
+    # `product_bundle` and the build has no default product bundle, i.e. a
+    # boardless build (empty product_bundles.json) or a multi-product build.
+    # For now testsharder fails then, like for ungrouped device tests.
+    for test in bazel_tests.tests:
+        product_bundle = test.get("product_bundle")
+        if (
+            test.get("expects_ssh")
+            and product_bundle
+            and test.get("environments")
+            and product_bundle not in product_bundle_names
+        ):
+            validation_errors.append(
+                f"{test['test']['label']}: product_bundle "
+                f"{product_bundle!r} is not in product_bundles.json, "
+                f"available names are: {sorted(product_bundle_names)}"
+            )
+
     # For every group of tests that are supposed to target a specific product
     # bundle, we parse the tests, add `product_bundle: <name>` and add the test
     # to `tests`. When infra reads the final tests.json file, it will read that

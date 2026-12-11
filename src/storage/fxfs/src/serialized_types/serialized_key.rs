@@ -519,6 +519,15 @@ mod tests {
         keys.push(ObjectKey::posix_owner_usage(1, PosixOwner::Group(1000)));
         keys.push(ObjectKey::posix_owner_usage(2, PosixOwner::User(1000)));
 
+        // Graveyard entries
+        keys.push(ObjectKey::graveyard_entry(1, 2));
+        keys.push(ObjectKey::graveyard_attribute_entry(1, 2, AttributeId::TEST_ID));
+        keys.push(ObjectKey::graveyard_trim_entry(1, 2));
+
+        // AllocatedSize entries
+        keys.push(ObjectKey::allocated_size(1));
+        keys.push(ObjectKey::allocated_size(2));
+
         // Compare all pairs. We compare against `cmp_upper_bound` which is now a total order
         // for ranges (comparing end then start), matching serialization order.
         for i in 0..keys.len() {

@@ -49,6 +49,8 @@ use crate::vmo_zeroing_pool::{
 
 /// Scheduler role applied to sysmem's main loop thread.
 const SYSMEM_LOOP_THREAD_ROLE: &str = "fuchsia.sysmem.loop";
+/// Scheduler role applied to sysmem's background VMO-zeroing worker threads.
+const SYSMEM_VMO_ZEROING_THREAD_ROLE: &str = "fuchsia.sysmem.vmo-zeroing";
 
 const LOG_ALL_COLLECTIONS_PERIODICALLY: bool = false;
 const LOG_ALL_COLLECTIONS_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(20);
@@ -83,7 +85,9 @@ pub struct CreateArgs {
     /// services (Cobalt metrics and snapshot annotations). Note: FIDL protocol serving via
     /// `ServiceFs` is controlled separately by [`crate::SysmemServer::serve_outgoing`].
     pub connect_ambient_services: bool,
-    /// Whether to apply the production scheduler role profile to the sysmem server thread.
+    /// Whether to apply the production scheduler role profiles to sysmem's main loop thread
+    /// (`fuchsia.sysmem.loop`) and background VMO-zeroing worker threads
+    /// (`fuchsia.sysmem.vmo-zeroing`).
     pub set_scheduler_profile: bool,
     /// Whether to use a no-op Inspect VMO and skip loading `/sysmem-config` and emitting init logs
     /// (useful for high-frequency in-process fuzzing).
@@ -489,7 +493,10 @@ impl Sysmem {
         }
 
         let scope = fasync::Scope::new_with_name("sysmem");
-        let vmo_zeroing_pool = Some(VmoZeroingPool::new(vmo_zeroing_worker_count, None));
+        let vmo_zeroing_pool = Some(VmoZeroingPool::new(
+            vmo_zeroing_worker_count,
+            create_args.set_scheduler_profile.then_some(SYSMEM_VMO_ZEROING_THREAD_ROLE),
+        ));
 
         let sysmem = Rc::new(RefCell::new(Self {
             vmo_zeroing_pool,

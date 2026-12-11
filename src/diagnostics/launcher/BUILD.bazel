@@ -1,0 +1,61 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    binary_name = "launcher",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    visibility = [
+        "//src/diagnostics:__pkg__",
+        "//src/diagnostics/detect:__pkg__",
+        "//src/diagnostics/persistence:__pkg__",
+        "//src/diagnostics/sampler:__pkg__",
+    ],
+    deps = [
+        "//src/diagnostics/detect:lib",
+        "//src/diagnostics/lib/util/v2-argh-wrapper",
+        "//src/diagnostics/persistence:lib",
+        "//src/diagnostics/sampler:lib",
+        "//src/lib/diagnostics/log/rust",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "launcher",
+    visibility = ["//src/diagnostics/sampler:__pkg__"],
+)
+
+# The Detect integration test needs a "with fake time" version of Launcher.
+rustc_binary(
+    name = "bin_with_fake_time",
+    testonly = True,
+    srcs = ["src/main.rs"],
+    binary_name = "launcher_with_fake_time",
+    edition = "2024",
+    link_deps = ["//src/lib/fake-clock/lib"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    visibility = ["//src/diagnostics/detect/integration/target:__pkg__"],
+    deps = [
+        "//src/diagnostics/detect:lib",
+        "//src/diagnostics/lib/util/v2-argh-wrapper",
+        "//src/diagnostics/persistence:lib",
+        "//src/diagnostics/sampler:lib",
+        "//src/lib/diagnostics/log/rust",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+    ],
+)

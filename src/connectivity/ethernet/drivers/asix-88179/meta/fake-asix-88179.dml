@@ -23,6 +23,7 @@
         { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
         { protocol: "fuchsia.hardware.usb.endpoint.Endpoint" },
         { service: "fuchsia.driver.compat.Service" },
+        { devfs_class: "test-asix-function" },
     ],
     use: [
         { service: "fuchsia.hardware.usb.function.UsbFunctionService" },

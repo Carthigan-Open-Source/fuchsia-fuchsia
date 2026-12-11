@@ -19,7 +19,7 @@ use affine::{Exact, Ratio, Round, Saturate, Transform};
 use concurrent::{SeqLock, SeqLockPayload, WriteGuard};
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
-use fbl::{Canary, RefPtr};
+use fbl::{Canary, NameArray, RefPtr};
 use ksync::{KMutex, guarded};
 use page::SIZE as PAGE_SIZE;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -698,8 +698,8 @@ impl ClockDispatcherState {
             // now, just set the name of the underlying VMO to "kernel-clock", so that
             // it will be clear to someone looking at diagnostic info that the mapping
             // is for a clock.
-            const DEFAULT_NAME: &[u8] = b"kernel-clock";
-            let _ = vmo.vmo().set_name(DEFAULT_NAME);
+            const DEFAULT_NAME: NameArray<ZX_MAX_NAME_LEN> = NameArray::from_bytes(b"kernel-clock");
+            let _ = vmo.vmo().set_name(&DEFAULT_NAME);
 
             Some(core::ptr::with_exposed_provenance_mut::<MaybeUninit<ClockTransformation>>(
                 paddr_to_physmap(pa).0,
@@ -763,7 +763,29 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kClockDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for ClockDispatcher {}
+impl ClockDispatcher {
+    pub(crate) const IS_WAITABLE: bool =
+        (zx_types::ZX_DEFAULT_CLOCK_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+}
+
+impl crate::object::DispatcherImpl for ClockDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn get_name(
+        &self,
+        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
+    ) -> Result<(), zx_status::Status> {
+        Self::get_name(self, out_name)
+    }
+
+    #[inline]
+    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
+        Self::set_name(self, name)
+    }
+}
 
 impl ClockDispatcher {
     /// The size of the mapped region for mappable clocks.
@@ -900,6 +922,9 @@ impl ClockDispatcher {
     }
 
     /// Sets the name of the clock.
+    // Not inlined: ktrace metadata emission takes local stack state, which would otherwise give
+    // `Dispatcher::set_name` a SafeStack frame on every object type.
+    #[inline(never)]
     pub fn set_name(&self, name: &[u8]) -> Result<(), Status> {
         self.state().canary.assert();
         crate::ktrace::kernel_object!("kernel:meta", self.get_koid(), ZX_OBJ_TYPE_CLOCK, name);

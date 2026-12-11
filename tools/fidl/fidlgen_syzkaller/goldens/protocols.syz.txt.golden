@@ -6,7 +6,10 @@
 # fidl_experiment = output_index_json
 
 include <test/protocols/c/fidl.h>
+test_protocols_CustomErrorEnum = test_protocols_CustomErrorEnum_ERR_FOO, test_protocols_CustomErrorEnum__UNKNOWN
 test_protocols_ErrorEnum = test_protocols_ErrorEnum_ERR_FOO, test_protocols_ErrorEnum_ERR_BAR
+test_protocols_FlexibleErrorEnum = test_protocols_FlexibleErrorEnum_ERR_FOO, test_protocols_FlexibleErrorEnum_ERR_BAR, test_protocols_FlexibleErrorEnum__UNKNOWN
+test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error = test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error__UNKNOWN
 test_protocols_ChannelProtocolEventARequestInLine {
     a int64
     b int64
@@ -229,6 +232,15 @@ test_protocols_WithAndWithoutRequestResponseWithRequestWithResponseResponseOutOf
 test_protocols_WithAndWithoutRequestResponseWithRequestWithResponseResponseHandles {
     void void
 } [packed]
+test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseInLine {
+    padding int8
+} [packed]
+test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseOutOfLine {
+    void void
+} [packed]
+test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseHandles {
+    void void
+} [packed]
 test_protocols_WithErrorSyntax_ErrorAsEnum_ResponseInLine {
     padding int8
 } [packed]
@@ -236,6 +248,24 @@ test_protocols_WithErrorSyntax_ErrorAsEnum_ResponseOutOfLine {
     void void
 } [packed]
 test_protocols_WithErrorSyntax_ErrorAsEnum_ResponseHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseInLine {
+    padding int8
+} [packed]
+test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseOutOfLine {
+    void void
+} [packed]
+test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseInLine {
+    padding int8
+} [packed]
+test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseOutOfLine {
+    void void
+} [packed]
+test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseHandles {
     void void
 } [packed]
 test_protocols_WithErrorSyntax_ErrorAsPrimitive_ResponseInLine {
@@ -330,6 +360,16 @@ test_protocols_TheUnionOutOfLine [
 test_protocols_TheUnionHandles [
     void void
 ][varlen]
+test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultInLine [
+    responseInLine fidl_union_member[1, test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseInLine]
+    err fidl_union_member[2, flags[test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error, int32]]
+]
+test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultOutOfLine [
+    responseOutOfLine test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseOutOfLine
+][varlen]
+test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultHandles [
+    response test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseHandles
+][varlen]
 test_protocols_WithErrorSyntax_ErrorAsEnum_ResultInLine [
     responseInLine fidl_union_member[1, test_protocols_WithErrorSyntax_ErrorAsEnum_ResponseInLine]
     err fidl_union_member[2, flags[test_protocols_ErrorEnum, int32]]
@@ -339,6 +379,26 @@ test_protocols_WithErrorSyntax_ErrorAsEnum_ResultOutOfLine [
 ][varlen]
 test_protocols_WithErrorSyntax_ErrorAsEnum_ResultHandles [
     response test_protocols_WithErrorSyntax_ErrorAsEnum_ResponseHandles
+][varlen]
+test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultInLine [
+    responseInLine fidl_union_member[1, test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseInLine]
+    err fidl_union_member[2, flags[test_protocols_FlexibleErrorEnum, int32]]
+]
+test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultOutOfLine [
+    responseOutOfLine test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseOutOfLine
+][varlen]
+test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultHandles [
+    response test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseHandles
+][varlen]
+test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultInLine [
+    responseInLine fidl_union_member[1, test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseInLine]
+    err fidl_union_member[2, flags[test_protocols_CustomErrorEnum, int32]]
+]
+test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultOutOfLine [
+    responseOutOfLine test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseOutOfLine
+][varlen]
+test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultHandles [
+    response test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseHandles
 ][varlen]
 test_protocols_WithErrorSyntax_ErrorAsPrimitive_ResultInLine [
     responseInLine fidl_union_member[1, test_protocols_WithErrorSyntax_ErrorAsPrimitive_ResponseInLine]
@@ -359,6 +419,35 @@ test_protocols_WithErrorSyntax_HandleInResult_ResultOutOfLine [
 ][varlen]
 test_protocols_WithErrorSyntax_HandleInResult_ResultHandles [
     response test_protocols_WithErrorSyntax_HandleInResult_ResponseHandles
+][varlen]
+test_protocols_WithErrorSyntax_ResourceTableInResult_ResultInLine [
+     fidl_union_member[1, ]
+    err fidl_union_member[2, int32]
+]
+test_protocols_WithErrorSyntax_ResourceTableInResult_ResultOutOfLine [
+    void void
+][varlen]
+test_protocols_WithErrorSyntax_ResourceTableInResult_ResultHandles [
+    void void
+][varlen]
+test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseInLine [
+    h fidl_union_member[1, flags[fidl_handle_presence, int32]]
+]
+test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseOutOfLine [
+    void void
+][varlen]
+test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseHandles [
+    h zx_handle
+][varlen]
+test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultInLine [
+    responseInLine fidl_union_member[1, test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseInLine]
+    err fidl_union_member[2, int32]
+]
+test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultOutOfLine [
+    void void
+][varlen]
+test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultHandles [
+    response test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseHandles
 ][varlen]
 test_protocols_WithErrorSyntax_ResponseAsStruct_ResultInLine [
     responseInLine fidl_union_member[1, test_protocols_WithErrorSyntax_ResponseAsStruct_ResponseInLine]
@@ -559,11 +648,27 @@ zx_channel_call$test_protocols_MethodWithUnionUnionMethod(handle zx_chan_test_pr
 
 
 
+resource zx_chan_test_protocols_PlatformClient_client[zx_chan]
+resource zx_chan_test_protocols_PlatformClient_server[zx_chan]
+
+zx_channel_create$test_protocols_PlatformClient(options const[0], out0 ptr[out, zx_chan_test_protocols_PlatformClient_client], out1 ptr[out, zx_chan_test_protocols_PlatformClient_server])
+fdio_service_connect$test_protocols_PlatformClient(path ptr[in, string["/svc/test.protocols.PlatformClient"]], handle zx_chan_test_protocols_PlatformClient_server)
+
+
+
 resource zx_chan_test_protocols_PlatformServer_client[zx_chan]
 resource zx_chan_test_protocols_PlatformServer_server[zx_chan]
 
 zx_channel_create$test_protocols_PlatformServer(options const[0], out0 ptr[out, zx_chan_test_protocols_PlatformServer_client], out1 ptr[out, zx_chan_test_protocols_PlatformServer_server])
 fdio_service_connect$test_protocols_PlatformServer(path ptr[in, string["/svc/test.protocols.PlatformServer"]], handle zx_chan_test_protocols_PlatformServer_server)
+
+
+
+resource zx_chan_test_protocols_PlatformServerAndExternalClient_client[zx_chan]
+resource zx_chan_test_protocols_PlatformServerAndExternalClient_server[zx_chan]
+
+zx_channel_create$test_protocols_PlatformServerAndExternalClient(options const[0], out0 ptr[out, zx_chan_test_protocols_PlatformServerAndExternalClient_client], out1 ptr[out, zx_chan_test_protocols_PlatformServerAndExternalClient_server])
+fdio_service_connect$test_protocols_PlatformServerAndExternalClient(path ptr[in, string["/svc/test.protocols.PlatformServerAndExternalClient"]], handle zx_chan_test_protocols_PlatformServerAndExternalClient_server)
 
 
 test_protocols_SyscallProtocolMethodCRequest {
@@ -719,6 +824,42 @@ test_protocols_WithErrorSyntaxErrorAsEnumResponse {
 test_protocols_WithErrorSyntaxErrorAsEnumResponseHandles {
     void void
 } [packed]
+test_protocols_WithErrorSyntaxErrorAsFlexibleEnumRequest {
+    hdr fidl_message_header[1614733448227738611]
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsFlexibleEnumRequestHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsFlexibleEnumResponse {
+    hdr fidl_message_header[1614733448227738611]
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsFlexibleEnumResponseHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsEmptyFlexibleEnumRequest {
+    hdr fidl_message_header[4503698643888014248]
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsEmptyFlexibleEnumRequestHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse {
+    hdr fidl_message_header[4503698643888014248]
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsEmptyFlexibleEnumResponseHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsGeneratedNameEnumRequest {
+    hdr fidl_message_header[3991930318893888631]
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsGeneratedNameEnumRequestHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsGeneratedNameEnumResponse {
+    hdr fidl_message_header[3991930318893888631]
+} [packed]
+test_protocols_WithErrorSyntaxErrorAsGeneratedNameEnumResponseHandles {
+    void void
+} [packed]
 test_protocols_WithErrorSyntaxHandleInResultRequest {
     hdr fidl_message_header[1371676333068455103]
 } [packed]
@@ -731,6 +872,30 @@ test_protocols_WithErrorSyntaxHandleInResultResponse {
 test_protocols_WithErrorSyntaxHandleInResultResponseHandles {
     void void
 } [packed]
+test_protocols_WithErrorSyntaxResourceTableInResultRequest {
+    hdr fidl_message_header[8284949443789915839]
+} [packed]
+test_protocols_WithErrorSyntaxResourceTableInResultRequestHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntaxResourceTableInResultResponse {
+    hdr fidl_message_header[8284949443789915839]
+} [packed]
+test_protocols_WithErrorSyntaxResourceTableInResultResponseHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntaxResourceUnionInResultRequest {
+    hdr fidl_message_header[4330480833517519014]
+} [packed]
+test_protocols_WithErrorSyntaxResourceUnionInResultRequestHandles {
+    void void
+} [packed]
+test_protocols_WithErrorSyntaxResourceUnionInResultResponse {
+    hdr fidl_message_header[4330480833517519014]
+} [packed]
+test_protocols_WithErrorSyntaxResourceUnionInResultResponseHandles {
+    void void
+} [packed]
 
 resource zx_chan_test_protocols_WithErrorSyntax_client[zx_chan]
 resource zx_chan_test_protocols_WithErrorSyntax_server[zx_chan]
@@ -740,7 +905,12 @@ fdio_service_connect$test_protocols_WithErrorSyntax(path ptr[in, string["/svc/"]
 zx_channel_call$test_protocols_WithErrorSyntaxResponseAsStruct(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxResponseAsStructRequest, test_protocols_WithErrorSyntaxResponseAsStructRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxResponseAsStructResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 zx_channel_call$test_protocols_WithErrorSyntaxErrorAsPrimitive(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxErrorAsPrimitiveRequest, test_protocols_WithErrorSyntaxErrorAsPrimitiveRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxErrorAsPrimitiveResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 zx_channel_call$test_protocols_WithErrorSyntaxErrorAsEnum(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxErrorAsEnumRequest, test_protocols_WithErrorSyntaxErrorAsEnumRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxErrorAsEnumResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+zx_channel_call$test_protocols_WithErrorSyntaxErrorAsFlexibleEnum(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxErrorAsFlexibleEnumRequest, test_protocols_WithErrorSyntaxErrorAsFlexibleEnumRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxErrorAsFlexibleEnumResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+zx_channel_call$test_protocols_WithErrorSyntaxErrorAsEmptyFlexibleEnum(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxErrorAsEmptyFlexibleEnumRequest, test_protocols_WithErrorSyntaxErrorAsEmptyFlexibleEnumRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxErrorAsEmptyFlexibleEnumResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+zx_channel_call$test_protocols_WithErrorSyntaxErrorAsGeneratedNameEnum(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxErrorAsGeneratedNameEnumRequest, test_protocols_WithErrorSyntaxErrorAsGeneratedNameEnumRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxErrorAsGeneratedNameEnumResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 zx_channel_call$test_protocols_WithErrorSyntaxHandleInResult(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxHandleInResultRequest, test_protocols_WithErrorSyntaxHandleInResultRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxHandleInResultResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+zx_channel_call$test_protocols_WithErrorSyntaxResourceTableInResult(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxResourceTableInResultRequest, test_protocols_WithErrorSyntaxResourceTableInResultRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxResourceTableInResultResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+zx_channel_call$test_protocols_WithErrorSyntaxResourceUnionInResult(handle zx_chan_test_protocols_WithErrorSyntax_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithErrorSyntaxResourceUnionInResultRequest, test_protocols_WithErrorSyntaxResourceUnionInResultRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithErrorSyntaxResourceUnionInResultResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 
 
 test_protocols_WithProtocolEndsClientEndsRequest {
@@ -796,4 +966,26 @@ fdio_service_connect$test_protocols_WithProtocolEnds(path ptr[in, string["/svc/"
 zx_channel_call$test_protocols_WithProtocolEndsClientEnds(handle zx_chan_test_protocols_WithProtocolEnds_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithProtocolEndsClientEndsRequest, test_protocols_WithProtocolEndsClientEndsRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithProtocolEndsClientEndsResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 zx_channel_call$test_protocols_WithProtocolEndsServerEnds(handle zx_chan_test_protocols_WithProtocolEnds_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithProtocolEndsServerEndsRequest, test_protocols_WithProtocolEndsServerEndsRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithProtocolEndsServerEndsResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 zx_channel_call$test_protocols_WithProtocolEndsStructContainingEnds(handle zx_chan_test_protocols_WithProtocolEnds_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_protocols_WithProtocolEndsStructContainingEndsRequest, test_protocols_WithProtocolEndsStructContainingEndsRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_protocols_WithProtocolEndsStructContainingEndsResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+
+
+test_protocols_WithSelectorFullSelectorRequest {
+    hdr fidl_message_header[8504140630278380232]
+} [packed]
+test_protocols_WithSelectorFullSelectorRequestHandles {
+    void void
+} [packed]
+test_protocols_WithSelectorShortSelectorRequest {
+    hdr fidl_message_header[4757609132006600056]
+} [packed]
+test_protocols_WithSelectorShortSelectorRequestHandles {
+    void void
+} [packed]
+
+resource zx_chan_test_protocols_WithSelector_client[zx_chan]
+resource zx_chan_test_protocols_WithSelector_server[zx_chan]
+
+zx_channel_create$test_protocols_WithSelector(options const[0], out0 ptr[out, zx_chan_test_protocols_WithSelector_client], out1 ptr[out, zx_chan_test_protocols_WithSelector_server])
+fdio_service_connect$test_protocols_WithSelector(path ptr[in, string["/svc/"]], handle zx_chan_test_protocols_WithSelector_server)
+zx_channel_write$test_protocols_WithSelectorFullSelector(handle zx_chan_test_protocols_WithSelector_client, options const[0], bytes ptr[in, test_protocols_WithSelectorFullSelectorRequest], num_bytes bytesize[bytes], handles ptr[in, test_protocols_WithSelectorFullSelectorRequestHandles], num_handles bytesize[handles])
+zx_channel_write$test_protocols_WithSelectorShortSelector(handle zx_chan_test_protocols_WithSelector_client, options const[0], bytes ptr[in, test_protocols_WithSelectorShortSelectorRequest], num_bytes bytesize[bytes], handles ptr[in, test_protocols_WithSelectorShortSelectorRequestHandles], num_handles bytesize[handles])
 

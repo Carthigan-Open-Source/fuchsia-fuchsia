@@ -61,3 +61,12 @@ rustc_cdylib("beads_rust_example_cdylib") {
   sources = [ "src/cdylib.rs" ]
   deps = [ ":beads_rust_example_lib" ]
 }
+
+rustc_binary("beads_rust_no_inst_bin") {
+  name = "beads_rust_no_inst_bin"
+  edition = "2024"
+  source_root = "src/main.rs"
+  sources = [ "src/main.rs" ]
+  deps = [ ":beads_rust_example_lib" ]
+  exclude_toolchain_tags = [ "instrumented" ]
+}

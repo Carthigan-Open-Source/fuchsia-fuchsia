@@ -261,8 +261,18 @@ async fn test_usb_policy() -> Result<(), Error> {
     let health_proxy: usb_policy::HealthProxy =
         instance.root.connect_to_protocol_at_exposed_dir()?;
     let report = health_proxy.get_report().await?.expect("Failed to get report");
-    assert_eq!(report.state, Some(fpolicy::DeviceState::Configured));
-    assert_eq!(report.address, Some(42));
+    let peripheral = report
+        .controllers
+        .as_deref()
+        .and_then(|controllers| {
+            controllers.iter().find_map(|c| match c.details.as_ref() {
+                Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                _ => None,
+            })
+        })
+        .expect("expected peripheral controller health");
+    assert_eq!(peripheral.state, Some(fpolicy::DeviceState::Configured));
+    assert_eq!(peripheral.address, Some(42));
 
     let data = read_policy_inspect(instance.root.child_name()).await?;
     assert_data_tree!(data, root: contains {
@@ -309,7 +319,13 @@ async fn test_usb_policy_delayed() -> Result<(), Error> {
     let health_proxy: usb_policy::HealthProxy =
         instance.root.connect_to_protocol_at_exposed_dir()?;
     let report = health_proxy.get_report().await?.expect("Failed to get report");
-    assert_eq!(report.state, None);
+    let initial_state = report.controllers.as_deref().and_then(|controllers| {
+        controllers.iter().find_map(|c| match c.details.as_ref() {
+            Some(usb_policy::ControllerDetails::Peripheral(p)) => p.state,
+            _ => None,
+        })
+    });
+    assert!(matches!(initial_state, None | Some(fpolicy::DeviceState::NotAttached)));
 
     // Unblock mock service
     let _ = tx.send(());
@@ -329,7 +345,13 @@ async fn test_usb_policy_delayed() -> Result<(), Error> {
 
     // Verify Health is now ready
     let report = health_proxy.get_report().await?.expect("Failed to get report");
-    assert_eq!(report.state, Some(fpolicy::DeviceState::Configured));
+    let ready_state = report.controllers.as_deref().and_then(|controllers| {
+        controllers.iter().find_map(|c| match c.details.as_ref() {
+            Some(usb_policy::ControllerDetails::Peripheral(p)) => p.state,
+            _ => None,
+        })
+    });
+    assert_eq!(ready_state, Some(fpolicy::DeviceState::Configured));
 
     Ok(())
 }
@@ -387,6 +409,24 @@ async fn test_usb_policy_watches_role_service() -> Result<(), Error> {
         },
     });
 
+    let health_proxy: usb_policy::HealthProxy =
+        instance.root.connect_to_protocol_at_exposed_dir()?;
+    let report = health_proxy
+        .get_report()
+        .await?
+        .map_err(|status| anyhow::anyhow!("get_report failed: {status}"))?;
+    assert_eq!(
+        report,
+        usb_policy::HealthReport {
+            ports: Some(vec![usb_policy::PortHealth {
+                cable_status: Some(usb_policy::CableStatus::Connected),
+                data_role: Some(fconnector::DataRole::Host),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    );
+
     // Send a second role transition and verify both counts and role_history update.
     cmd_tx.unbounded_send(MockRoleCommand::Send(fconnector::DataRole::Device))?;
     step_rx.next().await.ok_or_else(|| format_err!("expected Device role observation"))?;
@@ -412,6 +452,38 @@ async fn test_usb_policy_watches_role_service() -> Result<(), Error> {
             },
         },
     });
+
+    // Wait for controller discovery so Device health assertions observe Configured(42).
+    let (provider_proxy, server_end) = create_proxy::<usb_policy::PolicyProviderMarker>();
+    instance.root.connect_request_to_named_protocol_at_exposed_dir(
+        "fuchsia.usb.policy.PolicyProvider",
+        server_end.into_channel(),
+    )?;
+    let mut update =
+        provider_proxy.watch_device_state().await?.expect("Failed to watch device state");
+    while update.state != Some(fpolicy::DeviceState::Configured) {
+        update = provider_proxy.watch_device_state().await?.expect("Failed to watch device state");
+    }
+
+    let report = health_proxy
+        .get_report()
+        .await?
+        .map_err(|status| anyhow::anyhow!("get_report failed: {status}"))?;
+    let port = report
+        .ports
+        .as_deref()
+        .and_then(|ports| ports.first())
+        .ok_or_else(|| format_err!("expected port health"))?;
+    let controllers = report.controllers.as_deref().unwrap_or(&[]);
+    assert_eq!(controllers.len(), 1);
+    let peripheral = match controllers[0].details.as_ref() {
+        Some(usb_policy::ControllerDetails::Peripheral(p)) => p,
+        other => return Err(format_err!("expected peripheral controller health, got {other:?}")),
+    };
+    assert_eq!(peripheral.state, Some(fpolicy::DeviceState::Configured));
+    assert_eq!(peripheral.address, Some(42));
+    assert_eq!(port.cable_status, Some(usb_policy::CableStatus::Connected));
+    assert_eq!(port.data_role, Some(fconnector::DataRole::Device));
 
     // Close the RoleWatcher stream and poll until current_role transitions back to Unavailable
     // while role_history and role_transition_counts remain intact.
@@ -447,5 +519,28 @@ async fn test_usb_policy_watches_role_service() -> Result<(), Error> {
             },
         },
     });
+
+    let report = health_proxy
+        .get_report()
+        .await?
+        .map_err(|status| anyhow::anyhow!("get_report failed: {status}"))?;
+    let port = report
+        .ports
+        .as_deref()
+        .and_then(|ports| ports.first())
+        .ok_or_else(|| format_err!("expected port health"))?;
+    assert_eq!(port.data_role, None);
+    let peripheral = report
+        .controllers
+        .as_deref()
+        .and_then(|controllers| {
+            controllers.iter().find_map(|c| match c.details.as_ref() {
+                Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                _ => None,
+            })
+        })
+        .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+    assert_eq!(peripheral.state, Some(fpolicy::DeviceState::Configured));
+    assert_eq!(peripheral.address, Some(42));
     Ok(())
 }

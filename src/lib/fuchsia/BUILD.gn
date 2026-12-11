@@ -51,6 +51,7 @@ rustc_library("fuchsia") {
   ]
   if (is_fuchsia) {
     deps += [
+      "//sdk/lib/async/rust/scope_dispatcher",
       "//sdk/lib/scheduler/rust",
       "//src/lib/diagnostics/fuchsia-async-inspect",
     ]

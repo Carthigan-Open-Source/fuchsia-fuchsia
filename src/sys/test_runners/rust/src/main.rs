@@ -4,19 +4,18 @@
 
 mod test_server;
 
+use fidl_fuchsia_component_runner as fcrunner;
+use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use futures::prelude::*;
 use log::{info, warn};
 use test_runners_lib::elf;
 use test_server::TestServer;
 use thiserror::Error;
-use {fidl_fuchsia_component_runner as fcrunner, fuchsia_async as fasync};
 
-#[fuchsia::main(logging_tags=["rust_test_runner"])]
+#[fuchsia::main(logging_tags=["rust_test_runner"], tracing_wait_for_init = true)]
 async fn main() -> Result<(), anyhow::Error> {
     info!("started");
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-    fuchsia_trace_provider::trace_provider_wait_for_init();
 
     let mut fs = ServiceFs::new_local();
     fs.dir("svc").add_fidl_service(move |stream| {

@@ -7,12 +7,12 @@
 use crate::errors::FxfsError;
 use crate::filesystem::{FlushReason, ForceMajor};
 use crate::log::*;
-use crate::lsm_tree::types::{ItemRef, LayerIterator, MaybeContainsKey};
+use crate::lsm_tree::types::{Item, ItemRef, LayerIterator, MaybeContainsKey};
 use crate::lsm_tree::{LSMTree, LockedLayer, layer_from_handle};
 use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle};
 use crate::object_store::extent_record::ExtentValue;
 use crate::object_store::object_manager::{ObjectManager, ReservationUpdate};
-use crate::object_store::object_record::{ObjectKey, ObjectValue};
+use crate::object_store::object_record::{ObjectKey, ObjectKeyData, ObjectValue};
 use crate::object_store::transaction::{
     AssociatedObject, LockKey, Mutation, ReservationOptions, lock_keys,
 };
@@ -23,6 +23,7 @@ use crate::object_store::{
 };
 use crate::serialized_types::{LATEST_VERSION, Version, VersionedLatest};
 use anyhow::{Context, Error, anyhow, bail};
+use futures::future::BoxFuture;
 use fxfs_crypto::{Cipher, FxfsCipher};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
@@ -334,7 +335,8 @@ impl ObjectStore {
         // `tree::MINOR_COMPACTION_MERGE_THRESHOLD`, which purges all tombstones and resets
         // `tree_borrowed` to 0.
         reservation_update = ReservationUpdate::new(total_layer_size);
-        let new_borrowed = if layers_to_keep.is_empty() {
+        let is_major = layers_to_keep.is_empty();
+        let new_borrowed = if is_major {
             0
         } else {
             let old_merged_size = old_layers
@@ -368,12 +370,21 @@ impl ObjectStore {
 
         end_transaction
             .commit_with_callback(|_| {
-                let mut store_info = self.store_info.lock();
-                let info = store_info.as_mut().unwrap();
-                info.layers = new_store_info.layers;
-                info.encrypted_mutations_object_id = new_store_info.encrypted_mutations_object_id;
-                info.mutations_cipher_offset = new_store_info.mutations_cipher_offset;
+                {
+                    let mut store_info = self.store_info.lock();
+                    let info = store_info.as_mut().unwrap();
+                    info.layers = new_store_info.layers;
+                    info.encrypted_mutations_object_id =
+                        new_store_info.encrypted_mutations_object_id;
+                    info.mutations_cipher_offset = new_store_info.mutations_cipher_offset;
+                }
                 self.tree.set_layers(new_layers);
+                if is_major {
+                    // Major compaction's `SplitLegacyAllocatedSizeIter` rewrites live `Object`
+                    // records (`legacy_allocated_size` -> 0); clear `TreeCache` so pre-split cached
+                    // `Object` values cannot survive into subsequent lookups or mutations.
+                    self.tree.clear_cache();
+                }
             })
             .await
             .context("Failed to commit EndFlush transaction")?;
@@ -547,12 +558,14 @@ impl ObjectStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{FlushReason, ForceMajor};
+    use super::{FlushReason, ForceMajor, SplitLegacyAllocatedSizeIter};
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, MAX_FILE_SIZE};
     use crate::fsck::{FsckOptions, fsck, fsck_volume_with_options};
     use crate::hooks::Hooks;
     use crate::lsm_tree::persistent_layer::PersistentLayerWriter;
-    use crate::lsm_tree::types::{LayerIterator, LayerWriter as _, MaybeContainsKey};
+    use crate::lsm_tree::types::{
+        Item, ItemRef, LayerIterator, LayerWriter as _, MaybeContainsKey,
+    };
     use crate::object_handle::{
         INVALID_OBJECT_ID, ObjectHandle, ReadObjectHandle, WriteObjectHandle,
     };
@@ -561,6 +574,7 @@ mod tests {
     use crate::object_store::extent_record::ExtentValue;
     use crate::object_store::journal::JournalOptions;
     use crate::object_store::object_manager::ObjectManager;
+    use crate::object_store::object_record::{ObjectAttributes, ObjectKind, Timestamp};
     use crate::object_store::transaction::{Options, lock_keys};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
@@ -2203,22 +2217,179 @@ mod tests {
         fsck(fs.clone()).await.unwrap();
         fs.close().await.unwrap();
     }
+
+    #[fuchsia::test]
+    async fn test_major_iter_splits_legacy_allocated_size() {
+        let mk_obj = |oid: u64, legacy_allocated_size: u64| {
+            Item::new(
+                ObjectKey::object(oid),
+                ObjectValue::Object {
+                    kind: ObjectKind::File { refs: 1 },
+                    attributes: ObjectAttributes::default(),
+                    legacy_allocated_size,
+                },
+            )
+        };
+        let now = Timestamp::now();
+        let tree = crate::lsm_tree::LSMTree::new(
+            crate::object_store::merge::merge,
+            /* cache: */ None,
+        );
+        // Consecutive legacy objects (1 and 2) with no trailing keys: both must split in order.
+        tree.insert(mk_obj(1, 4096)).unwrap();
+        tree.insert(mk_obj(2, 8192)).unwrap();
+        // Object 3 has a non-zero legacy size AND an explicit AllocatedSize(0) override:
+        // major_iter must zero `legacy_allocated_size` and preserve `AllocatedSize(0)`.
+        tree.insert(mk_obj(3, 12288)).unwrap();
+        tree.insert(Item::new(ObjectKey::allocated_size(3), ObjectValue::AllocatedSize(0)))
+            .unwrap();
+        // Object 4 has legacy_allocated_size == 0 (already V68): must not emit AllocatedSize.
+        tree.insert(Item::new(
+            ObjectKey::object(4),
+            ObjectValue::file(1, now, now, now, now, None, None),
+        ))
+        .unwrap();
+        // Tombstoned legacy object (5): tombstone cancels both `Object` and `AllocatedSize`.
+        tree.insert(mk_obj(5, 4096)).unwrap();
+        tree.merge_into(Item::new(ObjectKey::object(5), ObjectValue::None), &ObjectKey::object(5));
+
+        let layer_set = tree.layer_set();
+        let mut merger = layer_set.merger();
+        let iter = merger.query(crate::lsm_tree::Query::FullScan).await.unwrap();
+        let filtered = iter
+            .filter(|item: ItemRef<'_, _, _>| !matches!(item.value, ObjectValue::None))
+            .await
+            .unwrap()
+            .coalesce()
+            .await
+            .unwrap();
+        let mut split_iter = SplitLegacyAllocatedSizeIter::new(filtered);
+        let mut out = Vec::new();
+        while let Some(item) = split_iter.get() {
+            out.push(item.cloned());
+            split_iter.advance().await.unwrap();
+        }
+
+        assert_eq!(
+            out,
+            vec![
+                mk_obj(1, 0),
+                Item::new(ObjectKey::allocated_size(1), ObjectValue::AllocatedSize(4096)),
+                mk_obj(2, 0),
+                Item::new(ObjectKey::allocated_size(2), ObjectValue::AllocatedSize(8192)),
+                mk_obj(3, 0),
+                Item::new(ObjectKey::allocated_size(3), ObjectValue::AllocatedSize(0)),
+                Item::new(
+                    ObjectKey::object(4),
+                    ObjectValue::file(1, now, now, now, now, None, None),
+                ),
+            ]
+        );
+    }
+}
+
+/// Wraps a major-compaction iterator to split any legacy non-zero
+/// `ObjectValue::Object { legacy_allocated_size, .. }` record into
+/// `legacy_allocated_size: 0` plus an explicit `ObjectKey::allocated_size(oid)` record at the
+/// end of that object's key range (unless an explicit `AllocatedSize` record already exists).
+///
+/// See `ALLOCATED_SIZE_SPLIT_VERSION`: this adapter can be removed once
+/// `EARLIEST_SUPPORTED_VERSION >= ALLOCATED_SIZE_SPLIT_VERSION`.
+struct SplitLegacyAllocatedSizeIter<I> {
+    inner: I,
+    current_override: Option<Item<ObjectKey, ObjectValue>>,
+    pending_split: Option<Item<ObjectKey, ObjectValue>>,
+    emitting_split: Option<Item<ObjectKey, ObjectValue>>,
+}
+
+impl<I: LayerIterator<ObjectKey, ObjectValue>> SplitLegacyAllocatedSizeIter<I> {
+    fn new(inner: I) -> Self {
+        let mut this =
+            Self { inner, current_override: None, pending_split: None, emitting_split: None };
+        this.on_inner_item();
+        this
+    }
+
+    fn on_inner_item(&mut self) {
+        self.current_override = None;
+        if let Some(ItemRef {
+            key: ObjectKey { object_id, data: ObjectKeyData::Object },
+            value: ObjectValue::Object { kind, attributes, legacy_allocated_size },
+        }) = self.inner.get()
+            && *legacy_allocated_size > 0
+        {
+            self.current_override = Some(Item::new(
+                ObjectKey::object(*object_id),
+                ObjectValue::Object {
+                    kind: kind.clone(),
+                    attributes: attributes.clone(),
+                    legacy_allocated_size: 0,
+                },
+            ));
+            self.pending_split = Some(Item::new(
+                ObjectKey::allocated_size(*object_id),
+                ObjectValue::AllocatedSize(*legacy_allocated_size),
+            ));
+        }
+    }
+}
+
+impl<I: LayerIterator<ObjectKey, ObjectValue>> LayerIterator<ObjectKey, ObjectValue>
+    for SplitLegacyAllocatedSizeIter<I>
+{
+    async fn advance(&mut self) -> Result<(), Error> {
+        if self.emitting_split.take().is_some() {
+            self.on_inner_item();
+            return Ok(());
+        }
+        self.current_override = None;
+        self.inner.advance().await?;
+        if let Some(pending) = self.pending_split.as_ref() {
+            match self.inner.get().map(|item| item.key.cmp(&pending.key)) {
+                Some(std::cmp::Ordering::Less) => return Ok(()),
+                Some(std::cmp::Ordering::Equal) => {
+                    self.pending_split = None;
+                    return Ok(());
+                }
+                Some(std::cmp::Ordering::Greater) | None => {
+                    self.emitting_split = self.pending_split.take();
+                    return Ok(());
+                }
+            }
+        }
+        self.on_inner_item();
+        Ok(())
+    }
+
+    fn advance_dyn<'a>(&'a mut self) -> Result<Option<BoxFuture<'a, Result<(), Error>>>, Error> {
+        Ok(Some(Box::pin(self.advance())))
+    }
+
+    fn get(&self) -> Option<ItemRef<'_, ObjectKey, ObjectValue>> {
+        if let Some(item) = self.emitting_split.as_ref().or(self.current_override.as_ref()) {
+            Some(item.as_item_ref())
+        } else {
+            self.inner.get()
+        }
+    }
 }
 
 impl tree::MajorCompactable<ObjectKey, ObjectValue> for LSMTree<ObjectKey, ObjectValue> {
     async fn major_iter(
         iter: impl LayerIterator<ObjectKey, ObjectValue>,
     ) -> Result<impl LayerIterator<ObjectKey, ObjectValue>, Error> {
-        iter.filter(|item: ItemRef<'_, _, _>| match item {
-            // Object Tombstone.
-            ItemRef { value: ObjectValue::None, .. } => false,
-            // Deleted extent.
-            ItemRef { value: ObjectValue::Extent(ExtentValue::None), .. } => false,
-            _ => true,
-        })
-        .await?
-        .coalesce()
-        .await
+        let coalesced = iter
+            .filter(|item: ItemRef<'_, _, _>| match item {
+                // Object Tombstone.
+                ItemRef { value: ObjectValue::None, .. } => false,
+                // Deleted extent.
+                ItemRef { value: ObjectValue::Extent(ExtentValue::None), .. } => false,
+                _ => true,
+            })
+            .await?
+            .coalesce()
+            .await?;
+        Ok(SplitLegacyAllocatedSizeIter::new(coalesced))
     }
 
     async fn minor_iter(

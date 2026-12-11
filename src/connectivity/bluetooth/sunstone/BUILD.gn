@@ -6,7 +6,6 @@ group("tests") {
   testonly = true
   deps = [
     "sapphire-emboss:tests",
-    "sapphire-rpc-macro/tests",
     "//third_party/rust_crates:sapphire-async.test($host_toolchain)",
     "//third_party/rust_crates:sapphire-buffer.test($host_toolchain)",
     "//third_party/rust_crates:sapphire-collections.test($host_toolchain)",

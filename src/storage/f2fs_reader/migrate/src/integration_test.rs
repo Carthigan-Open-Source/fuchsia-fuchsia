@@ -638,3 +638,124 @@ async fn test_migrate_preserves_short_noinline_symlink_block() {
     assert!(f2fs_metadata_blocks.contains(&symlink_block));
     fxfs.close().await.expect("close fxfs");
 }
+
+#[fuchsia::test]
+async fn test_migrate_preserves_and_verifies_symlink_attributes() {
+    let block_server = create_device_with_image_at_offset("/pkg/testdata/f2fs.img.zst", 0);
+    let device = Arc::new(
+        BlockDevice::new(
+            RemoteBlockClient::new(block_server.connect::<BlockProxy>())
+                .await
+                .expect("Unable to create block client"),
+            /* read_only: */ true,
+        )
+        .await
+        .expect("Unable to create block device"),
+    );
+    let f2fs = F2fsReader::open_device(device).await.expect("f2fs open ok");
+    let dir_ino = recurse_resolve_f2fs(&f2fs, f2fs.root_ino(), "a/b/c").await;
+    let symlink_ino = recurse_resolve_f2fs(&f2fs, dir_ino, "symlink").await;
+    let symlink_inode = f2fs.read_inode(symlink_ino).await.expect("read inode");
+    let expected_attrs = inode_to_object_attributes(&symlink_inode);
+    assert_ne!(expected_attrs.access_time, Timestamp::zero());
+    assert_ne!(expected_attrs.change_time, Timestamp::zero());
+    assert!(expected_attrs.posix_attributes.is_some());
+
+    let crypt_service = Arc::new(CryptService::new(&[0; 32], &[1; 32], None));
+    let (crypt_client_end, crypt_proxy) = fidl::endpoints::create_endpoints::<CryptMarker>();
+    fuchsia_async::Task::spawn(async move {
+        if let Err(err) = crypt_service.handle_connection(crypt_proxy.into_stream()).await {
+            log::error!(err:?; "Crypt service failure");
+        }
+    })
+    .detach();
+    let crypt = Arc::new(RemoteCrypt::new(crypt_client_end)) as Arc<dyn Crypt>;
+
+    let mut fxfs =
+        FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(8192, F2FS_BLOCK_SIZE as u32)))
+            .await
+            .expect("new_empty");
+    let vol = fxfs_root_volume(fxfs.clone())
+        .await
+        .expect("root volume")
+        .new_volume(
+            "userdata",
+            NewChildStoreOptions {
+                options: StoreOptions { crypt: Some(crypt), ..StoreOptions::default() },
+                reserve_32bit_object_ids: true,
+                ..NewChildStoreOptions::default()
+            },
+        )
+        .await
+        .expect("new volume");
+    let root_dir =
+        Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+    migrate(
+        0,
+        &f2fs,
+        &mut fxfs,
+        dir_ino,
+        root_dir,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+        |_| {},
+    )
+    .await
+    .expect("migrate");
+
+    let verify_dir =
+        Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+    Box::pin(crate::verify(
+        &f2fs, &fxfs, dir_ino, verify_dir, /* check_file_contents: */ false,
+    ))
+    .await
+    .expect("verify should succeed for migrated symlink attributes");
+
+    // Confirm the inline symlink preserved all attributes, including access_time.
+    let value = vol
+        .tree()
+        .find_value(&ObjectKey::object(symlink_ino as u64))
+        .await
+        .expect("find symlink")
+        .expect("symlink object");
+    match value {
+        ObjectValue::Object { kind: ObjectKind::Symlink { refs, .. }, attributes, .. } => {
+            assert_eq!(refs, symlink_inode.header.links as u64);
+            assert_eq!(attributes, expected_attrs);
+        }
+        other => panic!("unexpected symlink object value: {other:?}"),
+    }
+
+    // Corrupting the symlink's access_time must cause verify() to fail.
+    let mut transaction = fxfs
+        .root_store()
+        .new_transaction(
+            lock_keys![LockKey::object(vol.store_object_id(), symlink_ino as u64)],
+            Options::default(),
+        )
+        .await
+        .expect("new_transaction");
+    let mut mutation = vol
+        .get_object_mutation(&transaction, symlink_ino as u64)
+        .await
+        .expect("get_object_mutation");
+    let ObjectValue::Object { attributes, .. } = &mut mutation.item.value else {
+        panic!("expected object value for symlink");
+    };
+    attributes.access_time = Timestamp::zero();
+    transaction.add(vol.store_object_id(), Mutation::ObjectStore(mutation));
+    transaction.commit().await.expect("commit");
+
+    let verify_dir =
+        Directory::open_unchecked(vol.clone(), vol.root_directory_object_id(), DirType::Normal);
+    assert!(
+        Box::pin(crate::verify(
+            &f2fs, &fxfs, dir_ino, verify_dir, /* check_file_contents: */ false
+        ))
+        .await
+        .is_err(),
+        "verify should fail when symlink access_time does not match"
+    );
+
+    fxfs.close().await.expect("close fxfs");
+}

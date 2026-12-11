@@ -129,6 +129,15 @@ def _check_running_in_agent_sandbox(stderr: TextIO) -> bool:
     """Check whether fx is running inside an agent sandbox and block execution."""
     if os.environ.get("ANTIGRAVITY_AGENT") != "1":
         return True
+    # Antigravity's Linux sandbox creates /.sandbox on its private root tmpfs
+    # and attaches seccomp filters. Requiring the /.sandbox marker avoids false
+    # positives when an unsandboxed agent inherits a benign seccomp filter from
+    # a parent process (such as process-wide W^X memory hardening).
+    sandbox_marker = pathlib.Path(
+        os.environ.get("_FX_SANDBOX_MARKER") or "/.sandbox"
+    )
+    if not sandbox_marker.is_dir():
+        return True
     status_path = pathlib.Path(
         os.environ.get("_FX_PROC_STATUS") or "/proc/self/status"
     )

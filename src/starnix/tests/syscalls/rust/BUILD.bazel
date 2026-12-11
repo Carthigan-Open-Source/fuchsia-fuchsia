@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
+load(
+    "//src/lib/testing/expectation/rules:fx_generated_expectations.bzl",
+    "fx_generated_expectations",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/syscalls_libtest.shard",
+    includes = [
+        "//src/power/system-activity-governor:meta/no-suspender-for-test-sag.shard.cml",
+        "//src/starnix/containers/debian:meta/debian_container_with_user_volume_for_test.shard.cml",
+        "//src/starnix/tests:starnix_test_with_expectations.shard",
+    ],
+    shard = "meta/syscalls_libtest.shard.cml",
+    visibility = ["//src/starnix/tests/syscalls/rust:__subpackages__"],
+)
+
+fx_generated_expectations(
+    name = "syscalls_rust_test_expectations",
+    testonly = True,
+    includes = ["expectations/syscalls_rust_test.json5"],
+    visibility = ["//src/starnix/tests/syscalls/rust:__subpackages__"],
+)
+
+fx_generated_expectations(
+    name = "linux_rust_test_expectations",
+    testonly = True,
+    includes = ["expectations/linux_syscalls_rust_test.json5"],
+    visibility = ["//src/starnix/tests/syscalls/rust:__subpackages__"],
+)

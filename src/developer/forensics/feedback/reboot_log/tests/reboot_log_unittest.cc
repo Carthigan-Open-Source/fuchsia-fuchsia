@@ -1797,6 +1797,40 @@ TEST_F(RebootLogTest, DoNotReparseIfFinalShutdownInfoIsUnparseable) {
   EXPECT_EQ(reboot_log.GetFinalShutdownInfo().ToRebootReasonString(), "NOT PARSEABLE");
 }
 
+// Verifies a post-poweroff brownout with lost RAM preserves the HW log and uses graceful poweroff.
+TEST_F(RebootLogTest, BrownoutAfterGracefulPoweroff) {
+  WriteZirconRebootLogContents(
+      "HW REBOOT REASON (BROWNOUT)\n\n"
+      "WARNING - Could not recover crashlog from RAM. Only HW reboot reason is available.");
+  WriteGracefulShutdownInfoContents(ToJson(GracefulShutdownAction::kPoweroff,
+                                           {GracefulShutdownReason::kBatteryDrained},
+                                           kDefaultGracefulUptime, kDefaultGracefulRuntime));
+
+  const RebootLog reboot_log(ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                                            /*legacy_graceful_reboot_log_path=*/"",
+                                            /*not_a_fdr=*/true,
+                                            /*supports_user_initiated_poweroffs=*/true));
+
+  const FinalShutdownInfo& shutdown_info = reboot_log.GetFinalShutdownInfo();
+  EXPECT_FALSE(shutdown_info.IsCrash());
+  EXPECT_EQ(shutdown_info.OptionallyGraceful(), true);
+  EXPECT_EQ(shutdown_info.ToGracefulShutdownAction(), GracefulShutdownAction::kPoweroff);
+  EXPECT_EQ(shutdown_info.ToRebootReasonString(), "BATTERY DRAINED");
+  EXPECT_EQ(shutdown_info.ToCobaltLastRebootReason(), cobalt::LastRebootReason::kBatteryDrained);
+  EXPECT_EQ(shutdown_info.ToFidlRebootReason(), fuchsia_feedback::RebootReason::kBatteryDrained);
+  EXPECT_EQ(shutdown_info.Uptime(), kDefaultGracefulUptime);
+  EXPECT_EQ(shutdown_info.Runtime(), kDefaultGracefulRuntime);
+  EXPECT_FALSE(reboot_log.IsUptimeFromLogs());
+  EXPECT_EQ(reboot_log.RebootLogStr(),
+            "HW REBOOT REASON (BROWNOUT)\n\n"
+            "WARNING - Could not recover crashlog from RAM. Only HW reboot reason is available.\n"
+            "FALLBACK UPTIME (ms)\n6543\n"
+            "FALLBACK RUNTIME (ms)\n5432\n\n"
+            "GRACEFUL SHUTDOWN ACTION: (POWEROFF)\n"
+            "GRACEFUL REBOOT REASONS: (BATTERY DRAINED)\n\n"
+            "FINAL REBOOT REASON (BATTERY DRAINED)");
+}
+
 }  // namespace
 }  // namespace feedback
 }  // namespace forensics

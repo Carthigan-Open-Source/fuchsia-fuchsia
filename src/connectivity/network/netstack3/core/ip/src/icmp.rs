@@ -1512,7 +1512,7 @@ fn receive_ndp_packet<
                         target_address.into_specified(),
                         nonce,
                     ) {
-                        Some(IpAddressState::Assigned) => {
+                        IpAddressState::Assigned => {
                             // Address is assigned to us to we let the
                             // remote node performing DAD that we own the
                             // address.
@@ -1525,11 +1525,11 @@ fn receive_ndp_packet<
                                 Ipv6::ALL_NODES_LINK_LOCAL_MULTICAST_ADDRESS.into_specified(),
                             );
                         }
-                        Some(IpAddressState::Tentative) => {
+                        IpAddressState::Tentative => {
                             // Nothing further to do in response to DAD
                             // messages.
                         }
-                        Some(IpAddressState::Unavailable) | None => {
+                        IpAddressState::Unavailable => {
                             // Nothing further to do for unassigned target
                             // addresses.
                         }
@@ -1624,7 +1624,7 @@ fn receive_ndp_packet<
                 target_address.into_specified(),
                 nonce,
             ) {
-                Some(IpAddressState::Assigned) => {
+                IpAddressState::Assigned => {
                     // A neighbor is advertising that it owns an address
                     // that we also have assigned. This is out of scope
                     // for DAD.
@@ -1647,12 +1647,12 @@ fn receive_ndp_packet<
                         assigned on device {device_id:?}",
                     );
                 }
-                Some(IpAddressState::Tentative) => {
+                IpAddressState::Tentative => {
                     // Nothing further to do for an NA from a neighbor that
                     // targets an address we also have assigned.
                     return;
                 }
-                Some(IpAddressState::Unavailable) | None => {
+                IpAddressState::Unavailable => {
                     // Address not targeting us so we know its for a neighbor.
                     //
                     // TODO(https://fxbug.dev/42182317): Move NUD to IP.
@@ -3149,7 +3149,7 @@ mod tests {
             _device_id: &Self::DeviceId,
             _addr: SpecifiedAddr<Ipv6Addr>,
             _probe_data: Option<NdpNonce<&'_ [u8]>>,
-        ) -> Option<IpAddressState> {
+        ) -> IpAddressState {
             unimplemented!()
         }
     }

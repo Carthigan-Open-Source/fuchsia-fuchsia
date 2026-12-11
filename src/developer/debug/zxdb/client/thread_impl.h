@@ -89,9 +89,13 @@ class ThreadImpl final : public Thread, public Stack::Delegate, public AsyncTask
 
   // Helper for when local unwinding using CFI fails (the local unwinder will only try to use CFI).
   // This function is called to perform the unwinding on the target which will have synchronous
-  // access to the process's memory, making the unwinding logic much simpler.
+  // access to the process's memory, making the unwinding logic much simpler. When |host_frames| is
+  // provided, keeps |host_frames| if the target still has a stopped stack (StackAmount != kNone)
+  // with fewer frames, or if ThreadStatus fails and |host_frames| unwound past frame 0
+  // (size() > 1).
   void SyncFramesFromTarget(const Stack::SyncFrameOptions& options,
-                            fit::callback<void(const Err&)> callback);
+                            fit::callback<void(const Err&)> callback,
+                            std::vector<debug_ipc::StackFrame> host_frames = {});
 
   // Uses the given registers to invoke the unwinder with the available local debug info. If
   // unwinding fails, falls back to unwinding on the target. |cb| is guaranteed to be issued
@@ -157,6 +161,9 @@ class ThreadImpl final : public Thread, public Stack::Delegate, public AsyncTask
   bool allow_notifications_ = false;
 
   fxl::WeakPtrFactory<ThreadImpl> weak_factory_;
+
+  FRIEND_TEST(ThreadImplTest, SyncFramesFromTargetKeepsDeeperHostFrames);
+  FRIEND_TEST(ThreadImplErrorFallbackTest, SyncFramesFromTargetOnError);
 
   FXL_DISALLOW_COPY_AND_ASSIGN(ThreadImpl);
 };

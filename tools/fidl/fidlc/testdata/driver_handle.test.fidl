@@ -9,6 +9,8 @@ using zx;
 @transport("Driver")
 closed protocol DriverProtocol {};
 
+closed protocol ChannelProtocol {};
+
 @bindings_denylist("rust, hlcpp, dart")
 type ClientEndWrapper = resource struct {
     value client_end:DriverProtocol;
@@ -19,6 +21,12 @@ type ServerEndWrapper = resource struct {
     value server_end:DriverProtocol;
 };
 
+@bindings_denylist("rust, hlcpp, dart")
+type OptionalDriverEnds = resource struct {
+    client client_end:<DriverProtocol, optional>;
+    server server_end:<DriverProtocol, optional>;
+};
+
 @transport("Driver")
 @bindings_denylist("rust, hlcpp, dart")
 closed protocol HandlesInProtocol {
@@ -26,6 +34,8 @@ closed protocol HandlesInProtocol {
         t resource table {
             1: zircon_handle zx.Handle:EVENT;
             2: fdf_handle client_end:DriverProtocol;
+            3: channel_client_end client_end:ChannelProtocol;
+            4: channel_server_end server_end:ChannelProtocol;
         };
     });
 };

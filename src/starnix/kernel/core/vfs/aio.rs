@@ -6,6 +6,7 @@ use crate::mm::{
     DesiredAddress, IOVecPtr, MappingName, MappingOptions, MemoryAccessorExt, MemoryManager,
     ProtectionFlags, TaskMemoryAccessor,
 };
+use crate::security;
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, SimpleWaiter, Task, TaskFlags, WaitQueue};
 use crate::vfs::eventfd::EventFdFileObject;
@@ -26,7 +27,6 @@ use starnix_uapi::{
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock, Weak};
-use zerocopy::IntoBytes;
 
 /// From aio.go in gVisor.
 const AIO_RING_SIZE: usize = 32;
@@ -44,8 +44,6 @@ impl AioContext {
     ) -> Result<aio_context_t, Errno> {
         let mm = current_task.mm()?;
         let inner = AioContextInner::new(max_operations);
-        inner.spawn_worker_for(current_task, WorkerType::Read);
-        inner.spawn_worker_for(current_task, WorkerType::Write);
         let context = Arc::new(AioContext { inner });
         let context_addr = mm.map_anonymous(
             DesiredAddress::Any,
@@ -84,6 +82,11 @@ impl AioContext {
     ) -> Result<(), Errno> {
         self.inner.cancel(control_block, iocb_addr)
     }
+
+    /// Explicitly destroys the AIO context (`io_destroy`), canceling pending reads and writes.
+    pub fn destroy(&self) {
+        self.inner.stop(true);
+    }
 }
 
 impl std::fmt::Debug for AioContext {
@@ -102,7 +105,7 @@ impl std::cmp::Eq for AioContext {}
 
 impl Drop for AioContext {
     fn drop(&mut self) {
-        self.inner.stop();
+        self.inner.stop(false);
     }
 }
 
@@ -144,6 +147,22 @@ impl WorkerCompletion {
     }
 }
 
+fn signal_eventfd(eventfd: Option<WeakFileHandle>) {
+    if let Some(eventfd) = eventfd.and_then(|w| w.upgrade()) {
+        if let Some(eventfd_obj) = eventfd.downcast_file::<EventFdFileObject>() {
+            eventfd_obj.signal(1);
+        }
+    }
+}
+
+fn make_io_event(id: u64, iocb_addr: IocbPtr, result: Result<SyscallResult, Errno>) -> io_event {
+    let res = match result {
+        Ok(return_value) => return_value.value() as i64,
+        Err(errno) => errno.return_value() as i64,
+    };
+    io_event { data: id, obj: iocb_addr.addr().into(), res, ..Default::default() }
+}
+
 struct AioContextInner {
     operations: OperationQueue,
     results: ResultQueue,
@@ -168,10 +187,14 @@ impl AioContextInner {
         }
     }
 
-    fn stop(&self) {
-        self.operations.stop();
-        self.write_worker.wait();
-        self.read_worker.wait();
+    fn stop(&self, cancel_writes: bool) {
+        let (wait_read, wait_write) = self.operations.stop(cancel_writes);
+        if wait_write {
+            self.write_worker.wait();
+        }
+        if wait_read {
+            self.read_worker.wait();
+        }
     }
 
     fn get_events(
@@ -215,8 +238,14 @@ impl AioContextInner {
         control_block: iocb,
         iocb_addr: IocbPtr,
     ) -> Result<(), Errno> {
-        let op = IoOperation::new(current_task, control_block, iocb_addr)?;
-        self.operations.enqueue(op)
+        let validated = ValidatedIocb::parse(current_task, control_block, iocb_addr)?;
+        let mm = current_task.mm()?;
+        let op = validated.into_sync_operation(&mm);
+        let worker_type = op.worker_type();
+        if self.operations.enqueue(op)? {
+            self.spawn_worker_for(current_task, worker_type);
+        }
+        Ok(())
     }
 
     fn cancel(self: &Arc<Self>, control_block: iocb, iocb_addr: IocbPtr) -> Result<(), Errno> {
@@ -224,6 +253,13 @@ impl AioContextInner {
         self.operations.remove(op_type.worker_type(), iocb_addr)
     }
 
+    /// Lazily spawns the worker for `worker_type` on the first submission, inheriting credentials
+    /// from that submitting task.
+    ///
+    /// Between marking `*_worker_spawned` under `AioPendingOperationsLock` and starting this
+    /// kthread, a concurrent `stop()` may wait on `WorkerCompletion` before the thread begins
+    /// running; once started, the worker observes `is_stopped`, drains or exits immediately, and
+    /// signals completion without deadlocking.
     fn spawn_worker_for(self: &Arc<Self>, current_task: &CurrentTask, worker_type: WorkerType) {
         let creds = current_task.current_creds().clone();
         let inner = self.clone();
@@ -251,20 +287,14 @@ impl AioContextInner {
             self.operations.block_until_dequeue(current_task, worker_type)
         {
             let result = op.execute(current_task);
-            if matches!(worker_type, WorkerType::Read) {
-                // Clear `active_read_task` now that execution is complete so subsequent `stop()`
-                // calls do not interrupt the worker during eventfd notifications or file cleanup.
-                // Also reset `WORK_CANCELLED` if this operation was interrupted, ensuring
-                // `trigger_delayed_releaser()` / `FileOps::close` does not fail with `EINTR`.
-                self.operations.finish_active_read_op(current_task);
-            }
+            // Reclaim the in-flight sync slot before publishing the completion event so
+            // `max_operations` reflects completed work immediately. For read workers, this also
+            // clears `active_read_task` and resets `WORK_CANCELLED` before eventfd notifications
+            // and `trigger_delayed_releaser()` / `FileOps::close`.
+            self.operations.finish_active_sync_op(current_task, worker_type);
             if let Some(result) = result {
                 self.results.enqueue(op.complete(result));
-
-                if let Some(eventfd) = op.eventfd.as_ref().and_then(Weak::upgrade) {
-                    let mut input_buffer = VecInputBuffer::new(1u64.as_bytes());
-                    let _ = eventfd.write(current_task, &mut input_buffer);
-                }
+                signal_eventfd(op.eventfd.clone());
             }
             drop(op);
             // Release closed files immediately instead of waiting for the worker thread to exit.
@@ -273,7 +303,7 @@ impl AioContextInner {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerType {
     Read,
     Write,
@@ -317,21 +347,18 @@ impl TryFrom<u32> for OpType {
     }
 }
 
-enum IoOperationType {
-    Read { file: WeakFileHandle, mm: Arc<MemoryManager>, buffers: UserBuffers },
-    Write { file: FileHandle, buffer: Result<VecInputBuffer, Errno> },
-}
-
-struct IoOperation {
-    op: IoOperationType,
+struct ValidatedIocb {
+    file: FileHandle,
+    op_type: OpType,
+    buffers: UserBuffers,
     offset: usize,
     id: u64,
     iocb_addr: IocbPtr,
     eventfd: Option<WeakFileHandle>,
 }
 
-impl IoOperation {
-    fn new(
+impl ValidatedIocb {
+    fn parse(
         current_task: &CurrentTask,
         control_block: iocb,
         iocb_addr: IocbPtr,
@@ -349,11 +376,13 @@ impl IoOperation {
                 if !file.can_read() {
                     return error!(EBADF);
                 }
+                security::file_permission(current_task, &file, security::PermissionFlags::READ)?;
             }
             OpType::PWrite | OpType::PWriteV => {
                 if !file.can_write() {
                     return error!(EBADF);
                 }
+                security::file_permission(current_task, &file, security::PermissionFlags::WRITE)?;
             }
         }
         let mut buffers = match op_type {
@@ -384,7 +413,11 @@ impl IoOperation {
             None
         };
 
-        let mm = current_task.mm()?;
+        Ok(Self { file, op_type, buffers, offset, id: control_block.aio_data, iocb_addr, eventfd })
+    }
+
+    fn into_sync_operation(self, mm: &Arc<MemoryManager>) -> IoOperation {
+        let Self { file, op_type, buffers, offset, id, iocb_addr, eventfd } = self;
         let op = match op_type {
             OpType::PRead | OpType::PReadV => {
                 IoOperationType::Read { file: Arc::downgrade(&file), mm: Arc::clone(mm), buffers }
@@ -396,10 +429,24 @@ impl IoOperation {
                 IoOperationType::Write { file, buffer }
             }
         };
-
-        Ok(IoOperation { op, offset, id: control_block.aio_data, iocb_addr, eventfd })
+        IoOperation { op, offset, id, iocb_addr, eventfd }
     }
+}
 
+enum IoOperationType {
+    Read { file: WeakFileHandle, mm: Arc<MemoryManager>, buffers: UserBuffers },
+    Write { file: FileHandle, buffer: Result<VecInputBuffer, Errno> },
+}
+
+struct IoOperation {
+    op: IoOperationType,
+    offset: usize,
+    id: u64,
+    iocb_addr: IocbPtr,
+    eventfd: Option<WeakFileHandle>,
+}
+
+impl IoOperation {
     fn worker_type(&self) -> WorkerType {
         match &self.op {
             IoOperationType::Read { .. } => WorkerType::Read,
@@ -430,12 +477,7 @@ impl IoOperation {
     }
 
     fn complete(&self, result: Result<SyscallResult, Errno>) -> io_event {
-        let res = match result {
-            Ok(return_value) => return_value.value() as i64,
-            Err(errno) => errno.return_value() as i64,
-        };
-
-        io_event { data: self.id, obj: self.iocb_addr.addr().into(), res, ..Default::default() }
+        make_io_event(self.id, self.iocb_addr, result)
     }
 
     fn do_read(
@@ -475,11 +517,14 @@ enum IoAction {
 #[derive(Default)]
 struct PendingOperations {
     is_stopped: bool,
+    read_worker_spawned: bool,
+    write_worker_spawned: bool,
     // We currently queue the read and write operations to separate threads.
     // That behavior is incorrect, but it keeps our clients working well enough while we work on
     // getting the correct parallelism.
     read_ops: VecDeque<IoOperation>,
     write_ops: VecDeque<IoOperation>,
+    in_flight_sync_ops: usize,
     active_read_task: Weak<Task>,
 }
 
@@ -491,8 +536,15 @@ impl PendingOperations {
         }
     }
 
+    fn worker_spawned_mut(&mut self, worker_type: WorkerType) -> &mut bool {
+        match worker_type {
+            WorkerType::Read => &mut self.read_worker_spawned,
+            WorkerType::Write => &mut self.write_worker_spawned,
+        }
+    }
+
     fn ops_len(&self) -> usize {
-        self.read_ops.len() + self.write_ops.len()
+        self.read_ops.len() + self.write_ops.len() + self.in_flight_sync_ops
     }
 }
 
@@ -520,9 +572,11 @@ impl OperationQueue {
         }
     }
 
-    fn enqueue(&self, op: IoOperation) -> Result<(), Errno> {
+    /// Enqueues a synchronous operation, returning `Ok(true)` if the corresponding background
+    /// worker thread must be spawned for the first time.
+    fn enqueue(&self, op: IoOperation) -> Result<bool, Errno> {
         let worker_type = op.worker_type();
-        {
+        let should_spawn = {
             let mut pending = self.pending.lock();
             if pending.is_stopped {
                 return error!(EINVAL);
@@ -531,29 +585,42 @@ impl OperationQueue {
                 return error!(EAGAIN);
             }
             pending.ops_for(worker_type).push_back(op);
-        }
+            !std::mem::replace(pending.worker_spawned_mut(worker_type), true)
+        };
         self.waiters_for(worker_type).notify_unordered_count(1);
-        Ok(())
+        Ok(should_spawn)
     }
 
-    fn stop(&self) {
-        {
+    fn stop(&self, cancel_writes: bool) -> (bool, bool) {
+        let (read_ops, write_ops, wait_read, wait_write) = {
             let mut pending = self.pending.lock();
             pending.is_stopped = true;
-            pending.read_ops.clear();
+            let read_ops = std::mem::take(&mut pending.read_ops);
+            let write_ops = if cancel_writes {
+                std::mem::take(&mut pending.write_ops)
+            } else {
+                VecDeque::new()
+            };
             if let Some(task) = std::mem::take(&mut pending.active_read_task).upgrade() {
                 task.write().set_flags(TaskFlags::WORK_CANCELLED, true);
                 task.interrupt();
             }
-        }
+            (read_ops, write_ops, pending.read_worker_spawned, pending.write_worker_spawned)
+        };
+        drop(read_ops);
+        drop(write_ops);
         self.read_waiters.notify_all();
         self.write_waiters.notify_all();
+        (wait_read, wait_write)
     }
 
-    fn finish_active_read_op(&self, current_task: &CurrentTask) {
+    fn finish_active_sync_op(&self, current_task: &CurrentTask, worker_type: WorkerType) {
         let mut pending = self.pending.lock();
-        pending.active_read_task = Default::default();
-        current_task.write().set_flags(TaskFlags::WORK_CANCELLED, false);
+        pending.in_flight_sync_ops = pending.in_flight_sync_ops.saturating_sub(1);
+        if matches!(worker_type, WorkerType::Read) {
+            pending.active_read_task = Default::default();
+            current_task.write().set_flags(TaskFlags::WORK_CANCELLED, false);
+        }
     }
 
     fn dequeue(&self, current_task: &CurrentTask, worker_type: WorkerType) -> Option<IoAction> {
@@ -565,6 +632,7 @@ impl OperationQueue {
                 }
                 if let Some(op) = pending.read_ops.pop_front() {
                     pending.active_read_task = current_task.weak_task();
+                    pending.in_flight_sync_ops += 1;
                     Some(IoAction::Op(op))
                 } else {
                     None
@@ -572,6 +640,7 @@ impl OperationQueue {
             }
             WorkerType::Write => {
                 if let Some(op) = pending.write_ops.pop_front() {
+                    pending.in_flight_sync_ops += 1;
                     return Some(IoAction::Op(op));
                 }
                 if pending.is_stopped {
@@ -583,22 +652,22 @@ impl OperationQueue {
     }
 
     fn remove(&self, worker_type: WorkerType, iocb_addr: IocbPtr) -> Result<(), Errno> {
-        {
+        let removed = {
             let mut pending = self.pending.lock();
             if pending.is_stopped {
                 return error!(EINVAL);
             }
-            // TODO: Use pop_front_if when available.
-            if let Some(idx) = pending
+            let queued = pending
                 .ops_for(worker_type)
                 .iter()
                 .position(|value| value.iocb_addr.addr() == iocb_addr.addr())
-            {
-                let _ = pending.ops_for(worker_type).remove(idx);
-            } else {
-                return error!(EAGAIN);
-            }
-        }
+                .and_then(|idx| pending.ops_for(worker_type).remove(idx));
+            let Some(op) = queued else {
+                return error!(EINVAL);
+            };
+            op
+        };
+        drop(removed);
         Ok(())
     }
 
@@ -925,7 +994,7 @@ mod tests {
                 .expect("mm")
                 .unmap(user_buf, (*PAGE_SIZE) as usize)
                 .expect("unmap user buf");
-            aio_ctx.inner.stop();
+            aio_ctx.inner.stop(false);
 
             let mut expected = Vec::new();
             expected.extend_from_slice(header);

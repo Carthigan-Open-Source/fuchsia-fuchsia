@@ -12,7 +12,7 @@ use crate::vm::page_source::PageSource;
 use crate::vm::vm_object::{VmObjectInterface, VmObjectInterfaceExt};
 use crate::vm::vm_object_paged::VmObjectPaged;
 use core::pin::Pin;
-use fbl::{Canary, DoublyLinkedList, DoublyLinkedListContainable, RefPtr};
+use fbl::{Canary, DoublyLinkedList, DoublyLinkedListContainable, NameArray, RefPtr};
 use ksync::{KMutex, guarded, kcell_init};
 use object_constants_rs as object_constants;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
@@ -113,7 +113,20 @@ crate::object::dispatcher::impl_dispatcher_facade_with_state!(
     object_constants::kPagerDispatcherStateOffset
 );
 
-impl crate::object::DispatcherImpl for PagerDispatcher {}
+impl PagerDispatcher {
+    pub(crate) const IS_WAITABLE: bool = false;
+}
+
+impl crate::object::DispatcherImpl for PagerDispatcher {
+    #[inline]
+    fn is_waitable(&self) -> bool {
+        Self::IS_WAITABLE
+    }
+    #[inline]
+    fn on_zero_handles(&self) {
+        Self::on_zero_handles(self);
+    }
+}
 
 impl PagerDispatcher {
     /// Creates a new `PagerDispatcher` and returns its kernel handle and default rights.
@@ -234,6 +247,9 @@ impl PagerDispatcher {
     }
 
     /// Callback invoked when all handles to this dispatcher are closed.
+    // Not inlined: acquiring the pager lock and draining proxies would otherwise inline into
+    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         ksync::lock!(let mut guard = self.state().lock_lock());
         debug_assert!(!*guard.fields().triggered_zero_handles);
@@ -510,9 +526,9 @@ impl PagerDispatcher {
         self.state().debug_name.set(name);
     }
 
-    /// Copies the debug name of this pager dispatcher into `out_name`.
-    pub fn get_debug_name(&self, out_name: &mut [u8]) {
-        self.state().debug_name.get(out_name);
+    /// Returns a copy of the debug name of this pager dispatcher.
+    pub fn get_debug_name(&self) -> NameArray<ZX_MAX_NAME_LEN> {
+        self.state().debug_name.copy_name()
     }
 }
 
@@ -521,10 +537,9 @@ impl PagerDispatcher {
 #[unittest::suite(name = "pager_dispatcher_tests")]
 mod tests {
     use super::{
-        DEFAULT_RIGHTS, PagerDispatcher, Status, UserOutPtr, ZX_MAX_NAME_LEN, ZX_PAGER_OP_DIRTY,
-        ZX_PAGER_OP_FAIL, ZX_PAGER_OP_WRITEBACK_BEGIN, ZX_PAGER_OP_WRITEBACK_END,
-        ZX_PAGER_RESET_VMO_STATS, ZX_VMO_DIRTY_RANGE_IS_ZERO, ZX_VMO_TRAP_DIRTY,
-        zx_pager_vmo_stats_t, zx_vmo_dirty_range_t,
+        DEFAULT_RIGHTS, PagerDispatcher, Status, UserOutPtr, ZX_PAGER_OP_DIRTY, ZX_PAGER_OP_FAIL,
+        ZX_PAGER_OP_WRITEBACK_BEGIN, ZX_PAGER_OP_WRITEBACK_END, ZX_PAGER_RESET_VMO_STATS,
+        ZX_VMO_DIRTY_RANGE_IS_ZERO, ZX_VMO_TRAP_DIRTY, zx_pager_vmo_stats_t, zx_vmo_dirty_range_t,
     };
     use crate::object::PortDispatcher;
     use crate::user_memory::UserMemory;
@@ -543,10 +558,8 @@ mod tests {
         let (handle, rights) = PagerDispatcher::create().expect("create pager");
         unittest::expect_eq!(rights, DEFAULT_RIGHTS);
         handle.dispatcher().set_debug_name(b"test-pager");
-        let mut buf = [0u8; ZX_MAX_NAME_LEN];
-        handle.dispatcher().get_debug_name(&mut buf);
-        unittest::expect_true!(&buf[..10] == b"test-pager");
-        unittest::expect_eq!(buf[10], 0);
+        let name = handle.dispatcher().get_debug_name();
+        unittest::expect_true!(name.as_bytes() == b"test-pager");
     }
 
     /// Tests creating a `PageSource` from a `PagerDispatcher` and handling `on_zero_handles`.

@@ -22,7 +22,16 @@ namespace {
 const char kOpenDumpShortHelp[] = "opendump: Open a dump file for debugging.";
 const char kOpenDumpUsage[] = "opendump <path>";
 const char kOpenDumpHelp[] = R"(
-  Opens a dump file. Currently only the 'minidump' format is supported.
+  Opens a dump file. These formats are supported:
+
+    • Zircon core dumps (zxdump): process dumps (ELF core files) and job
+      archives, uncompressed or compressed with zstd.
+
+    • Crashpad minidumps.
+
+  A dump of one process attaches that process. A job archive attaches no
+  process: use "ps" to list the dumped processes and "attach <koid>" to pick
+  them.
 
   With the dump open, you will be able to list processes and threads, view the
   memory map at the time the dump occurred, obtain a backtrace of threads, and
@@ -92,7 +101,7 @@ void RunVerbOpendump(const Command& cmd, fxl::RefPtr<CommandContext> cmd_context
   }
 
   const auto& normalized_path = ExpandAndNormalizePath(path).value_or(path);
-  cmd_context->GetConsoleContext()->session()->OpenMinidump(
+  cmd_context->GetConsoleContext()->session()->OpenDump(
       normalized_path, [cmd_context](const Err& err) {
         if (err.has_error())
           return cmd_context->ReportError(err);

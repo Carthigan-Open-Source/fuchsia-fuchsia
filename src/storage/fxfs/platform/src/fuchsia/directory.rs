@@ -2082,9 +2082,9 @@ mod tests {
             close_file_checked(file).await;
         }
 
-        // TODO(https://fxbug.dev/294074415): Magic number; can we get this from fuchsia.io?
-        const DIRENT_SIZE: u64 = 10; // inode: u64, size: u8, kind: u8
-        const BUFFER_SIZE: u64 = DIRENT_SIZE + 2; // Enough space for a 2-byte name.
+        // Enough space for an entry with a 2-byte name, so `2 * BUFFER_SIZE` fits `.` and `a`
+        // (each 1-byte names) but not `b`.
+        const BUFFER_SIZE: u64 = fio::DIRENT_HEADER_SIZE + 2;
 
         let parse_entries = |buf| {
             let mut entries = vec![];

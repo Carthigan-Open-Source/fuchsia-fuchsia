@@ -165,26 +165,32 @@ impl<'a> CurrentTaskPtrace<'a> {
         trace_type
     }
 
-    /// For each task traced by this thread group that matches the given
-    /// selector, acquire its `TaskMutableState` and `ptracees` lock and execute
-    /// the given function.
+    /// For each task traced by any task in this thread group that matches the
+    /// given selector, execute the given function while holding the tracer task's
+    /// `ptracees` lock and the tracee's `TaskMutableState` lock.
     pub fn get_ptracees_and(
         &self,
         selector: &ProcessSelector,
         f: &mut dyn FnMut(&Task, &TaskMutableState),
     ) {
-        for task_ref in self
-            .current_task
-            .thread_group()
-            .ptracees
-            .lock()
-            .iter()
-            .filter(|info| selector.match_tid(&info.tid))
-            .filter_map(|info| info.tid.get_task().ok())
-        {
-            let task_state = task_ref.write();
-            if task_state.ptrace.is_some() {
-                f(&task_ref, &task_state);
+        let thread_group = self.current_task.thread_group();
+        // Avoid scanning the tasks of thread groups without tracees.
+        if !thread_group.has_ptracees() {
+            return;
+        }
+        let tracer_tasks = thread_group.read().tasks();
+        for tracer_task in tracer_tasks {
+            for task_ref in tracer_task
+                .ptracees
+                .lock()
+                .iter()
+                .filter(|info| selector.match_tid(&info.tid))
+                .filter_map(|info| info.tid.get_task().ok())
+            {
+                let task_state = task_ref.write();
+                if task_state.ptrace.is_some() {
+                    f(&task_ref, &task_state);
+                }
             }
         }
     }

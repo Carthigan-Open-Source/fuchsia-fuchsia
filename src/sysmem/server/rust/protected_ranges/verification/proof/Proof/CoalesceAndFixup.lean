@@ -195,6 +195,11 @@ private theorem checked_add_u64_spec (a b : Std.U64) :
 private theorem is_overlap_spec (a b : Range) (ha : RangeValid a) (hb : RangeValid b) :
     ∃ res, Range.is_overlap a b = ok res ∧ (res = true ↔ RangesOverlap a b) := by
   unfold Range.is_overlap
+  have ha_ne : a.length ≠ 0#u64 := fun h => by
+    have := congrArg UScalar.val h; simp at this; unfold RangeValid at ha; omega
+  have hb_ne : b.length ≠ 0#u64 := fun h => by
+    have := congrArg UScalar.val h; simp at this; unfold RangeValid at hb; omega
+  simp only [ha_ne, hb_ne, ↓reduceIte]
   obtain ⟨oa, hoa, hoa_spec⟩ := checked_add_u64_spec a.begin a.length
   rw [hoa, bind_ok]
   cases oa with
@@ -1798,7 +1803,7 @@ private theorem sortedCoalesced_set_range
       · rw [List.getElem_set_ne (by omega), List.getElem_set_ne (by omega)]
         exact sortedCoalesced_end_lt_begin_of_lt hrs (by omega) hi_rs (by omega)
 
-theorem fixup_add_spec
+private theorem fixup_add_apply_spec
     (ranges goal : Slice Range) (new_req : Range) (K : Usize)
     (plan : FixupAddPlan) (primary_use_ok merge_use_ok : Bool)
     (hranges : SortedCoalesced ranges.val)
@@ -2390,6 +2395,236 @@ theorem fixup_add_spec
               have hmem := List.getElem_mem h0lt
               rwa [List.getElem_set_self] at hmem
             · unfold InRange at hn_a ⊢; rw [hm_b, hm_e]; exact ⟨hn_a.1, by omega⟩
+
+private theorem no_merge_pigeonhole_len
+    {rs gs : List Range}
+    (hrs : SortedCoalesced rs) (hgs : SortedCoalesced gs)
+    (hov : ∀ r ∈ rs, ∃ g ∈ gs, RangesOverlap r g)
+    (hno_merge : ∀ m (hm : m + 1 < rs.length),
+      ∀ g ∈ gs, ¬ (g.begin.val ≤ RangeEnd (rs[m]'(by omega)) ∧
+        (rs[m + 1]'hm).begin.val ≤ RangeEnd g)) :
+    rs.length ≤ gs.length := by
+  have hchoice : ∀ k (hk : k < rs.length), ∃ (j : Nat) (hj : j < gs.length), RangesOverlap (rs[k]'hk) (gs[j]'hj) := by
+    intro k hk
+    obtain ⟨g, hg, h⟩ := hov (rs[k]'hk) (List.getElem_mem hk)
+    obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hg
+    exact ⟨j, hj, h⟩
+  have hstep : ∀ k (hk : k < rs.length), ∃ (j : Nat) (hj : j < gs.length), k ≤ j ∧ RangesOverlap (rs[k]'hk) (gs[j]'hj) := by
+    intro k
+    induction k with
+    | zero =>
+      intro hk
+      obtain ⟨j, hj, h⟩ := hchoice 0 hk
+      exact ⟨j, hj, Nat.zero_le _, h⟩
+    | succ k ih =>
+      intro hk
+      obtain ⟨j1, hj1, hkj1, hov1⟩ := ih (by omega)
+      obtain ⟨j2, hj2, hov2⟩ := hchoice (k + 1) hk
+      have hlt_j : j1 < j2 := by
+        by_contra hnot
+        have hle : j2 ≤ j1 := by omega
+        rcases Nat.eq_or_lt_of_le hle with rfl | hlt'
+        · apply hno_merge k hk (gs[j2]'hj2) (List.getElem_mem hj2)
+          unfold RangesOverlap at hov1 hov2
+          exact ⟨by omega, by omega⟩
+        · have hsep_g := sortedCoalesced_end_lt_begin_of_lt hgs hj2 hj1 hlt'
+          have hsep_r := sortedCoalesced_end_lt_begin_of_lt hrs (show k < rs.length by omega) hk (Nat.lt_succ_self k)
+          unfold RangesOverlap RangeEnd at hov1 hov2
+          unfold RangeEnd at hsep_g hsep_r
+          omega
+      exact ⟨j2, hj2, by omega, hov2⟩
+  cases hlen : rs.length with
+  | zero => exact Nat.zero_le _
+  | succ m =>
+    obtain ⟨j, hj, hmj, _⟩ := hstep m (by omega)
+    omega
+
+private theorem plan_fixup_add_total
+    (ranges goal : Slice Range) (new_req : Range) (K : Usize)
+    (hranges : SortedCoalesced ranges.val)
+    (hgoal : SortedCoalesced goal.val)
+    (hnew : RangeValid new_req)
+    (hK : 1 ≤ K.val)
+    (hrlen : ranges.val.length ≤ K.val)
+    (hglen : goal.val.length ≤ K.val)
+    (hKcap : K.val + 1 ≤ Usize.max)
+    (hgoal_cov_new : ∀ a, InRange new_req a → InRangeList goal.val a)
+    (hactive_overlap_goal : ∀ r ∈ ranges.val, ∃ g ∈ goal.val, RangesOverlap r g) :
+    ∃ plan, plan_fixup_add ranges goal new_req K = .ok (some plan) := by
+  unfold plan_fixup_add
+  rw [slice_is_empty_ok, bind_ok]
+  by_cases hempty : ranges.val.length = 0
+  · simp only [hempty, decide_true, ↓reduceIte]
+    exact ⟨_, rfl⟩
+  · simp only [hempty, decide_false, Bool.false_eq_true, ↓reduceIte]
+    have hpos : 0 < ranges.val.length := by omega
+    obtain ⟨nre, hnre, hnre_val⟩ := u64_add_ok new_req.begin new_req.length hnew.2
+    rw [hnre, bind_ok]
+    obtain ⟨after_idx, hafter, hafter_le, hafter_prev, hafter_gt⟩ :=
+      plan_fixup_add_loop_spec ranges new_req.begin ranges.val.length 0#usize
+        (by simp) (by simp) (fun k hk => by simp at hk)
+    rw [hafter, bind_ok]
+    by_cases hgt0 : after_idx > 0#usize
+    · have hgt0_nat : 0 < after_idx.val := by scalar_tac
+      simp only [hgt0, ↓reduceIte]
+      obtain ⟨i, hi, hi_val⟩ := usize_sub_ok after_idx 1#usize (by simp; omega)
+      have hi_eq : i.val = after_idx.val - 1 := by simp at hi_val; omega
+      have hi_lt : i.val < ranges.val.length := by omega
+      rw [hi, bind_ok]
+      have hidx_prev := slice_index_ok ranges i hi_lt
+      rw [hidx_prev, bind_ok]
+      set prev_range := ranges.val[i.val]'hi_lt
+      have hv_prev : RangeValid prev_range :=
+        sortedCoalesced_allRangesValid hranges prev_range (List.getElem_mem hi_lt)
+      obtain ⟨prev_end, hpe, hpe_val⟩ := u64_add_ok prev_range.begin prev_range.length hv_prev.2
+      rw [hpe, bind_ok]
+      have hprev_beg_le : prev_range.begin.val ≤ new_req.begin.val :=
+        hafter_prev i.val (by omega)
+      have hprev_beg_u : prev_range.begin <= new_req.begin := by scalar_tac
+      simp only [hprev_beg_u, ↓reduceIte]
+      by_cases hcov_prev : prev_end >= nre
+      · simp only [hcov_prev, ↓reduceIte]
+        exact ⟨_, rfl⟩
+      · have hnotcov_nat : prev_end.val < nre.val := by scalar_tac
+        simp only [hcov_prev, ↓reduceIte]
+        by_cases hafter_lt : after_idx < Slice.len ranges
+        · have hafter_lt_nat : after_idx.val < ranges.val.length := by
+            have := slice_len_val ranges; scalar_tac
+          simp only [hafter_lt, ↓reduceIte]
+          have hidx_next := slice_index_ok ranges after_idx hafter_lt_nat
+          rw [hidx_next, bind_ok]
+          set next_range := ranges.val[after_idx.val]'hafter_lt_nat
+          have hsep_pn : RangeEnd prev_range < next_range.begin.val :=
+            sortedCoalesced_end_lt_begin_of_lt hranges hi_lt hafter_lt_nat (by omega)
+          by_cases htouch : next_range.begin <= nre
+          · simp only [htouch, ↓reduceIte, bind_ok]
+            have hnotle_nat : ¬ (next_range.begin.val ≤ prev_end.val) := by
+              unfold RangeEnd at hsep_pn; omega
+            obtain ⟨ext_len, hext_len, _⟩ :=
+              u64_sub_ok next_range.begin prev_range.begin (by unfold RangeValid at hv_prev; unfold RangeEnd at hsep_pn; omega)
+            exact ⟨_, by simp [hnotle_nat, hext_len]; rfl⟩
+          · simp only [htouch, ↓reduceIte, bind_ok]
+            have hnotle_nat : ¬ (nre.val ≤ prev_end.val) := by omega
+            obtain ⟨ext_len, hext_len, _⟩ :=
+              u64_sub_ok nre prev_range.begin (by unfold RangeValid at hv_prev; omega)
+            exact ⟨_, by simp [hnotle_nat, hext_len]; rfl⟩
+        · simp only [hafter_lt, ↓reduceIte, bind_ok]
+          have hnotle_nat : ¬ (nre.val ≤ prev_end.val) := by omega
+          obtain ⟨ext_len, hext_len, _⟩ :=
+            u64_sub_ok nre prev_range.begin (by unfold RangeValid at hv_prev; omega)
+          exact ⟨_, by simp [hnotle_nat, hext_len]; rfl⟩
+    · have hafter0 : after_idx.val = 0 := by scalar_tac
+      simp only [hgt0, ↓reduceIte]
+      have hidx0 := slice_index_ok ranges 0#usize (by simp; exact hpos)
+      rw [hidx0, bind_ok]
+      set next_range := ranges.val[(0#usize).val]'(by simp; exact hpos)
+      have hnr_lt0 : new_req.begin.val < next_range.begin.val := by
+        simpa [next_range, hafter0] using hafter_gt (by omega : after_idx.val < ranges.val.length)
+      by_cases hlt_next : nre < next_range.begin
+      · have hlt_next_nat : nre.val < next_range.begin.val := by scalar_tac
+        simp only [hlt_next, ↓reduceIte, bind_ok]
+        obtain ⟨alen, halen, halen_val⟩ := u64_sub_ok nre new_req.begin (by omega)
+        rw [halen, bind_ok]
+        have hnoteq : nre ≠ next_range.begin := fun heq => by
+          have := congrArg UScalar.val heq; omega
+        simp only [hnoteq, ↓reduceIte]
+        set adjusted : Range := { new_req with length := alen }
+        have hadj_eq : adjusted = new_req := by
+          rcases new_req with ⟨nb, nl⟩
+          dsimp [adjusted] at *
+          have : alen = nl := UScalar.eq_of_val_eq (by omega)
+          simp [this]
+        by_cases hlt_K : Slice.len ranges < K
+        · simp only [hlt_K, ↓reduceIte]
+          exact ⟨_, rfl⟩
+        · have hge_K_nat : K.val ≤ ranges.val.length := by
+            have := slice_len_val ranges; scalar_tac
+          simp only [hlt_K, ↓reduceIte]
+          obtain ⟨wa0, hwa0, hwa0_val⟩ := clone_slice_spec ranges
+          rw [hwa0, bind_ok]
+          obtain ⟨wa1, hwa1, hwa1_val⟩ :=
+            vec_insert_at_spec wa0 0#usize adjusted (by rw [hwa0_val]; omega) (by simp)
+          rw [hwa1, bind_ok]
+          have hwa1_eq : wa1.val = adjusted :: ranges.val := by
+            rw [hwa1_val, hwa0_val]; simp
+          have hwa1_deref : (alloc.vec.Vec.deref wa1).val = adjusted :: ranges.val := by
+            rw [vec_deref_val, hwa1_eq]
+          have hsc_prep : SortedCoalesced (adjusted :: ranges.val) := by
+            cases hr_eq : ranges.val with
+            | nil => rw [hr_eq] at hpos; simp at hpos
+            | cons r0 tail =>
+              have hr0_eq : r0 = next_range := by simp [next_range, hr_eq]
+              rw [hadj_eq, hr0_eq]
+              refine ⟨hnew, ?_, ?_⟩
+              · unfold RangeEnd; omega
+              · rw [← hr0_eq, ← hr_eq]; exact hranges
+          have hwa1_sd : SortedDisjoint (alloc.vec.Vec.deref wa1).val := by
+            rw [hwa1_deref]; exact sortedCoalesced_to_sortedDisjoint hsc_prep
+          obtain ⟨om, hom, hom_spec⟩ :=
+            SysmemProtectedRanges.Proof.Base.find_best_merge_full_spec (alloc.vec.Vec.deref wa1) goal hwa1_sd
+              (sortedCoalesced_allRangesValid hgoal)
+          rw [hom, bind_ok]
+          cases om with
+          | none =>
+            exfalso
+            have hov_all : ∀ r ∈ adjusted :: ranges.val, ∃ g ∈ goal.val, RangesOverlap r g := by
+              intro r hr
+              simp only [List.mem_cons] at hr
+              rcases hr with rfl | hr_mem
+              · rw [hadj_eq]
+                obtain ⟨g, hg, hga⟩ := hgoal_cov_new new_req.begin.val
+                  ⟨le_refl _, by unfold RangeValid at hnew; unfold RangeEnd; omega⟩
+                have hvg := sortedCoalesced_allRangesValid hgoal g hg
+                refine ⟨g, hg, hnew.1, hvg.1, ?_, ?_⟩
+                · unfold InRange at hga; omega
+                · unfold RangeValid at hnew; unfold InRange at hga; unfold RangeEnd; omega
+              · exact hactive_overlap_goal r hr_mem
+            have hno_merge : ∀ m (hm : m + 1 < (adjusted :: ranges.val).length),
+                ∀ g ∈ goal.val, ¬ (g.begin.val ≤ RangeEnd ((adjusted :: ranges.val)[m]'(by omega)) ∧
+                  ((adjusted :: ranges.val)[m + 1]'hm).begin.val ≤ RangeEnd g) := by
+              intro m hm g hg
+              have hm' : m + 1 < (alloc.vec.Vec.deref wa1).val.length := by rw [hwa1_deref]; exact hm
+              have hsep := sortedCoalesced_end_lt_begin_of_lt hsc_prep
+                (show m < (adjusted :: ranges.val).length by omega) hm (Nat.lt_succ_self m)
+              have hsep' : RangeEnd ((alloc.vec.Vec.deref wa1).val[m]'(by omega)) <
+                  ((alloc.vec.Vec.deref wa1).val[m + 1]'hm').begin.val := by
+                simpa [hwa1_deref] using hsep
+              simpa [hwa1_deref] using hom_spec m hm' hsep' g hg
+            have hlen_le := no_merge_pigeonhole_len hsc_prep hgoal hov_all hno_merge
+            simp at hlen_le
+            omega
+          | some _ =>
+            exact ⟨_, rfl⟩
+      · simp only [hlt_next, ↓reduceIte, bind_ok]
+        obtain ⟨alen, halen, _⟩ := u64_sub_ok next_range.begin new_req.begin (by omega)
+        rw [halen, bind_ok]
+        exact ⟨_, by simp; rfl⟩
+
+theorem fixup_add_spec
+    (ranges goal : Slice Range) (new_req : Range) (K : Usize)
+    (primary_use_ok merge_use_ok : Bool)
+    (hranges : SortedCoalesced ranges.val)
+    (hgoal : SortedCoalesced goal.val)
+    (hnew : RangeValid new_req)
+    (hK : 1 ≤ K.val)
+    (hrlen : ranges.val.length ≤ K.val)
+    (hglen : goal.val.length ≤ K.val)
+    (hKcap : K.val + 1 ≤ Usize.max)
+    (hgoal_cov_new : ∀ a, InRange new_req a → InRangeList goal.val a)
+    (hactive_overlap_goal : ∀ r ∈ ranges.val, ∃ g ∈ goal.val, RangesOverlap r g)
+    (hno_overshoot : ∀ r ∈ ranges.val, new_req.begin.val < r.begin.val →
+      RangeEnd new_req ≤ RangeEnd r) :
+    ∃ plan, plan_fixup_add ranges goal new_req K = .ok (some plan) ∧
+      ∃ ok out, apply_fixup_add ranges plan primary_use_ok merge_use_ok = .ok (ok, out) ∧
+        SortedCoalesced out.val ∧
+        out.val.length ≤ K.val ∧
+        (ok = false → out.val = ranges.val) ∧
+        (ok = true → ∀ addr,
+          (InRangeList ranges.val addr ∨ InRange new_req addr) → InRangeList out.val addr) := by
+  obtain ⟨plan, hplan⟩ := plan_fixup_add_total ranges goal new_req K
+    hranges hgoal hnew hK hrlen hglen hKcap hgoal_cov_new hactive_overlap_goal
+  exact ⟨plan, hplan, fixup_add_apply_spec ranges goal new_req K plan primary_use_ok merge_use_ok
+    hranges hgoal hnew hK hrlen hKcap hno_overshoot hplan⟩
 
 -- ============================================================================
 -- 6. Theorem 21: `fixup_delete_spec`

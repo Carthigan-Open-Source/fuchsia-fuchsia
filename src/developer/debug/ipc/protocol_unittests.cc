@@ -37,8 +37,6 @@ bool SerializeDeserialize(const Type& in, Type* out, uint32_t version = kCurrent
   return true;
 }
 
-}  // namespace
-
 constexpr uint64_t kTestTimestampDefault = 0x74657374l;  // hexadecimal for "test" in ascii
 
 // Hello -------------------------------------------------------------------------------------------
@@ -61,8 +59,6 @@ TEST(Protocol, HelloReply) {
 }
 
 // Status ------------------------------------------------------------------------------------------
-
-namespace {
 
 ThreadRecord CreateThreadRecord(uint32_t process_koid, uint32_t thread_koid) {
   ThreadRecord record;
@@ -88,8 +84,6 @@ ProcessRecord CreateProcessRecord(uint32_t process_koid, uint32_t thread_count,
 
   return record;
 }
-
-}  // namespace
 
 TEST(Protocol, StatusRequest) {
   StatusRequest initial;
@@ -1360,5 +1354,21 @@ TEST(Protocol, NotifyFilterCreatedWithVersion) {
   auto serialized = Serialize(initial, 0);
   EXPECT_TRUE(serialized.empty());
 }
+
+TEST(Protocol, StackFrameTrustWireValues) {
+  // Wire values above the retired ArmEhAbi slot (5) must remain stable across the protocol window.
+  EXPECT_EQ(std::to_underlying(StackFrame::Trust::kScan), 0);
+  EXPECT_EQ(std::to_underlying(StackFrame::Trust::kSCS), 1);
+  EXPECT_EQ(std::to_underlying(StackFrame::Trust::kSigReturn), 2);
+  EXPECT_EQ(std::to_underlying(StackFrame::Trust::kFP), 3);
+  EXPECT_EQ(std::to_underlying(StackFrame::Trust::kPLT), 4);
+  EXPECT_EQ(std::to_underlying(StackFrame::Trust::kCFI), 6);
+  EXPECT_EQ(std::to_underlying(StackFrame::Trust::kContext), 7);
+  EXPECT_EQ(std::to_underlying(StackFrame::Trust::kUnknown), 8);
+
+  EXPECT_STREQ("Unknown", StackFrame::TrustToString(static_cast<StackFrame::Trust>(5)));
+}
+
+}  // namespace
 
 }  // namespace debug_ipc

@@ -15,7 +15,6 @@
 #include "src/developer/debug/zxdb/client/thread_impl.h"
 #include "src/developer/debug/zxdb/symbols/loaded_module_symbols.h"
 #include "src/developer/debug/zxdb/symbols/process_symbols.h"
-#include "src/lib/unwinder/arm_ehabi_unwinder.h"
 #include "src/lib/unwinder/cfi_unwinder.h"
 #include "src/lib/unwinder/elf_module_cache.h"
 #include "src/lib/unwinder/fp_unwinder.h"
@@ -74,15 +73,10 @@ class RemoteUnwinderImplWrapper {
       case unwinder::Frame::Trust::kPLT:
         unwinder_impl_ = std::make_unique<unwinder::PltUnwinder>(*module_cache_);
         break;
-      case unwinder::Frame::Trust::kArmEhAbi:
-        unwinder_impl_ = std::make_unique<unwinder::ArmEhAbiUnwinder>(*module_cache_);
-        break;
       case unwinder::Frame::Trust::kSigReturn:
         unwinder_impl_ = std::make_unique<unwinder::SigReturnUnwinder>(*module_cache_);
         break;
-      case unwinder::Frame::Trust::kContext:
-        [[fallthrough]];
-      case unwinder::Frame::Trust::kScan:
+      default:
         on_done({unwinder::Frame(regs, false, unwinder::Frame::Trust::kContext)});
         return;
     }

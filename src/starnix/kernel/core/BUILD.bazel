@@ -12,6 +12,7 @@ load(
     "fuchsia_package_resource_group",
 )
 load("//build/bazel/rbe:rbe.bzl", "RBE_USE_LARGE_WORKER")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component_manifest",
@@ -27,6 +28,16 @@ load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "module_changes_breakpoint",
+    srcs = select({
+        "@platforms//cpu:arm64": ["mm/breakpoint_arm64.S"],
+        "@platforms//cpu:riscv64": ["mm/breakpoint_riscv64.S"],
+        "@platforms//cpu:x86_64": ["mm/breakpoint_x64.S"],
+    }),
+    implementation_deps = ["//src/starnix/lib/asm_utils"],
+)
 
 # In GN, //src/starnix/kernel/vdso is a resource() group (built with the
 # GN-only bionic toolchain) that propagates data/libvdso.so to dependent GN
@@ -52,10 +63,8 @@ rustc_library(
         "device/mod.rs",
         "device/power_stats.rs",
         "device/registry.rs",
-        "device/remote_block_device.rs",
         "device/service_watcher.rs",
         "device/terminal.rs",
-        "execution/crash_reporter.rs",
         "execution/executor.rs",
         "execution/loop_entry.rs",
         "execution/mod.rs",
@@ -158,7 +167,6 @@ rustc_library(
         "task/task.rs",
         "task/task_running_state.rs",
         "task/thread_group.rs",
-        "task/thread_lockup_detector.rs",
         "task/thread_state.rs",
         "task/tracing.rs",
         "task/uts_namespace.rs",
@@ -287,6 +295,7 @@ rustc_library(
     crate_name = "starnix_core",
     crate_root = "lib.rs",
     edition = "2024",
+    link_deps = [":module_changes_breakpoint"],
     lint_config = "//src/starnix/build:kernel_library_config",
     proc_macro_deps = [
         "//src/starnix/lib/filter_methods_macro",
@@ -307,7 +316,6 @@ rustc_library(
         "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
         "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
         "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
-        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
         "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",
         "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_rust",
@@ -331,7 +339,6 @@ rustc_library(
         "//sdk/fidl/fuchsia.session.power:fuchsia.session.power_rust",
         "//sdk/fidl/fuchsia.starnix.binder:fuchsia.starnix.binder_rust",
         "//sdk/fidl/fuchsia.starnix.runner:fuchsia.starnix.runner_rust",
-        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
         "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
         "//sdk/fidl/fuchsia.time.external:fuchsia.time.external_rust",
         "//sdk/fidl/fuchsia.time:fuchsia.time_rust",
@@ -365,7 +372,6 @@ rustc_library(
         "//src/lib/trace/rust:trace-observer",
         "//src/memory/attribution/server",
         "//src/starnix/lib/atomic_bitflags",
-        "//src/starnix/lib/crash_throttling",
         "//src/starnix/lib/devicetree",
         "//src/starnix/lib/ebpf",
         "//src/starnix/lib/ebpf_api",
@@ -396,6 +402,7 @@ rustc_library(
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_sock_diag",
         "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
         "//src/starnix/lib/thread_create_vmars",
+        "//src/starnix/lib/thread_lockup_detector",
         "//src/starnix/lib/usercopy",
         "//src/storage/crypt/starnix:lib",
         "//src/storage/ext4/lib/metadata",
@@ -403,7 +410,6 @@ rustc_library(
         "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
         "//src/storage/fxfs/remote_volume",
         "//src/storage/fxfs/unicode",
-        "//src/storage/lib/block_client/rust:block-client",
         "//src/storage/lib/sync_io_client",
         "//src/storage/lib/vfs/rust:vfs",
         "//src/sys/time/timekeeper/pretty:time_pretty",
@@ -469,7 +475,6 @@ rustc_test(
     # For other configurations, building on large RBE workers is significantly
     # faster due to the memory usage.
     exec_properties = RBE_USE_LARGE_WORKER,
-    link_deps = ["//src/starnix/kernel/syscall_loop:module_changes_breakpoint"],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/connectivity/lib/net-declare",
@@ -477,7 +482,6 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/lib/test_util",
         "//src/storage/fxfs/platform:fxfs-testing",
-        "//src/storage/lib/block_server/vmo_backed",
         "//src/storage/lib/storage_device",
         "//src/sys/time/testing/fake-wake-alarms:lib",
         "//src/testing/fidl:placeholders_rust",

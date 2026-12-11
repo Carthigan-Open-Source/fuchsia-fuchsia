@@ -108,7 +108,7 @@ host_rustc_test(
     crate = ":lib",
     crate_name = "fuchsia_controller_staticlib_test",
     deps = [
-        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust",
+        "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_common",
         "//sdk/rust/zx-status",
         "//third_party/rust_crates/vendor:byteorder",
         "//third_party/rust_crates/vendor:futures-test",

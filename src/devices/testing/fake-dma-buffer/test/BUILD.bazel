@@ -13,7 +13,6 @@ fx_cc_test_binary(
     disable_build_flags = select({
         "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
     }),
-    gn_output_name = "fake-dma-buffer-test",
     deps = [
         "//sdk/lib/driver/mmio/cpp",
         "//sdk/lib/fdio",

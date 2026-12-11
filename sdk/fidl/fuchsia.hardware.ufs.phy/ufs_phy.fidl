@@ -127,13 +127,16 @@ open protocol UfsPhy {
     ///
     /// ## Error Semantics
     ///
-    /// - **Transitions to `ACTIVE`, `LINK_IDLE`, or `HIBERNATE_SLEEP`**: On failure, the PHY rolls
-    ///   back partial changes (best-effort) and remains in its previous state. If the rollback
-    ///   also fails, the PHY records the lower-power state of the two (previous and requested)
-    ///   as its current state, never `ACTIVE`, so the next `ACTIVE` request restores every
-    ///   resource instead of returning as a same-state no-op. The error does not say which case
-    ///   happened, so after any failed transition the caller must not access UFSHCI registers
-    ///   until a later `SetPowerState(ACTIVE)` call succeeds.
+    /// - **Transitions to `ACTIVE`, `LINK_IDLE`, or `HIBERNATE_SLEEP`**: On failure, the PHY state
+    ///   is unspecified, except that resources held by the lower-power of the previous and
+    ///   requested states remain undisturbed (in particular, a failure when neither state is
+    ///   `POWER_DOWN` does not enter `POWER_DOWN` or require `Init` after recovery). The caller
+    ///   must not access UFSHCI registers until a later `SetPowerState(ACTIVE)` call succeeds.
+    ///   That call restores every resource `ACTIVE` requires without disrupting unaffected
+    ///   resources, even if the PHY was in `ACTIVE` before the failed call. Similarly, once the
+    ///   host controller is stopped (`HCE = 0`), a later `SetPowerState(POWER_DOWN)` call powers
+    ///   down every resource that may be on, even if the PHY was in `POWER_DOWN` before the failed
+    ///   call.
     /// - **Unsupported state**: A PHY that does not implement `LINK_IDLE` or `HIBERNATE_SLEEP`
     ///   returns `ZX_ERR_NOT_SUPPORTED` before it changes any hardware and stays in its previous
     ///   state. This is not a failed transition.

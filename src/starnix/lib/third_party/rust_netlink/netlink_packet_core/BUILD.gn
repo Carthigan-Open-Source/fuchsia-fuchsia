@@ -49,6 +49,7 @@ rustc_library("netlink_packet_core") {
   visibility = [
     ":*",
     "//src/connectivity/network/netlink/*",
+    "//src/connectivity/wlan/drivers/wlan-virtio-hwsim:*",
     "//src/connectivity/wlan/wlanix:*",
     "//src/starnix/*",
   ]

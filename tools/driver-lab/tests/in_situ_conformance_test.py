@@ -919,7 +919,7 @@ class InSituConformanceTest(unittest.IsolatedAsyncioTestCase):
 
         class AllowOncePrompt:
             async def request_consent(
-                self, req: Any, warning: str
+                self, request: Any, warning: str
             ) -> ConsentDecision:
                 return ConsentDecision.ALLOW_ONCE
 
@@ -1032,7 +1032,7 @@ class InSituConformanceTest(unittest.IsolatedAsyncioTestCase):
 
         class AllowOncePrompt:
             async def request_consent(
-                self, req: Any, warning: str
+                self, request: Any, warning: str
             ) -> ConsentDecision:
                 return ConsentDecision.ALLOW_ONCE
 

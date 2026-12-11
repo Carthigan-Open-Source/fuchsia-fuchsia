@@ -33,7 +33,7 @@ void WriteCheckpoint(FsckWorker &fsck, BlockBuffer<Checkpoint> &checkpoint, bloc
 // It creates the file |name| in the root directory, unmounts f2fs, and returns the inode number
 // of the file.
 nid_t CreateFileAndUnmount(F2fsTestEnv &env, std::string_view name) {
-  OpenVnode<File> file = env.CreateFile(env.root(), name);
+  TestFile file = env.root().CreateFile(name);
   const nid_t ino = file ? file->GetKey() : 0;
   file.Close();
   env.Unmount();
@@ -161,6 +161,36 @@ TEST(FsckTest, UnreachableNatEntry) {
   // Check that the repair option works. |env| runs fsck again when it goes out of scope.
   env.PutDevice(fsck.Destroy());
   ASSERT_EQ(env.Fsck(FsckOptions{.repair = true}), ZX_OK);
+}
+
+TEST(FsckTest, UnreachableNatEntryCountedInCheckpoint) {
+  constexpr uint32_t fake_nid = 13u;
+  constexpr uint32_t fake_ino = 7u;
+  constexpr uint32_t fake_block_addr = 123u;
+
+  F2fsTestEnv env({.mount = false});
+  zx::result superblock = LoadSuperblock(env.device());
+  ASSERT_TRUE(superblock.is_ok());
+  const block_t nat_blkaddr = LeToCpu(superblock->nat_blkaddr);
+  const block_t cp_blkaddr = LeToCpu(superblock->cp_blkaddr);
+  FsckWorker fsck(env.TakeDevice(), FsckOptions{.repair = false});
+
+  // Insert an unreachable entry.
+  BlockBuffer<NatBlock> nat_block;
+  ASSERT_EQ(fsck.ReadBlock(&nat_block, nat_blkaddr), ZX_OK);
+  nat_block->entries[fake_nid] = {.ino = CpuToLe(fake_ino), .block_addr = CpuToLe(fake_block_addr)};
+  ASSERT_EQ(fsck.WriteBlock(&nat_block, nat_blkaddr), ZX_OK);
+
+  // Make the checkpoint count the entry, so that its node count is that of the NAT entries.
+  BlockBuffer<Checkpoint> checkpoint;
+  ASSERT_EQ(fsck.ReadBlock(&checkpoint, cp_blkaddr), ZX_OK);
+  ASSERT_EQ(checkpoint->valid_node_count, CpuToLe(1u));
+  checkpoint->valid_node_count = CpuToLe(2u);
+  ASSERT_NO_FATAL_FAILURE(WriteCheckpoint(fsck, checkpoint, cp_blkaddr));
+
+  // Fsck should fail at verifying stage, since it cannot reach the node of the entry.
+  ASSERT_EQ(fsck.DoMount(), ZX_OK);
+  ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
 }
 
 TEST(FsckTest, UnreachableNatEntryInJournal) {
@@ -324,17 +354,17 @@ TEST(FsckTest, OrphanNodes) {
   F2fsTestEnv env;
 
   // Preconditioning
-  OpenVnode<File> file = env.CreateFile(env.root(), "test");
+  TestFile file = env.root().CreateFile("test");
   ASSERT_TRUE(file);
 
   char buf[kBlockSize] = {
       0,
   };
-  FileTester::AppendToFile(file.get(), buf, kBlockSize);
+  file.Append(buf, kBlockSize);
   file->Writeback(true, true);
   env.fs().SyncFs(false);
 
-  FileTester::DeleteChild(&env.root(), "test", false);
+  env.root().DeleteFile("test");
   env.fs().SyncFs(false);
 
   file.Close();
@@ -359,15 +389,15 @@ TEST(FsckTest, InvalidNatEntry) {
 
   // Preconditioning
   // Find data blkaddr.
-  zx::result addrs_or = env.root().FindAddresses(0, 1);
+  zx::result addrs_or = env.root()->FindAddresses(0, 1);
   ASSERT_TRUE(addrs_or.is_ok());
   const block_t data_blkaddr = addrs_or->front();
 
   // To allocate new node segment, the number of files must be bigger than
   // kDefaultBlocksPerSegment.
-  std::vector<OpenVnode<File>> files;
+  std::vector<TestFile> files;
   for (uint32_t i = 0; i < kDefaultBlocksPerSegment; ++i) {
-    files.push_back(env.CreateFile(env.root(), "test" + std::to_string(i)));
+    files.push_back(env.root().CreateFile("test" + std::to_string(i)));
     ASSERT_TRUE(files.back());
   }
   files.clear();
@@ -421,12 +451,12 @@ TEST(FsckTest, InvalidSsaEntry) {
   F2fsTestEnv env;
 
   // Preconditioning
-  OpenVnode<File> file = env.CreateFile(env.root(), "test");
+  TestFile file = env.root().CreateFile("test");
   ASSERT_TRUE(file);
   // To allocate new data segment, kBufferSize must be bigger than f2fs segment size.
   constexpr uint32_t kBufferSize = kBlockSize * (kDefaultBlocksPerSegment + 1);
   std::vector<char> buf(kBufferSize);
-  FileTester::AppendToFile(file.get(), buf.data(), kBufferSize);
+  file.Append(buf.data(), kBufferSize);
   file->Writeback(true, true);
 
   // Find data blkaddr.
@@ -461,13 +491,52 @@ TEST(FsckTest, InvalidSsaEntry) {
   ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
 }
 
+TEST(FsckTest, InvalidSsaEntryOfNode) {
+  F2fsTestEnv env;
+
+  // To have a node segment whose summary block is in SSA, the number of files must be bigger than
+  // kDefaultBlocksPerSegment.
+  std::vector<TestFile> files;
+  for (uint32_t i = 0; i < kDefaultBlocksPerSegment; ++i) {
+    files.push_back(env.root().CreateFile("test" + std::to_string(i)));
+    ASSERT_TRUE(files.back());
+  }
+  files.clear();
+  env.Unmount();
+
+  const nid_t kTestIno = 4;
+  FsckWorker fsck(env.TakeDevice(), FsckOptions{.repair = false});
+  ASSERT_EQ(fsck.DoMount(), ZX_OK);
+  ASSERT_EQ(fsck.DoFsck(), ZX_OK);
+
+  // Read the SSA block for the inode block of |kTestIno|.
+  auto node_info = fsck.GetNodeInfo(kTestIno);
+  ASSERT_TRUE(node_info.is_ok());
+  const block_t node_blkaddr = node_info->blk_addr;
+  auto segno = fsck.GetSegmentNumber(node_blkaddr);
+  auto blkoff_from_main = node_blkaddr - fsck.GetSegmentManager().GetMainAreaStartBlock();
+  uint32_t offset = blkoff_from_main % (1 << fsck.GetSuperblockInfo().GetLogBlocksPerSeg());
+
+  BlockBuffer<SummaryBlock> ssa_block;
+  block_t ssa_blkaddr = fsck.GetSegmentManager().GetSumBlock(segno);
+  ASSERT_EQ(fsck.ReadBlock(&ssa_block, ssa_blkaddr), ZX_OK);
+
+  // Corrupt the nid of the summary entry. The NAT entry and the node block stay valid.
+  ASSERT_EQ(LeToCpu(ssa_block->entries[offset].nid), kTestIno);
+  ssa_block->entries[offset].nid = CpuToLe(kTestIno + 1);
+  ASSERT_EQ(fsck.WriteBlock(&ssa_block, ssa_blkaddr), ZX_OK);
+
+  // Fsck should fail at verifying stage.
+  ASSERT_EQ(fsck.DoFsck(), ZX_ERR_INTERNAL);
+}
+
 TEST(FsckTest, WrongInodeHardlinkCount) {
   F2fsTestEnv env;
 
-  OpenVnode<File> file = env.CreateFile(env.root(), "file");
+  TestFile file = env.root().CreateFile("file");
   ASSERT_TRUE(file);
-  ASSERT_EQ(env.root().Link("link", fbl::RefPtr<File>(file.get())), ZX_OK);
-  ASSERT_EQ(env.root().Link("link2", fbl::RefPtr<File>(file.get())), ZX_OK);
+  ASSERT_EQ(env.root()->Link("link", fbl::RefPtr<File>(file.get())), ZX_OK);
+  ASSERT_EQ(env.root()->Link("link2", fbl::RefPtr<File>(file.get())), ZX_OK);
 
   // Save the inode number for fsck to retrieve it.
   const nid_t ino = file->GetKey();
@@ -567,7 +636,7 @@ TEST(FsckTest, InconsistentInodeFooter) {
   F2fsTestEnv env;
 
   // Create a directory.
-  OpenVnode<Dir> dir = env.CreateDir(env.root(), "test");
+  TestDir dir = env.root().CreateDir("test");
   ASSERT_TRUE(dir);
 
   // Save the inode number for fsck to retrieve it.
@@ -721,26 +790,26 @@ TEST(FsckTest, WrongDataExistFlag) {
   F2fsTestEnv env;
 
   // Write string in inode and verify
-  OpenVnode<File> file = env.CreateFile(env.root(), "file");
+  TestFile file = env.root().CreateFile("file");
   ASSERT_TRUE(file);
   file->SetFlag(InodeInfoFlag::kInlineData);
 
   const std::string_view data_string = "hello";
-  FileTester::AppendToInline(file.get(), data_string.data(), data_string.size());
+  file.AppendInline(data_string.data(), data_string.size());
   ASSERT_EQ(file->GetSize(), data_string.size());
 
   auto r_buf = std::make_unique<char[]>(data_string.size());
   size_t out;
-  ASSERT_EQ(FileTester::Read(file.get(), r_buf.get(), data_string.size(), 0, &out), ZX_OK);
+  ASSERT_EQ(file.Read(r_buf.get(), data_string.size(), 0, &out), ZX_OK);
   ASSERT_EQ(out, data_string.size());
   ASSERT_EQ(memcmp(r_buf.get(), data_string.data(), data_string.size()), 0);
   // read() migrated inline data to a file block.
-  FileTester::CheckNonInlineFile(file.get());
+  ASSERT_FALSE(file->TestFlag(InodeInfoFlag::kInlineData));
 
   // fill inline data again.
   file->Truncate(0);
   file->SetFlag(InodeInfoFlag::kInlineData);
-  FileTester::AppendToInline(file.get(), data_string.data(), data_string.size());
+  file.AppendInline(data_string.data(), data_string.size());
 
   // Save the inode number for fsck to retrieve it
   const nid_t ino = file->GetKey();

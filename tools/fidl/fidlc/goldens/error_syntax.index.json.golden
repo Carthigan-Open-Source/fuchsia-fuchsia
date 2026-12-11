@@ -35,13 +35,53 @@
   ],
   "dependency_identifiers": [
     {
+      "identifier": "test.errorsyntax.parent/ParentFlexibleError",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
+        "data": "ParentFlexibleError",
+        "start_offset": 262,
+        "end_offset": 281
+      }
+    },
+    {
+      "identifier": "test.errorsyntax.parent/ParentFlexibleError.ERR_A",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
+        "data": "ERR_A",
+        "start_offset": 304,
+        "end_offset": 309
+      }
+    },
+    {
+      "identifier": "test.errorsyntax.parent/ParentStrictError",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
+        "data": "ParentStrictError",
+        "start_offset": 204,
+        "end_offset": 221
+      }
+    },
+    {
+      "identifier": "test.errorsyntax.parent/ParentStrictError.ERR_A",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
+        "data": "ERR_A",
+        "start_offset": 242,
+        "end_offset": 247
+      }
+    },
+    {
       "identifier": "test.errorsyntax.parent/ParentUsesErrorSyntaxComposedCallWhichMayFailRequest",
       "location": {
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
         "data": "struct {\n        s string;\n    }",
-        "start_offset": 275,
-        "end_offset": 307
+        "start_offset": 395,
+        "end_offset": 427
       }
     },
     {
@@ -50,8 +90,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
         "data": "struct {\n        value int64;\n    }",
-        "start_offset": 313,
-        "end_offset": 348
+        "start_offset": 433,
+        "end_offset": 468
       }
     },
     {
@@ -60,8 +100,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
         "data": "ParentUsesErrorSyntax",
-        "start_offset": 215,
-        "end_offset": 236
+        "start_offset": 335,
+        "end_offset": 356
       }
     },
     {
@@ -70,8 +110,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
         "data": "(struct {\n        value int64;\n    })",
-        "start_offset": 312,
-        "end_offset": 349
+        "start_offset": 432,
+        "end_offset": 469
       }
     }
   ],
@@ -100,6 +140,76 @@
           },
           "type": {
             "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.errorsyntax.parent/ParentFlexibleError",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+              "data": "test.errorsyntax.parent.ParentFlexibleError",
+              "start_offset": 589,
+              "end_offset": 632
+            }
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.errorsyntax.parent/ParentStrictError",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+              "data": "test.errorsyntax.parent.ParentStrictError",
+              "start_offset": 493,
+              "end_offset": 534
+            }
           }
         }
       ]
@@ -144,6 +254,16 @@
           }
         }
       ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response",
+      "members": []
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Response",
+      "members": []
     }
   ],
   "protocols": [
@@ -163,8 +283,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
             "data": "ComposedCallWhichMayFail",
-            "start_offset": 250,
-            "end_offset": 274
+            "start_offset": 370,
+            "end_offset": 394
           },
           "request_type": {
             "kind": "identifier",
@@ -187,6 +307,34 @@
           "request_type": {
             "kind": "identifier",
             "is_anonymous": true
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "CallWithParentStrictError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+            "data": "CallWithParentStrictError",
+            "start_offset": 453,
+            "end_offset": 478
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "CallWithParentFlexibleError",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+            "data": "CallWithParentFlexibleError",
+            "start_offset": 547,
+            "end_offset": 574
           },
           "response_type": {
             "kind": "identifier",

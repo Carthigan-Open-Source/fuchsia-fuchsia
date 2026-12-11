@@ -25,7 +25,7 @@ use fuchsia_async::TimeoutExt;
 use fuchsia_inspect as inspect;
 use futures::lock::{Mutex, MutexGuard};
 use futures::{FutureExt, StreamExt};
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use mmio::Register;
 use mmio::region::MmioRegion;
 use mmio::vmo::VmoMemory;
@@ -40,7 +40,9 @@ use zx::Status;
 pub(crate) mod registers;
 use registers::DwSpiRegsBlock;
 
-const FIFO_SIZE: usize = 256;
+/// The largest supported FIFO depth. The actual depth is a hardware synthesis parameter and is
+/// probed from the controller at init.
+const MAX_FIFO_DEPTH: usize = 256;
 
 /// The longest a transfer waits for each FIFO threshold interrupt. A FIFO's worth of data takes far
 /// less than this at any supported bus clock.
@@ -251,6 +253,8 @@ struct DwSpiDeviceInner {
     // Cached SCKDV and RSD register field values, restored on every power-up.
     sckdv: Option<u32>,
     rsd: Option<u32>,
+    // Hardware TX/RX FIFO depth in words, probed at init.
+    fifo_depth: usize,
 }
 
 #[derive(Clone)]
@@ -404,6 +408,15 @@ impl DwSpiDevice {
     }
 
     #[cfg(test)]
+    pub async fn set_fifo_depth(&self, depth: usize) {
+        let mut inner = self.inner.lock().await;
+        inner.fifo_depth = depth;
+        if inner.powered() {
+            inner.init_registers();
+        }
+    }
+
+    #[cfg(test)]
     pub fn is_powered(&self) -> bool {
         self.runtime_pm.powered.load(Ordering::Acquire)
     }
@@ -494,6 +507,7 @@ impl DwSpiDeviceInner {
             autosuspend_timer: None,
             sckdv: None,
             rsd: None,
+            fifo_depth: MAX_FIFO_DEPTH,
         }
     }
 
@@ -620,10 +634,44 @@ impl DwSpiDeviceInner {
             }
         }
 
-        // Program the baud rate and RX sample delay computed above.
+        // Disable the controller while probing TXFTLR to measure the hardware FIFO depth.
+        self.mmio.ssi_enr_mut().write(registers::SsiEnr::from_raw(0));
+        self.fifo_depth = self.detect_fifo_depth();
+        info!("DW SSI FIFO depth: {}", self.fifo_depth);
+        if self.fifo_depth < 2 {
+            error!("Invalid FIFO depth {}", self.fifo_depth);
+            return Err(Status::INTERNAL.into());
+        }
+
+        // Program the baud rate, RX sample delay, and FIFO threshold computed above.
         self.init_registers();
 
         Ok(())
+    }
+
+    /// Returns the FIFO depth, in words. The controller ignores (or truncates) TX FIFO threshold
+    /// values that are not less than the depth, so the depth is the first value that doesn't read
+    /// back. The caller must disable the controller (`SSIENR = 0`) before probing.
+    fn detect_fifo_depth(&mut self) -> usize {
+        let depth = Self::fifo_depth_from_threshold_probe(|tft| {
+            self.mmio.txftlr_mut().write({
+                let mut txftlr = registers::Txftlr::from_raw(0);
+                txftlr.set_tft(tft);
+                txftlr
+            });
+            self.mmio.txftlr().read().tft()
+        });
+        self.mmio.txftlr_mut().write(registers::Txftlr::from_raw(0));
+        depth
+    }
+
+    /// Returns the first threshold in [1, `MAX_FIFO_DEPTH`) for which `probe`, which writes a TX
+    /// FIFO threshold and returns the value read back, doesn't return the value written, or
+    /// `MAX_FIFO_DEPTH` if there is none.
+    fn fifo_depth_from_threshold_probe(mut probe: impl FnMut(u32) -> u32) -> usize {
+        (1..MAX_FIFO_DEPTH)
+            .find(|&threshold| probe(threshold as u32) != threshold as u32)
+            .unwrap_or(MAX_FIFO_DEPTH)
     }
 
     /// Takes the power resources and selects the default pin state, returning the failed action
@@ -844,13 +892,29 @@ impl DwSpiDeviceInner {
         self.mmio.ser_mut().write(registers::Ser::from_raw(0));
 
         // Configure the controller to interrupt us when the TX FIFO is half empty.
+        let fifo_depth = self.fifo_depth;
         self.mmio.txftlr_mut().write({
             let mut txftlr = registers::Txftlr::from_raw(0);
-            txftlr.set_tft((FIFO_SIZE / 2).try_into().unwrap());
+            txftlr.set_tft((fifo_depth / 2).try_into().unwrap());
             txftlr
         });
 
         // Enable SSI
+        self.mmio.ssi_enr_mut().write({
+            let mut ssi_enr = registers::SsiEnr::from_raw(0);
+            ssi_enr.set_ssi_en(true);
+            ssi_enr
+        });
+    }
+
+    /// Returns the controller to an idle state after a failed transfer. Masks all interrupts,
+    /// flushes both FIFOs by disabling the controller, clears `SER`, and clears latched overflow
+    /// and underflow interrupts, which would otherwise be reported again by every later transfer.
+    fn recover_from_failed_transfer(&mut self) {
+        self.mmio.imr_mut().write(registers::Imr::from_raw(0));
+        self.mmio.ssi_enr_mut().write(registers::SsiEnr::from_raw(0));
+        self.mmio.ser_mut().write(registers::Ser::from_raw(0));
+        let _ = self.mmio.icr().read();
         self.mmio.ssi_enr_mut().write({
             let mut ssi_enr = registers::SsiEnr::from_raw(0);
             ssi_enr.set_ssi_en(true);
@@ -882,6 +946,7 @@ impl DwSpiDeviceInner {
         let mut rx_remaining = size;
 
         let mut rxdata = Vec::<u8>::with_capacity(if rx { size } else { 0 });
+        let fifo_depth = self.fifo_depth;
 
         loop {
             let isr = self.mmio.isr().read();
@@ -890,6 +955,8 @@ impl DwSpiDeviceInner {
 
             if isr.txois() || isr.rxuis() || isr.rxois() {
                 warn!("Unexpected interrupt {:#02x}", isr.to_raw());
+                self.recover_from_failed_transfer();
+                self.drain_interrupts();
                 return Err(Status::IO);
             }
             if !isr.txeis() && !isr.rxfis() {
@@ -902,10 +969,10 @@ impl DwSpiDeviceInner {
             let tx_words = self.mmio.txflr().read().txtfl() as usize;
             let rx_words = self.mmio.rxflr().read().rxtfl() as usize;
 
-            assert!(tx_words <= FIFO_SIZE);
-            // Fill the TX FIFO up to FIFO_SIZE - 1. If a byte is already in the TX shift register,
+            assert!(tx_words <= fifo_depth);
+            // Fill the TX FIFO up to its depth - 1. If a byte is already in the TX shift register,
             // filling up to the maximum could cause an RX FIFO overflow.
-            let tx_free = (FIFO_SIZE - tx_words).saturating_sub(1);
+            let tx_free = (fifo_depth - tx_words).saturating_sub(1);
 
             debug!("  RX words {rx_words}, TX words {tx_words} (free {tx_free})");
 
@@ -921,11 +988,11 @@ impl DwSpiDeviceInner {
             rx_remaining -= transfer_size;
 
             self.mmio.rxftlr_mut().write({
-                // If there are FIFO_SIZE or fewer bytes left to receive, we can configure the
+                // If the FIFO can hold all the bytes left to receive, we can configure the
                 // controller to wait for the FIFO to be completely full before interrupting us.
                 // Otherwise, have it interrupt us when the FIFO is half full.
                 let fifo_level =
-                    if rx_remaining <= FIFO_SIZE { rx_remaining.max(1) } else { FIFO_SIZE / 2 };
+                    if rx_remaining <= fifo_depth { rx_remaining.max(1) } else { fifo_depth / 2 };
                 let mut rxftlr = registers::Rxftlr::from_raw(0);
                 rxftlr.set_rft((fifo_level - 1).try_into().unwrap());
                 debug!("  New RXFTLR: {:#02x}", rxftlr.to_raw());
@@ -957,15 +1024,7 @@ impl DwSpiDeviceInner {
             }
 
             if let Err(status) = self.wait_for_interrupt().await {
-                self.mmio.imr_mut().write(registers::Imr::from_raw(0));
-                // Flush both FIFOs so stale data does not leak into the next transfer, and drop
-                // any interrupt that arrives late.
-                self.mmio.ssi_enr_mut().write(registers::SsiEnr::from_raw(0));
-                self.mmio.ssi_enr_mut().write({
-                    let mut ssi_enr = registers::SsiEnr::from_raw(0);
-                    ssi_enr.set_ssi_en(true);
-                    ssi_enr
-                });
+                self.recover_from_failed_transfer();
                 self.drain_interrupts();
                 return Err(status);
             }
@@ -1408,6 +1467,28 @@ impl fidl_next_fuchsia_hardware_spiimpl::SpiImplServerHandler for DwSpiDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_fifo_depth_from_threshold_probe() {
+        // Threshold values wider than the field are truncated.
+        assert_eq!(DwSpiDeviceInner::fifo_depth_from_threshold_probe(|t| t & 0x3f), 64);
+
+        // Threshold values not less than the depth are ignored.
+        let mut threshold = 0;
+        let depth = DwSpiDeviceInner::fifo_depth_from_threshold_probe(|t| {
+            if t < 32 {
+                threshold = t;
+            }
+            threshold
+        });
+        assert_eq!(depth, 32);
+
+        // Every threshold value reads back.
+        assert_eq!(DwSpiDeviceInner::fifo_depth_from_threshold_probe(|t| t), MAX_FIFO_DEPTH);
+
+        // No threshold value reads back.
+        assert_eq!(DwSpiDeviceInner::fifo_depth_from_threshold_probe(|_| 0), 1);
+    }
 
     #[test]
     fn test_set_baud_rate_and_delay() {

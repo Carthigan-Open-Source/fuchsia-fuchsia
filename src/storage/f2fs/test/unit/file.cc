@@ -21,7 +21,7 @@ using FileTest = F2fsTest;
 TEST_F(FileTest, BlkAddrLevel) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   char buf[kBlockSize];
@@ -33,42 +33,42 @@ TEST_F(FileTest, BlkAddrLevel) {
 
   // fill kAddrsPerInode blocks
   for (int i = 0; i < kAddrsPerInode; ++i) {
-    FileTester::AppendToFile(test_file.get(), buf, kBlockSize);
+    test_file.Append(buf, kBlockSize);
   }
 
   // check direct node #1 is not available yet
   MapTester::CheckNodeLevel(&fs(), test_file.get(), level);
 
   // fill one more block
-  FileTester::AppendToFile(test_file.get(), buf, kBlockSize);
+  test_file.Append(buf, kBlockSize);
 
   // check direct node #1 is available
   MapTester::CheckNodeLevel(&fs(), test_file.get(), ++level);
 
   // fill direct node #1
   for (int i = 1; i < kAddrsPerBlock; ++i) {
-    FileTester::AppendToFile(test_file.get(), buf, kBlockSize);
+    test_file.Append(buf, kBlockSize);
   }
 
   // check direct node #2 is not available yet
   MapTester::CheckNodeLevel(&fs(), test_file.get(), level);
 
   // fill one more block
-  FileTester::AppendToFile(test_file.get(), buf, kBlockSize);
+  test_file.Append(buf, kBlockSize);
 
   // check direct node #2 is available
   MapTester::CheckNodeLevel(&fs(), test_file.get(), ++level);
 
   // fill direct node #2
   for (int i = 1; i < kAddrsPerBlock; ++i) {
-    FileTester::AppendToFile(test_file.get(), buf, kBlockSize);
+    test_file.Append(buf, kBlockSize);
   }
 
   // check indirect node #1 is not available yet
   MapTester::CheckNodeLevel(&fs(), test_file.get(), level);
 
   // fill one more block
-  FileTester::AppendToFile(test_file.get(), buf, kBlockSize);
+  test_file.Append(buf, kBlockSize);
 
   // check indirect node #1 is available
   MapTester::CheckNodeLevel(&fs(), test_file.get(), ++level);
@@ -77,7 +77,7 @@ TEST_F(FileTest, BlkAddrLevel) {
 TEST_F(FileTest, NidAndBlkaddrAllocFree) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   char buf[kBlockSize];
@@ -89,7 +89,7 @@ TEST_F(FileTest, NidAndBlkaddrAllocFree) {
   // Fill until direct nodes are full
   unsigned int level = 2;
   for (int i = 0; i < kAddrsPerInode + kAddrsPerBlock * 2; ++i) {
-    FileTester::AppendToFile(test_file.get(), buf, kBlockSize);
+    test_file.Append(buf, kBlockSize);
   }
 
   test_file->SyncFile(false);
@@ -142,7 +142,7 @@ TEST_F(FileTest, NidAndBlkaddrAllocFree) {
   // Also, for allocated blkaddr, check if corresponding bit is cleared in valid bitmap of segment
   test_file.Close();
 
-  root().Unlink("test", false);
+  root()->Unlink("test", false);
   fs().SyncFs(false);
 
   MapTester::CheckNidsFree(&fs(), nid_set);
@@ -152,7 +152,7 @@ TEST_F(FileTest, NidAndBlkaddrAllocFree) {
 TEST_F(FileTest, FileReadExceedFileSize) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   uint32_t data_size = kBlockSize * 7 / 4;
@@ -166,17 +166,15 @@ TEST_F(FileTest, FileReadExceedFileSize) {
   }
 
   // Write data
-  FileTester::AppendToFile(test_file.get(), w_buf.get(), data_size);
+  test_file.Append(w_buf.get(), data_size);
   ASSERT_EQ(test_file->GetSize(), data_size);
 
   size_t out;
   // Read first part of file
-  ASSERT_EQ(FileTester::Read(test_file.get(), r_buf.get(), read_location, 0, &out), ZX_OK);
+  ASSERT_EQ(test_file.Read(r_buf.get(), read_location, 0, &out), ZX_OK);
   ASSERT_EQ(out, read_location);
   // Read excess file size, then check if actual read size does not exceed the end of file
-  ASSERT_EQ(FileTester::Read(test_file.get(), r_buf.get() + read_location, kBlockSize,
-                             read_location, &out),
-            ZX_OK);
+  ASSERT_EQ(test_file.Read(r_buf.get() + read_location, kBlockSize, read_location, &out), ZX_OK);
   ASSERT_EQ(out, data_size - read_location);
 
   ASSERT_EQ(memcmp(r_buf.get(), w_buf.get(), data_size), 0);
@@ -185,7 +183,7 @@ TEST_F(FileTest, FileReadExceedFileSize) {
 TEST_F(FileTest, Truncate) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   constexpr uint32_t data_size = Page::Size() * 2;
@@ -199,13 +197,13 @@ TEST_F(FileTest, Truncate) {
   }
 
   size_t out;
-  ASSERT_EQ(FileTester::Write(test_file.get(), w_buf, data_size, 0, &out), ZX_OK);
+  ASSERT_EQ(test_file.Write(w_buf, data_size, 0, &out), ZX_OK);
   ASSERT_EQ(test_file->GetSize(), out);
 
   // Truncate to a smaller size, and verify its content and size.
   size_t after = Page::Size() / 2;
   ASSERT_EQ(test_file->Truncate(after), ZX_OK);
-  ASSERT_EQ(FileTester::Read(test_file.get(), r_buf, data_size, 0, &out), ZX_OK);
+  ASSERT_EQ(test_file.Read(r_buf, data_size, 0, &out), ZX_OK);
   ASSERT_EQ(out, after);
   ASSERT_EQ(test_file->GetSize(), out);
   ASSERT_EQ(std::memcmp(r_buf, w_buf, after), 0);
@@ -220,13 +218,13 @@ TEST_F(FileTest, Truncate) {
     ASSERT_TRUE(page->IsDirty());
   }
 
-  ASSERT_EQ(FileTester::Write(test_file.get(), w_buf, data_size, 0, &out), ZX_OK);
+  ASSERT_EQ(test_file.Write(w_buf, data_size, 0, &out), ZX_OK);
   ASSERT_EQ(test_file->GetSize(), out);
 
   // Truncate to a large size, and verify its content and size.
   after = data_size + Page::Size() / 2;
   ASSERT_EQ(test_file->Truncate(after), ZX_OK);
-  ASSERT_EQ(FileTester::Read(test_file.get(), r_buf, after, 0, &out), ZX_OK);
+  ASSERT_EQ(test_file.Read(r_buf, after, 0, &out), ZX_OK);
   ASSERT_EQ(out, after);
   ASSERT_EQ(std::memcmp(r_buf, w_buf, data_size), 0);
   ASSERT_EQ(std::memcmp(&r_buf[data_size], zero.data(), after - data_size), 0);
@@ -253,7 +251,7 @@ TEST_F(FileTest, WritebackWhileTruncate) {
 
   constexpr size_t written_blocks = 1024;
 
-  OpenVnode<File> file = env_.CreateFile(root(), "test");
+  TestFile file = root().CreateFile("test");
   ASSERT_TRUE(file);
   char w_buf[Page::Size()] = {
       0,
@@ -261,18 +259,18 @@ TEST_F(FileTest, WritebackWhileTruncate) {
 
   for (size_t i = 0; i < written_blocks; ++i) {
     size_t offset = Page::Size() * i;
-    ASSERT_EQ(FileTester::Write(file.get(), w_buf, Page::Size(), offset, &offset), ZX_OK);
+    ASSERT_EQ(file.Write(w_buf, Page::Size(), offset, &offset), ZX_OK);
     ASSERT_EQ(file->GetSize(), Page::Size() * i + offset);
   }
 
   // Schedule writeback tasks for 1024 files
   for (size_t i = 0; i < written_blocks; ++i) {
     std::string name = "test" + std::to_string(i);
-    OpenVnode<File> file = env_.CreateFile(root(), name);
+    TestFile file = root().CreateFile(name);
     ASSERT_TRUE(file);
 
     size_t offset = 0;
-    ASSERT_EQ(FileTester::Write(file.get(), w_buf, Page::Size(), offset, &offset), ZX_OK);
+    ASSERT_EQ(file.Write(w_buf, Page::Size(), offset, &offset), ZX_OK);
     ASSERT_EQ(file->GetSize(), Page::Size());
     ASSERT_EQ(file->Writeback(false, true), 1UL);
   }
@@ -292,7 +290,7 @@ TEST_F(FileTest, WritebackWhileTruncate) {
 TEST_F(FileTest, MixedSizeWrite) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   std::array<size_t, 5> num_pages = {1, 2, 4, 8, 16};
@@ -311,7 +309,7 @@ TEST_F(FileTest, MixedSizeWrite) {
   char *w_buf_iter = w_buf.get();
   for (auto i : num_pages) {
     size_t cur_size = i * kBlockSize;
-    FileTester::AppendToFile(test_file.get(), w_buf_iter, cur_size);
+    test_file.Append(w_buf_iter, cur_size);
     w_buf_iter += cur_size;
   }
   ASSERT_EQ(test_file->GetSize(), data_size);
@@ -321,8 +319,7 @@ TEST_F(FileTest, MixedSizeWrite) {
   w_buf_iter = w_buf.get();
   for (size_t i = 0; i < total_pages; ++i) {
     size_t out;
-    ASSERT_EQ(FileTester::Read(test_file.get(), r_buf.get(), kBlockSize, i * kBlockSize, &out),
-              ZX_OK);
+    ASSERT_EQ(test_file.Read(r_buf.get(), kBlockSize, i * kBlockSize, &out), ZX_OK);
     ASSERT_EQ(out, kBlockSize);
     ASSERT_EQ(memcmp(r_buf.get(), w_buf_iter, kBlockSize), 0);
     w_buf_iter += kBlockSize;
@@ -336,8 +333,7 @@ TEST_F(FileTest, MixedSizeWrite) {
   w_buf_iter = w_buf.get();
   for (size_t i = 0; i < total_pages; ++i) {
     size_t out;
-    ASSERT_EQ(FileTester::Read(test_file.get(), r_buf.get(), kBlockSize, i * kBlockSize, &out),
-              ZX_OK);
+    ASSERT_EQ(test_file.Read(r_buf.get(), kBlockSize, i * kBlockSize, &out), ZX_OK);
     ASSERT_EQ(out, kBlockSize);
     ASSERT_EQ(memcmp(r_buf.get(), w_buf_iter, kBlockSize), 0);
     w_buf_iter += kBlockSize;
@@ -347,7 +343,7 @@ TEST_F(FileTest, MixedSizeWrite) {
 TEST_F(FileTest, LargeChunkReadWrite) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   constexpr size_t kNumPage = 256;
@@ -358,7 +354,7 @@ TEST_F(FileTest, LargeChunkReadWrite) {
     w_buf[i] = static_cast<char>(rand() % 128);
   }
 
-  FileTester::AppendToFile(test_file.get(), w_buf.data(), kDataSize);
+  test_file.Append(w_buf.data(), kDataSize);
   ASSERT_EQ(test_file->GetSize(), kDataSize);
 
   // Read verify again after clearing file cache
@@ -367,14 +363,14 @@ TEST_F(FileTest, LargeChunkReadWrite) {
     test_file->ResetFileCache();
   }
   std::vector<char> r_buf(kDataSize, 0);
-  FileTester::ReadFromFile(test_file.get(), r_buf.data(), kDataSize, 0);
+  test_file.ReadAt(r_buf.data(), kDataSize, 0);
   ASSERT_EQ(memcmp(w_buf.data(), r_buf.data(), kDataSize), 0);
 }
 
 TEST_F(FileTest, MixedSizeWriteUnaligned) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   std::array<size_t, 5> num_pages = {1, 2, 4, 8, 16};
@@ -391,14 +387,14 @@ TEST_F(FileTest, MixedSizeWriteUnaligned) {
   }
 
   // Write some data for unalignment
-  FileTester::AppendToFile(test_file.get(), w_buf.get(), unalign);
+  test_file.Append(w_buf.get(), unalign);
   ASSERT_EQ(test_file->GetSize(), unalign);
 
   // Write data for various sizes
   char *w_buf_iter = w_buf.get() + unalign;
   for (auto i : num_pages) {
     size_t cur_size = i * kBlockSize;
-    FileTester::AppendToFile(test_file.get(), w_buf_iter, cur_size);
+    test_file.Append(w_buf_iter, cur_size);
     w_buf_iter += cur_size;
   }
   ASSERT_EQ(test_file->GetSize(), data_size);
@@ -408,8 +404,7 @@ TEST_F(FileTest, MixedSizeWriteUnaligned) {
   w_buf_iter = w_buf.get();
   for (size_t i = 0; i < total_pages; ++i) {
     size_t out;
-    ASSERT_EQ(FileTester::Read(test_file.get(), r_buf.get(), kBlockSize, i * kBlockSize, &out),
-              ZX_OK);
+    ASSERT_EQ(test_file.Read(r_buf.get(), kBlockSize, i * kBlockSize, &out), ZX_OK);
     ASSERT_EQ(out, kBlockSize);
     ASSERT_EQ(memcmp(r_buf.get(), w_buf_iter, kBlockSize), 0);
     w_buf_iter += kBlockSize;
@@ -418,9 +413,7 @@ TEST_F(FileTest, MixedSizeWriteUnaligned) {
   // Read verify for last unaligned data
   {
     size_t out;
-    ASSERT_EQ(
-        FileTester::Read(test_file.get(), r_buf.get(), kBlockSize, total_pages * kBlockSize, &out),
-        ZX_OK);
+    ASSERT_EQ(test_file.Read(r_buf.get(), kBlockSize, total_pages * kBlockSize, &out), ZX_OK);
     ASSERT_EQ(out, unalign);
     ASSERT_EQ(memcmp(r_buf.get(), w_buf_iter, unalign), 0);
   }
@@ -433,17 +426,14 @@ TEST_F(FileTest, MixedSizeWriteUnaligned) {
   w_buf_iter = w_buf.get();
   for (size_t i = 0; i < total_pages; ++i) {
     size_t out;
-    ASSERT_EQ(FileTester::Read(test_file.get(), r_buf.get(), kBlockSize, i * kBlockSize, &out),
-              ZX_OK);
+    ASSERT_EQ(test_file.Read(r_buf.get(), kBlockSize, i * kBlockSize, &out), ZX_OK);
     ASSERT_EQ(out, kBlockSize);
     ASSERT_EQ(memcmp(r_buf.get(), w_buf_iter, kBlockSize), 0);
     w_buf_iter += kBlockSize;
   }
   {
     size_t out;
-    ASSERT_EQ(
-        FileTester::Read(test_file.get(), r_buf.get(), kBlockSize, total_pages * kBlockSize, &out),
-        ZX_OK);
+    ASSERT_EQ(test_file.Read(r_buf.get(), kBlockSize, total_pages * kBlockSize, &out), ZX_OK);
     ASSERT_EQ(out, unalign);
     ASSERT_EQ(memcmp(r_buf.get(), w_buf_iter, unalign), 0);
   }
@@ -452,7 +442,7 @@ TEST_F(FileTest, MixedSizeWriteUnaligned) {
 TEST_F(FileTest, OutOfSpace) {
   std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
   SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
-  OpenVnode<File> file = env_.CreateFile(root(), "test");
+  TestFile file = root().CreateFile("test");
   ASSERT_TRUE(file);
   size_t num_blocks = 0;
   uint8_t buf[Page::Size()] = {1};
@@ -460,8 +450,7 @@ TEST_F(FileTest, OutOfSpace) {
   // Fill data until it meets ZX_ERR_NO_SPACE
   while (true) {
     size_t before = file->GetBlockCount();
-    zx_status_t ret =
-        FileTester::Write(file.get(), buf, sizeof(buf), num_blocks * sizeof(buf), &out);
+    zx_status_t ret = file.Write(buf, sizeof(buf), num_blocks * sizeof(buf), &out);
     size_t after = file->GetBlockCount();
     if (ret == ZX_OK) {
       ASSERT_GT(after, before);
@@ -491,7 +480,7 @@ TEST_F(FileTest, OutOfSpace) {
     size_t inodes_before = superblock_info.GetValidInodeCount();
     size_t nodes_before = superblock_info.GetValidNodeCount();
     size_t nids_before = fs().GetNodeManager().GetFreeNidCount();
-    zx::result child_or = root().Create(std::to_string(--num_blocks), fs::CreationType::kFile);
+    zx::result child_or = root()->Create(std::to_string(--num_blocks), fs::CreationType::kFile);
     size_t inodes_after = superblock_info.GetValidInodeCount();
     size_t nodes_after = superblock_info.GetValidNodeCount();
     size_t nids_after = fs().GetNodeManager().GetFreeNidCount();
@@ -508,7 +497,7 @@ TEST_F(FileTest, OutOfSpace) {
     ASSERT_EQ(nids_before, nids_after);
     ASSERT_EQ(child_or.error_value(), ZX_ERR_NO_SPACE);
 
-    zx::result dir_or = root().Create(std::to_string(--num_blocks), fs::CreationType::kDirectory);
+    zx::result dir_or = root()->Create(std::to_string(--num_blocks), fs::CreationType::kDirectory);
     inodes_after = superblock_info.GetValidInodeCount();
     nodes_after = superblock_info.GetValidNodeCount();
     nids_after = fs().GetNodeManager().GetFreeNidCount();
@@ -516,11 +505,13 @@ TEST_F(FileTest, OutOfSpace) {
     break;
   }
   file.Close();
-  FileTester::DeleteChildren(vnodes, root(), vnodes.size());
+  for (const auto &vnode : vnodes) {
+    root().DeleteFile(vnode->GetNameView());
+  }
 }
 
 TEST_F(FileTest, BasicXattrSetGet) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   std::string name = "testname";
@@ -560,7 +551,7 @@ TEST_F(FileTest, BasicXattrSetGet) {
   test_file.Close();
   env_.Remount();
 
-  test_file = env_.OpenFile(root(), "test");
+  test_file = root().OpenFile("test");
   ASSERT_TRUE(test_file);
 
   buf.fill(0);
@@ -582,7 +573,7 @@ TEST_F(FileTest, BasicXattrSetGet) {
 }
 
 TEST_F(FileTest, XattrFill) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   // Set xattr until no remaining space
@@ -647,7 +638,7 @@ TEST_F(FileTest, XattrFill) {
 }
 
 TEST_F(FileTest, XattrException) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   // Error for empty name
@@ -690,7 +681,7 @@ TEST_F(FileTest, XattrException) {
 }
 
 TEST_F(FileTest, XattrFlagException) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   std::string name = "test";

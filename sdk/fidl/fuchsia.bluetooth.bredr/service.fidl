@@ -175,7 +175,7 @@ type ServiceClassProfileIdentifier = flexible enum : uint16 {
 };
 
 /// A description of a profile that this service conforms to.
-/// See Bluetooth Specification v5.2 Vol 3, Part B, Section 5.1.11
+/// See Core Spec v5.2, Vol 3, Part B, Section 5.1.11
 type ProfileDescriptor = table {
     /// Required.
     1: profile_id ServiceClassProfileIdentifier;
@@ -186,13 +186,13 @@ type ProfileDescriptor = table {
 };
 
 /// Maximum number of languages that are supported by SDP at the moment.
-// Note: all informations must be within 0x0100 - 0x01FF per Spec Vol 3, Part B,
-// Sec 5.1.8.  Since each information consumes three spaces, this means there is
-// a max of 256 / 3 = 85 supported.
+// Note: all informations must be within 0x0100 - 0x01FF per Core Spec v7.0,
+// Vol 3, Part B, Section 5.1.8. Since each information consumes three spaces,
+// this means there is a max of 256 / 3 = 85 supported.
 const MAX_INFORMATION_COUNT uint8 = 85;
 
 /// Human-readable information about a service. Strings are encoded in UTF-8.
-/// See Bluetooth Specification v5.2 Vol 3, Part B, Sections 5.1.15 through 5.1.17
+/// See Core Spec v5.2, Vol 3, Part B, Sections 5.1.15 through 5.1.17
 type Information = table {
     /// Language that the other fields in this table are in.
     /// Must be two characters long and a valid ICO 639:1988 identifier.
@@ -218,7 +218,7 @@ type Attribute = table {
 };
 
 /// Universal attribute IDs.
-/// From the Bluetooth Specification v5.2, Vol 3, Part B
+/// From Core Spec v5.2, Vol 3, Part B
 const ATTR_SERVICE_RECORD_HANDLE uint16 = 0x0000;
 const ATTR_SERVICE_CLASS_ID_LIST uint16 = 0x0001;
 const ATTR_SERVICE_RECORD_STATE uint16 = 0x0002;
@@ -232,8 +232,7 @@ const ATTR_SERVICE_AVAILABILITY uint16 = 0x0008;
 const ATTR_BLUETOOTH_PROFILE_DESCRIPTOR_LIST uint16 = 0x0009;
 
 /// Maximum additional attributes as defined by the spec. All attributes
-/// must be above 0x0200 per the Bluetooth Specfication, Ver 5.2 Vol 3, Part B,
-/// Section 5
+/// must be above 0x0200 per Core Spec v5.2, Vol 3, Part B, Section 5
 const MAX_ADDITIONAL_ATTRIBUTES uint16 = 0xFDFF;
 
 /// Definition for a service that is to be advertised as available via Bluetooth BR/EDR.

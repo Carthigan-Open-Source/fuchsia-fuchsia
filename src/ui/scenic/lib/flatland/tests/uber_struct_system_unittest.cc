@@ -724,5 +724,99 @@ TEST(UberStructSystemTest, UberStructPrintsUndercountedChildCount) {
   EXPECT_THAT(str.str(), ::testing::HasSubstr("(1:3)"));
 }
 
+TEST(UberStructSystemTest, LookupCacheHitsAndSwitchesInstances) {
+  auto us_zero = std::make_shared<UberStruct>();
+  auto us_one = std::make_shared<UberStruct>();
+  auto us_two = std::make_shared<UberStruct>();
+  UberStruct::InstanceMap map = {
+      {0, us_zero},
+      {1, us_one},
+      {2, us_two},
+      {3, nullptr},
+  };
+
+  // Missing lookup as the first operation on a fresh cache returns nullptr.
+  UberStructLookupCache cold_miss_cache(map);
+  EXPECT_EQ(cold_miss_cache.Find(99), nullptr);
+
+  // Instance ID 0 works as the first lookup on a fresh cache despite matching default-initialized
+  // `last_instance_id_`.
+  UberStructLookupCache cache(map);
+  EXPECT_EQ(cache.Find(0), us_zero.get());
+  EXPECT_EQ(cache.Find(0), us_zero.get());
+
+  // Switching instances and switching back updates both cached key and pointer.
+  EXPECT_EQ(cache.Find(1), us_one.get());
+  EXPECT_EQ(cache.Find(1), us_one.get());
+  EXPECT_EQ(cache.Find(0), us_zero.get());
+  EXPECT_EQ(cache.Find(2), us_two.get());
+  EXPECT_EQ(cache.Find(1), us_one.get());
+  EXPECT_EQ(cache.Find(2), us_two.get());
+
+  // Consecutive missing or null lookups return nullptr without corrupting subsequent lookups.
+  EXPECT_EQ(cache.Find(99), nullptr);
+  EXPECT_EQ(cache.Find(99), nullptr);
+  EXPECT_EQ(cache.Find(2), us_two.get());
+  EXPECT_EQ(cache.Find(3), nullptr);
+  EXPECT_EQ(cache.Find(3), nullptr);
+  EXPECT_EQ(cache.Find(2), us_two.get());
+  EXPECT_EQ(cache.Find(1), us_one.get());
+}
+
+TEST(UberStructSystemTest, LookupCacheReusesCachedEntryUntilEvicted) {
+  auto us_one_orig = std::make_shared<UberStruct>();
+  auto us_one_replacement = std::make_shared<UberStruct>();
+  auto us_two = std::make_shared<UberStruct>();
+  ASSERT_NE(us_one_orig.get(), us_one_replacement.get());
+
+  UberStruct::InstanceMap map = {
+      {1, us_one_orig},
+      {2, us_two},
+  };
+
+  UberStructLookupCache cache(map);
+  EXPECT_EQ(cache.Find(1), us_one_orig.get());
+
+  // White-box cache-hit verification: callers must normally keep `map` unmodified, but replacing an
+  // existing slot's `shared_ptr` in place performs no insertion, erasure, or rehash, and keeping
+  // `us_one_orig` alive keeps the cached pointer valid until evicted.
+  map.at(1) = us_one_replacement;
+  EXPECT_EQ(cache.Find(1), us_one_orig.get());
+
+  // Looking up another instance evicts the cached entry so the next `Find(1)` reads `map`.
+  EXPECT_EQ(cache.Find(2), us_two.get());
+  EXPECT_EQ(cache.Find(1), us_one_replacement.get());
+}
+
+TEST(UberStructSystemTest, PushSharedPtrPreservesObjectIdentity) {
+  UberStructSystem system;
+  const scheduling::SessionId kSession = 1;
+  auto queue = system.AllocateQueueForSession(kSession);
+
+  auto first = std::make_shared<UberStruct>();
+  first->debug_name = "first";
+  const UberStruct* first_ptr = first.get();
+
+  queue->Push(1, first);
+  system.UpdateInstances({{kSession, 1}});
+
+  auto iter = system.Snapshot().map.find(kSession);
+  ASSERT_NE(iter, system.Snapshot().map.end());
+  ASSERT_EQ(iter->second.get(), first_ptr);
+  EXPECT_EQ(iter->second->debug_name, "first");
+
+  auto second = std::make_shared<UberStruct>();
+  second->debug_name = "second";
+  const UberStruct* second_ptr = second.get();
+
+  queue->Push(2, second);
+  system.ForceUpdateAllSessions();
+
+  iter = system.Snapshot().map.find(kSession);
+  ASSERT_NE(iter, system.Snapshot().map.end());
+  ASSERT_EQ(iter->second.get(), second_ptr);
+  EXPECT_EQ(iter->second->debug_name, "second");
+}
+
 }  // namespace test
 }  // namespace flatland

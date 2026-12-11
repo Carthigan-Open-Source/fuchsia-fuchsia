@@ -39,7 +39,6 @@ rustc_library("lz4-sys") {
   visibility = [
     ":*",
     "//third_party/lz4/rust:*",
-    "//zircon/kernel/vm:*",
   ]
 }
 if (is_host) {

@@ -4,7 +4,7 @@
 
 #![recursion_limit = "512"]
 
-use fuchsia_rcu::RcuReadScope;
+use fuchsia_rcu::{RcuArc, RcuReadScope};
 use once_cell::sync::OnceCell;
 use rand::RngExt as _;
 use starnix_core::fs::tmpfs::TmpFs;
@@ -17,7 +17,7 @@ use starnix_core::vfs::rw_queue::{RwQueueReadGuard, RwQueueWriteGuard};
 use starnix_core::vfs::{
     AppendLockWriteGuard, CacheMode, CheckAccessReason, DirEntry, DirEntryHandle,
     DirectoryEntryType, DirectoryMode, DirentSink, FILESYSTEM_MAX_STACK_DEPTH, FallocMode,
-    FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
+    FileHandle, FileObject, FileOps, FileReleaser, FileSystem, FileSystemHandle, FileSystemOps,
     FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
     FsNodeInfo, FsNodeOps, FsNodeReleaser, FsStr, FsString, InputBuffer, MountInfo, OutputBuffer,
     RenameContext, RenameFlags, SeekTarget, StatxFlags, SymlinkTarget, UnlinkKind, ValueOrSize,
@@ -27,8 +27,8 @@ use starnix_core::vfs::{
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
-    OverlayFsCopyUpParentLock, OverlayFsDirEntriesLock, OverlayFsNodeCacheLock, OverlayFsStateLock,
-    WriteProofToken,
+    LockGuarded, OverlayFsCopyUpParentLock, OverlayFsDirEntriesLock, OverlayFsNodeCacheLock,
+    OverlayFsStateLock, WriteProofToken,
 };
 use starnix_uapi::arc_key::{PtrKey, WeakKey};
 use starnix_uapi::auth::{Credentials, FsCred};
@@ -734,21 +734,19 @@ impl FsNodeOps for OverlayNodeOps {
                     dir_entries: Default::default(),
                 })
             } else {
-                let state = match (self.node.upper.get(), &self.node.lower) {
-                    (Some(upper), _) => {
-                        OverlayFileState::Upper(upper.entry().open_anonymous(current_task, flags)?)
-                    }
-                    (None, Some(lower)) => {
-                        OverlayFileState::Lower(lower.entry().open_anonymous(current_task, flags)?)
-                    }
+                let (layer, file) = match (self.node.upper.get(), &self.node.lower) {
+                    (Some(upper), _) => (
+                        OverlayFileLayer::Upper,
+                        upper.entry().open_anonymous(current_task, flags)?,
+                    ),
+                    (None, Some(lower)) => (
+                        OverlayFileLayer::Lower,
+                        lower.entry().open_anonymous(current_task, flags)?,
+                    ),
                     _ => panic!("Expected either upper or lower node"),
                 };
 
-                Box::new(OverlayFile {
-                    node: self.node.clone(),
-                    flags,
-                    state: LockDepRwLock::new(state),
-                })
+                Box::new(OverlayFile::new(self.node.clone(), flags, layer, file))
             };
 
             Ok(ops)
@@ -1273,32 +1271,47 @@ impl FileOps for OverlayDirectory {
     }
 }
 
-enum OverlayFileState {
-    Lower(FileHandle),
-    Upper(FileHandle),
-}
-
-impl OverlayFileState {
-    fn file(&self) -> &FileHandle {
-        match self {
-            Self::Lower(f) | Self::Upper(f) => f,
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayFileLayer {
+    Lower,
+    Upper,
 }
 
 struct OverlayFile {
     node: Arc<OverlayNode>,
     flags: OpenFlags,
-    state: LockDepRwLock<OverlayFileState, OverlayFsStateLock>,
+    state: LockDepRwLock<OverlayFileLayer, OverlayFsStateLock>,
+    /// Current backing file handle. Always populated and mutated only under `self.state.write()`,
+    /// allowing lock-free reads from `can_map_executable()` (called under
+    /// `MemoryManagerStateLock`), `supports_shared_mmap_write_upgrade()`, and `flush()`.
+    file: LockGuarded<RcuArc<FileReleaser>, OverlayFileLayer>,
 }
 
 impl OverlayFile {
+    fn new(
+        node: Arc<OverlayNode>,
+        flags: OpenFlags,
+        layer: OverlayFileLayer,
+        file: FileHandle,
+    ) -> Self {
+        Self {
+            node,
+            flags,
+            state: LockDepRwLock::new(layer),
+            file: LockGuarded::new(RcuArc::new(Some(file))),
+        }
+    }
+
+    fn current_file(&self) -> FileHandle {
+        self.file.upgrade().expect("OverlayFile always has a backing file")
+    }
+
     /// Returns the upper file, or `EBADF` if this file was not opened for writing and promoted.
     fn upper_file(&self) -> Result<FileHandle, Errno> {
         let state = self.state.read();
-        match &*state {
-            OverlayFileState::Upper(f) => Ok(f.clone()),
-            OverlayFileState::Lower(_) => error!(EBADF),
+        match *state {
+            OverlayFileLayer::Upper => Ok(self.current_file()),
+            OverlayFileLayer::Lower => error!(EBADF),
         }
     }
 
@@ -1307,8 +1320,8 @@ impl OverlayFile {
     fn backing_file(&self, current_task: &CurrentTask) -> Result<FileHandle, Errno> {
         {
             let state = self.state.read();
-            if matches!(*state, OverlayFileState::Upper(_)) || self.node.upper.get().is_none() {
-                return Ok(state.file().clone());
+            if *state == OverlayFileLayer::Upper || self.node.upper.get().is_none() {
+                return Ok(self.current_file());
             }
         }
 
@@ -1317,16 +1330,16 @@ impl OverlayFile {
         let upper_file =
             upper.entry().open_anonymous(current_task, self.flags - OpenFlags::TRUNC)?;
         let mut write_state = self.state.write();
-        let replaced = if matches!(*write_state, OverlayFileState::Lower(_)) {
-            Some(std::mem::replace(&mut *write_state, OverlayFileState::Upper(upper_file.clone())))
+        let (result, replaced) = if *write_state == OverlayFileLayer::Lower {
+            let replaced = self.file.write(&write_state).swap(Some(upper_file.clone()));
+            *write_state = OverlayFileLayer::Upper;
+            (upper_file, replaced)
         } else {
-            None
+            (self.current_file(), Some(upper_file))
         };
-        let result = write_state.file().clone();
         // Drop the lock before dropping any replaced/unused `FileHandle`.
         std::mem::drop(write_state);
         std::mem::drop(replaced);
-        std::mem::drop(upper_file);
         Ok(result)
     }
 
@@ -1433,7 +1446,7 @@ impl FileOps for OverlayFile {
 
     fn flush(&self, _file: &FileObject, current_task: &CurrentTask) {
         self.node.as_mounter(current_task, || {
-            let file = self.state.read().file().clone();
+            let file = self.current_file();
             file.ops().flush(&file, current_task)
         })
     }
@@ -1454,9 +1467,12 @@ impl FileOps for OverlayFile {
         })
     }
 
+    fn can_map_executable(&self) -> bool {
+        self.current_file().can_map_executable()
+    }
+
     fn supports_shared_mmap_write_upgrade(&self) -> bool {
-        let file = self.state.read().file().clone();
-        file.supports_shared_mmap_write_upgrade()
+        self.current_file().supports_shared_mmap_write_upgrade()
     }
 }
 
@@ -2085,26 +2101,27 @@ mod test {
     use fxfs_testing::{Hooks, TestFixture, TestFixtureOptions};
     use starnix_core::fs::fuchsia::RemoteFs;
     use starnix_core::mm::syscalls::do_mmap;
-    use starnix_core::mm::{PAGE_SIZE, ProtectionFlags};
-    use starnix_core::task::KernelFeatures;
+    use starnix_core::mm::{PAGE_SIZE, ProcSmapsFile, ProtectionFlags, VMEX_RESOURCE};
     use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use starnix_core::task::{KernelFeatures, TaskContainer};
     use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_with_features_and_run};
     use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
     use starnix_core::vfs::{
-        FdFlags, FdNumber, FsNodeAttributesUpdate, LookupContext, Mount, Namespace, NamespaceNode,
-        SymlinkMode, TimeUpdateType, WhatToMount, fileops_impl_dataless, fileops_impl_noop_sync,
-        fileops_impl_seekless, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
-        fs_node_impl_not_dir,
+        Anon, FdFlags, FdNumber, FsNodeAttributesUpdate, LookupContext, Mount, Namespace,
+        NamespaceNode, SymlinkMode, TimeUpdateType, WhatToMount, fileops_impl_dataless,
+        fileops_impl_noop_sync, fileops_impl_seekless, fileops_impl_unbounded_seek,
+        fs_node_impl_dir_readonly, fs_node_impl_not_dir,
     };
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, CAP_SETFCAP, Capabilities};
     use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::personality::PersonalityFlags;
     use starnix_uapi::resource_limits::Resource;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::signals::SIGXFSZ;
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::{
-        MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, VFS_CAP_FLAGS_EFFECTIVE,
-        VFS_CAP_REVISION_2, rlimit, uid_t,
+        MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+        VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, rlimit, uid_t,
     };
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
@@ -4944,11 +4961,12 @@ mod test {
                 OverlayNode::from_fs_node(&overlay_entry.entry.node).expect("OverlayNode").clone();
             let rw_over_ro = FileObject::new(
                 current_task,
-                Box::new(OverlayFile {
-                    node: overlay_node.clone(),
-                    flags: OpenFlags::RDWR,
-                    state: LockDepRwLock::new(OverlayFileState::Lower(lower_ro)),
-                }),
+                Box::new(OverlayFile::new(
+                    overlay_node.clone(),
+                    OpenFlags::RDWR,
+                    OverlayFileLayer::Lower,
+                    lower_ro,
+                )),
                 overlay_entry.clone(),
                 OpenFlags::RDWR,
             )
@@ -5002,11 +5020,12 @@ mod test {
                 .clone();
             let rw_over_wo = FileObject::new(
                 current_task,
-                Box::new(OverlayFile {
-                    node: wo_overlay_node,
-                    flags: OpenFlags::RDWR,
-                    state: LockDepRwLock::new(OverlayFileState::Lower(lower_wo)),
-                }),
+                Box::new(OverlayFile::new(
+                    wo_overlay_node,
+                    OpenFlags::RDWR,
+                    OverlayFileLayer::Lower,
+                    lower_wo,
+                )),
                 wo_overlay_entry,
                 OpenFlags::RDWR,
             )
@@ -5042,16 +5061,18 @@ mod test {
             assert!(!lower_noexec.can_exec());
             let over_noexec = FileObject::new(
                 current_task,
-                Box::new(OverlayFile {
-                    node: overlay_node,
-                    flags: OpenFlags::RDONLY,
-                    state: LockDepRwLock::new(OverlayFileState::Lower(lower_noexec)),
-                }),
+                Box::new(OverlayFile::new(
+                    overlay_node,
+                    OpenFlags::RDONLY,
+                    OverlayFileLayer::Lower,
+                    lower_noexec,
+                )),
                 overlay_entry,
                 OpenFlags::RDONLY,
             )
             .expect("FileObject::new over_noexec");
             assert!(over_noexec.can_exec());
+            assert!(!over_noexec.can_map_executable());
             assert_eq!(
                 over_noexec
                     .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
@@ -5124,7 +5145,7 @@ mod test {
                 "stacked".into(),
             );
 
-            // 1. Read-only open spans two `OverlayFileState::Lower` layers.
+            // 1. Read-only open spans two `OverlayFileLayer::Lower` layers.
             let stacked_ro = stacked_dir_entry
                 .open_anonymous(current_task, OpenFlags::RDONLY)
                 .expect("open stacked RO");
@@ -5146,11 +5167,12 @@ mod test {
                 OverlayNode::from_fs_node(&stacked_node).expect("stacked OverlayNode").clone();
             let stacked_rw_two_layer = FileObject::new(
                 current_task,
-                Box::new(OverlayFile {
-                    node: stacked_overlay_node,
-                    flags: OpenFlags::RDWR,
-                    state: LockDepRwLock::new(OverlayFileState::Lower(inner_rw)),
-                }),
+                Box::new(OverlayFile::new(
+                    stacked_overlay_node,
+                    OpenFlags::RDWR,
+                    OverlayFileLayer::Lower,
+                    inner_rw,
+                )),
                 NamespaceNode::new_anonymous(stacked_dir_entry.clone()),
                 OpenFlags::RDWR,
             )
@@ -5170,6 +5192,433 @@ mod test {
                 .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
                 .expect("stacked RW get_memory(READ|WRITE)");
             assert!(rw_mem.get_rights().contains(zx::Rights::WRITE));
+        })
+        .await;
+    }
+
+    fn smaps_entry_for_addr(
+        current_task: &CurrentTask,
+        addr: UserAddress,
+    ) -> (String, Vec<String>) {
+        let mm = current_task.mm().expect("mm");
+        let smaps_file = Anon::new_private_file(
+            current_task,
+            Box::new(ProcSmapsFile::new(
+                Arc::downgrade(&mm),
+                TaskContainer::from_task(&current_task.task),
+            )),
+            OpenFlags::RDONLY,
+            "smaps",
+        );
+        let mut output = VecOutputBuffer::new(64 * 1024);
+        smaps_file.read(current_task, &mut output).expect("read smaps");
+        let smaps = String::from_utf8(output.into()).expect("utf8 smaps");
+
+        let mut current_perms: Option<String> = None;
+        for line in smaps.lines() {
+            if let Some((range, rest)) = line.split_once(' ')
+                && let Some((start_hex, end_hex)) = range.split_once('-')
+                && let (Ok(start), Ok(end)) =
+                    (usize::from_str_radix(start_hex, 16), usize::from_str_radix(end_hex, 16))
+            {
+                if addr.ptr() >= start && addr.ptr() < end {
+                    current_perms = rest.split_whitespace().next().map(str::to_owned);
+                } else {
+                    current_perms = None;
+                }
+            } else if let Some(perms) = current_perms.as_ref()
+                && let Some(flags_str) = line.strip_prefix("VmFlags:")
+            {
+                let flags = flags_str.split_whitespace().map(str::to_owned).collect();
+                return (perms.clone(), flags);
+            }
+        }
+        panic!("mapping at {addr:?} not found in smaps:\n{smaps}");
+    }
+
+    struct NonExecutableMemoryOps(Arc<MemoryObject>);
+    impl FileOps for NonExecutableMemoryOps {
+        fileops_impl_dataless!();
+        fileops_impl_seekable!();
+        fileops_impl_noop_sync!();
+
+        fn can_map_executable(&self) -> bool {
+            false
+        }
+
+        fn get_memory(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _length: Option<usize>,
+            _prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    fn mount_fs_with_flags(
+        current_task: &CurrentTask,
+        fs: FileSystemHandle,
+        flags: MountpointFlags,
+    ) -> Arc<Mount> {
+        let mounts = current_task.kernel().mounts_lock();
+        Mount::new(&mounts, WhatToMount::Fs(fs), flags).expect("mount fs")
+    }
+
+    fn create_page_sized_exec_file(
+        current_task: &CurrentTask,
+        dir: &NamespaceNode,
+        name: &str,
+    ) -> NamespaceNode {
+        let node = dir
+            .create_node(current_task, name.into(), mode!(IFREG, 0o755), DeviceId::NONE)
+            .expect("create exec file");
+        let rw = node.open(current_task, OpenFlags::RDWR).expect("open RW");
+        rw.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate");
+        node
+    }
+
+    fn wrap_lower_overlay_file(
+        current_task: &CurrentTask,
+        overlay_entry: NamespaceNode,
+        backing_file: FileHandle,
+    ) -> FileHandle {
+        let overlay_node =
+            OverlayNode::from_fs_node(&overlay_entry.entry.node).expect("OverlayNode").clone();
+        FileObject::new(
+            current_task,
+            Box::new(OverlayFile::new(
+                overlay_node,
+                OpenFlags::RDONLY,
+                OverlayFileLayer::Lower,
+                backing_file,
+            )),
+            overlay_entry,
+            OpenFlags::RDONLY,
+        )
+        .expect("FileObject::new OverlayFile")
+    }
+
+    fn setup_overlay_with_backing_mount(
+        current_task: &CurrentTask,
+        name: &str,
+        backing_flags: MountpointFlags,
+    ) -> (Arc<Mount>, NamespaceNode, FileHandle, FileSystemHandle) {
+        let (lower_root, overlay_root, overlay_fs) = mount_tmpfs_overlay(current_task);
+        let lower_node = create_page_sized_exec_file(current_task, &lower_root, name);
+        let overlay_entry = overlay_root
+            .lookup_child(current_task, &mut LookupContext::default(), name.into())
+            .expect("lookup overlay entry");
+        let backing_mount =
+            mount_fs_with_flags(current_task, lower_node.entry.node.fs(), backing_flags);
+        let lower_file = NamespaceNode::new(backing_mount.clone(), lower_node.entry.clone())
+            .open(current_task, OpenFlags::RDONLY)
+            .expect("open lower on backing_mount");
+        let overlay_file = wrap_lower_overlay_file(current_task, overlay_entry.clone(), lower_file);
+        (backing_mount, overlay_entry, overlay_file, overlay_fs)
+    }
+
+    fn assert_read_implies_exec_mmap(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+        expected_perms: &str,
+        expect_me: bool,
+    ) {
+        current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+        let addr = mmap_page(current_task, fd, PROT_READ, MAP_SHARED)
+            .expect("READ_IMPLIES_EXEC mmap(PROT_READ)");
+        let (perms, vm_flags) = smaps_entry_for_addr(current_task, addr);
+        assert_eq!(perms, expected_perms);
+        assert_eq!(
+            vm_flags.iter().any(|f| f == "me"),
+            expect_me,
+            "unexpected me flag under READ_IMPLIES_EXEC: {vm_flags:?}"
+        );
+        unmap_page(current_task, addr);
+        current_task.write().personality.remove(PersonalityFlags::READ_IMPLIES_EXEC);
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_file_can_map_executable_dynamic_noexec_mount() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (backing_mount, _overlay_entry, overlay_file, _overlay_fs) =
+                setup_overlay_with_backing_mount(
+                    current_task,
+                    "exec_file",
+                    MountpointFlags::NOEXEC,
+                );
+            assert!(overlay_file.can_exec());
+            assert!(!overlay_file.can_map_executable());
+
+            let overlay_fd =
+                current_task.add_file(overlay_file.clone(), FdFlags::empty()).expect("add_file");
+            for (flags, expected_perms) in [(MAP_SHARED, "r--s"), (MAP_PRIVATE, "r--p")] {
+                let addr = mmap_page(current_task, overlay_fd, PROT_READ, flags)
+                    .expect("PROT_READ mmap on overlay over NOEXEC backing");
+                let (perms, vm_flags) = smaps_entry_for_addr(current_task, addr);
+                assert_eq!(perms, expected_perms);
+                assert!(!vm_flags.iter().any(|f| f == "me"), "expected no me: {vm_flags:?}");
+                assert_eq!(
+                    protect_page(current_task, addr, ProtectionFlags::READ | ProtectionFlags::EXEC),
+                    error!(EACCES)
+                );
+                unmap_page(current_task, addr);
+            }
+            assert_read_implies_exec_mmap(current_task, overlay_fd, "r--s", false);
+
+            // Remounting the backing mount exec restores `can_map_executable()` and `me` live.
+            backing_mount.update_flags(MountpointFlags::empty()).expect("update_flags empty");
+            assert!(overlay_file.can_map_executable());
+            let ro_addr = mmap_page(current_task, overlay_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ mmap after remount exec");
+            let active_exec_addr =
+                mmap_page(current_task, overlay_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE)
+                    .expect("PROT_READ | PROT_EXEC mmap after remount exec");
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, ro_addr);
+            assert!(vm_flags.iter().any(|f| f == "me"), "expected me after remount exec");
+            assert_read_implies_exec_mmap(current_task, overlay_fd, "r-xs", true);
+
+            // Remounting back to `NOEXEC` drops `me` on the non-exec mapping while preserving
+            // `me` on the already-active executable mapping.
+            backing_mount.update_flags(MountpointFlags::NOEXEC).expect("update_flags NOEXEC");
+            assert!(!overlay_file.can_map_executable());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, ro_addr);
+            assert!(!vm_flags.iter().any(|f| f == "me"), "expected no me after remount NOEXEC");
+            assert_eq!(
+                protect_page(current_task, ro_addr, ProtectionFlags::READ | ProtectionFlags::EXEC),
+                error!(EACCES)
+            );
+            let (perms, vm_flags) = smaps_entry_for_addr(current_task, active_exec_addr);
+            assert_eq!(perms, "r-xp");
+            assert!(vm_flags.iter().any(|f| f == "me"), "active exec mapping must preserve me");
+            protect_page(current_task, active_exec_addr, ProtectionFlags::READ)
+                .expect("mprotect active exec down to PROT_READ");
+            protect_page(
+                current_task,
+                active_exec_addr,
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+            )
+            .expect("mprotect active exec back to PROT_READ | PROT_EXEC");
+            unmap_page(current_task, active_exec_addr);
+            unmap_page(current_task, ro_addr);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_file_can_map_executable_copy_up_promotion() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (_backing_mount, overlay_entry, overlay_file, _overlay_fs) =
+                setup_overlay_with_backing_mount(
+                    current_task,
+                    "copy_up_exec",
+                    MountpointFlags::NOEXEC,
+                );
+            assert!(!overlay_file.can_map_executable());
+
+            let overlay_fd =
+                current_task.add_file(overlay_file.clone(), FdFlags::empty()).expect("add_file");
+            let pre_addr = mmap_page(current_task, overlay_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ mmap before copy-up");
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, pre_addr);
+            assert!(!vm_flags.iter().any(|f| f == "me"), "expected no me before promotion");
+            assert_eq!(
+                protect_page(current_task, pre_addr, ProtectionFlags::READ | ProtectionFlags::EXEC),
+                error!(EACCES)
+            );
+            unmap_page(current_task, pre_addr);
+            assert_read_implies_exec_mmap(current_task, overlay_fd, "r--s", false);
+
+            // Promoting `OverlayFile` from `Lower(noexec)` to `Upper(exec)` swaps `self.file`
+            // under `OverlayFsStateLock` and flips `can_map_executable()` to `true` for subsequent
+            // mappings of the promoted upper VMO.
+            overlay_entry
+                .entry
+                .node
+                .chmod(current_task, &overlay_entry.mount, mode!(IFREG, 0o700))
+                .expect("copy-up chmod");
+            overlay_file
+                .read_at(current_task, 0, &mut VecOutputBuffer::new(16))
+                .expect("read_at promotes OverlayFile from Lower to Upper");
+            assert!(overlay_file.can_map_executable());
+            let post_addr = mmap_page(current_task, overlay_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ mmap after copy-up promotion");
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, post_addr);
+            assert!(vm_flags.iter().any(|f| f == "me"), "expected me after Lower->Upper promotion");
+            protect_page(current_task, post_addr, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .expect("mprotect(PROT_EXEC) after Lower->Upper promotion");
+            unmap_page(current_task, post_addr);
+            assert_read_implies_exec_mmap(current_task, overlay_fd, "r-xs", true);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_file_can_map_executable_non_exec_backing_ops() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (lower_root, overlay_root, _overlay_fs) = mount_tmpfs_overlay(current_task);
+            lower_root
+                .create_node(
+                    current_task,
+                    "non_exec_ops_file".into(),
+                    mode!(IFREG, 0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create non_exec_ops_file");
+            let overlay_entry = overlay_root
+                .lookup_child(
+                    current_task,
+                    &mut LookupContext::default(),
+                    "non_exec_ops_file".into(),
+                )
+                .expect("lookup non_exec_ops_file");
+            let non_exec_vmo = zx::Vmo::create(*PAGE_SIZE)
+                .expect("create vmo")
+                .replace_as_executable(&VMEX_RESOURCE)
+                .expect("replace_as_executable");
+            let non_exec_ops_backing = Anon::new_private_file(
+                current_task,
+                Box::new(NonExecutableMemoryOps(Arc::new(MemoryObject::from(non_exec_vmo)))),
+                OpenFlags::RDONLY,
+                "non_exec_ops",
+            );
+            assert!(non_exec_ops_backing.can_exec());
+            assert!(!non_exec_ops_backing.ops().can_map_executable());
+
+            let over_non_exec_ops =
+                wrap_lower_overlay_file(current_task, overlay_entry, non_exec_ops_backing);
+            assert!(!over_non_exec_ops.can_map_executable());
+            let non_exec_ops_fd =
+                current_task.add_file(over_non_exec_ops, FdFlags::empty()).expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, non_exec_ops_fd, PROT_READ | PROT_EXEC, MAP_SHARED),
+                error!(EPERM)
+            );
+            assert_read_implies_exec_mmap(current_task, non_exec_ops_fd, "r--s", false);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_stacked_overlay_file_can_map_executable_lock_free() {
+        spawn_kernel_and_run(async move |current_task| {
+            let base_fs = TmpFs::new_fs(current_task.kernel());
+            let base_mount =
+                mount_fs_with_flags(current_task, base_fs.clone(), MountpointFlags::NOEXEC);
+            let base_root = NamespaceNode::new(base_mount.clone(), base_fs.root().clone());
+            let base_entry = create_page_sized_exec_file(current_task, &base_root, "stacked_exec");
+            let base_noexec =
+                base_entry.open(current_task, OpenFlags::RDONLY).expect("open base RO");
+
+            let overlay1 = OverlayStack::wrap_fs_in_writable_layer(current_task, base_fs)
+                .expect("wrap layer 1");
+            let overlay2 = OverlayStack::wrap_fs_in_writable_layer(current_task, overlay1.clone())
+                .expect("wrap layer 2");
+            let overlay1_entry = Namespace::new(overlay1)
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "stacked_exec".into())
+                .expect("lookup stacked_exec in layer 1");
+            let inner_overlay_file =
+                wrap_lower_overlay_file(current_task, overlay1_entry.clone(), base_noexec);
+
+            let overlay2_root_node =
+                OverlayNode::from_fs_node(&overlay2.root().node).expect("overlay2 root").clone();
+            let stacked_node = overlay2_root_node.init_fs_node_for_child(
+                &overlay2.root().node,
+                Some(ActiveEntry {
+                    entry: overlay1_entry.entry.clone(),
+                    mount: overlay1_entry.mount.clone(),
+                }),
+                None,
+            );
+            let stacked_dir_entry =
+                DirEntry::new(stacked_node, Some(overlay2.root().clone()), "stacked_exec".into());
+            let overlay2_mount =
+                mount_fs_with_flags(current_task, overlay2.clone(), MountpointFlags::empty());
+            let outer_overlay_file = wrap_lower_overlay_file(
+                current_task,
+                NamespaceNode::new(overlay2_mount, stacked_dir_entry),
+                inner_overlay_file,
+            );
+            assert!(!outer_overlay_file.can_map_executable());
+
+            let outer_fd =
+                current_task.add_file(outer_overlay_file.clone(), FdFlags::empty()).expect("add");
+            let stacked_addr = mmap_page(current_task, outer_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ mmap on 2-layer stacked overlay");
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, stacked_addr);
+            assert!(!vm_flags.iter().any(|f| f == "me"));
+
+            base_mount.update_flags(MountpointFlags::empty()).expect("update_flags empty");
+            assert!(outer_overlay_file.can_map_executable());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, stacked_addr);
+            assert!(vm_flags.iter().any(|f| f == "me"));
+            unmap_page(current_task, stacked_addr);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_mount_noexec_vs_lowerdir_noexec() {
+        spawn_kernel_and_run(async move |current_task| {
+            // Opening through an exec-capable overlay over an `MS_NOEXEC` lowerdir uses
+            // `open_anonymous()` and remains executable, whereas an `MS_NOEXEC` overlay mount
+            // itself reports `can_map_executable() == false`.
+            let noexec_lower_fs = TmpFs::new_fs(current_task.kernel());
+            let noexec_lower_mount =
+                mount_fs_with_flags(current_task, noexec_lower_fs.clone(), MountpointFlags::NOEXEC);
+            let noexec_lower_root =
+                NamespaceNode::new(noexec_lower_mount, noexec_lower_fs.root().clone());
+            create_page_sized_exec_file(current_task, &noexec_lower_root, "compat");
+
+            let upper_fs = TmpFs::new_fs(current_task.kernel());
+            let upper_dir = upper_fs
+                .root()
+                .create_dir_for_testing(current_task, "upper".into())
+                .expect("mkdir upper");
+            let work_dir = upper_fs
+                .root()
+                .create_dir_for_testing(current_task, "work".into())
+                .expect("mkdir work");
+            let compat_overlay_fs = OverlayStack::build_fs(
+                current_task.kernel(),
+                ActiveEntry {
+                    entry: noexec_lower_fs.root().clone(),
+                    mount: noexec_lower_root.mount.clone(),
+                },
+                ActiveEntry { entry: upper_dir, mount: MountInfo::detached() },
+                || Ok(ActiveEntry { entry: work_dir, mount: MountInfo::detached() }),
+                Credentials::root(),
+                Default::default(),
+            )
+            .expect("build compat overlay");
+
+            let exec_overlay_mount = mount_fs_with_flags(
+                current_task,
+                compat_overlay_fs.clone(),
+                MountpointFlags::empty(),
+            );
+            let noexec_overlay_mount = mount_fs_with_flags(
+                current_task,
+                compat_overlay_fs.clone(),
+                MountpointFlags::NOEXEC,
+            );
+            let exec_overlay_file =
+                NamespaceNode::new(exec_overlay_mount, compat_overlay_fs.root().clone())
+                    .lookup_child(current_task, &mut LookupContext::default(), "compat".into())
+                    .expect("lookup compat on exec overlay")
+                    .open(current_task, OpenFlags::RDONLY)
+                    .expect("open compat on exec overlay");
+            assert!(exec_overlay_file.can_map_executable());
+
+            let noexec_overlay_file =
+                NamespaceNode::new(noexec_overlay_mount, compat_overlay_fs.root().clone())
+                    .lookup_child(current_task, &mut LookupContext::default(), "compat".into())
+                    .expect("lookup compat on noexec overlay")
+                    .open(current_task, OpenFlags::RDONLY)
+                    .expect("open compat on noexec overlay");
+            assert!(!noexec_overlay_file.can_map_executable());
         })
         .await;
     }
@@ -5258,14 +5707,20 @@ mod test {
                 explicit_atime
             );
 
-            // After remounting `upper_fs` read-only, reading through the writable overlay mount
-            // skips forwarding `atime` updates so `upper` neither mutates `atime` nor queues
+            // Close the writable handle before remounting `upper_fs` read-only (open writers keep
+            // `upper_fs` busy), then verify that reading through the writable overlay mount skips
+            // forwarding `atime` updates so `upper` neither mutates `atime` nor queues
             // `pending_time_access_update`.
+            drop(file);
+            current_task.trigger_delayed_releaser();
+            let ro_file =
+                file_entry.open(current_task, OpenFlags::RDONLY).expect("open upper_file RO");
             upper
                 .fs()
                 .reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default())
                 .expect("remount upper_fs read-only");
-            file.read_at(current_task, 0, &mut VecOutputBuffer::new(16))
+            ro_file
+                .read_at(current_task, 0, &mut VecOutputBuffer::new(16))
                 .expect("read after upper_fs ro remount");
             assert_eq!(upper.info().time_access, explicit_atime);
             assert!(!upper.info().pending_time_access_update);

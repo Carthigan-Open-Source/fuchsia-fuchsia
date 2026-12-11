@@ -4,11 +4,9 @@
 
 import("//build/drivers.gni")
 
-# Intentionally empty: kept because unmigrated parent
-# //src/devices/misc/drivers:tests still depends on this group.
 group("tests") {
   testonly = true
-  deps = []
+  deps = [ ":rng_test" ]
 }
 
 fuchsia_driver_package("package") {
@@ -55,24 +53,34 @@ driver_bind_rules("virtio_rng_bind") {
   ]
 }
 
-fuchsia_cc_driver("virtio_rng-driver") {
-  sources = [
-    "rng.cc",
-    "rng.h",
-    "rng_driver.cc",
+source_set("rng_lib") {
+  sources = [ "rng.cc" ]
+  public = [ "rng.h" ]
+  configs += [
+    "//build/config:all_source",
+    "//build/config/fuchsia:enable_zircon_asserts",
   ]
+  public_deps = [
+    "//sdk/lib/driver/component/cpp",
+    "//src/devices/bus/lib/virtio",
+    "//src/devices/lib/dma-buffer",
+    "//src/devices/lib/driver:driver_runtime",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_cc_driver("virtio_rng-driver") {
+  sources = [ "rng_driver.cc" ]
   configs += [
     "//build/config:all_source",
     "//build/config/fuchsia:enable_zircon_asserts",
   ]
   output_name = "virtio_rng"
   deps = [
+    ":rng_lib",
     "//sdk/lib/driver/component/cpp",
-    "//src/devices/bus/lib/virtio",
-    "//src/devices/lib/dma-buffer",
-    "//src/devices/lib/driver:driver_runtime",
-    "//zircon/system/public",
-    "//zircon/system/ulib/fbl",
   ]
   public = []
 }
@@ -89,4 +97,32 @@ fuchsia_driver_component("virtio_rng") {
     ":virtio_rng-driver",
     ":virtio_rng_bind",
   ]
+}
+
+cc_test_executable("rng_test_bin") {
+  sources = [ "rng_test.cc" ]
+  output_name = "virtio-rng-test"
+  deps = [
+    ":rng_lib",
+    "//sdk/lib/driver/fake-bti/cpp",
+    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//src/devices/bin/driver_runtime",
+    "//src/devices/bus/lib/virtio",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//zircon/system/ulib/zx",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+fuchsia_unittest_package("rng_test") {
+  package_name = "rng_test-gn"
+  component_name = "rng_test"
+  deps = [ ":rng_test_bin" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

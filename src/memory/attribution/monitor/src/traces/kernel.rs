@@ -30,11 +30,18 @@ pub async fn serve_forever(
         .name("memory:tracing".to_string())
         .spawn(move || {
             let mut executor = fuchsia_async::LocalExecutor::default();
-            executor.run_singlethreaded(serve_forever_loop(
-                kernel_stats,
-                stall_provider,
-                page_fault_tracker,
-            ));
+            executor.run_singlethreaded(async move {
+                let scope_dispatcher = libasync_scope_dispatcher::ScopeDispatcher::new();
+                let trace_provider =
+                    fuchsia_trace_provider::TraceProvider::new_with_fdio_wait_for_init(
+                        &scope_dispatcher,
+                        None,
+                    )
+                    .await;
+                serve_forever_loop(kernel_stats, stall_provider, page_fault_tracker).await;
+                drop(trace_provider);
+                scope_dispatcher.shutdown().await;
+            });
             // The task failed, send a message.
             let _ = tx.send(());
         })
@@ -49,8 +56,6 @@ pub async fn serve_forever_loop(
     stall_provider: impl StallProvider,
     page_fault_tracker: impl PageFaultProvider,
 ) {
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-    fuchsia_trace_provider::trace_provider_wait_for_init();
     debug!("Start serving traces");
     let trace_observer = TraceObserver::new();
     loop {

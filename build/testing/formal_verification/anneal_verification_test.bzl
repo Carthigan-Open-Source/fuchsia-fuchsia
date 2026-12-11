@@ -105,7 +105,7 @@ def anneal_verification_test(
         lean_memory_mb = None,
         tags = [],
         timeout = "long",
-        visibility = ["//:__subpackages__"]):
+        visibility = None):
     """Defines an Anneal formal verification host test for a Rust core crate.
 
     Subject-only attributes describe the verified Rust crate and its reviewed

@@ -41,6 +41,10 @@ pub mod example_use_of_error_syntax {
             ExampleUseOfErrorSyntaxServerHandler, example_use_of_error_syntax,
         };
 
+        pub use ::fidl_next_test_errorsyntax_parent::natural::ParentFlexibleError;
+
+        pub use ::fidl_next_test_errorsyntax_parent::natural::ParentStrictError;
+
         pub use ::fidl_next_test_errorsyntax_parent::natural::ParentUsesErrorSyntaxComposedCallWhichMayFailRequest;
 
         pub use ::fidl_next_test_errorsyntax_parent::natural::ParentUsesErrorSyntaxComposedCallWhichMayFailResponse;
@@ -48,6 +52,10 @@ pub mod example_use_of_error_syntax {
         pub use crate::natural::ExampleUseOfErrorSyntaxCallWhichMayFailRequest;
 
         pub use crate::natural::ExampleUseOfErrorSyntaxCallWhichMayFailResponse;
+
+        pub use crate::natural::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse;
+
+        pub use crate::natural::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse;
     }
 
     pub struct ComposedCallWhichMayFail;
@@ -149,6 +157,78 @@ pub mod example_use_of_error_syntax {
         }
     }
 
+    pub struct CallWithParentStrictError;
+
+    impl ::fidl_next::Method for CallWithParentStrictError {
+        const ORDINAL: u64 = 3398785530965869816;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::ExampleUseOfErrorSyntax;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    impl ::fidl_next::TwoWayMethod for CallWithParentStrictError {
+        type Response = ::fidl_next::wire::Result<
+            'static,
+            crate::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse,
+            ::fidl_next_test_errorsyntax_parent::wire::ParentStrictError,
+        >;
+    }
+
+    impl<___R> ::fidl_next::Respond<___R> for CallWithParentStrictError {
+        type Output = ::core::result::Result<___R, ::fidl_next::never::Never>;
+
+        fn respond(response: ___R) -> Self::Output {
+            ::core::result::Result::Ok(response)
+        }
+    }
+
+    impl<___R> ::fidl_next::RespondErr<___R> for CallWithParentStrictError {
+        type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
+
+        fn respond_err(response: ___R) -> Self::Output {
+            ::core::result::Result::Err(response)
+        }
+    }
+
+    pub struct CallWithParentFlexibleError;
+
+    impl ::fidl_next::Method for CallWithParentFlexibleError {
+        const ORDINAL: u64 = 3682426081548589097;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::ExampleUseOfErrorSyntax;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    impl ::fidl_next::TwoWayMethod for CallWithParentFlexibleError {
+        type Response = ::fidl_next::wire::Result<
+            'static,
+            crate::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse,
+            ::fidl_next_test_errorsyntax_parent::wire::ParentFlexibleError,
+        >;
+    }
+
+    impl<___R> ::fidl_next::Respond<___R> for CallWithParentFlexibleError {
+        type Output = ::core::result::Result<___R, ::fidl_next::never::Never>;
+
+        fn respond(response: ___R) -> Self::Output {
+            ::core::result::Result::Ok(response)
+        }
+    }
+
+    impl<___R> ::fidl_next::RespondErr<___R> for CallWithParentFlexibleError {
+        type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
+
+        fn respond_err(response: ___R) -> Self::Output {
+            ::core::result::Result::Err(response)
+        }
+    }
+
     mod ___detail {
         unsafe impl<___T> ::fidl_next::HasConnectionHandles<___T> for crate::ExampleUseOfErrorSyntax
         where
@@ -200,7 +280,7 @@ pub mod example_use_of_error_syntax {
                                     ::fidl_next_test_errorsyntax_parent::wire::ParentUsesErrorSyntaxComposedCallWhichMayFailRequest<'static>,
                                     <___T as ::fidl_next::Transport>::SendBuffer,
                                 >,
-                            {
+{
                 ::fidl_next::TwoWayFuture::from_untyped(self.client.send_two_way(
                     3565108794310607393,
                     <super::ComposedCallWhichMayFail as ::fidl_next::Method>::FLEXIBILITY,
@@ -241,6 +321,31 @@ pub mod example_use_of_error_syntax {
                     <super::CallWhichMayFail as ::fidl_next::Method>::FLEXIBILITY,
                     request,
                 ))
+            }
+
+            pub fn call_with_parent_strict_error(
+                &self,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::CallWithParentStrictError, ___T> {
+                ::fidl_next::TwoWayFuture::from_untyped(
+                    self.client.send_two_way::<::fidl_next::wire::EmptyMessageBody>(
+                        3398785530965869816,
+                        <super::CallWithParentStrictError as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
+            }
+
+            pub fn call_with_parent_flexible_error(
+                &self,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::CallWithParentFlexibleError, ___T>
+            {
+                ::fidl_next::TwoWayFuture::from_untyped(
+                    self.client.send_two_way::<::fidl_next::wire::EmptyMessageBody>(
+                        3682426081548589097,
+                        <super::CallWithParentFlexibleError as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
             }
         }
 
@@ -312,6 +417,24 @@ pub trait ExampleUseOfErrorSyntaxLocalServerHandler<
         request: ::fidl_next::Request<example_use_of_error_syntax::CallWhichMayFail, ___T>,
 
         responder: ::fidl_next::Responder<example_use_of_error_syntax::CallWhichMayFail, ___T>,
+    ) -> impl ::core::future::Future<Output = ()>;
+
+    fn call_with_parent_strict_error(
+        &mut self,
+
+        responder: ::fidl_next::Responder<
+            example_use_of_error_syntax::CallWithParentStrictError,
+            ___T,
+        >,
+    ) -> impl ::core::future::Future<Output = ()>;
+
+    fn call_with_parent_flexible_error(
+        &mut self,
+
+        responder: ::fidl_next::Responder<
+            example_use_of_error_syntax::CallWithParentFlexibleError,
+            ___T,
+        >,
     ) -> impl ::core::future::Future<Output = ()>;
 }
 
@@ -391,6 +514,20 @@ where
                 }
             }
 
+            3398785530965869816 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.call_with_parent_strict_error(responder).await;
+                Ok(())
+            }
+
+            3682426081548589097 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.call_with_parent_flexible_error(responder).await;
+                Ok(())
+            }
+
             ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
         }
     }
@@ -446,6 +583,24 @@ pub trait ExampleUseOfErrorSyntaxServerHandler<
         request: ::fidl_next::Request<example_use_of_error_syntax::CallWhichMayFail, ___T>,
 
         responder: ::fidl_next::Responder<example_use_of_error_syntax::CallWhichMayFail, ___T>,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
+    fn call_with_parent_strict_error(
+        &mut self,
+
+        responder: ::fidl_next::Responder<
+            example_use_of_error_syntax::CallWithParentStrictError,
+            ___T,
+        >,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
+    fn call_with_parent_flexible_error(
+        &mut self,
+
+        responder: ::fidl_next::Responder<
+            example_use_of_error_syntax::CallWithParentFlexibleError,
+            ___T,
+        >,
     ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
 }
 
@@ -525,6 +680,20 @@ where
                 }
             }
 
+            3398785530965869816 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.call_with_parent_strict_error(responder).await;
+                Ok(())
+            }
+
+            3682426081548589097 => {
+                let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                handler.call_with_parent_flexible_error(responder).await;
+                Ok(())
+            }
+
             ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
         }
     }
@@ -568,6 +737,28 @@ where
         responder: ::fidl_next::Responder<example_use_of_error_syntax::CallWhichMayFail, ___T>,
     ) {
         ___H::call_which_may_fail(&mut self.0, request, responder).await
+    }
+
+    async fn call_with_parent_strict_error(
+        &mut self,
+
+        responder: ::fidl_next::Responder<
+            example_use_of_error_syntax::CallWithParentStrictError,
+            ___T,
+        >,
+    ) {
+        ___H::call_with_parent_strict_error(&mut self.0, responder).await
+    }
+
+    async fn call_with_parent_flexible_error(
+        &mut self,
+
+        responder: ::fidl_next::Responder<
+            example_use_of_error_syntax::CallWithParentFlexibleError,
+            ___T,
+        >,
+    ) {
+        ___H::call_with_parent_flexible_error(&mut self.0, responder).await
     }
 }
 

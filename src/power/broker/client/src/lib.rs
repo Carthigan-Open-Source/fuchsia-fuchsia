@@ -178,132 +178,249 @@ impl<'a> PowerElementContextBuilder<'a> {
     }
 }
 
-// TODO(https://fxbug.dev/349841776): Use this as a demo case for test library support for faking
-// Power Broker interfaces.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
     use diagnostics_assertions::assert_data_tree;
-    use fidl::endpoints::{ClientEnd, create_endpoints};
+    use fidl::endpoints::create_endpoints;
     use fuchsia_async as fasync;
     use futures::channel::mpsc;
     use futures::{FutureExt, StreamExt};
+    use power_broker_testing::{FakeElement, FakeTopology, RecordedLevelDependency};
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    fn drive_element_runner(
-        element_runner: ClientEnd<fbroker::ElementRunnerMarker>,
-        required_power_levels: Vec<fbroker::PowerLevel>,
-    ) {
-        let proxy = element_runner.into_proxy();
-        fasync::Task::local(async move {
-            for level in required_power_levels.into_iter().rev() {
-                let _ = proxy.set_level(level).await;
+    struct TestElementFixture {
+        // Keep the fake topology server and client proxy alive for the duration of the test.
+        _topology_server: FakeTopology,
+        _topology: fbroker::TopologyProxy,
+        power_element: PowerElementContext,
+        element_runner: ServerEnd<fbroker::ElementRunnerMarker>,
+        fake_element: FakeElement,
+    }
+
+    impl TestElementFixture {
+        async fn new(
+            valid_levels: &[fbroker::PowerLevel],
+            initial_level: fbroker::PowerLevel,
+        ) -> Result<Self> {
+            let (topology_server, topology) = FakeTopology::spawn();
+            let (element_runner_client, element_runner) =
+                create_endpoints::<fbroker::ElementRunnerMarker>();
+            let power_element = PowerElementContext::builder(
+                &topology,
+                "test_element",
+                valid_levels,
+                element_runner_client,
+            )
+            .initial_current_level(initial_level)
+            .build()
+            .await
+            .context("build PowerElementContext")?;
+            let fake_element =
+                topology_server.element("test_element").context("test_element registered")?;
+            Ok(Self {
+                _topology_server: topology_server,
+                _topology: topology,
+                power_element,
+                element_runner,
+                fake_element,
+            })
+        }
+    }
+
+    fn record_level_updates<'a>(
+        tx: mpsc::Sender<fbroker::PowerLevel>,
+    ) -> Box<dyn Fn(fbroker::PowerLevel) -> LocalBoxFuture<'a, ()> + 'a> {
+        Box::new(move |power_level| {
+            let mut tx = tx.clone();
+            async move {
+                tx.start_send(power_level).unwrap();
             }
+            .boxed_local()
         })
-        .detach();
     }
 
-    #[fuchsia::test]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn power_element_context_builder_registers_assertive_token() -> Result<()> {
+        let (topology_server, topology) = FakeTopology::spawn();
+        let (element_runner_client, _element_runner) =
+            create_endpoints::<fbroker::ElementRunnerMarker>();
+
+        let power_element = PowerElementContext::builder(
+            &topology,
+            "builder_element",
+            &[0, 1, 2],
+            element_runner_client,
+        )
+        .initial_current_level(2)
+        .build()
+        .await
+        .context("build PowerElementContext")?;
+
+        let fake_element =
+            topology_server.element("builder_element").context("builder_element registered")?;
+        assert_eq!(fake_element.initial_level(), Some(2));
+        assert_eq!(fake_element.valid_levels(), &[0, 1, 2]);
+        let token_koid = power_element
+            .assertive_dependency_token()
+            .context("default builder registers assertive token")?
+            .koid()
+            .context("token koid")?;
+        let control = fake_element.control().context("element control registered")?;
+        assert_eq!(control.registered_token_koids(), vec![token_koid]);
+        assert_eq!(power_element.name(), "builder_element");
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn power_element_context_builder_forwards_dependencies() -> Result<()> {
+        let (topology_server, topology) = FakeTopology::spawn();
+        let dep_element = topology_server.add_simple_element("dependency", &BINARY_POWER_LEVELS, 0);
+        let dep_token = dep_element.create_dependency_token();
+        let dep_koid = dep_token.koid().context("dependency token koid")?;
+        let (element_runner_client, _element_runner) =
+            create_endpoints::<fbroker::ElementRunnerMarker>();
+
+        let _power_element = PowerElementContext::builder(
+            &topology,
+            "dependent_element",
+            &[0, 1, 2],
+            element_runner_client,
+        )
+        .dependencies(vec![fbroker::LevelDependency {
+            dependent_level: Some(2),
+            requires_token: Some(dep_token),
+            requires_level_by_preference: Some(vec![1]),
+            remove_with_required_element: Some(true),
+            ..Default::default()
+        }])
+        .build()
+        .await
+        .context("build PowerElementContext with dependencies")?;
+
+        let fake_element =
+            topology_server.element("dependent_element").context("dependent_element registered")?;
+        assert_eq!(
+            fake_element.dependencies(),
+            vec![RecordedLevelDependency {
+                dependent_level: 2,
+                requires_token_koid: dep_koid,
+                requires_level_by_preference: vec![1],
+                remove_with_required_element: Some(true),
+            }]
+        );
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn power_element_context_builder_skips_token_when_disabled() -> Result<()> {
+        let (topology_server, topology) = FakeTopology::spawn();
+        let (element_runner_client, _element_runner) =
+            create_endpoints::<fbroker::ElementRunnerMarker>();
+
+        let power_element = PowerElementContext::builder(
+            &topology,
+            "no_token_element",
+            &BINARY_POWER_LEVELS,
+            element_runner_client,
+        )
+        .register_dependency_tokens(false)
+        .build()
+        .await
+        .context("build PowerElementContext without token registration")?;
+
+        assert!(power_element.assertive_dependency_token().is_none());
+        let fake_element =
+            topology_server.element("no_token_element").context("no_token_element registered")?;
+        let control = fake_element.control().context("element control registered")?;
+        assert!(control.registered_token_koids().is_empty());
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn power_element_context_builder_propagates_add_element_error() -> Result<()> {
+        let (topology_server, topology) = FakeTopology::spawn();
+        topology_server.set_add_element_error(Some(fbroker::AddElementError::Invalid));
+        let (element_runner_client, _element_runner) =
+            create_endpoints::<fbroker::ElementRunnerMarker>();
+
+        let Err(err) = PowerElementContext::builder(
+            &topology,
+            "failing_element",
+            &BINARY_POWER_LEVELS,
+            element_runner_client,
+        )
+        .build()
+        .await
+        else {
+            anyhow::bail!("expected AddElementError::Invalid");
+        };
+
+        assert!(format!("{err:#}").contains("Invalid"), "unexpected error: {err:#}");
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
     async fn power_element_context_run_passes_required_level_to_update_fn() -> Result<()> {
-        let (tx, mut rx) = mpsc::channel(5);
+        let fixture = TestElementFixture::new(&[0, 1, 2], 0).await?;
+        let (tx, rx) = mpsc::channel(5);
+        let drive_task = fixture.fake_element.spawn_drive_levels_and_close([2, 1]);
 
-        let (element_control, _element_control_stream) =
-            fidl::endpoints::create_proxy_and_stream::<fbroker::ElementControlMarker>();
-        let (element_runner_client, element_runner) =
-            create_endpoints::<fbroker::ElementRunnerMarker>();
-        drive_element_runner(element_runner_client, vec![1, 2]);
-        let power_element = PowerElementContext {
-            element_control,
-            assertive_dependency_token: Some(fbroker::DependencyToken::create()),
-            name: "test_element".to_string(),
-            initial_level: 0,
-        };
-
-        power_element
-            .run(
-                element_runner,
-                None,
-                Some(Box::new(|power_level| {
-                    let mut tx = tx.clone();
-                    async move {
-                        tx.start_send(power_level).unwrap();
-                    }
-                    .boxed_local()
-                })),
-            )
+        fixture
+            .power_element
+            .run(fixture.element_runner, None, Some(record_level_updates(tx)))
             .await;
+        drive_task.await.context("drive levels [2, 1]")?;
 
-        assert_eq!(2, rx.next().await.unwrap());
-        assert_eq!(1, rx.next().await.unwrap());
+        assert_eq!(rx.collect::<Vec<_>>().await, vec![2, 1]);
         Ok(())
     }
 
-    #[fuchsia::test]
+    #[fuchsia::test(allow_stalls = false)]
     async fn power_element_context_run_skips_update_on_same_level() -> Result<()> {
-        let (tx, mut rx) = mpsc::channel(5);
         let initial_level = 5;
+        let fixture = TestElementFixture::new(&[1, 2, 3, initial_level], initial_level).await?;
+        let (tx, rx) = mpsc::channel(5);
+        let drive_task =
+            fixture.fake_element.spawn_drive_levels_and_close([initial_level, 2, 2, 1, 1, 3]);
 
-        let (element_control, _element_control_stream) =
-            fidl::endpoints::create_proxy_and_stream::<fbroker::ElementControlMarker>();
-        let (element_runner_client, element_runner) =
-            create_endpoints::<fbroker::ElementRunnerMarker>();
-        drive_element_runner(element_runner_client, vec![3, 1, 1, 2, 2, initial_level]);
-
-        let power_element = PowerElementContext {
-            element_control,
-            assertive_dependency_token: Some(fbroker::DependencyToken::create()),
-            name: "test_element".to_string(),
-            initial_level,
-        };
-
-        power_element
-            .run(
-                element_runner,
-                None,
-                Some(Box::new(|power_level| {
-                    let mut tx = tx.clone();
-                    async move {
-                        tx.start_send(power_level).unwrap();
-                    }
-                    .boxed_local()
-                })),
-            )
+        fixture
+            .power_element
+            .run(fixture.element_runner, None, Some(record_level_updates(tx)))
             .await;
+        drive_task.await.context("drive levels with duplicates and initial level")?;
 
-        assert_eq!(2, rx.next().await.unwrap());
-        assert_eq!(1, rx.next().await.unwrap());
-        assert_eq!(3, rx.next().await.unwrap());
+        assert_eq!(rx.collect::<Vec<_>>().await, vec![2, 1, 3]);
         Ok(())
     }
 
-    #[fuchsia::test]
+    #[fuchsia::test(allow_stalls = false)]
     async fn power_element_context_run_updates_inspect_node() -> Result<()> {
         let inspector = fuchsia_inspect::Inspector::default();
+        let TestElementFixture {
+            _topology_server,
+            _topology,
+            power_element,
+            element_runner,
+            fake_element,
+        } = TestElementFixture::new(&[0, 1, 2, 3, 4], 2).await?;
         let (mut tx, rx) = mpsc::channel(5);
         let (tx2, mut rx2) = mpsc::channel(5);
         let rx = Rc::new(RefCell::new(rx));
 
-        let (element_control, _element_control_stream) =
-            fidl::endpoints::create_proxy_and_stream::<fbroker::ElementControlMarker>();
-        let (element_runner_client, element_runner) =
-            create_endpoints::<fbroker::ElementRunnerMarker>();
-        drive_element_runner(element_runner_client, vec![1, 4, 0, 3]);
-
-        let power_element = PowerElementContext {
-            element_control,
-            assertive_dependency_token: Some(fbroker::DependencyToken::create()),
-            name: "test_element".to_string(),
-            initial_level: 0,
-        };
-
+        let drive_task = fasync::Scope::current().compute({
+            let fake_element = fake_element.clone();
+            async move { fake_element.drive_levels([3, 0, 4, 1]).await }
+        });
         let root = inspector.root().clone_weak();
-        fasync::Task::local(async move {
+        let run_task = fasync::Scope::current().compute_local(async move {
             power_element
                 .run(
                     element_runner,
                     Some(root),
-                    Some(Box::new(|_| {
+                    Some(Box::new(move |_| {
                         let rx = rx.clone();
                         let mut tx2 = tx2.clone();
                         async move {
@@ -314,15 +431,17 @@ mod tests {
                     })),
                 )
                 .await;
-        })
-        .detach();
+        });
 
-        // The first communication hasn't updated the tree yet.
+        // The first communication hasn't updated the tree yet; initial_level is still shown.
         rx2.next().await.unwrap();
+        assert_data_tree!(inspector, root: {
+            power_level: 2u64
+        });
         tx.start_send(()).unwrap();
 
         // Now that the update function has been called twice, the inspect tree
-        // should show the first power level. This pattern continues
+        // should show the first power level. This pattern continues.
         rx2.next().await.unwrap();
         assert_data_tree!(inspector, root: {
             power_level: 3u64
@@ -339,6 +458,44 @@ mod tests {
         assert_data_tree!(inspector, root: {
             power_level: 4u64
         });
+        tx.start_send(()).unwrap();
+        drop(tx);
+
+        drive_task.await.context("drive levels [3, 0, 4, 1]")?;
+        assert_data_tree!(inspector, root: {
+            power_level: 1u64
+        });
+
+        fake_element.close_runner();
+        run_task.await;
+        assert_data_tree!(inspector, root: {});
+        Ok(())
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn power_element_context_run_updates_inspect_without_update_fn() -> Result<()> {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let TestElementFixture {
+            _topology_server,
+            _topology,
+            power_element,
+            element_runner,
+            fake_element,
+        } = TestElementFixture::new(&[0, 1, 2], 0).await?;
+
+        let root = inspector.root().clone_weak();
+        let run_task = fasync::Scope::current().compute_local(async move {
+            power_element.run(element_runner, Some(root), None).await;
+        });
+
+        fake_element.drive_levels([1, 1, 2]).await.context("drive levels [1, 1, 2]")?;
+        assert_data_tree!(inspector, root: {
+            power_level: 2u64
+        });
+
+        fake_element.close_runner();
+        run_task.await;
+        assert_data_tree!(inspector, root: {});
         Ok(())
     }
 }

@@ -33,7 +33,10 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("functionfs") {
-  sources = [ "lib.rs" ]
+  sources = [
+    "lib.rs",
+    "slot_pool.rs",
+  ]
   crate_name = "starnix_modules_functionfs"
   source_root = "lib.rs"
   edition = "2024"
@@ -44,11 +47,14 @@ rustc_library("functionfs") {
   ]
   deps = [
     "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_rust",
+    "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_rust",
     "//sdk/rust/zx",
     "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
+    "//src/lib/fuchsia-runtime",
     "//src/starnix/kernel/core",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_sync",
@@ -62,16 +68,22 @@ rustc_library("functionfs") {
 }
 
 rustc_test("functionfs_test") {
-  sources = [ "lib.rs" ]
+  sources = [
+    "lib.rs",
+    "slot_pool.rs",
+  ]
   source_root = "lib.rs"
   edition = "2024"
   deps = [
            "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_rust",
+           "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_rust",
+           "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_rust",
            "//sdk/rust/zx",
            "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
            "//src/lib/fidl/rust/fidl",
            "//src/lib/fuchsia-async",
            "//src/lib/fuchsia-component",
+           "//src/lib/fuchsia-runtime",
            "//src/starnix/kernel/core",
            "//src/starnix/lib/starnix_logging",
            "//src/starnix/lib/starnix_sync",

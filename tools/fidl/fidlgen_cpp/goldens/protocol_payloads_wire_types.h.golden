@@ -48,9 +48,13 @@ struct MainProtocolOnAnonRequest;
 
 class MainProtocolTwoWayLocalWithErrorResult;
 
+class MainProtocolTwoWayAliasWithErrorResult;
+
 class MainProtocolTwoWayAnonWithErrorResult;
 
 class MainProtocolTwoWayImportWithErrorResult;
+
+using LocalStructPayloadAlias = ::test_protocolpayloads::wire::LocalStructPayload;
 
 class MainProtocolTwoWayLocalWithErrorResult {
  public:
@@ -101,6 +105,59 @@ class MainProtocolTwoWayLocalWithErrorResult {
 
   static void SizeAndOffsetAssertionHelper();
   ::test_protocolpayloads::wire::MainProtocolTwoWayLocalWithErrorResult::Ordinal ordinal_;
+  FIDL_ALIGNDECL
+  ::fidl::UntypedEnvelope envelope_;
+};
+
+class MainProtocolTwoWayAliasWithErrorResult {
+ public:
+  MainProtocolTwoWayAliasWithErrorResult();
+
+  MainProtocolTwoWayAliasWithErrorResult(const MainProtocolTwoWayAliasWithErrorResult&) = default;
+  MainProtocolTwoWayAliasWithErrorResult& operator=(const MainProtocolTwoWayAliasWithErrorResult&) = default;
+  MainProtocolTwoWayAliasWithErrorResult(MainProtocolTwoWayAliasWithErrorResult&&) = default;
+  MainProtocolTwoWayAliasWithErrorResult& operator=(MainProtocolTwoWayAliasWithErrorResult&&) = default;
+
+  enum class Tag : fidl_union_tag_t {
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  bool has_invalid_tag() const;
+
+  bool is_response() const;
+
+  static MainProtocolTwoWayAliasWithErrorResult WithResponse(::fidl::ObjectView<::test_protocolpayloads::wire::LocalStructPayload> val);
+
+  template <typename... Args>
+  static MainProtocolTwoWayAliasWithErrorResult WithResponse(::fidl::AnyArena& allocator, Args&&... args) {
+    return WithResponse(::fidl::ObjectView<::test_protocolpayloads::wire::LocalStructPayload>(allocator,
+                                                                                              std::forward<Args>(args)...));
+  }
+
+  ::test_protocolpayloads::wire::LocalStructPayload& response();
+
+  const ::test_protocolpayloads::wire::LocalStructPayload& response() const;
+
+  bool is_err() const;
+
+  static MainProtocolTwoWayAliasWithErrorResult WithErr(uint32_t val);
+
+  uint32_t& err();
+
+  const uint32_t& err() const;
+
+  ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::Tag Which() const;
+
+ private:
+  enum class Ordinal : fidl_union_tag_t {
+    Invalid = 0,
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  static void SizeAndOffsetAssertionHelper();
+  ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult::Ordinal ordinal_;
   FIDL_ALIGNDECL
   ::fidl::UntypedEnvelope envelope_;
 };
@@ -509,6 +566,39 @@ struct ::fidl::internal::WireCodingTraits<::test_protocolpayloads::wire::MainPro
 template <bool IsRecursive>
 struct ::fidl::internal::WireCodingTraits<::test_protocolpayloads::wire::MainProtocolTwoWayLocalWithErrorResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
     : public ::fidl::internal::WireCodingTraits<::test_protocolpayloads::wire::MainProtocolTwoWayLocalWithErrorResult, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
+
+template <>
+struct TypeTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 16;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 8;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsFidlType<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult> : public std::true_type {};
+template <>
+struct IsWire<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult> : public std::true_type {};
+template <>
+struct IsUnion<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult> : public std::true_type {};
+
+template <typename Constraint, bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, Constraint, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+  static constexpr bool kIsMemcpyCompatible = false;
+
+  static void Encode(internal::WireEncoder* encoder, ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+// Top-level union.
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public ::fidl::internal::WireCodingTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::fidl::internal::WireCodingConstraintUnion<false>, IsRecursive> {};
 
 template <>
 struct TypeTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorResult> {

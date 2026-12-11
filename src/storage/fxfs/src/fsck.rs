@@ -43,11 +43,15 @@ mod tests;
 pub const NUM_FRAGMENTATION_HISTOGRAM_SLOTS: usize = 12;
 #[derive(Default, Debug)]
 pub struct FragmentationStats {
-    /// Histogram of extent size in bytes. Buckets are fixed as <=4kB, <=8kB, ... <=2MiB, >2MiB.
+    /// Histogram of extent size in bytes. Slot `i` covers `[2^i, 2^(i+1) - 1]` 4 KiB blocks
+    /// (with slot 0 covering `<= 4 KiB` and slot 11 covering `>= 8 MiB`):
+    /// `<=4 KiB, 8..12 KiB, 16..28 KiB, ..., 4..8 MiB, >=8 MiB`.
     pub extent_size: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
-    /// Histogram of extents per file. Buckets are fixed as <=1, <=2, ... <=512, >512.
+    /// Histogram of extents per file. Slot `i` covers `[2^i, 2^(i+1) - 1]` extents
+    /// (with slot 0 covering `<= 1` and slot 11 covering `>= 2048`):
+    /// `<=1, 2..3, 4..7, ..., 1024..2047, >=2048`.
     pub extent_count: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
-    /// Histogram of free space in bytes. Buckets are fixed as <=4kB, <=8kB, ... <=2MiB, >2MiB.
+    /// Histogram of free space in bytes, using the same bucket boundaries as `extent_size`.
     pub free_space: [u64; NUM_FRAGMENTATION_HISTOGRAM_SLOTS],
 }
 

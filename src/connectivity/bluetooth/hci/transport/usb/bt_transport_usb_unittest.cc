@@ -9,9 +9,15 @@
 #include <lib/async/cpp/task.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/async/dispatcher.h>
+#include <lib/driver/runtime/testing/cpp/sync_helpers.h>
 #include <lib/fit/thread_checker.h>
 #include <lib/sync/condition.h>
 #include <lib/sync/mutex.h>
+
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
 
 #include <bind/fuchsia/usb/cpp/bind.h>
 #include <gtest/gtest.h>
@@ -109,6 +115,7 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
   }
 
   void Unplug() {
+    std::scoped_lock lock(mutex_);
     unplugged_ = true;
 
     // All requests should have completed or been canceled before unplugging the USB device.
@@ -118,7 +125,20 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
     ZX_ASSERT(isoc_in_requests_.is_empty());
   }
 
-  void HangSco() { hanging_sco_ = true; }
+  void HangSco() {
+    std::scoped_lock lock(mutex_);
+    hanging_sco_ = true;
+  }
+
+  void HangAcl() {
+    std::scoped_lock lock(mutex_);
+    hanging_acl_ = true;
+  }
+
+  void UnhangAcl() {
+    std::scoped_lock lock(mutex_);
+    hanging_acl_ = false;
+  }
 
   usb_protocol_t proto() const {
     usb_protocol_t proto;
@@ -127,21 +147,50 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
     return proto;
   }
 
-  bool interrupt_enabled() const { return interrupt_enabled_; }
+  bool interrupt_enabled() const {
+    std::scoped_lock lock(mutex_);
+    return interrupt_enabled_;
+  }
 
-  bool bulk_in_enabled() const { return bulk_in_enabled_; }
+  bool bulk_in_enabled() const {
+    std::scoped_lock lock(mutex_);
+    return bulk_in_enabled_;
+  }
 
-  bool bulk_out_enabled() const { return bulk_out_enabled_; }
+  bool bulk_out_enabled() const {
+    std::scoped_lock lock(mutex_);
+    return bulk_out_enabled_;
+  }
 
-  bool isoc_in_enabled() const { return isoc_in_enabled_; }
+  bool isoc_in_enabled() const {
+    std::scoped_lock lock(mutex_);
+    return isoc_in_enabled_;
+  }
 
-  bool isoc_out_enabled() const { return isoc_out_enabled_; }
+  bool isoc_out_enabled() const {
+    std::scoped_lock lock(mutex_);
+    return isoc_out_enabled_;
+  }
 
-  const std::vector<std::vector<uint8_t>>& received_command_packets() const { return cmd_packets_; }
+  int isoc_out_canceled_count() const {
+    std::scoped_lock lock(mutex_);
+    return isoc_out_canceled_count_;
+  }
 
-  const std::vector<std::vector<uint8_t>>& received_acl_packets() const { return acl_packets_; }
+  std::vector<std::vector<uint8_t>> received_command_packets() const {
+    std::scoped_lock lock(mutex_);
+    return cmd_packets_;
+  }
 
-  const std::vector<std::vector<uint8_t>>& received_sco_packets() const { return sco_packets_; }
+  std::vector<std::vector<uint8_t>> received_acl_packets() const {
+    std::scoped_lock lock(mutex_);
+    return acl_packets_;
+  }
+
+  std::vector<std::vector<uint8_t>> received_sco_packets() const {
+    std::scoped_lock lock(mutex_);
+    return sco_packets_;
+  }
 
   // ddk::UsbProtocol methods:
 
@@ -151,6 +200,7 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
                             int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
     ZX_ASSERT(write_buffer);
     std::vector<uint8_t> buffer_copy(write_buffer, write_buffer + write_size);
+    std::scoped_lock lock(mutex_);
     cmd_packets_.push_back(std::move(buffer_copy));
     return ZX_OK;
   }
@@ -161,12 +211,14 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  // UsbRequestQueue may be called from the read thread.
+  // UsbRequestQueue may be called from any thread (dispatcher or USB completion thread).
   void UsbRequestQueue(usb_request_t* usb_request,
                        const usb_request_complete_callback_t* complete_cb) {
+    std::scoped_lock lock(mutex_);
     if (unplugged_) {
-      async::PostTask(dispatcher_, [usb_request, complete_cb] {
-        usb_request_complete(usb_request, ZX_ERR_IO_NOT_PRESENT, /*actual=*/0, complete_cb);
+      usb_request_complete_callback_t cb = *complete_cb;
+      async::PostTask(dispatcher_, [usb_request, cb] {
+        usb_request_complete(usb_request, ZX_ERR_IO_NOT_PRESENT, /*actual=*/0, &cb);
       });
       return;
     }
@@ -182,6 +234,10 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
     // If the request is for an ACL packet write, copy the data and complete the request.
     if (request.request()->header.ep_address == bulk_out_addr_) {
       ZX_ASSERT(bulk_out_enabled_);
+      if (hanging_acl_) {
+        bulk_out_requests_.push(std::move(request));
+        return;
+      }
       std::vector<uint8_t> packet(request.request()->header.length);
       ssize_t actual_bytes_copied = request.CopyFrom(packet.data(), packet.size(), /*offset=*/0);
       EXPECT_EQ(actual_bytes_copied, static_cast<ssize_t>(packet.size()));
@@ -235,6 +291,7 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
   usb_speed_t UsbGetSpeed() { return USB_SPEED_FULL; }
 
   zx_status_t UsbSetInterface(uint8_t interface_number, uint8_t alt_setting) {
+    std::scoped_lock lock(mutex_);
     if (interface_number == kEventAndAclInterfaceNum) {
       ZX_ASSERT(alt_setting == 0);
       event_and_acl_interface_set_count_++;
@@ -257,6 +314,7 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
 
   zx_status_t UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_desc,
                                 const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable) {
+    std::scoped_lock lock(mutex_);
     if (interrupt_addr_ && interrupt_addr_.value() == ep_desc->b_endpoint_address) {
       interrupt_enabled_ = enable;
       return ZX_OK;
@@ -325,54 +383,55 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
   }
 
   zx_status_t UsbCancelAll(uint8_t ep_address) {
-    if (bulk_in_addr_ && ep_address == *bulk_in_addr_) {
-      auto requests = std::move(bulk_in_requests_);
-      requests.CompleteAll(ZX_ERR_CANCELED, 0);
-      return ZX_OK;
+    UnownedRequestQueue canceled;
+    {
+      std::scoped_lock lock(mutex_);
+      if (bulk_in_addr_ && ep_address == *bulk_in_addr_) {
+        canceled = std::move(bulk_in_requests_);
+      } else if (bulk_out_addr_ && ep_address == *bulk_out_addr_) {
+        canceled = std::move(bulk_out_requests_);
+      } else if (interrupt_addr_ && ep_address == *interrupt_addr_) {
+        canceled = std::move(interrupt_requests_);
+      } else if (isoc_in_addr_ && isoc_in_addr_.value() == ep_address) {
+        isoc_in_canceled_count_++;
+        canceled = std::move(isoc_in_requests_);
+      } else if (isoc_out_addr_ && isoc_out_addr_.value() == ep_address) {
+        isoc_out_canceled_count_++;
+        canceled = std::move(isoc_out_requests_);
+      } else {
+        return ZX_ERR_NOT_SUPPORTED;
+      }
     }
-    if (bulk_out_addr_ && ep_address == *bulk_out_addr_) {
-      auto requests = std::move(bulk_out_requests_);
-      requests.CompleteAll(ZX_ERR_CANCELED, 0);
-      return ZX_OK;
-    }
-    if (interrupt_addr_ && ep_address == *interrupt_addr_) {
-      auto requests = std::move(interrupt_requests_);
-      requests.CompleteAll(ZX_ERR_CANCELED, 0);
-      return ZX_OK;
-    }
-
-    if (isoc_in_addr_ && isoc_in_addr_.value() == ep_address) {
-      isoc_in_canceled_count_++;
-      UnownedRequestQueue isoc_in_reqs = std::move(isoc_in_requests_);
-      isoc_in_reqs.CompleteAll(ZX_ERR_CANCELED, 0);
-      return ZX_OK;
-    }
-
-    if (isoc_out_addr_ && isoc_out_addr_.value() == ep_address) {
-      isoc_out_canceled_count_++;
-      UnownedRequestQueue isoc_out_reqs = std::move(isoc_out_requests_);
-      isoc_out_reqs.CompleteAll(ZX_ERR_CANCELED, 0);
-      return ZX_OK;
-    }
-
-    return ZX_ERR_NOT_SUPPORTED;
+    canceled.CompleteAll(ZX_ERR_CANCELED, 0);
+    return ZX_OK;
   }
 
   uint64_t UsbGetCurrentFrame() { return 0; }
 
   size_t UsbGetRequestSize() { return UnownedRequest::RequestSize(sizeof(usb_request_t)); }
 
-  void StallOneBulkInRequest() {
-    std::optional<usb::BorrowedRequest<>> value = bulk_in_requests_.pop();
+  void StallOneBulkInRequest() { FailOneBulkInRequest(ZX_ERR_IO_INVALID); }
+
+  bool FailOneBulkInRequest(zx_status_t status) {
+    std::optional<usb::BorrowedRequest<>> value;
+    {
+      std::scoped_lock lock(mutex_);
+      value = bulk_in_requests_.pop();
+    }
 
     if (!value) {
-      return;
+      return false;
     }
-    value->Complete(ZX_ERR_IO_INVALID, /*actual=*/0);
+    value->Complete(status, /*actual=*/0);
+    return true;
   }
 
   void StallOneIsocInRequest() {
-    std::optional<usb::BorrowedRequest<>> value = isoc_in_requests_.pop();
+    std::optional<usb::BorrowedRequest<>> value;
+    {
+      std::scoped_lock lock(mutex_);
+      value = isoc_in_requests_.pop();
+    }
     if (!value) {
       return;
     }
@@ -382,7 +441,11 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
   // Sends 1 ACL data packet.
   // Returns true if a response was sent.
   bool SendOneBulkInResponse(std::vector<uint8_t> buffer) {
-    std::optional<usb::BorrowedRequest<>> req = bulk_in_requests_.pop();
+    std::optional<usb::BorrowedRequest<>> req;
+    {
+      std::scoped_lock lock(mutex_);
+      req = bulk_in_requests_.pop();
+    }
 
     if (!req) {
       return false;
@@ -399,10 +462,45 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
     return true;
   }
 
+  bool CompleteOneBulkOutRequest() {
+    std::optional<usb::BorrowedRequest<>> req;
+    {
+      std::scoped_lock lock(mutex_);
+      req = bulk_out_requests_.pop();
+    }
+    if (!req) {
+      return false;
+    }
+    CompleteOutRequest(std::move(*req), acl_packets_);
+    return true;
+  }
+
+  std::optional<usb::BorrowedRequest<>> TakeOneIsocOutRequest() {
+    std::scoped_lock lock(mutex_);
+    return isoc_out_requests_.pop();
+  }
+
+  void CompleteIsocOutRequest(usb::BorrowedRequest<> req) {
+    CompleteOutRequest(std::move(req), sco_packets_);
+  }
+
+  bool CompleteOneIsocOutRequest() {
+    std::optional<usb::BorrowedRequest<>> req = TakeOneIsocOutRequest();
+    if (!req) {
+      return false;
+    }
+    CompleteIsocOutRequest(std::move(*req));
+    return true;
+  }
+
   // Sends 1 SCO data packet.
   // Returns true if a response was sent.
   bool SendOneIsocInResponse(std::vector<uint8_t> buffer) {
-    std::optional<usb::BorrowedRequest<>> req = isoc_in_requests_.pop();
+    std::optional<usb::BorrowedRequest<>> req;
+    {
+      std::scoped_lock lock(mutex_);
+      req = isoc_in_requests_.pop();
+    }
 
     if (!req) {
       return false;
@@ -422,7 +520,11 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
   // parameter_total_size (second byte).
   // Returns true if a response was sent.
   bool SendHciEvent(const std::vector<uint8_t>& buffer) {
-    std::optional<usb::BorrowedRequest<>> req = interrupt_requests_.pop();
+    std::optional<usb::BorrowedRequest<>> req;
+    {
+      std::scoped_lock lock(mutex_);
+      req = interrupt_requests_.pop();
+    }
 
     if (!req) {
       return false;
@@ -438,16 +540,36 @@ class FakeUsbDevice : public ddk::UsbProtocol<FakeUsbDevice> {
     return true;
   }
 
-  uint8_t isoc_interface_alt() { return isoc_interface_alt_; }
+  uint8_t isoc_interface_alt() {
+    std::scoped_lock lock(mutex_);
+    return isoc_interface_alt_;
+  }
 
-  int isoc_interface_set_count() { return isoc_interface_set_count_; }
+  int isoc_interface_set_count() {
+    std::scoped_lock lock(mutex_);
+    return isoc_interface_set_count_;
+  }
 
  private:
+  void CompleteOutRequest(usb::BorrowedRequest<> req,
+                          std::vector<std::vector<uint8_t>>& packet_sink) {
+    std::vector<uint8_t> packet(req.request()->header.length);
+    ssize_t actual_bytes_copied = req.CopyFrom(packet.data(), packet.size(), /*offset=*/0);
+    EXPECT_EQ(actual_bytes_copied, static_cast<ssize_t>(packet.size()));
+    {
+      std::scoped_lock lock(mutex_);
+      packet_sink.push_back(std::move(packet));
+    }
+    req.Complete(ZX_OK, /*actual=*/actual_bytes_copied);
+  }
+
   async_dispatcher_t* dispatcher_;
+  mutable std::mutex mutex_;
 
   bool unplugged_ = false;
   // Put the usb driver into a state that ignores requests.
   bool hanging_sco_ = false;
+  bool hanging_acl_ = false;
 
   // Command packets received from bt-transport-usb.
   std::vector<std::vector<uint8_t>> cmd_packets_;
@@ -511,16 +633,20 @@ class BtTransportUsbTest : public ::gtest::TestLoopFixture {
   void TearDown() override {
     RunLoopUntilIdle();
 
-    dut()->UnbindOp();
-    RunLoopUntilIdle();
-    EXPECT_EQ(dut()->UnbindReplyCallStatus(), ZX_OK);
+    if (MockDevice* dev = dut()) {
+      dev->UnbindOp();
+      RunLoopUntilIdle();
+      EXPECT_EQ(dev->UnbindReplyCallStatus(), ZX_OK);
+    }
     EXPECT_FALSE(fake_usb_device_->interrupt_enabled());
     EXPECT_FALSE(fake_usb_device_->bulk_in_enabled());
     EXPECT_FALSE(fake_usb_device_->bulk_out_enabled());
     EXPECT_FALSE(fake_usb_device_->isoc_in_enabled());
     EXPECT_FALSE(fake_usb_device_->isoc_out_enabled());
 
-    dut()->ReleaseOp();
+    if (MockDevice* dev = dut()) {
+      dev->ReleaseOp();
+    }
 
     fake_usb_device_->Unplug();
   }
@@ -1192,6 +1318,456 @@ TEST_F(BtTransportUsbHciTransportProtocolTest, TwoScoConnections) {
     ASSERT_EQ(sco_packets.size(), 2U);
     EXPECT_EQ(sco_packets[1], std::vector<uint8_t>{2});
   }
+}
+
+// Verifies that USB completions invoked on non-dispatcher threads safely marshal all FIDL
+// binding, snoop, and completer operations onto the driver dispatcher.
+TEST_F(BtTransportUsbHciTransportProtocolTest, UsbCompletionsOnBackgroundThreads) {
+  // Configure SCO and hold outbound ACL/SCO USB requests so we can complete them from a background
+  // thread below.
+  ConfigureSco(fhbt::ScoCodingFormat::kCvsd, fhbt::ScoEncoding::kBits8, fhbt::ScoSampleRate::kKhz8);
+  RunLoopUntilIdle();
+
+  fake_usb()->HangAcl();
+  fake_usb()->HangSco();
+
+  // Queue one outbound ACL packet and one outbound SCO packet and confirm their FIDL Send() calls
+  // remain pending while the USB writes are held.
+  fidl::Arena arena;
+  std::vector<uint8_t> kAclOut = {0x10, 0x20, 0x30};
+  bool acl_write_replied = false;
+  hci_transport_client_
+      ->Send(
+          fhbt::wire::SentPacket::WithAcl(arena, fidl::VectorView<uint8_t>::FromExternal(kAclOut)))
+      .Then([&](fidl::WireUnownedResult<fhbt::HciTransport::Send>& result) {
+        ASSERT_TRUE(result.ok());
+        acl_write_replied = true;
+      });
+
+  std::vector<uint8_t> kScoOut = {0x40, 0x50};
+  bool sco_write_replied = false;
+  ASSERT_TRUE(sco_client_.has_value());
+  sco_client_.value()
+      ->Send(fidl::VectorView<uint8_t>::FromExternal(kScoOut))
+      .Then([&](fidl::WireUnownedResult<fhbt::ScoConnection::Send>& result) {
+        ASSERT_TRUE(result.ok());
+        sco_write_replied = true;
+      });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(acl_write_replied);
+  EXPECT_FALSE(sco_write_replied);
+
+  // Trigger every USB completion path from a background thread: single-chunk and multi-chunk HCI
+  // events, inbound/outbound ACL, and multi-chunk inbound + outbound SCO.
+  const std::vector<uint8_t> kEventPacket = {0x01, 0x02, 0xAA, 0xBB};
+  const std::vector<uint8_t> kEventPart1(kEventPacket.begin(), kEventPacket.begin() + 3);
+  const std::vector<uint8_t> kEventPart2(kEventPacket.begin() + 3, kEventPacket.end());
+  const std::vector<uint8_t> kAclIn = {0x04, 0x05, 0x06};
+  const std::vector<uint8_t> kScoIn = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
+  const std::vector<uint8_t> kScoInPart1(kScoIn.begin(), kScoIn.begin() + 4);
+  const std::vector<uint8_t> kScoInPart2(kScoIn.begin() + 4, kScoIn.end());
+
+  std::thread usb_thread([&] {
+    EXPECT_TRUE(fake_usb()->SendHciEvent(kEventPacket));
+    EXPECT_TRUE(fake_usb()->SendHciEvent(kEventPart1));
+    EXPECT_TRUE(fake_usb()->SendHciEvent(kEventPart2));
+    EXPECT_TRUE(fake_usb()->SendOneBulkInResponse(kAclIn));
+    EXPECT_TRUE(fake_usb()->CompleteOneBulkOutRequest());
+    EXPECT_TRUE(fake_usb()->SendOneIsocInResponse(kScoInPart1));
+    EXPECT_TRUE(fake_usb()->SendOneIsocInResponse(kScoInPart2));
+    EXPECT_TRUE(fake_usb()->CompleteOneIsocOutRequest());
+  });
+  usb_thread.join();
+
+  // Run posted tasks on the driver dispatcher and verify all FIDL replies, received packets, and
+  // snoop observations were delivered.
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(acl_write_replied);
+  EXPECT_TRUE(sco_write_replied);
+
+  ASSERT_EQ(received_event_packets().size(), 2u);
+  EXPECT_EQ(received_event_packets()[0], kEventPacket);
+  EXPECT_EQ(received_event_packets()[1], kEventPacket);
+  ASSERT_EQ(snoop_received_event_packets().size(), 2u);
+
+  ASSERT_EQ(received_acl_packets().size(), 1u);
+  EXPECT_EQ(received_acl_packets()[0], kAclIn);
+  ASSERT_EQ(snoop_received_acl_packets().size(), 1u);
+  ASSERT_EQ(snoop_sent_acl_packets().size(), 1u);
+  EXPECT_EQ(snoop_sent_acl_packets()[0], kAclOut);
+
+  ASSERT_EQ(received_sco_packets().size(), 1u);
+  EXPECT_EQ(received_sco_packets()[0], kScoIn);
+  ASSERT_EQ(snoop_received_sco_packets().size(), 1u);
+  ASSERT_EQ(snoop_sent_sco_packets().size(), 1u);
+  EXPECT_EQ(snoop_sent_sco_packets()[0], kScoOut);
+}
+
+// Stress-tests concurrent USB completions on a background thread while the dispatcher thread
+// actively processes FIDL events, acknowledges snoop packets, and reconnects the snoop client.
+TEST_F(BtTransportUsbHciTransportProtocolTest, ConcurrentUsbCompletionsAndSnoopReconnection) {
+  const std::vector<uint8_t> kEvent = {0x01, 0x01, 0x02};
+  const std::vector<uint8_t> kAcl = {0x04, 0x05};
+  constexpr int kIterations = 40;
+  std::atomic_bool reconnected = false;
+  std::atomic_bool done = false;
+
+  // Stream HCI event and ACL completions from a background USB thread, pausing midway until at
+  // least one snoop reconnect completes so traffic overlaps both before and after reconnection.
+  std::thread usb_thread([&] {
+    for (int i = 0; i < kIterations; i++) {
+      if (i == kIterations / 2) {
+        while (!reconnected.load()) {
+          std::this_thread::yield();
+        }
+      }
+      EXPECT_TRUE(fake_usb()->SendHciEvent(kEvent));
+      EXPECT_TRUE(fake_usb()->SendOneBulkInResponse(kAcl));
+    }
+    done.store(true);
+  });
+
+  // Drive the dispatcher loop concurrently and tear down/rebind the snoop client up to 3 times
+  // once packets start arriving.
+  size_t reconnects = 0;
+  while (!done.load()) {
+    RunLoopUntilIdle();
+    if (reconnects < 3 && !snoop_received_event_packets().empty()) {
+      snoop_client() = {};
+      RunLoopUntilIdle();
+      auto [snoop_client_end, snoop_server_end] = fidl::CreateEndpoints<fhbt::Snoop>().value();
+      snoop_client().Bind(std::move(snoop_client_end), dispatcher(), this);
+      dut()->GetDeviceContext<bt_transport_usb::Device>()->ConnectSnoop(
+          std::move(snoop_server_end));
+      RunLoopUntilIdle();
+      reconnects++;
+      reconnected.store(true);
+    }
+  }
+
+  // Drain any remaining posted completion tasks and confirm every event and ACL packet arrived.
+  usb_thread.join();
+  RunLoopUntilIdle();
+
+  ASSERT_GT(reconnects, 0u);
+  EXPECT_EQ(received_event_packets().size(), static_cast<size_t>(kIterations));
+  EXPECT_EQ(received_acl_packets().size(), static_cast<size_t>(kIterations));
+}
+
+// Verifies that exhausting ACL write requests closes HciTransport cleanly without racing
+// background ACL write completions, and that a subsequent HciTransport client can send ACL packets.
+TEST_F(BtTransportUsbHciTransportProtocolTest,
+       AclWriteExhaustionClosesHciTransportSafelyWithBackgroundCompletions) {
+  // Hang outbound ACL USB requests and fill all 10 free ACL write request slots.
+  fake_usb()->HangAcl();
+
+  fidl::Arena arena;
+  constexpr size_t kAclWriteReqCount = 10;
+  size_t failed_sends = 0;
+  for (size_t i = 0; i < kAclWriteReqCount; i++) {
+    std::vector<uint8_t> packet = {static_cast<uint8_t>(i)};
+    hci_transport_client_
+        ->Send(
+            fhbt::wire::SentPacket::WithAcl(arena, fidl::VectorView<uint8_t>::FromExternal(packet)))
+        .Then([&](fidl::WireUnownedResult<fhbt::HciTransport::Send>& result) {
+          if (!result.ok()) {
+            failed_sends++;
+          }
+        });
+  }
+  RunLoopUntilIdle();
+
+  // Send an 11th ACL packet with the pool exhausted; the driver should reply and close the
+  // HciTransport binding.
+  bool eleventh_replied = false;
+  {
+    std::vector<uint8_t> overflow_packet = {0xFF};
+    hci_transport_client_
+        ->Send(fhbt::wire::SentPacket::WithAcl(
+            arena, fidl::VectorView<uint8_t>::FromExternal(overflow_packet)))
+        .Then([&](fidl::WireUnownedResult<fhbt::HciTransport::Send>& result) {
+          eleventh_replied = result.ok();
+        });
+  }
+  RunLoopUntilIdle();
+  EXPECT_TRUE(eleventh_replied);
+
+  // Complete all 10 in-flight ACL writes on a background thread after the binding closed. Each
+  // completion should recycle its USB request, pop its closed completer, and still log to snoop.
+  std::thread usb_thread([&] {
+    for (size_t i = 0; i < kAclWriteReqCount; i++) {
+      EXPECT_TRUE(fake_usb()->CompleteOneBulkOutRequest());
+    }
+  });
+  usb_thread.join();
+  RunLoopUntilIdle();
+  EXPECT_EQ(failed_sends, kAclWriteReqCount);
+  EXPECT_EQ(snoop_sent_acl_packets().size(), kAclWriteReqCount);
+
+  // Reconnect a new HciTransport client and confirm it can send ACL packets cleanly using the
+  // recycled write requests and drained completer queue.
+  fake_usb()->UnhangAcl();
+  hci_transport_client_ = {};
+  auto [hci_client_end, hci_server_end] = fidl::CreateEndpoints<fhbt::HciTransport>().value();
+  hci_transport_client_.Bind(std::move(hci_client_end), dispatcher(), this);
+  dut()->GetDeviceContext<bt_transport_usb::Device>()->ConnectHciTransport(
+      std::move(hci_server_end));
+
+  bool new_send_ok = false;
+  std::vector<uint8_t> new_packet = {0x42, 0x43};
+  hci_transport_client_
+      ->Send(fhbt::wire::SentPacket::WithAcl(arena,
+                                             fidl::VectorView<uint8_t>::FromExternal(new_packet)))
+      .Then([&](fidl::WireUnownedResult<fhbt::HciTransport::Send>& result) {
+        new_send_ok = result.ok();
+      });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(new_send_ok);
+  EXPECT_EQ(snoop_sent_acl_packets().size(), kAclWriteReqCount + 1);
+}
+
+// Verifies that closing a ScoConnection while a SCO write is in flight still pops the closed
+// connection's callback after sco_connection_server_ resets, rather than stranding it for a
+// subsequent ScoConnection.
+TEST_F(BtTransportUsbHciTransportProtocolTest, ScoCloseWithInFlightWriteDrainsCallbackQueue) {
+  // Configure SCO connection #1, hold outbound SCO writes, and pop the in-flight USB request out of
+  // FakeUsbDevice so UsbCancelAll() in OnScoStop() does not cancel it prematurely.
+  ConfigureSco(fhbt::ScoCodingFormat::kCvsd, fhbt::ScoEncoding::kBits8, fhbt::ScoSampleRate::kKhz8);
+  RunLoopUntilIdle();
+  fake_usb()->HangSco();
+
+  std::vector<uint8_t> kPacket1 = {0x11};
+  bool conn1_ok = true;
+  ASSERT_TRUE(sco_client_.has_value());
+  sco_client_.value()
+      ->Send(fidl::VectorView<uint8_t>::FromExternal(kPacket1))
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<fhbt::ScoConnection::Send>& result) {
+        conn1_ok = result.ok();
+      });
+  RunLoopUntilIdle();
+  std::optional<usb::BorrowedRequest<>> in_flight_req = fake_usb()->TakeOneIsocOutRequest();
+  ASSERT_TRUE(in_flight_req.has_value());
+
+  // Stop connection #1 while its USB write is in flight: Stop() schedules
+  // sco_connection_server_.reset() ahead of the write completion and waits for the write to finish.
+  ASSERT_TRUE(sco_client_.has_value());
+  ASSERT_TRUE(sco_client_.value()->Stop().ok());
+  [[maybe_unused]] auto unused_client_end = sco_client_.value().UnbindMaybeGetEndpoint();
+  sco_client_.reset();
+
+  // Wait for OnScoStop() to call UsbCancelAll() on the ISOC out endpoint, then complete the held
+  // write from a background thread so OnScoStop() unblocks and the posted completion drains
+  // connection #1's stale callback.
+  std::thread usb_thread1([&] {
+    while (fake_usb()->isoc_out_canceled_count() == 0) {
+      std::this_thread::yield();
+    }
+    fake_usb()->CompleteIsocOutRequest(std::move(*in_flight_req));
+  });
+  RunLoopUntilIdle();
+  usb_thread1.join();
+  EXPECT_FALSE(conn1_ok);
+  EXPECT_EQ(snoop_sent_sco_packets().size(), 1u);
+
+  // Attach connection #2 and queue a new hung SCO write.
+  ConfigureSco(fhbt::ScoCodingFormat::kCvsd, fhbt::ScoEncoding::kBits8, fhbt::ScoSampleRate::kKhz8);
+  RunLoopUntilIdle();
+  ASSERT_TRUE(sco_client_.has_value());
+
+  bool conn2_replied = false;
+  std::vector<uint8_t> kPacket2 = {0x22};
+  sco_client_.value()
+      ->Send(fidl::VectorView<uint8_t>::FromExternal(kPacket2))
+      .Then([&](fidl::WireUnownedResult<fhbt::ScoConnection::Send>& result) {
+        ASSERT_TRUE(result.ok());
+        conn2_replied = true;
+      });
+  RunLoopUntilIdle();
+  EXPECT_FALSE(conn2_replied);
+
+  // Complete connection #2's write on a background thread and verify its Send() replies directly
+  // (confirming connection #1's callback was not left stranded at the head of the queue).
+  std::thread usb_thread2([&] { EXPECT_TRUE(fake_usb()->CompleteOneIsocOutRequest()); });
+  usb_thread2.join();
+  RunLoopUntilIdle();
+  EXPECT_TRUE(conn2_replied);
+  EXPECT_EQ(snoop_sent_sco_packets().size(), 2u);
+}
+
+// Verifies that a USB response error on a background thread marshals DdkAsyncRemove() onto the
+// driver dispatcher rather than calling it directly on the USB completion thread.
+TEST_F(BtTransportUsbHciTransportProtocolTest,
+       UsbResponseErrorFromBackgroundThreadMarshalsRemoveToDispatcher) {
+  // Fail a bulk-in USB request on a background thread and confirm DdkAsyncRemove() is not called
+  // synchronously on the USB completion thread.
+  std::thread usb_thread([&] { EXPECT_TRUE(fake_usb()->FailOneBulkInRequest(ZX_ERR_IO)); });
+  usb_thread.join();
+  EXPECT_FALSE(dut()->AsyncRemoveCalled());
+
+  // Run the driver dispatcher and confirm the posted removal task calls DdkAsyncRemove().
+  RunLoopUntilIdle();
+  EXPECT_TRUE(dut()->AsyncRemoveCalled());
+}
+
+// Verifies that USB completion and error tasks queued behind DdkUnbind and DdkRelease are ignored
+// safely without touching the freed Device object.
+TEST_F(BtTransportUsbHciTransportProtocolTest,
+       UnbindAndReleaseDropPendingPostedUsbCompletionTasks) {
+  // Enqueue DdkUnbind()'s cleanup task followed immediately by DdkRelease() on the dispatcher,
+  // without running the loop yet.
+  dut()->UnbindOp();
+  bool released = false;
+  ASSERT_EQ(async::PostTask(dispatcher(),
+                            [this, &released] {
+                              EXPECT_EQ(dut()->UnbindReplyCallStatus(), ZX_OK);
+                              EXPECT_FALSE(dut()->AsyncRemoveCalled());
+                              dut()->ReleaseOp();
+                              released = true;
+                            }),
+            ZX_OK);
+
+  // While unbind has not yet executed on the dispatcher, complete USB requests from a background
+  // thread so their PostToDispatcher() tasks are queued behind DdkUnbind() and DdkRelease().
+  std::thread usb_thread([&] {
+    EXPECT_TRUE(fake_usb()->SendHciEvent({0x01, 0x01, 0x02}));
+    EXPECT_TRUE(fake_usb()->SendOneBulkInResponse({0x04, 0x05}));
+    EXPECT_TRUE(fake_usb()->FailOneBulkInRequest(ZX_ERR_IO));
+  });
+  usb_thread.join();
+
+  // Run the dispatcher: unbind clears dispatcher_alive_, release deletes Device, and the trailing
+  // completion/error tasks must see !*alive and exit without touching the freed device.
+  RunLoopUntilIdle();
+  EXPECT_TRUE(released);
+  EXPECT_TRUE(received_event_packets().empty());
+  EXPECT_TRUE(received_acl_packets().empty());
+  EXPECT_EQ(root_device()->child_count(), 0u);
+}
+
+// Verifies that DdkRelease() waits for an in-flight USB request that remains outstanding past
+// DdkUnbind() and finishes releasing once that request completes on a background thread.
+TEST_F(BtTransportUsbHciTransportProtocolTest, ReleaseWaitsForInFlightUsbRequest) {
+  // Configure SCO, hang outbound SCO writes, and pop one in-flight USB request out of FakeUsbDevice
+  // so it remains outstanding when unbind runs.
+  ConfigureSco(fhbt::ScoCodingFormat::kCvsd, fhbt::ScoEncoding::kBits8, fhbt::ScoSampleRate::kKhz8);
+  RunLoopUntilIdle();
+  fake_usb()->HangSco();
+
+  std::vector<uint8_t> kPacket = {0x11};
+  ASSERT_TRUE(sco_client_.has_value());
+  sco_client_.value()
+      ->Send(fidl::VectorView<uint8_t>::FromExternal(kPacket))
+      .Then([](fidl::WireUnownedResult<fhbt::ScoConnection::Send>& result) {
+        EXPECT_FALSE(result.ok());
+      });
+  RunLoopUntilIdle();
+  std::optional<usb::BorrowedRequest<>> in_flight_req = fake_usb()->TakeOneIsocOutRequest();
+  ASSERT_TRUE(in_flight_req.has_value());
+
+  // Unbind while in_flight_req is popped from FakeUsbDevice's queue so UsbCancelAll cannot
+  // complete it and pending_request_count_ stays nonzero entering DdkRelease().
+  dut()->UnbindOp();
+  RunLoopUntilIdle();
+  ASSERT_EQ(dut()->UnbindReplyCallStatus(), ZX_OK);
+
+  // MockDevice::ReleaseOp() has main-thread affinity, so run it on this thread and complete the
+  // held request from a background thread after ReleaseOp() enters DdkRelease().
+  std::atomic<bool> released = false;
+  std::thread usb_thread([&] {
+    EXPECT_EQ(root_device()->WaitUntilChildPreReleaseCalled(), ZX_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_FALSE(released.load());
+    fake_usb()->CompleteIsocOutRequest(std::move(*in_flight_req));
+  });
+
+  // Block in ReleaseOp() until usb_thread completes the held request, then confirm cleanup.
+  dut()->ReleaseOp();
+  released.store(true);
+  usb_thread.join();
+
+  EXPECT_EQ(root_device()->child_count(), 0u);
+}
+
+// Verifies end-to-end operation on a real FDF SynchronizedDispatcher (the production
+// dispatcher == nullptr path where async::synchronization_checker checks FDF sequence IDs) when
+// USB completions run on a second background FDF dispatcher with a distinct FDF sequence ID
+// (matching usb-bus's callback_dispatcher_ in production).
+TEST(BtTransportUsbFdfDispatcherTest, RealFdfSynchronizedDispatcherWithBackgroundCompletions) {
+  // Set up a mock root device and two distinct background FDF synchronized dispatchers: one for
+  // the bt-transport-usb driver and one for USB completion callbacks.
+  std::shared_ptr<MockDevice> root_device = MockDevice::FakeRootParent();
+  std::shared_ptr<fdf_testing::DriverRuntime> runtime = mock_ddk::GetDriverRuntime();
+  fdf::UnownedSynchronizedDispatcher driver_dispatcher = runtime->StartBackgroundDispatcher();
+  fdf::UnownedSynchronizedDispatcher usb_dispatcher = runtime->StartBackgroundDispatcher();
+  async_dispatcher_t* dispatcher = driver_dispatcher->async_dispatcher();
+
+  // Register FakeUsbDevice on the root parent and bind bt-transport-usb on driver_dispatcher with
+  // dispatcher == nullptr so it adopts fdf::Dispatcher::GetCurrent().
+  FakeUsbDevice fake_usb(dispatcher);
+  fake_usb.ConfigureDefaultDescriptors();
+  root_device->AddProtocol(ZX_PROTOCOL_USB, fake_usb.proto().ops, fake_usb.proto().ctx);
+
+  zx_status_t create_status = ZX_ERR_INTERNAL;
+  ASSERT_EQ(fdf::RunOnDispatcherSync(dispatcher,
+                                     [&] {
+                                       create_status = bt_transport_usb::Device::Create(
+                                           root_device.get(), /*dispatcher=*/nullptr);
+                                     })
+                .status_value(),
+            ZX_OK);
+  ASSERT_EQ(create_status, ZX_OK);
+
+  MockDevice* dut = root_device->GetLatestChild();
+  ASSERT_TRUE(dut);
+
+  // Connect an HciTransport client on the foreground dispatcher and bind the server end on
+  // driver_dispatcher.
+  struct HciEventCollector : public fidl::WireAsyncEventHandler<fhbt::HciTransport> {
+    size_t events = 0;
+    size_t acls = 0;
+    void OnReceive(fhbt::wire::ReceivedPacket* packet) override {
+      if (packet->Which() == fhbt::wire::ReceivedPacket::Tag::kEvent) {
+        events++;
+      } else if (packet->Which() == fhbt::wire::ReceivedPacket::Tag::kAcl) {
+        acls++;
+      }
+    }
+    void handle_unknown_event(fidl::UnknownEventMetadata<fhbt::HciTransport>) override { FAIL(); }
+  } collector;
+
+  auto [client_end, server_end] = fidl::CreateEndpoints<fhbt::HciTransport>().value();
+  fidl::WireClient<fhbt::HciTransport> hci_client(
+      std::move(client_end), runtime->GetForegroundDispatcher()->async_dispatcher(), &collector);
+  ASSERT_EQ(fdf::RunOnDispatcherSync(
+                dispatcher,
+                [&] {
+                  dut->GetDeviceContext<bt_transport_usb::Device>()->ConnectHciTransport(
+                      std::move(server_end));
+                })
+                .status_value(),
+            ZX_OK);
+
+  // Trigger USB completions from usb_dispatcher (a distinct FDF sequence ID, matching usb-bus's
+  // callback_dispatcher_ in production) and verify the driver marshals them onto driver_dispatcher.
+  ASSERT_EQ(fdf::RunOnDispatcherSync(usb_dispatcher->async_dispatcher(),
+                                     [&] {
+                                       EXPECT_TRUE(fake_usb.SendHciEvent({0x01, 0x01, 0x02}));
+                                       EXPECT_TRUE(fake_usb.SendOneBulkInResponse({0x04, 0x05}));
+                                     })
+                .status_value(),
+            ZX_OK);
+
+  // Wait for both marshaled packets to reach the FIDL client, then tear down the device cleanly.
+  runtime->RunUntil([&] { return collector.events == 1 && collector.acls == 1; },
+                    zx::duration::infinite());
+  hci_client = {};
+
+  dut->UnbindOp();
+  EXPECT_EQ(dut->WaitUntilUnbindReplyCalled(), ZX_OK);
+  EXPECT_EQ(dut->UnbindReplyCallStatus(), ZX_OK);
+  dut->ReleaseOp();
+  fake_usb.Unplug();
 }
 
 }  // namespace

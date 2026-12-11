@@ -126,6 +126,7 @@ class MainTest(unittest.TestCase):
         os.environ.pop("_FX_BASH_VERSION", None)
         os.environ.pop("_FX_ZSH_VERSION", None)
         os.environ.pop("FUCHSIA_METRICS_CALL_STACK", None)
+        os.environ.pop("FUCHSIA_ANALYTICS_DISABLED", None)
 
         self._tmp = tempfile.TemporaryDirectory()
         self.fuchsia_dir = pathlib.Path(self._tmp.name)
@@ -1195,11 +1196,14 @@ class MainTest(unittest.TestCase):
         # 4. Agent sandbox block -> exit code 1, no metrics emitted
         status_file = self.fuchsia_dir / "proc_status_block"
         status_file.write_text("Name:\tfx\nSeccomp:\t2\n", encoding="utf-8")
+        sandbox_marker = self.fuchsia_dir / "mock_sandbox"
+        sandbox_marker.mkdir(exist_ok=True)
         with mock.patch.dict(
             os.environ,
             {
                 "ANTIGRAVITY_AGENT": "1",
                 "_FX_PROC_STATUS": str(status_file),
+                "_FX_SANDBOX_MARKER": str(sandbox_marker),
                 "FUCHSIA_METRICS_CALL_STACK": "",
             },
             clear=False,
@@ -1315,6 +1319,8 @@ class MainTest(unittest.TestCase):
     def test_agent_sandbox_check_blocks_sandboxed_execution(self) -> None:
         status_file = self.fuchsia_dir / "proc_status"
         status_file.write_text("Name:\tfx\nSeccomp:\t2\n", encoding="utf-8")
+        sandbox_marker = self.fuchsia_dir / "mock_sandbox"
+        sandbox_marker.mkdir(exist_ok=True)
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
@@ -1324,6 +1330,7 @@ class MainTest(unittest.TestCase):
             {
                 "ANTIGRAVITY_AGENT": "1",
                 "_FX_PROC_STATUS": str(status_file),
+                "_FX_SANDBOX_MARKER": str(sandbox_marker),
             },
             clear=False,
         ):
@@ -1355,6 +1362,27 @@ class MainTest(unittest.TestCase):
                 "usage: fx [--dir BUILD_DIR]", stdout_buf_help.getvalue()
             )
             self.assertNotIn("BypassSandbox: true", stderr_buf_help.getvalue())
+
+        # Inherited Seccomp=2 without /.sandbox marker is not blocked
+        stdout_buf_no_marker = io.StringIO()
+        stderr_buf_no_marker = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ANTIGRAVITY_AGENT": "1",
+                "_FX_PROC_STATUS": str(status_file),
+                "_FX_SANDBOX_MARKER": str(self.fuchsia_dir / "no_sandbox"),
+            },
+            clear=False,
+        ):
+            rc_no_marker = fx_main.main(
+                ["get-src-dir"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=stdout_buf_no_marker,
+                stderr=stderr_buf_no_marker,
+            )
+        self.assertEqual(rc_no_marker, 0)
+        self.assertNotIn("BypassSandbox: true", stderr_buf_no_marker.getvalue())
 
     def _setup_scripts_fx_sandbox(
         self,
@@ -4184,6 +4212,60 @@ class MainTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, msg=completed.stderr)
         self.assertEqual(completed.stdout, "y\n")
         self.assertEqual(completed.stderr, "")
+
+    @mock.patch.object(
+        fx_main.metrics,
+        "_spawn_detached_metrics_cli",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_analytics_disabled_suppresses_detached_metrics_spawn(
+        self, mock_spawn: mock.MagicMock
+    ) -> None:
+        metrics_cfg = self.fuchsia_dir / ".fx" / "config" / "metrics"
+        log_path = self.fuchsia_dir / "disabled_main.log"
+        xdg_dir = self.fuchsia_dir / "xdg_disabled"
+        cases = (
+            ("1", True, "ext.example.com"),
+            ("", False, "box.corp.google.com"),
+        )
+        for disabled_val, is_enabled_cfg, hostname in cases:
+            with self.subTest(
+                disabled_val=disabled_val, is_enabled_cfg=is_enabled_cfg
+            ):
+                mock_spawn.reset_mock()
+                log_path.unlink(missing_ok=True)
+                if is_enabled_cfg:
+                    metrics_cfg.parent.mkdir(parents=True, exist_ok=True)
+                    metrics_cfg.write_text(
+                        'METRICS_ENABLED=1\nMETRICS_UUID="ext-uuid"\n',
+                        encoding="utf-8",
+                    )
+                else:
+                    metrics_cfg.unlink(missing_ok=True)
+
+                err_buf = io.StringIO()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(self.fuchsia_dir),
+                        "XDG_DATA_HOME": str(xdg_dir),
+                        "HOSTNAME": hostname,
+                        "FUCHSIA_ANALYTICS_DISABLED": disabled_val,
+                        "_METRICS_DEBUG_LOG_FILE": str(log_path),
+                    },
+                    clear=True,
+                ):
+                    rc = fx_main.main(
+                        ["get-src-dir"],
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=err_buf,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(err_buf.getvalue(), "")
+                mock_spawn.assert_not_called()
+                self.assertFalse(log_path.exists())
 
 
 if __name__ == "__main__":

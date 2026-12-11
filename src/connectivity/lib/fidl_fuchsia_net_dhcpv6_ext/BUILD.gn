@@ -42,37 +42,49 @@ rustc_library("fidl_fuchsia_net_dhcpv6_ext") {
     "//src/connectivity/network/*",
     "//src/connectivity/policy/netcfg:*",
   ]
-  deps = [
-    "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
-    "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust",
-    "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
-    "//sdk/fidl/fuchsia.net.name:fuchsia.net.name_rust",
-    "//src/lib/fidl/rust/fidl",
+  deps = []
+  deps += [
+    "//sdk/fidl/fuchsia.net:fuchsia.net_rust_common",
+    "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust_common",
     "//src/lib/fidl_table_validation",
-    "//third_party/rust_crates:futures",
     "//third_party/rust_crates:thiserror",
   ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust",
+      "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
+      "//sdk/fidl/fuchsia.net.name:fuchsia.net.name_rust",
+      "//src/lib/fidl/rust/fidl",
+      "//third_party/rust_crates:futures",
+    ]
+  }
 }
 
 rustc_test("fidl_fuchsia_net_dhcpv6_ext_test") {
   sources = [ "src/lib.rs" ]
   edition = "2024"
-  deps = [
-           "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
-           "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust",
-           "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
-           "//sdk/fidl/fuchsia.net.name:fuchsia.net.name_rust",
-           "//src/lib/fidl/rust/fidl",
-           "//src/lib/fidl_table_validation",
-           "//third_party/rust_crates:futures",
-           "//third_party/rust_crates:thiserror",
-         ] +
-         [
-           "//src/connectivity/lib/net-declare",
-           "//src/lib/fuchsia",
-           "//third_party/rust_crates:assert_matches",
-           "//third_party/rust_crates:test-case",
-         ]
+  deps = []
+  deps += [
+    "//sdk/fidl/fuchsia.net:fuchsia.net_rust_common",
+    "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust_common",
+    "//src/lib/fidl_table_validation",
+    "//third_party/rust_crates:thiserror",
+  ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/fidl/fuchsia.net.dhcpv6:fuchsia.net.dhcpv6_rust",
+      "//sdk/fidl/fuchsia.net.interfaces.admin:fuchsia.net.interfaces.admin_rust",
+      "//sdk/fidl/fuchsia.net.name:fuchsia.net.name_rust",
+      "//src/lib/fidl/rust/fidl",
+      "//third_party/rust_crates:futures",
+    ]
+  }
+  deps += [
+    "//src/connectivity/lib/net-declare",
+    "//src/lib/fuchsia",
+    "//third_party/rust_crates:assert_matches",
+    "//third_party/rust_crates:test-case",
+  ]
   configs += [ "//build/config/rust/lints:deny_unused_results" ]
 }
 

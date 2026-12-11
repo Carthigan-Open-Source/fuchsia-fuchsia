@@ -30,6 +30,12 @@ struct InspectHistory<T> {
     last_recorded: Option<T>,
 }
 
+#[derive(Debug)]
+struct RoleInspectState {
+    history: InspectHistory<DataRole>,
+    active_role: Option<DataRole>,
+}
+
 fn device_state_to_str(state: DeviceState) -> &'static str {
     match state {
         DeviceState::NotAttached => "NotAttached",
@@ -136,7 +142,7 @@ struct PolicyInspectInner {
     state_counts: StateTransitionCounters,
     role_counts: RoleTransitionCounters,
     history: Mutex<InspectHistory<UsbState>>,
-    role_history: Mutex<InspectHistory<DataRole>>,
+    role_state: Mutex<RoleInspectState>,
     cable_disconnected: BoolProperty,
     disconnect_cable_count: UintProperty,
     connect_cable_count: UintProperty,
@@ -179,7 +185,10 @@ impl PolicyInspect {
                 state_counts,
                 role_counts,
                 history: Mutex::new(InspectHistory { history: None, last_recorded: None }),
-                role_history: Mutex::new(InspectHistory { history: None, last_recorded: None }),
+                role_state: Mutex::new(RoleInspectState {
+                    history: InspectHistory { history: None, last_recorded: None },
+                    active_role: None,
+                }),
                 cable_disconnected: node.create_bool("cable_disconnected", false),
                 disconnect_cable_count: node.create_uint("disconnect_cable_count", 0),
                 connect_cable_count: node.create_uint("connect_cable_count", 0),
@@ -247,15 +256,16 @@ impl PolicyInspect {
     /// replacement reports the same role, `current_role` is restored without duplicating history
     /// entries or transition counts.
     pub fn record_role_if_changed(&self, role: DataRole) {
-        let mut guard = self.inner.role_history.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
         let role_str = data_role_to_str(role);
-        if guard.last_recorded == Some(role) {
+        guard.active_role = Some(role);
+        if guard.history.last_recorded == Some(role) {
             self.inner.current_role.set(role_str);
             return;
         }
-        let is_initial_none = guard.last_recorded.is_none() && role == DataRole::None;
+        let is_initial_none = guard.history.last_recorded.is_none() && role == DataRole::None;
         self.inner.node.atomic_update(|node| {
-            let history = guard.history.get_or_insert_with(|| {
+            let history = guard.history.history.get_or_insert_with(|| {
                 BoundedListNode::new(node.create_child("role_history"), HISTORY_CAPACITY)
             });
             inspect_log!(history, role: role_str);
@@ -264,13 +274,22 @@ impl PolicyInspect {
                 self.inner.role_counts.record(role);
             }
         });
-        guard.last_recorded = Some(role);
+        guard.history.last_recorded = Some(role);
     }
 
-    /// Resets `current_role` to `"Unavailable"` when the active `RoleWatcher` disconnects.
+    /// Resets `current_role` to `"Unavailable"` and clears the active role when the active
+    /// `RoleWatcher` disconnects.
     pub fn clear_active_role(&self) {
-        let _guard = self.inner.role_history.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_role = None;
         self.inner.current_role.set("Unavailable");
+    }
+
+    /// Returns the currently active USB data role reported by `RoleWatcher`, or `None` when
+    /// unavailable or disconnected.
+    pub fn active_role(&self) -> Option<DataRole> {
+        let guard = self.inner.role_state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active_role
     }
 
     /// Clears `cable_disconnected` after an automatic scheduled or fallback reconnect without

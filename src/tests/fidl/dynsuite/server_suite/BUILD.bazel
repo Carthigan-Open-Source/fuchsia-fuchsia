@@ -91,3 +91,22 @@ fx_test(
     name = "fidl_server_suite_rust_test",
     package = ":fidl_server_suite_rust_test_package",
 )
+
+# Rust next runner
+fx_package(
+    name = "fidl_server_suite_rust_next_test_package",
+    package_name = "fidl_server_suite_rust_next_test",
+    subpackages = [
+        "//src/tests/fidl/dynsuite/server_suite/harness",
+        "//src/tests/fidl/dynsuite/server_suite/runners/rust_next",
+    ],
+    test_components = [":test_component"],
+)
+
+fx_test(
+    name = "fidl_server_suite_rust_next_test",
+    # TODO(https://fxbug.dev/595975532): Disabled from running due to flakiness
+    # in ServerTest_51.UnknownFlexibleOneWayHandleOpenProtocol.
+    build_only = True,
+    package = ":fidl_server_suite_rust_next_test_package",
+)

@@ -37,7 +37,7 @@ group("vmo_backed") {
   visibility = [
     ":*",
     "//src/recovery/integration/android:*",
-    "//src/starnix/kernel/core:*",
+    "//src/starnix/modules/remote_block_device:*",
     "//src/storage/benchmarks/fuchsia:*",
     "//src/storage/fshost:*",
     "//src/storage/gpt/component:*",
@@ -68,7 +68,7 @@ rustc_library("vmo_backed_block_server") {
   visibility = [
     ":*",
     "//src/recovery/integration/android:*",
-    "//src/starnix/kernel/core:*",
+    "//src/starnix/modules/remote_block_device:*",
     "//src/storage/benchmarks/fuchsia:*",
     "//src/storage/fshost:*",
     "//src/storage/gpt/component:*",

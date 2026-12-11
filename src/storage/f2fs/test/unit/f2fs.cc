@@ -300,13 +300,15 @@ TEST(SuperblockTest, Reset) {
 }
 
 TEST(F2fsTest, TakeBc) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDevWithOptions(&bc, MkfsOptions{});
-  BcacheMapper *bcache_ptr = bc.get();
+  F2fsTestEnv env({.mount = false});
+  BcacheMapper *bcache_ptr = &env.device();
 
-  std::unique_ptr<F2fs> fs;
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), MountOptions{}, &bc, &fs);
+  // Create a vfs object for unit tests.
+  auto vfs_or = Runner::CreateRunner(env.loop().dispatcher());
+  ASSERT_TRUE(vfs_or.is_ok());
+  auto fs_or = F2fs::Create(nullptr, env.TakeDevice(), MountOptions{}, (*vfs_or).get());
+  ASSERT_TRUE(fs_or.is_ok());
+  std::unique_ptr<F2fs> fs = std::move(*fs_or);
   ASSERT_TRUE(fs->IsValid());
   ASSERT_EQ(&fs->GetBc(), bcache_ptr);
 
@@ -316,18 +318,7 @@ TEST(F2fsTest, TakeBc) {
   ASSERT_TRUE(bc_or.is_ok());
   ASSERT_TRUE(fs->TakeBc().is_error());
   ASSERT_FALSE(fs->IsValid());
-  fs.reset();
-  bc = std::move(*bc_or);
-  ASSERT_EQ(bc.get(), bcache_ptr);
-
-  FileTester::MkfsOnFakeDevWithOptions(&bc, {});
-  FileTester::MountWithOptions(loop.dispatcher(), MountOptions{}, &bc, &fs);
-
-  fs->Sync();
-  fs->PutSuper();
-  ASSERT_TRUE(fs->TakeBc().is_ok());
-  ASSERT_TRUE(fs->TakeBc().is_error());
-  ASSERT_FALSE(fs->IsValid());
+  ASSERT_EQ(bc_or.value().get(), bcache_ptr);
 }
 
 TEST(F2fsTest, BlockBuffer) {

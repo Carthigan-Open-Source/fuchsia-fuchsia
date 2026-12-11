@@ -11,8 +11,17 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load(
+    "//src/lib/testing/expectation/rules:fx_generated_expectations.bzl",
+    "fx_generated_expectations",
+)
 
 package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["meta/syscalls_gtest.cml"],
+    visibility = ["//src/starnix/tests/syscalls/cpp:__subpackages__"],
+)
 
 fx_cc_library(
     name = "test_utils",
@@ -51,6 +60,7 @@ fx_cc_library(
     target_compatible_with = ["@platforms//os:linux"],
     visibility = [
         "//src/starnix/tests/selinux/userspace:__pkg__",
+        "//src/starnix/tests/syscalls/cpp:__subpackages__",
         "//src/starnix/tests/syscalls/cpp/test_programs:__pkg__",
         "//vendor/google:__subpackages__",
     ],
@@ -196,5 +206,27 @@ fx_component(
     name = "null_renderer_config",
     testonly = True,
     compiled_manifest = ":null_renderer_config_manifest",
-    visibility = ["//vendor/google:__subpackages__"],
+    visibility = [
+        "//src/starnix/tests/syscalls/cpp:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
+)
+
+fx_generated_expectations(
+    name = "syscalls_cpp_test_expectations",
+    testonly = True,
+    includes = ["expectations/syscalls_cpp_test.json5"] + select({
+        "@platforms//cpu:x86_64": ["expectations/syscalls_cpp_test_x64.json5"],
+        "@platforms//cpu:arm64": ["expectations/syscalls_cpp_test_arm64.json5"],
+        "@platforms//cpu:riscv64": ["expectations/syscalls_cpp_test_riscv64.json5"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//src/starnix/tests/syscalls/cpp:__subpackages__"],
+)
+
+fx_generated_expectations(
+    name = "linux_cpp_test_expectations",
+    testonly = True,
+    includes = ["expectations/linux_syscalls_cpp_test.json5"],
+    visibility = ["//src/starnix/tests/syscalls/cpp:__subpackages__"],
 )

@@ -102,7 +102,7 @@ also accepts `--max-matching-frames`. In `--json` requests, you can omit
 
 | Subcommand (aliases) | CLI syntax | `--json` payload |
 | --- | --- | --- |
-| `stack-trace` (`bt`, `backtrace`, `stack_trace`, `stackTrace`) | `stack-trace (-t <tid> \| -p <pid>) [-r/--raw] [--force-remote-unwind] [--unwinder <name>]` | `{"command": "stack-trace", "thread_id": <tid>}` or `{"command": "stack-trace", "pid": <pid>}` with optional `"raw": <bool>`, `"force_remote_unwind": <bool>`, `"unwinder": "cfi" \| "fp" \| "scs" \| "plt" \| "armehabi" \| "sigreturn"` |
+| `stack-trace` (`bt`, `backtrace`, `stack_trace`, `stackTrace`) | `stack-trace (-t <tid> \| -p <pid>) [-r/--raw] [--force-remote-unwind] [--unwinder <name>]` | `{"command": "stack-trace", "thread_id": <tid>}` or `{"command": "stack-trace", "pid": <pid>}` with optional `"raw": <bool>`, `"force_remote_unwind": <bool>`, `"unwinder": "cfi" \| "fp" \| "scs" \| "plt" \| "sigreturn"` |
 | `variables` (`locals`) | `variables -t <tid> [--frame-index <idx>]` | `{"command": "variables", "thread_id": <tid>, "frame_index": <opt_idx>}` |
 | `evaluate` (`print`) | `evaluate -t <tid> [--frame-index <idx>] <expr>` | `{"command": "evaluate", "thread_id": <tid>, "frame_index": <opt_idx>, "expression": "<expr>"}` |
 | `console` (`cmd`, `console-command`, `console_command`) | `console [-t <tid>] [--frame-index <idx>] [--] <cmd>` | `{"command": "console", "input": "<cmd>", "thread_id": <opt_tid>, "frame_index": <opt_idx>}` |

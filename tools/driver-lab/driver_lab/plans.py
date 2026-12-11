@@ -84,9 +84,7 @@ def _require_bool(value: object, what: str) -> bool:
     return value
 
 
-def _require_keys(
-    mapping: Mapping[str, object], allowed: set[str], what: str
-) -> None:
+def _require_keys(mapping: object, allowed: set[str], what: str) -> None:
     if not isinstance(mapping, Mapping):
         raise PlanError(f"{what} must be an object")
     unknown = set(mapping) - allowed
@@ -456,7 +454,7 @@ def validate_plan(plan: Mapping[str, object]) -> dict[str, Any]:
     case_id = _require_str(plan.get("case_id"), "case_id")
 
     target_in = plan.get("target")
-    _require_keys(target_in, _TARGET_KEYS, "target")  # type: ignore[arg-type]
+    _require_keys(target_in, _TARGET_KEYS, "target")
     assert isinstance(target_in, Mapping)
     target: dict[str, Any] = {
         "selector": _require_str(target_in.get("selector"), "target.selector")
@@ -475,7 +473,7 @@ def validate_plan(plan: Mapping[str, object]) -> dict[str, Any]:
         )
 
     node_in = plan.get("node")
-    _require_keys(node_in, _NODE_KEYS, "node")  # type: ignore[arg-type]
+    _require_keys(node_in, _NODE_KEYS, "node")
     assert isinstance(node_in, Mapping)
     node: dict[str, Any] = {"id": _require_str(node_in.get("id"), "node.id")}
     if "driver_moniker" in node_in:
@@ -493,7 +491,7 @@ def validate_plan(plan: Mapping[str, object]) -> dict[str, Any]:
         )
 
     access_in = plan.get("access")
-    _require_keys(access_in, _ACCESS_KEYS, "access")  # type: ignore[arg-type]
+    _require_keys(access_in, _ACCESS_KEYS, "access")
     assert isinstance(access_in, Mapping)
     mode = access_in.get("mode")
     if mode not in ("direct", "proxy", "in-situ"):

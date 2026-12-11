@@ -46,8 +46,23 @@ class WithErrorSyntax_TestBase : public ::test::protocols::WithErrorSyntax {
   void ErrorAsEnum(ErrorAsEnumCallback callback) override {
     NotImplemented_("ErrorAsEnum");
   }
+  void ErrorAsFlexibleEnum(ErrorAsFlexibleEnumCallback callback) override {
+    NotImplemented_("ErrorAsFlexibleEnum");
+  }
+  void ErrorAsEmptyFlexibleEnum(ErrorAsEmptyFlexibleEnumCallback callback) override {
+    NotImplemented_("ErrorAsEmptyFlexibleEnum");
+  }
+  void ErrorAsGeneratedNameEnum(ErrorAsGeneratedNameEnumCallback callback) override {
+    NotImplemented_("ErrorAsGeneratedNameEnum");
+  }
   void HandleInResult(HandleInResultCallback callback) override {
     NotImplemented_("HandleInResult");
+  }
+  void ResourceTableInResult(ResourceTableInResultCallback callback) override {
+    NotImplemented_("ResourceTableInResult");
+  }
+  void ResourceUnionInResult(ResourceUnionInResultCallback callback) override {
+    NotImplemented_("ResourceUnionInResult");
   }
 };
 
@@ -88,6 +103,30 @@ class PlatformServer_TestBase : public ::test::protocols::PlatformServer {
  public:
   virtual ~PlatformServer_TestBase() {}
   virtual void NotImplemented_(const std::string& name) = 0;
+};
+
+class PlatformClient_TestBase : public ::test::protocols::PlatformClient {
+ public:
+  virtual ~PlatformClient_TestBase() {}
+  virtual void NotImplemented_(const std::string& name) = 0;
+};
+
+class PlatformServerAndExternalClient_TestBase : public ::test::protocols::PlatformServerAndExternalClient {
+ public:
+  virtual ~PlatformServerAndExternalClient_TestBase() {}
+  virtual void NotImplemented_(const std::string& name) = 0;
+};
+
+class WithSelector_TestBase : public ::test::protocols::WithSelector {
+ public:
+  virtual ~WithSelector_TestBase() {}
+  virtual void NotImplemented_(const std::string& name) = 0;
+  void FullSelector() override {
+    NotImplemented_("FullSelector");
+  }
+  void ShortSelector() override {
+    NotImplemented_("ShortSelector");
+  }
 };
 
 class HandleRightsProtocol_TestBase : public ::test::protocols::HandleRightsProtocol {

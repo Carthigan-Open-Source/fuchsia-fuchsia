@@ -1,0 +1,16 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//tools/fidl/fidlc/testdata/fidl_golden_library.gni")
+
+# LINT.IfChange
+fidl_golden_library("test.servicecrosslibrary") {
+  sources = [ "example.test.fidl" ]
+  public_deps = [ ":test.servicecrosslibrary.imported" ]
+}
+
+fidl_golden_library("test.servicecrosslibrary.imported") {
+  sources = [ "imported.test.fidl" ]
+}
+# LINT.ThenChange(BUILD.bazel)

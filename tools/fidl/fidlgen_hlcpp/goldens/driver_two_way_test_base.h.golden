@@ -5,3 +5,18 @@
 #pragma once
 
 #include <test/drivertwoway/cpp/fidl.h>
+namespace test {
+namespace drivertwoway {
+namespace testing {
+
+class ChannelBase_TestBase : public ::test::drivertwoway::ChannelBase {
+ public:
+  virtual ~ChannelBase_TestBase() {}
+  virtual void NotImplemented_(const std::string& name) = 0;
+  void Echo(uint32_t val, EchoCallback callback) override {
+    NotImplemented_("Echo");
+  }
+};
+}  // namespace testing
+}  // namespace drivertwoway
+}  // namespace test

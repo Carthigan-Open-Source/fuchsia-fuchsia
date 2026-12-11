@@ -5,6 +5,7 @@
 
 """Unit tests for tools/devshell/lib/shac_runner.py."""
 
+import functools
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import typing
 import unittest
 from collections.abc import Collection, Mapping, Sequence
 from typing import NoReturn
@@ -25,7 +27,9 @@ import shac_runner
 
 
 def _fail_with_sarif(
-    cmd: Sequence[str], check_results: Sequence[tuple[str, str]]
+    cmd: Sequence[str],
+    check_results: Sequence[tuple[str, str]],
+    **_kwargs: object,
 ) -> NoReturn:
     for arg in cmd:
         if arg.startswith("--json-output="):
@@ -168,7 +172,6 @@ class ShacRunnerTest(unittest.TestCase):
         host_os, host_cpu = shac_runner._host_platform_and_cpu()
         host_dir = self.build_dir / f"host_{host_cpu}"
         host_dir.mkdir(parents=True, exist_ok=True)
-        custom_labels = labels if labels is not None else {}
         entries = []
         for tool_name in sorted(shac_runner._STATIC_CHECK_TOOLS):
             relative_path = f"host_{host_cpu}/{tool_name}"
@@ -181,8 +184,8 @@ class ShacRunnerTest(unittest.TestCase):
                 "os": host_os,
                 "cpu": host_cpu,
             }
-            if tool_name in custom_labels:
-                label = custom_labels[tool_name]
+            if labels is not None and tool_name in labels:
+                label = labels[tool_name]
                 if label is not None:
                     entry["label"] = label
             else:
@@ -845,7 +848,7 @@ class ShacRunnerTest(unittest.TestCase):
                 skip_checks=skip_checks,
                 extra_args=extra_args,
             )
-            return mock_subprocess.run
+            return typing.cast(mock.MagicMock, mock_subprocess.run)
 
     def test_run_shac_rebuilds_compiled_tool_and_retries_on_sarif_failure(
         self,
@@ -1084,10 +1087,8 @@ class ShacRunnerTest(unittest.TestCase):
         for check_name in ("py_shebangs", "keep_sorted", "owners"):
             with self.subTest(check_name=check_name):
                 mock_subprocess.run.reset_mock()
-                mock_subprocess.run.side_effect = (
-                    lambda cmd, name=check_name, **_kw: _fail_with_sarif(
-                        cmd, ((name, "error"),)
-                    )
+                mock_subprocess.run.side_effect = functools.partial(
+                    _fail_with_sarif, check_results=((check_name, "error"),)
                 )
                 with self.assertRaises(subprocess.CalledProcessError):
                     shac_runner.run_shac(
@@ -1393,8 +1394,8 @@ class ShacRunnerTest(unittest.TestCase):
             ),
         )
         mock_subprocess.CalledProcessError = subprocess.CalledProcessError
-        mock_subprocess.run.side_effect = lambda cmd, **_kw: _fail_with_sarif(
-            cmd, (("doc_checker", "error"),)
+        mock_subprocess.run.side_effect = functools.partial(
+            _fail_with_sarif, check_results=(("doc_checker", "error"),)
         )
 
         with self.assertRaises(subprocess.CalledProcessError) as cm:
@@ -1933,10 +1934,8 @@ class ShacRunnerTest(unittest.TestCase):
         lock_file = self.build_dir.parent / f"{self.build_dir.name}.build_lock"
         lock_file.write_bytes(b"\xff\xfe")
         mock_subprocess.run.reset_mock()
-        mock_subprocess.run.side_effect = (
-            lambda cmd, **_kwargs: _fail_with_sarif(
-                cmd, (("doc_checker", "error"),)
-            )
+        mock_subprocess.run.side_effect = functools.partial(
+            _fail_with_sarif, check_results=(("doc_checker", "error"),)
         )
         with self.assertRaises(subprocess.CalledProcessError):
             shac_runner.run_shac(

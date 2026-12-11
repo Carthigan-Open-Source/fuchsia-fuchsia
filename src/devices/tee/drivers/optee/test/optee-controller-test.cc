@@ -8,6 +8,8 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
+#include <lib/component/incoming/cpp/directory.h>
+#include <lib/component/incoming/cpp/service.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/fake-bti/cpp/fake-bti.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
@@ -65,6 +67,10 @@ zx_status_t zx_smc_call(zx_handle_t handle, const zx_smc_parameters_t* parameter
                         zx_smc_result_t* out_smc_result) {
   EXPECT_TRUE(parameters);
   EXPECT_TRUE(out_smc_result);
+  if (!parameters || !out_smc_result) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  *out_smc_result = {};
   switch (parameters->func_id) {
     case tee_smc::kTrustedOsCallUidFuncId:
       out_smc_result->arg0 = optee::kOpteeApiUid_0;
@@ -280,6 +286,111 @@ class FakeDdkOptee : public zxtest::Test {
 
  protected:
   virtual std::optional<fuchsia_hardware_tee::TeeMetadata> GetTeeMetadata() { return std::nullopt; }
+
+  MockDevice* FindChildDevice(std::string_view name) {
+    MockDevice* optee_dev = parent_->GetLatestChild();
+    if (optee_dev == nullptr) {
+      return nullptr;
+    }
+    for (const auto& child : optee_dev->children()) {
+      if (std::string_view(child->name()) == name) {
+        return child.get();
+      }
+    }
+    return nullptr;
+  }
+
+  template <typename ServiceMember>
+  zx::result<fidl::WireSyncClient<typename ServiceMember::ProtocolType>> ConnectChildServiceMember(
+      std::string_view child_name) {
+    MockDevice* child = FindChildDevice(child_name);
+    if (child == nullptr) {
+      return zx::error(ZX_ERR_NOT_FOUND);
+    }
+    zx::result svc = component::OpenDirectoryAt(child->outgoing(), "svc");
+    if (svc.is_error()) {
+      return svc.take_error();
+    }
+    zx::result client = component::ConnectAtMember<ServiceMember>(*svc);
+    if (client.is_error()) {
+      return client.take_error();
+    }
+    return zx::ok(fidl::WireSyncClient(std::move(*client)));
+  }
+
+  zx::result<fidl::WireSyncClient<fuchsia_hardware_tee::DeviceConnector>> ConnectDeviceConnector() {
+    return ConnectChildServiceMember<fuchsia_hardware_tee::Service::DeviceConnector>(
+        OpteeController::kDeviceConnectorChildName);
+  }
+
+  zx::result<fidl::WireSyncClient<fuchsia_hardware_tee::DriverConnector>> ConnectDriverConnector() {
+    return ConnectChildServiceMember<fuchsia_hardware_tee::DriverService::DriverConnector>(
+        OpteeController::kDriverConnectorChildName);
+  }
+
+  // OpenDirectoryAt is pipelined and succeeds even for missing entries, so issue Query() to verify
+  // whether the path actually exists in `outgoing`.
+  zx_status_t ProbeOutgoingDirectory(fidl::UnownedClientEnd<fuchsia_io::Directory> outgoing,
+                                     std::string_view path) {
+    zx::result dir = component::OpenDirectoryAt(outgoing, path);
+    if (dir.is_error()) {
+      return dir.status_value();
+    }
+    fidl::WireSharedClient dir_client(std::move(*dir), clients_loop_.dispatcher());
+    libsync::Completion done;
+    zx_status_t status = ZX_ERR_INTERNAL;
+    dir_client->Query().ThenExactlyOnce(
+        [&](fidl::WireUnownedResult<fuchsia_io::Directory::Query>& result) {
+          status = result.status();
+          done.Signal();
+        });
+    EXPECT_OK(fdf::WaitFor(done));
+    return status;
+  }
+
+  // Waits for the server to close `client_end` (e.g., with an epitaph) and returns the closure
+  // status.
+  zx_status_t WaitForApplicationClose(fidl::ClientEnd<fuchsia_tee::Application> client_end) {
+    struct EpitaphState {
+      libsync::Completion closed;
+      zx_status_t status = ZX_OK;
+    };
+    class EpitaphWaiter : public fidl::WireAsyncEventHandler<fuchsia_tee::Application> {
+     public:
+      explicit EpitaphWaiter(std::shared_ptr<EpitaphState> state) : state_(std::move(state)) {}
+      void on_fidl_error(fidl::UnbindInfo error) override {
+        state_->status = error.status();
+        state_->closed.Signal();
+      }
+
+     private:
+      std::shared_ptr<EpitaphState> state_;
+    };
+
+    auto state = std::make_shared<EpitaphState>();
+    fidl::WireSharedClient app_client(std::move(client_end), clients_loop_.dispatcher(),
+                                      std::make_unique<EpitaphWaiter>(state));
+    EXPECT_OK(fdf::WaitFor(state->closed));
+    return state->status;
+  }
+
+  zx::result<uint32_t> OpenSession(fidl::WireSharedClient<fuchsia_tee::Application>& app_client) {
+    libsync::Completion open_done;
+    zx::result<uint32_t> open_result = zx::error(ZX_ERR_INTERNAL);
+    fidl::VectorView<fuchsia_tee::wire::Parameter> parameter_set;
+    app_client->OpenSession2(parameter_set)
+        .ThenExactlyOnce(
+            [&](fidl::WireUnownedResult<fuchsia_tee::Application::OpenSession2>& result) {
+              if (result.ok()) {
+                open_result = zx::ok(result->session_id);
+              } else {
+                open_result = zx::error(result.status());
+              }
+              open_done.Signal();
+            });
+    EXPECT_OK(fdf::WaitFor(open_done));
+    return open_result;
+  }
 
   async::Loop incoming_loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
   async_patterns::TestDispatcherBound<IncomingNamespace> incoming_{incoming_loop_.dispatcher(),
@@ -1123,6 +1234,245 @@ TEST_F(FakeDdkOptee, CloseSessionWaitQueueSleepDuringSuspendAborts) {
   EXPECT_EQ(optee_->WaitQueueSize(), 0u);
   EXPECT_FALSE(optee_->pinned_mmio().has_value());
   EXPECT_EQ(call_with_args_count, 4u);
+}
+
+class FakeDdkOpteeWithEmptyDriverAllowlist : public FakeDdkOptee {
+ protected:
+  std::optional<fuchsia_hardware_tee::TeeMetadata> GetTeeMetadata() override {
+    fuchsia_hardware_tee::TeeMetadata metadata;
+    metadata.driver_allowed_trusted_apps(std::vector<fuchsia_tee::Uuid>{});
+    return metadata;
+  }
+};
+
+class FakeDdkOpteeWithDriverAllowlist : public FakeDdkOptee {
+ protected:
+  std::optional<fuchsia_hardware_tee::TeeMetadata> GetTeeMetadata() override {
+    fuchsia_hardware_tee::TeeMetadata metadata;
+    metadata.driver_allowed_trusted_apps(
+        std::vector<fuchsia_tee::Uuid>{fidl::ToNatural(kCustomTaWireUuid)});
+    return metadata;
+  }
+};
+
+TEST_F(FakeDdkOptee, ServiceChildrenIsolateOffers) {
+  MockDevice* optee_dev = parent_->GetLatestChild();
+  ASSERT_NOT_NULL(optee_dev);
+  EXPECT_FALSE(optee_dev->outgoing().is_valid());
+  ASSERT_EQ(optee_dev->child_count(), 2u);
+
+  MockDevice* device_child = FindChildDevice(OpteeController::kDeviceConnectorChildName);
+  MockDevice* driver_child = FindChildDevice(OpteeController::kDriverConnectorChildName);
+  ASSERT_NOT_NULL(device_child);
+  ASSERT_NOT_NULL(driver_child);
+
+  const std::string service_path = std::string("svc/") + fuchsia_hardware_tee::Service::Name;
+  const std::string driver_service_path =
+      std::string("svc/") + fuchsia_hardware_tee::DriverService::Name;
+
+  EXPECT_OK(ProbeOutgoingDirectory(device_child->outgoing(), service_path));
+  EXPECT_NE(ProbeOutgoingDirectory(device_child->outgoing(), driver_service_path), ZX_OK);
+
+  EXPECT_OK(ProbeOutgoingDirectory(driver_child->outgoing(), driver_service_path));
+  EXPECT_NE(ProbeOutgoingDirectory(driver_child->outgoing(), service_path), ZX_OK);
+
+  // Verify DeviceConnector requests also route end-to-end through the real child outgoing dir.
+  zx::result device_client = ConnectDeviceConnector();
+  ASSERT_OK(device_client);
+  auto info_endpoints = fidl::Endpoints<fuchsia_tee::DeviceInfo>::Create();
+  ASSERT_OK((*device_client)->ConnectToDeviceInfo(std::move(info_endpoints.server)).status());
+  fidl::WireSharedClient info_client(std::move(info_endpoints.client), clients_loop_.dispatcher());
+  libsync::Completion info_done;
+  uint32_t major_version = 0;
+  info_client->GetOsInfo().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fuchsia_tee::DeviceInfo::GetOsInfo>& result) {
+        EXPECT_OK(result.status());
+        if (result.ok() && result->info.has_revision() && result->info.revision().has_major()) {
+          major_version = result->info.revision().major();
+        }
+        info_done.Signal();
+      });
+  ASSERT_OK(fdf::WaitFor(info_done));
+  EXPECT_EQ(major_version, 1u);
+}
+
+TEST_F(FakeDdkOptee, DriverConnectorRejectsWhenMetadataMissing) {
+  zx::result driver_client = ConnectDriverConnector();
+  ASSERT_OK(driver_client);
+  auto app_endpoints = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  ASSERT_OK((*driver_client)
+                ->ConnectToApplication(kOpteeOsUuid, std::move(app_endpoints.server))
+                .status());
+
+  EXPECT_EQ(WaitForApplicationClose(std::move(app_endpoints.client)), ZX_ERR_ACCESS_DENIED);
+  EXPECT_EQ(call_with_args_count, 0u);
+}
+
+TEST_F(FakeDdkOpteeWithCustomThreads, DriverConnectorRejectsWhenAllowlistFieldOmitted) {
+  zx::result driver_client = ConnectDriverConnector();
+  ASSERT_OK(driver_client);
+  auto app_endpoints = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  ASSERT_OK((*driver_client)
+                ->ConnectToApplication(kCustomTaWireUuid, std::move(app_endpoints.server))
+                .status());
+
+  EXPECT_EQ(WaitForApplicationClose(std::move(app_endpoints.client)), ZX_ERR_ACCESS_DENIED);
+  EXPECT_EQ(call_with_args_count, 0u);
+}
+
+TEST_F(FakeDdkOpteeWithEmptyDriverAllowlist, DriverConnectorRejectsWhenAllowlistEmpty) {
+  zx::result driver_client = ConnectDriverConnector();
+  ASSERT_OK(driver_client);
+  auto app_endpoints = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  ASSERT_OK((*driver_client)
+                ->ConnectToApplication(kCustomTaWireUuid, std::move(app_endpoints.server))
+                .status());
+
+  EXPECT_EQ(WaitForApplicationClose(std::move(app_endpoints.client)), ZX_ERR_ACCESS_DENIED);
+  EXPECT_EQ(call_with_args_count, 0u);
+}
+
+TEST_F(FakeDdkOpteeWithDriverAllowlist, DeviceConnectorAllowsNonAllowlistedTa) {
+  zx::result device_client = ConnectDeviceConnector();
+  ASSERT_OK(device_client);
+  auto app_endpoints = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  ASSERT_OK((*device_client)
+                ->ConnectToApplication(kOpteeOsUuid,
+                                       fidl::ClientEnd<fuchsia_tee_manager::Provider>(),
+                                       std::move(app_endpoints.server))
+                .status());
+
+  fidl::WireSharedClient app_client(std::move(app_endpoints.client), clients_loop_.dispatcher());
+  ConfigureSmcOpenSessionWithRpcAlloc();
+
+  zx::result session_id = OpenSession(app_client);
+  ASSERT_OK(session_id);
+  EXPECT_EQ(*session_id, kTestSessionId);
+  EXPECT_EQ(call_with_args_count, 2u);
+}
+
+TEST_F(FakeDdkOpteeWithDriverAllowlist, DriverConnectorAllowsConfiguredTaAndRejectsOthers) {
+  zx::result driver_client = ConnectDriverConnector();
+  ASSERT_OK(driver_client);
+
+  // Non-allowlisted TA must be rejected with ZX_ERR_ACCESS_DENIED before any SMC call.
+  {
+    auto denied_endpoints = fidl::Endpoints<fuchsia_tee::Application>::Create();
+    ASSERT_OK((*driver_client)
+                  ->ConnectToApplication(kOpteeOsUuid, std::move(denied_endpoints.server))
+                  .status());
+    EXPECT_EQ(WaitForApplicationClose(std::move(denied_endpoints.client)), ZX_ERR_ACCESS_DENIED);
+    EXPECT_EQ(call_with_args_count, 0u);
+  }
+
+  // Allowlisted TA must succeed and be able to open a session.
+  auto allowed_endpoints = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  ASSERT_OK((*driver_client)
+                ->ConnectToApplication(kCustomTaWireUuid, std::move(allowed_endpoints.server))
+                .status());
+
+  fidl::WireSharedClient allowed_client(std::move(allowed_endpoints.client),
+                                        clients_loop_.dispatcher());
+  ConfigureSmcOpenSessionWithRpcAlloc();
+
+  zx::result session_id = OpenSession(allowed_client);
+  ASSERT_OK(session_id);
+  EXPECT_EQ(*session_id, kTestSessionId);
+  EXPECT_EQ(call_with_args_count, 2u);
+}
+
+TEST_F(FakeDdkOpteeWithDriverAllowlist, DriverConnectorRejectsFileSystemRpcWithoutProvider) {
+  struct FileSystemRpcWire {
+    MessageHeader hdr;
+    MessageParam param;
+  };
+
+  zx::result driver_client = ConnectDriverConnector();
+  ASSERT_OK(driver_client);
+  auto app_endpoints = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  ASSERT_OK((*driver_client)
+                ->ConnectToApplication(kCustomTaWireUuid, std::move(app_endpoints.server))
+                .status());
+
+  fidl::WireSharedClient app_client(std::move(app_endpoints.client), clients_loop_.dispatcher());
+
+  uint32_t observed_rpc_origin = 0;
+  uint32_t observed_rpc_return_code = 0;
+
+  // Simulate a 3-step OP-TEE RPC sequence during OpenSession:
+  // 1. Ask the driver to allocate a shared-memory buffer for an upward RPC command.
+  // 2. Write a kAccessFileSystem/kOpenFile RPC into that buffer and ask the driver to execute it.
+  // 3. Read back the driver's RPC error reply (must fail because DriverConnector omits Provider)
+  //    and complete OpenSession.
+  SetSmcCallWithArgHandler([&](const zx_smc_parameters_t* params, zx_smc_result_t* out) {
+    // Step 1: Populate the OpenSession response header, then request RPC buffer allocation.
+    const zx_paddr_t msg_paddr =
+        (static_cast<zx_paddr_t>(params->arg1) << 32) | static_cast<zx_paddr_t>(params->arg2);
+    ASSERT_GE(msg_paddr, gSharedMemory.secure_world_paddr);
+    const uint64_t msg_offset = gSharedMemory.size + (msg_paddr - gSharedMemory.secure_world_paddr);
+    MessageHeader msg_hdr = {};
+    ASSERT_OK(gSharedMemory.vmo.read(&msg_hdr, msg_offset, sizeof(msg_hdr)));
+    msg_hdr.session_id = kTestSessionId;
+    msg_hdr.return_code = TEEC_SUCCESS;
+    msg_hdr.return_origin = TEEC_ORIGIN_TRUSTED_APP;
+    ASSERT_OK(gSharedMemory.vmo.write(&msg_hdr, msg_offset, sizeof(msg_hdr)));
+
+    SetSmcCallWithArgHandler([&](const zx_smc_parameters_t* rpc_params, zx_smc_result_t* rpc_out) {
+      // Step 2: Populate the allocated RPC buffer with kAccessFileSystem/kOpenFile and invoke it.
+      const uint64_t alloc_paddr =
+          (static_cast<uint64_t>(rpc_params->arg1) << 32) | rpc_params->arg2;
+      const uint64_t alloc_mem_id =
+          (static_cast<uint64_t>(rpc_params->arg4) << 32) | rpc_params->arg5;
+      ASSERT_GE(alloc_paddr, gSharedMemory.secure_world_paddr);
+
+      FileSystemRpcWire fs_msg = {};
+      fs_msg.hdr.command = RpcMessage::Command::kAccessFileSystem;
+      fs_msg.hdr.num_params = 1;
+      fs_msg.param.attribute = MessageParam::kAttributeTypeValueInput;
+      fs_msg.param.payload.value.file_system_command.command_number =
+          FileSystemRpcMessage::FileSystemCommand::kOpenFile;
+
+      const uint64_t fs_offset =
+          gSharedMemory.size + (alloc_paddr - gSharedMemory.secure_world_paddr);
+      ASSERT_OK(gSharedMemory.vmo.write(&fs_msg, fs_offset, sizeof(fs_msg)));
+
+      SetSmcCallWithArgHandler(
+          [&, fs_offset](const zx_smc_parameters_t* /*after_fs*/, zx_smc_result_t* after_fs_out) {
+            // Step 3: Capture the driver's RPC rejection status and finish the SMC.
+            MessageHeader fs_reply_hdr = {};
+            ASSERT_OK(gSharedMemory.vmo.read(&fs_reply_hdr, fs_offset, sizeof(fs_reply_hdr)));
+            observed_rpc_origin = fs_reply_hdr.return_origin;
+            observed_rpc_return_code = fs_reply_hdr.return_code;
+            after_fs_out->arg0 = optee::kReturnOk;
+          });
+
+      rpc_out->arg0 = optee::kReturnRpcPrefix | optee::kRpcFunctionIdExecuteCommand;
+      rpc_out->arg1 = static_cast<uint32_t>(alloc_mem_id >> 32);
+      rpc_out->arg2 = static_cast<uint32_t>(alloc_mem_id);
+    });
+
+    out->arg0 = optee::kReturnRpcPrefix | optee::kRpcFunctionIdAllocateMemory;
+    out->arg1 = sizeof(FileSystemRpcWire);
+  });
+
+  zx::result session_id = OpenSession(app_client);
+  ASSERT_OK(session_id);
+  EXPECT_EQ(*session_id, kTestSessionId);
+  EXPECT_EQ(observed_rpc_origin, TEEC_ORIGIN_COMMS);
+  EXPECT_EQ(observed_rpc_return_code, TEEC_ERROR_BAD_STATE);
+}
+
+TEST_F(FakeDdkOpteeWithDriverAllowlist, DriverConnectorAfterSuspendClosesWithUnavailable) {
+  zx::result driver_client = ConnectDriverConnector();
+  ASSERT_OK(driver_client);
+  optee_->zxdev()->SuspendNewOp(DEV_POWER_STATE_D3COLD, false, DEVICE_SUSPEND_REASON_REBOOT);
+
+  auto app_endpoints = fidl::Endpoints<fuchsia_tee::Application>::Create();
+  ASSERT_OK((*driver_client)
+                ->ConnectToApplication(kCustomTaWireUuid, std::move(app_endpoints.server))
+                .status());
+
+  EXPECT_EQ(WaitForApplicationClose(std::move(app_endpoints.client)), ZX_ERR_UNAVAILABLE);
 }
 
 }  // namespace

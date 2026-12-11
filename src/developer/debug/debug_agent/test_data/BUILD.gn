@@ -103,17 +103,6 @@ cc_test_executable("watchpoint_test_exe") {
   testonly = true
   emit_tool_path = false
 }
-
-cc_test_executable("zxdump_test_child") {
-  sources = [ "zxdump_test_child.cc" ]
-  exclude_toolchain_tags = [ "instrumented" ]
-  visibility = [
-    ":*",
-    "//src/developer/debug/debug_agent:*",
-  ]
-  testonly = true
-  emit_tool_path = false
-}
 if (current_cpu == "x64") {
   cc_test_executable("write_register_test_exe") {
     sources = [ "x64_write_register_test_exe.cc" ]

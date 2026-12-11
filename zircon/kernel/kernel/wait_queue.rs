@@ -174,22 +174,23 @@ impl fbl::WavlTreeAugmentedInvariantObserverTraits for MinRelativeDeadlineTraits
     type Value = DurationMono;
 
     unsafe fn get_node_value(node: &Self::Target) -> Self::Value {
-        // SAFETY: Per this hook's contract, `node` is either blocked in the queue being operated
-        // on (whose lock is held) or its own thread lock is held; either excludes concurrent
-        // mutation of its scheduler state. The reference does not escape this function.
+        // SAFETY: Per this hook's contract, for the duration of this call `node` is either blocked
+        // in the queue being operated on (whose lock is held) or its own thread lock is held; in
+        // unit tests it may instead be in a `WaitQueueCollection` with no enclosing wait queue
+        // that the test accesses exclusively, as `WaitQueueCollection`'s safety invariant allows.
         //
         // Read the deadline parameters directly from the synchronously updated base profile and
         // inherited values, rather than the cached effective profile (which may be dirty if a
         // running thread inherited deadline pressure and blocked before rescheduling).
         //
         // TODO(fifo_tier prototype): This goes beyond the documented contract of
-        // `Thread::scheduler_state_unchecked`, which only permits the `effective_profile_*`
-        // accessors under the wait queue lock. `min_inheritable_relative_deadline` also reads the
-        // base profile and inherited values; confirm those cannot change concurrently while only
-        // the wait queue lock (and not the thread lock) is held, or restructure to stay within
-        // the contract.
-        let scheduler_state = unsafe { node.scheduler_state_unchecked() };
-        scheduler_state.min_inheritable_relative_deadline()
+        // `Thread::effective_profile_in_wait_queue`, which only permits reading `effective_profile`
+        // under the wait queue lock. `min_inheritable_relative_deadline` also reads the base
+        // profile and inherited values; confirm those cannot change concurrently while only the
+        // wait queue lock (and not the thread lock) is held, or restructure to stay within the
+        // contract.
+        let effective_profile = unsafe { node.effective_profile_in_wait_queue() };
+        effective_profile.min_inheritable_relative_deadline()
     }
 
     unsafe fn get_subtree_value(node: &Self::Target) -> Self::Value {
@@ -639,9 +640,10 @@ impl WaitQueueCollection {
         let mut max_tier = 0;
         for thread in self.threads.iter() {
             // SAFETY: Each thread is a member of this collection and, by the safety invariant,
-            // the queue lock is held, which excludes concurrent mutation of its scheduler state.
-            let scheduler_state = unsafe { thread.scheduler_state_unchecked() };
-            max_tier = max_tier.max(scheduler_state.max_inheritable_fifo_tier());
+            // the queue lock is held (see `TODO(fifo_tier prototype)` on
+            // `WaitQueueEffectiveProfile::min_inheritable_relative_deadline`).
+            let effective_profile = unsafe { thread.effective_profile_in_wait_queue() };
+            max_tier = max_tier.max(effective_profile.max_inheritable_fifo_tier());
         }
         max_tier
     }

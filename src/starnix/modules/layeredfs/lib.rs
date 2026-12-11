@@ -443,10 +443,28 @@ mod test {
 
     #[::fuchsia::test]
     async fn test_reconfigure() {
+        use starnix_core::vfs::Namespace;
+
         spawn_kernel_and_run(async move |current_task| {
             let kernel = current_task.kernel();
             let base = TmpFs::new_fs(kernel);
             let layered_fs = LayeredFs::new_fs(kernel, base.clone(), BTreeMap::new());
+            let ns = Namespace::new(layered_fs.clone());
+
+            let writer_guard = ns.root().mount.try_add_writer().expect("acquire writer");
+            assert_eq!(
+                layered_fs.reconfigure(
+                    current_task,
+                    FileSystemFlags::RDONLY,
+                    &MountParams::default()
+                ),
+                Err(errno!(EBUSY))
+            );
+            assert!(!base.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY));
+            assert!(
+                !layered_fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY)
+            );
+            std::mem::drop(writer_guard);
 
             layered_fs
                 .reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default())

@@ -101,8 +101,6 @@ class NatEntry : public fbl::WAVLTreeContainable<std::unique_ptr<NatEntry>>,
   NodeInfo ni_;                // in-memory node information
 };
 
-class F2fsFakeDevTestFixture;
-
 class NodeManager {
  public:
   // Not copyable or moveable

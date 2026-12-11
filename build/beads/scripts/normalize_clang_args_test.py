@@ -315,24 +315,94 @@ class NormalizeClangArgsTest(unittest.TestCase):
         self.assertIn("-Isrc/my_lib", normalized)
         self.assertIn("-iquotesrc/my_quote", normalized)
 
-    def test_pubnames_dropped_on_assemble_only(self) -> None:
+    def test_normalize_profile_and_coverage_flags(self) -> None:
         normalizer = MockPathNormalizer()
-        cmd_asm = "clang -gpubnames -ggnu-pubnames -c entry.S -o entry.o"
+        cmd = (
+            "clang++ "
+            "-fprofile-list=../../gen/build/config/profile/profile-source-files.list "
+            "-fprofile-list=../../build/config/profile/profile-cts.list "
+            "-fprofile-use=../../src/data/pgo.profdata "
+            "-c foo.cc -o foo.o"
+        )
+        normalized = normalize_clang_args.normalize_clang_cmd(
+            cmd,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+            pgo_profile_path="../../src/data/pgo.profdata",
+        )
+        self.assertIn(
+            "-fprofile-list=<GENERATED>/profile-source-files.list", normalized
+        )
+        self.assertIn("-fprofile-list=<GENERATED>/profile-cts.list", normalized)
+        self.assertIn("-fprofile-use=<GENERATED>/pgo.profdata", normalized)
+
+        cmd_bazel_cts = (
+            "clang++ "
+            "-fprofile-list=external/fuchsia_build_info+/profile-cts.list "
+            "-c foo.cc -o foo.o"
+        )
+        normalized_bazel_cts = normalize_clang_args.normalize_clang_cmd(
+            cmd_bazel_cts,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn(
+            "-fprofile-list=<GENERATED>/profile-cts.list", normalized_bazel_cts
+        )
+
+        # Unconfigured or mismatched -fprofile-use= paths must NOT be collapsed.
+        cmd_custom_pgo = "clang++ -fprofile-use=../../build/beads/verifications/BUILD.gn -c foo.cc -o foo.o"
+        normalized_custom_pgo = normalize_clang_args.normalize_clang_cmd(
+            cmd_custom_pgo,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+            pgo_profile_path="../../src/data/pgo.profdata",
+        )
+        self.assertIn(
+            "-fprofile-use=build/beads/verifications/BUILD.gn",
+            normalized_custom_pgo,
+        )
+        self.assertNotIn(
+            "-fprofile-use=<GENERATED>/pgo.profdata", normalized_custom_pgo
+        )
+
+        # On link actions, -fprofile-list= should be omitted
+        cmd_link = (
+            "clang++ -fprofile-list=../../gen/build/config/profile/profile-source-files.list "
+            "foo.o -o foo"
+        )
+        normalized_link_prof = normalize_clang_args.normalize_clang_cmd(
+            cmd_link,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        self.assertNotIn("-fprofile-list", "".join(normalized_link_prof))
+
+        # On assemble actions, profile, sanitizer, and pubnames flags should be omitted
+        cmd_asm = (
+            "clang -fsanitize=address -fsanitize-coverage=trace-pc-guard "
+            "-fprofile-instr-generate -fcoverage-mapping -gpubnames -ggnu-pubnames "
+            "-c entry.S -o entry.o"
+        )
         normalized_asm = normalize_clang_args.normalize_clang_cmd(
             cmd_asm,
             normalizer,
             action_type=normalize_clang_args.ACTION_ASSEMBLE,
         )
+        self.assertNotIn("-fsanitize=address", normalized_asm)
+        self.assertNotIn("-fsanitize-coverage=trace-pc-guard", normalized_asm)
+        self.assertNotIn("-fprofile-instr-generate", normalized_asm)
+        self.assertNotIn("-fcoverage-mapping", normalized_asm)
         self.assertNotIn("-gpubnames", normalized_asm)
         self.assertNotIn("-ggnu-pubnames", normalized_asm)
 
-        cmd_compile = "clang++ -gpubnames -c foo.cc -o foo.o"
-        normalized_compile = normalize_clang_args.normalize_clang_cmd(
-            cmd_compile,
+        cmd_compile_pubnames = "clang++ -gpubnames -c foo.cc -o foo.o"
+        normalized_compile_pubnames = normalize_clang_args.normalize_clang_cmd(
+            cmd_compile_pubnames,
             normalizer,
             action_type=normalize_clang_args.ACTION_CPP_COMPILE,
         )
-        self.assertIn("-gpubnames", normalized_compile)
+        self.assertIn("-gpubnames", normalized_compile_pubnames)
 
     def test_whole_archive_linker_flags_dropped_on_link_only(self) -> None:
         normalizer = MockPathNormalizer()
@@ -554,8 +624,85 @@ class NormalizeClangArgsTest(unittest.TestCase):
         self.assertNotIn("-fno-omit-frame-pointer", norm_fp_off)
         self.assertNotEqual(norm_fp_on, norm_fp_off)
 
-    def test_pic_pie_and_machine_flag_order_sensitivity(self) -> None:
+    def test_sanitizer_pic_pie_and_machine_flag_order_sensitivity(self) -> None:
         normalizer = MockPathNormalizer()
+
+        # -fsanitize=undefined followed by -fno-sanitize=vptr keeps both, and a
+        # trailing -fno-sanitize=undefined strips both -fsanitize=undefined and
+        # the redundant -fno-sanitize=vptr.
+        norm_ubsan_no_vptr = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fsanitize=undefined -fno-sanitize=vptr -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-fsanitize=undefined", norm_ubsan_no_vptr)
+        self.assertIn("-fno-sanitize=vptr", norm_ubsan_no_vptr)
+        self.assertSequenceEqual(
+            normalize_clang_args.normalize_clang_cmd(
+                "clang++ -fsanitize=undefined -fno-sanitize=vptr -fno-sanitize=undefined -c main.cc",
+                normalizer,
+                action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+            ),
+            ("-fno-sanitize=undefined", "clang", "main.cc"),
+        )
+
+        # Non-undefined checks (nullability-* and implicit-*-integer-truncation)
+        # must survive -fno-sanitize=undefined.
+        norm_non_ubsan = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fsanitize=nullability-arg,implicit-unsigned-integer-truncation "
+            "-fno-sanitize=undefined -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-fsanitize=nullability-arg", norm_non_ubsan)
+        self.assertIn(
+            "-fsanitize=implicit-unsigned-integer-truncation", norm_non_ubsan
+        )
+
+        # Reversed order re-enables vptr via -fsanitize=undefined, dropping -fno-sanitize=vptr.
+        norm_no_vptr_then_ubsan = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fno-sanitize=vptr -fsanitize=undefined -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-fsanitize=undefined", norm_no_vptr_then_ubsan)
+        self.assertNotIn("-fno-sanitize=vptr", norm_no_vptr_then_ubsan)
+        self.assertNotEqual(norm_ubsan_no_vptr, norm_no_vptr_then_ubsan)
+
+        # -fsanitize=address -fno-sanitize=all vs reversed order.
+        norm_asan_disabled = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fsanitize=address -fno-sanitize=all -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertSequenceEqual(
+            norm_asan_disabled, ("-fno-sanitize=all", "clang", "main.cc")
+        )
+
+        norm_all_off_then_asan = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fno-sanitize=all -fsanitize=address -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-fsanitize=address", norm_all_off_then_asan)
+        self.assertNotEqual(norm_asan_disabled, norm_all_off_then_asan)
+
+        # -fsanitize-coverage=trace-pc-guard vs -fsanitize-coverage=0 order.
+        norm_sancov_off = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fsanitize-coverage=trace-pc-guard -fsanitize-coverage=0 -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        norm_sancov_on = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fsanitize-coverage=0 -fsanitize-coverage=trace-pc-guard -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-fsanitize-coverage=0", norm_sancov_off)
+        self.assertNotIn("-fsanitize-coverage=trace-pc-guard", norm_sancov_off)
+        self.assertIn("-fsanitize-coverage=trace-pc-guard", norm_sancov_on)
+        self.assertNotIn("-fsanitize-coverage=0", norm_sancov_on)
+        self.assertNotEqual(norm_sancov_off, norm_sancov_on)
 
         # -fPIE vs -fPIC order sensitivity (last wins).
         norm_pic_last = normalize_clang_args.normalize_clang_cmd(

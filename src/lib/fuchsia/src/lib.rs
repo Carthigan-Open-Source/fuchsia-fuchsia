@@ -23,6 +23,9 @@ use std::future::Future;
 
 #[cfg(target_os = "fuchsia")]
 pub use fuchsia_async_inspect;
+#[cfg(target_os = "fuchsia")]
+#[doc(hidden)]
+pub use libasync_scope_dispatcher::ScopeDispatcher;
 
 //
 // LOGGING INITIALIZATION

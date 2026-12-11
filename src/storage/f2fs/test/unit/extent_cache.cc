@@ -22,7 +22,7 @@ TEST(ExtentCacheMountFlagTest, MountFlag) {
   F2fsTestEnv env(TestEnvOptions{}.SetMountOption(MountOption::kReadExtentCache, 0));
   ASSERT_TRUE(env.fs().IsValid());
 
-  OpenVnode<File> test_file = env.CreateFile(env.root(), "test");
+  TestFile test_file = env.root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   ASSERT_EQ(test_file->ExtentCacheAvailable(), false);
@@ -38,7 +38,7 @@ TEST_F(ExtentCacheTest, UpdateExtentCache) {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
   file_->Writeback(true, true);
 
@@ -99,14 +99,14 @@ TEST_F(ExtentCacheTest, Remount) {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
 
   // Remount
   env_.DisableFsck();
   file_.Close();
   env_.Remount();
-  file_ = env_.OpenFile(root(), kFileName);
+  file_ = root().OpenFile(kFileName);
   ASSERT_TRUE(file_);
 
   // Check if extent information is preserved
@@ -135,7 +135,7 @@ TEST_F(ExtentCacheTest, SplitAndMerge) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
   file_->Writeback(true, true);
 
@@ -194,7 +194,7 @@ TEST_F(ExtentCacheTest, GcConsistency) {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
   file_->Writeback(true, true);
 
@@ -257,7 +257,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
   file_->Writeback(true, true);
 
@@ -285,7 +285,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   uint64_t pre_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   for (uint32_t i = 0; i < kNumPage; ++i) {
     size_t out_actual;
-    FileTester::Write(file_.get(), buf, kBlockSize, i * kBlockSize, &out_actual);
+    file_.Write(buf, kBlockSize, i * kBlockSize, &out_actual);
     ASSERT_EQ(out_actual, kBlockSize);
   }
 
@@ -318,7 +318,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   // Remount without roll-forward recovery
   ASSERT_EQ(env_.mount_options().SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
   env_.Mount();
-  file_ = env_.OpenFile(root(), kFileName);
+  file_ = root().OpenFile(kFileName);
   ASSERT_TRUE(file_);
   curr_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
@@ -339,7 +339,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   // Remount with roll-forward recovery
   ASSERT_EQ(env_.mount_options().SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
   env_.Mount();
-  file_ = env_.OpenFile(root(), kFileName);
+  file_ = root().OpenFile(kFileName);
   ASSERT_TRUE(file_);
   curr_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);

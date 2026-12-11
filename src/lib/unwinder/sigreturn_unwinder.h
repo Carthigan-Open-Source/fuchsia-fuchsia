@@ -36,11 +36,9 @@ class SigReturnUnwinder : public UnwinderBase {
                  fit::callback<void(Error, Registers)> cb);
 
   Error StepX64(Memory* stack, uint64_t pc, uint64_t sp_offset, Registers& next);
-  Error StepArm32(Memory* stack, uint64_t pc, uint64_t sp_offset, Registers& next);
   Error StepArm64(Memory* stack, uint64_t pc, uint64_t sp_offset, Registers& next);
   Error StepRiscv64(Memory* stack, uint64_t pc, uint64_t sp_offset, Registers& next);
 
-  static Error ProbeArm32SigReturn(Memory* stack, uint64_t pc);
   static Error ProbeArm64SigReturn(Memory* stack, uint64_t pc);
 };
 

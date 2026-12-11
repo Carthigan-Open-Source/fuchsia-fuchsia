@@ -187,8 +187,9 @@ As a result:
   1. Once with the `pic` build variable set, generating `*.pic.o` (packaged
      into `lib<name>.pic.a`), used when linking dynamic libraries
      (`cc_binary(..., linkshared = True)` / `fx_cc_binary(..., linkshared = True)`
-     and `cc_shared_library` / `fx_cc_shared_library`), as well as Rust
-     `dylib`, `cdylib`, and `proc-macro` targets.
+     and `cc_shared_library`, including `fx_cc_shared_library()` /
+     `fx_cc_shared_library_no_import()`), as well as Rust `dylib`, `cdylib`, and
+     `proc-macro` targets.
   2. Once without the `pic` build variable set, generating `*.o` (packaged
      into `lib<name>.a`), used when linking executables (`cc_binary` /
      `fx_cc_binary`) and Rust `bin` targets.
@@ -197,8 +198,11 @@ As a result:
   Fuchsia (while `@rules_cc` registers both `*.pic.o` and `*.o` compile
   actions in the action graph, only `*.pic.o` is requested by the link action
   and executed).
-- `cc_shared_library` / `fx_cc_shared_library` links dynamic libraries from
-  exported `cc_library` dependencies (with `-fPIC` on Fuchsia).
+- `cc_shared_library` links dynamic libraries from exported `cc_library`
+  dependencies (with `-fPIC` on Fuchsia; `fx_cc_shared_library()` and
+  `fx_cc_shared_library_no_import()` compile their `srcs`, `deps`, and
+  `implementation_deps` via an inner `fx_cc_library()` and link the resulting
+  `*.pic.o` archive with `-fPIC` on Fuchsia).
 - `cc_binary` / `fx_cc_binary` (executable) links its own `srcs` as `*.o`
   (`-fPIE`) and links with `-fPIE` (and `-pie` on Linux host).
 
@@ -279,7 +283,8 @@ Therefore:
     not available, emitting `-fPIE`.
   - When linking Fuchsia dynamic libraries, `-fPIC` is emitted (on Linux,
     `//build/config:shared_library_config` only sets `cflags = ["-fPIC"]` and
-    `clang++ -shared` passes the same arguments to `ld.lld` without `-fPIC`).
+    `clang++ -shared` passes the same arguments to `ld.lld` with or without
+    `-fPIC`).
   - When linking executables, `-fPIE` is emitted. On Linux host, `-pie` is also
     emitted to tell the host linker to generate a position-independent
     executable (on Fuchsia, the driver and sysroot produce PIE executables by

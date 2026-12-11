@@ -12,13 +12,11 @@ use crate::fuchsia::volume::{FxVolumeAndRoot, MemoryPressureConfig};
 use crate::fuchsia::volumes_directory::VolumesDirectory;
 use anyhow::{Context, Error};
 use blob_pager_and_verifier::BlobPagerAndVerifier;
-use block_server::serve_device_mapper;
+use block_server_testing::DeviceMapper;
 use fidl::endpoints::create_proxy;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_memorypressure::WatcherProxy;
-use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping as fmapping;
-use fuchsia_async as fasync;
 use fuchsia_async::unblock;
 use fuchsia_component_client::connect_to_protocol_at_dir_svc;
 use fuchsia_sync::Mutex;
@@ -46,7 +44,7 @@ struct State {
     volumes_directory: Arc<VolumesDirectory>,
     mem_pressure_proxy: WatcherProxy,
     blob_pager: Option<BlobPagerAndVerifier>,
-    mapper_thread: std::thread::JoinHandle<()>,
+    mapper: DeviceMapper,
 }
 
 pub struct TestFixture {
@@ -122,22 +120,10 @@ impl TestFixture {
 
         let page_fault_counter =
             Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
-        // Run `serve_device_mapper` on a dedicated executor thread so single-threaded
-        // `#[fuchsia::test]` executors cannot deadlock if they take a synchronous page fault on a
-        // driver-paged VMO while servicing `DeviceBlockService::read_blocks`.
-        let (fs_mapper_proxy, fs_mapper_server) = create_proxy::<fblock::MapperMarker>();
-        let mapper_device = (*device).clone();
-        let mapper_thread = std::thread::Builder::new()
-            .name("test-device-mapper".to_string())
-            .spawn(move || {
-                fasync::LocalExecutor::default().run_singlethreaded(serve_device_mapper(
-                    mapper_device,
-                    fs_mapper_server.into_stream(),
-                ));
-            })
-            .expect("failed to spawn test-device-mapper thread");
+        let mapper =
+            DeviceMapper::new((*device).clone()).expect("failed to spawn device-mapper thread");
         let driver_pager =
-            Arc::new(DriverPagerImpl::new(&fs_mapper_proxy).await.expect("DriverPagerImpl::new"));
+            Arc::new(DriverPagerImpl::new(mapper.proxy()).await.expect("DriverPagerImpl::new"));
         let volume_name = if options.as_blob { "blob" } else { "vol" };
         let (filesystem, volume, volumes_directory) = if options.format {
             let mut builder = FxFilesystemBuilder::new()
@@ -265,18 +251,13 @@ impl TestFixture {
                 connect_to_protocol_at_dir_svc::<fmapping::MappingProviderMarker>(&volume_out_dir)
                     .expect("failed to connect to MappingProvider");
             Some(
-                BlobPagerAndVerifier::new_with_cache_capacity(
-                    &mapping_provider,
-                    &fs_mapper_proxy,
-                    0,
-                )
-                .await
-                .expect("failed to create BlobPagerAndVerifier"),
+                BlobPagerAndVerifier::new_with_cache_capacity(&mapping_provider, mapper.proxy(), 0)
+                    .await
+                    .expect("failed to create BlobPagerAndVerifier"),
             )
         } else {
             None
         };
-        drop(fs_mapper_proxy);
 
         let encrypted = if options.encrypted { Some(crypt.clone()) } else { None };
         Self {
@@ -288,7 +269,7 @@ impl TestFixture {
                 volumes_directory,
                 mem_pressure_proxy,
                 blob_pager,
-                mapper_thread,
+                mapper,
             }),
             encrypted,
         }
@@ -302,15 +283,8 @@ impl TestFixture {
     ///   * fsck passes.
     ///   * There are no dangling references to the device or the volume.
     pub async fn close(mut self) -> DeviceHolder {
-        let State {
-            filesystem,
-            volume,
-            volume_out_dir,
-            root,
-            volumes_directory,
-            mapper_thread,
-            ..
-        } = std::mem::take(&mut self.state).unwrap();
+        let State { filesystem, volume, volume_out_dir, root, volumes_directory, mapper, .. } =
+            std::mem::take(&mut self.state).unwrap();
         volume_out_dir
             .close()
             .await
@@ -342,7 +316,7 @@ impl TestFixture {
         // there might be pending operations that go through after fsck but before we close the
         // filesystem, and we want to be sure that we catch all possible issues with fsck.)
         filesystem.close().await.expect("close filesystem failed");
-        unblock(move || mapper_thread.join().expect("test-device-mapper thread panicked")).await;
+        mapper.close().await;
         let device = ensure_unique_or_poison(filesystem.take_device().await);
         device.reopen(false);
         let filesystem = FxFilesystem::open(device).await.expect("open failed");

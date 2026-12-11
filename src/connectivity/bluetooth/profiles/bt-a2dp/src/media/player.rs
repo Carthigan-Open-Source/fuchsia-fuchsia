@@ -8,6 +8,7 @@ use bt_a2dp::codec::MediaCodecConfig;
 use bt_a2dp::latm::AudioMuxElement;
 use bt_a2dp::media_types::SbcHeader;
 use bt_avdtp::{MediaCodecType, RtpHeader};
+use core::task::{Context, Poll};
 use fidl::client::QueryResponseFut;
 use fidl_fuchsia_media::{
     AudioConsumerProxy, AudioConsumerStartFlags, AudioConsumerStatus, AudioSampleFormat,
@@ -22,7 +23,6 @@ use futures::channel::mpsc;
 use futures::future::Map;
 use futures::io::{AsyncWrite, AsyncWriteExt};
 use futures::stream::FuturesUnordered;
-use futures::task::{Context, Poll};
 use futures::{Future, FutureExt, StreamExt, ready};
 use log::{info, warn};
 use std::collections::HashSet;

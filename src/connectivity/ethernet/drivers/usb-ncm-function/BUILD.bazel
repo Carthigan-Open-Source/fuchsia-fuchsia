@@ -77,7 +77,7 @@ rust_driver(
         "src/cdc/descriptors.rs",
         "src/cdc/protocol.rs",
         "src/lib.rs",
-        "src/tests.rs",
+        "src/mac.rs",
     ],
     build_flags = ["//build/config/lto:lto-if-compatible"],
     edition = "2024",

@@ -13,25 +13,27 @@ use crate::object_store::allocator::{
 use crate::object_store::journal::super_block::{
     SuperBlockHeader, SuperBlockHeaderV32, SuperBlockHeaderV61, SuperBlockRecord,
     SuperBlockRecordV56, SuperBlockRecordV59, SuperBlockRecordV62, SuperBlockRecordV63,
-    SuperBlockRecordV65, SuperBlockRecordV66,
+    SuperBlockRecordV65, SuperBlockRecordV66, SuperBlockRecordV68,
 };
 use crate::object_store::journal::{
     JournalRecord, JournalRecordV56, JournalRecordV57, JournalRecordV59, JournalRecordV60,
     JournalRecordV61, JournalRecordV62, JournalRecordV63, JournalRecordV65, JournalRecordV66,
+    JournalRecordV68,
 };
 use crate::object_store::object_record::{
-    FsverityMetadata, FsverityMetadataV50, ObjectKey, ObjectKeyV54, ObjectKeyV63, ObjectValue,
-    ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65, ObjectValueV66,
+    FsverityMetadata, FsverityMetadataV50, ObjectKey, ObjectKeyV54, ObjectKeyV63, ObjectKeyV68,
+    ObjectValue, ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65, ObjectValueV66,
+    ObjectValueV68,
 };
 use crate::object_store::transaction::{
     Mutation, MutationV56, MutationV57, MutationV59, MutationV61, MutationV62, MutationV63,
-    MutationV65, MutationV66,
+    MutationV65, MutationV66, MutationV68,
 };
 use crate::object_store::{
     EncryptedMutations, EncryptedMutationsV49, EncryptedTransaction, EncryptedTransactionV57,
     EncryptedTransactionV59, EncryptedTransactionV61, EncryptedTransactionV62,
-    EncryptedTransactionV63, EncryptedTransactionV65, EncryptedTransactionV66, StoreInfo,
-    StoreInfoV52,
+    EncryptedTransactionV63, EncryptedTransactionV65, EncryptedTransactionV66,
+    EncryptedTransactionV68, StoreInfo, StoreInfoV52,
 };
 use crate::serialized_types::{Version, Versioned, VersionedLatest, versioned_type};
 use std::collections::BTreeMap;
@@ -45,7 +47,7 @@ use std::collections::BTreeMap;
 ///
 /// IMPORTANT: When changing this (major or minor), update the list of possible versions at
 /// https://cs.opensource.google/fuchsia/fuchsia/+/main:third_party/cobalt_config/fuchsia/local_storage/versions.txt.
-pub const LATEST_VERSION: Version = Version { major: 67, minor: 0 };
+pub const LATEST_VERSION: Version = Version { major: 68, minor: 0 };
 
 /// The last version of the filesystem where keys in layer files used the old serialization format
 /// (prior to SerializeKey and delta encoding).
@@ -58,12 +60,34 @@ pub const OLD_KEY_SERIALIZATION_VERSION: Version = Version { major: 57, minor: 0
 /// 2) EARLIEST_SUPPORTED_VERSION should be set to the new LATEST_VERSION.
 /// 3) The SuperBlockHeader version (below) should also be set to the new LATEST_VERSION.
 ///
-/// Also check the constant version numbers above for any code cleanup that can happen.
+/// Also check the constant version numbers above and below for any code cleanup that can happen.
 pub const EARLIEST_SUPPORTED_VERSION: Version = Version { major: 56, minor: 0 };
 
 // From this version forward, the journal encryption uses AES-256-XTS instead of Chacha20, as well
 // as chunking the mutations together for a transaction.
 pub const AES_JOURNAL_ENCRYPTION_VERSION: Version = Version { major: 57, minor: 0 };
+
+/// From this version forward, `allocated_size` is stored on `ObjectKeyData::AllocatedSize` and
+/// pending graveyard trim state is stored on `ObjectKeyData::GraveyardTrimEntry`.
+///
+/// Once `EARLIEST_SUPPORTED_VERSION >= ALLOCATED_SIZE_SPLIT_VERSION`:
+/// - `SplitLegacyAllocatedSizeIter` (`src/object_store/flush.rs`) and all `legacy_allocated_size`
+///   fallback paths (`get_allocated_size`, `txn_get_allocated_size`, fsck fallback, etc.) can be
+///   removed.
+///
+/// Once `EARLIEST_SUPPORTED_VERSION > ALLOCATED_SIZE_SPLIT_VERSION` (after a follow-up format bump
+/// that drops/migrates `ObjectValue::Trim`, since `major_iter` does not rewrite pre-V68
+/// `GraveyardEntry -> ObjectValue::Trim` records to `GraveyardTrimEntry`):
+/// - Legacy `GraveyardEntry` + `ObjectValue::Trim` read/reap/remove compatibility paths can be
+///   removed (including the `graveyard_entry().is_none()` check in `trim_before_grow` and
+///   `Graveyard::trim`).
+///
+/// Note: `legacy_allocated_size` and `ObjectValue::Trim` cannot be deleted in-place from
+/// `ObjectValueV68` while V68 images remain supported (removing `ObjectValue::Trim` shifts the
+/// serialized enum discriminants of subsequent variants). Dropping them from the serialized format
+/// requires a follow-up `ObjectValue` version bump whose migration strips both, followed by bumping
+/// `EARLIEST_SUPPORTED_VERSION` past V68.
+pub const ALLOCATED_SIZE_SPLIT_VERSION: Version = Version { major: 68, minor: 0 };
 
 /// This trait prevents types from showing up in `versioned_types` multiple times. `versioned_types`
 /// implements this trait for every type passed to it. If a type is listed multiple times then this
@@ -134,6 +158,7 @@ versioned_types! {
         49.. => EncryptedMutationsV49,
     }
     EncryptedTransaction {
+        68.. => EncryptedTransactionV68,
         66.. => EncryptedTransactionV66,
         65.. => EncryptedTransactionV65,
         63.. => EncryptedTransactionV63,
@@ -146,6 +171,7 @@ versioned_types! {
         50.. => FsverityMetadataV50,
     }
     JournalRecord {
+        68.. => JournalRecordV68,
         66.. => JournalRecordV66,
         65.. => JournalRecordV65,
         63.. => JournalRecordV63,
@@ -157,6 +183,7 @@ versioned_types! {
         56.. => JournalRecordV56,
     }
     Mutation {
+        68.. => MutationV68,
         66.. => MutationV66,
         65.. => MutationV65,
         63.. => MutationV63,
@@ -167,10 +194,12 @@ versioned_types! {
         56.. => MutationV56,
     }
     ObjectKey {
+        68.. => ObjectKeyV68,
         63.. => ObjectKeyV63,
         54.. => ObjectKeyV54,
     }
     ObjectValue {
+        68.. => ObjectValueV68,
         66.. => ObjectValueV66,
         65.. => ObjectValueV65,
         62.. => ObjectValueV62,
@@ -191,6 +220,7 @@ versioned_types! {
         32.. => SuperBlockHeaderV32,
     }
     SuperBlockRecord {
+        68.. => SuperBlockRecordV68,
         66.. => SuperBlockRecordV66,
         65.. => SuperBlockRecordV65,
         63.. => SuperBlockRecordV63,

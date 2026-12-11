@@ -47,10 +47,6 @@ fx_cc_library(
         ],
         "//conditions:default": [],
     }),
-    # `//src/storage/gpt`'s public header `include/gpt/guid.h` uses angled
-    # workspace-root `#include <src/lib/uuid/uuid.h>`; GN adds `-I.` via
-    # `default_include_dirs`.
-    copts = ["-I."],  # @bazel2gn:skip
     implementation_deps = [
         ":guid",
         "//sdk/lib/fit",
@@ -195,6 +191,62 @@ fx_cc_library(
         ":block-utils",
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4-compression",
+    srcs = [
+        "lz4_compressor.cc",
+        "lz4_decompressor.cc",
+    ],
+    hdrs = [
+        "lz4_compressor.h",
+        "lz4_decompressor.h",
+        "lz4_result.h",
+    ],
+    visibility = [
+        "//src/storage/volume_image/adapter:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+    ],
+    deps = [
+        ":compression-interfaces",
+        "//sdk/lib/fit-promise",
+        "//src/storage/volume_image:options",
+        "//third_party/lz4",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4-compression-test",
+    testonly = True,
+    srcs = [
+        "lz4_compressor_test.cc",
+        "lz4_decompressor_test.cc",
+    ],
+    implementation_deps = [
+        ":lz4-compression",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "lz4-decompress-reader",
+    srcs = ["lz4_decompress_reader.cc"],
+    hdrs = ["lz4_decompress_reader.h"],
+    visibility = [
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/volume_image/fvm:__pkg__",
+    ],
+    deps = [
+        ":io-interfaces",
+        ":lz4-compression",
+        "//sdk/lib/fit",
+        "//zircon/system/ulib/fbl",
     ],
     alwayslink = True,
 )

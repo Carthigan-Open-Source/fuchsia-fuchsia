@@ -158,10 +158,13 @@ impl RemoteClient {
         ctx: &mut Context,
         port_state: fidl_mlme::ControlledPortState,
     ) {
-        ctx.mlme_sink.send(MlmeRequest::SetCtrlPort(fidl_mlme::SetControlledPortRequest {
-            peer_sta_address: self.addr.to_array(),
-            state: port_state,
-        }));
+        ctx.mlme_sink.send(MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
+                peer_sta_address: self.addr.to_array(),
+                state: port_state,
+            },
+            wake_lease: None,
+        });
     }
 
     pub fn send_key(&mut self, ctx: &mut Context, key: &Key) {
@@ -452,10 +455,13 @@ mod tests {
         let (mut ctx, mut mlme_stream, _) = make_env();
         r_sta.send_set_controlled_port_req(&mut ctx, fidl_mlme::ControlledPortState::Open);
         let mlme_event = mlme_stream.try_recv().expect("expected mlme event");
-        assert_matches!(mlme_event, MlmeRequest::SetCtrlPort(fidl_mlme::SetControlledPortRequest {
-            peer_sta_address,
-            state,
-        }) => {
+        assert_matches!(mlme_event, MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
+                peer_sta_address,
+                state,
+            },
+            wake_lease: None,
+        } => {
             assert_eq!(&peer_sta_address, CLIENT_ADDR.as_array());
             assert_eq!(state, fidl_mlme::ControlledPortState::Open);
         });

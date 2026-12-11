@@ -91,10 +91,11 @@ void ScoConnectionServer::handle_unknown_method(
 
 Device::Device(zx_device_t* parent, async_dispatcher_t* dispatcher)
     : DeviceType(parent),
-      dispatcher_(dispatcher),
+      dispatcher_(dispatcher ? dispatcher : fdf::Dispatcher::GetCurrent()->async_dispatcher()),
+      dispatcher_checker_(dispatcher_),
       sco_reassembler_(
           /*length_param_index=*/2, /*header_size=*/3,
-          [this](cpp20::span<const uint8_t> pkt) { OnScoReassemblerPacketLocked(pkt); }) {}
+          [this](cpp20::span<const uint8_t> pkt) { OnScoReassemblerPacket(pkt); }) {}
 
 zx_status_t Device::Create(void* /*ctx*/, zx_device_t* parent) {
   return Create(parent, /*dispatcher=*/nullptr);
@@ -297,22 +298,19 @@ zx_status_t Device::Bind() {
   zxlogf(DEBUG, "bt-transport-usb: vendor id = %hu, product id = %hu", dev_desc.id_vendor,
          dev_desc.id_product);
 
-  // Use default driver dispatcher in production. In tests, use the test dispatcher provided in the
-  // constructor.
-  if (!dispatcher_) {
-    dispatcher_ = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-  }
-
   // Serve HciTransport protocol in the outgoing directory and add the directory to the child
   // device.
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
   outgoing_ = component::OutgoingDirectory(dispatcher_);
 
   auto snoop_handler = [this](fidl::ServerEnd<fhbt::Snoop> server_end) mutable {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
     if (snoop_server_.has_value()) {
       zxlogf(ERROR, "Snoop already active");
       return;
     }
     snoop_server_.emplace(dispatcher_, std::move(server_end), this, [this](fidl::UnbindInfo) {
+      std::lock_guard dispatcher_lock(dispatcher_checker_);
       snoop_server_->Close(ZX_OK);
       snoop_server_.reset();
     });
@@ -358,12 +356,17 @@ zx_status_t Device::Bind() {
 
 void Device::ConnectHciTransport(
     fidl::ServerEnd<fuchsia_hardware_bluetooth::HciTransport> server_end) {
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
   hci_transport_binding_.AddBinding(dispatcher_, std::move(server_end), this,
                                     fidl::kIgnoreBindingClosure);
 }
 
 void Device::ConnectSnoop(fidl::ServerEnd<fuchsia_hardware_bluetooth::Snoop> server_end) {
-  snoop_server_.emplace(dispatcher_, std::move(server_end), this, fidl::kIgnoreBindingClosure);
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
+  snoop_server_.emplace(dispatcher_, std::move(server_end), this, [this](fidl::UnbindInfo) {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
+    snoop_server_.reset();
+  });
 }
 
 zx_status_t Device::DdkGetProtocol(uint32_t proto_id, void* out) {
@@ -469,6 +472,17 @@ void Device::DdkUnbind(ddk::UnbindTxn txn) {
     }
     zxlogf(DEBUG, "all pending requests canceled & endpoints disabled");
 
+    {
+      std::lock_guard dispatcher_lock(dispatcher_checker_);
+      *dispatcher_alive_ = false;
+      outgoing_.reset();
+      sco_connection_server_.reset();
+      snoop_server_.reset();
+      hci_transport_binding_.RemoveAll();
+      acl_completer_queue_ = {};
+      sco_callback_queue_ = {};
+    }
+
     unbind_txn.Reply();
   });
 }
@@ -479,6 +493,12 @@ void Device::DdkRelease() {
   if (loop_) {
     loop_->JoinThreads();
     zxlogf(DEBUG, "read thread joined");
+  }
+
+  {
+    std::unique_lock req_lock(pending_request_lock_);
+    pending_request_count_0_cnd_.wait(req_lock,
+                                      [this] { return pending_request_count_.load() == 0; });
   }
 
   {
@@ -500,11 +520,6 @@ void Device::DdkRelease() {
   zxlogf(DEBUG, "%s: waiting for all requests to be freed before releasing", __FUNCTION__);
   sync_completion_wait(&requests_freed_completion_, ZX_TIME_INFINITE);
   zxlogf(DEBUG, "%s: all requests freed", __FUNCTION__);
-
-  sco_connection_server_.reset();
-
-  hci_transport_binding_.CloseAll(ZX_OK);
-  hci_transport_binding_.RemoveAll();
 
   // Driver manager is given a raw pointer to this dynamically allocated object in Bind(), so when
   // DdkRelease() is called we need to free the allocated memory.
@@ -587,15 +602,18 @@ void Device::UsbRequestCallback(usb_request_t* req) {
   const uint8_t endp_addr = req->header.ep_address;
 
   auto epilogue = [this, endp_addr, function = __FUNCTION__](std::lock_guard<std::mutex>& guard) {
-    size_t pending_request_count = std::atomic_fetch_sub(&pending_request_count_, 1);
-    zxlogf(TRACE, "%s: pending requests: %zu", function, pending_request_count - 1);
-
     if (!isoc_endp_descriptors_.empty() &&
         endp_addr == isoc_endp_descriptors_[0].out.b_endpoint_address) {
       size_t prev_sco_count = std::atomic_fetch_sub(&pending_sco_write_request_count_, 1);
       if (prev_sco_count == 1) {
         pending_sco_write_request_count_0_cnd_.notify_one();
       }
+    }
+
+    size_t pending_request_count = std::atomic_fetch_sub(&pending_request_count_, 1);
+    zxlogf(TRACE, "%s: pending requests: %zu", function, pending_request_count - 1);
+    if (pending_request_count == 1) {
+      pending_request_count_0_cnd_.notify_all();
     }
   };
 
@@ -626,12 +644,13 @@ void Device::UsbRequestCallback(usb_request_t* req) {
   epilogue(lock);
 }
 
-void Device::UsbRequestSend(usb_protocol_t* function, usb_request_t* req, usb_callback_t callback) {
+bool Device::UsbRequestSend(usb_protocol_t* function, usb_request_t* req, usb_callback_t callback) {
   size_t parent_req_size;
   {
     std::lock_guard lock(pending_request_lock_);
     if (unbound_) {
-      return;
+      InstrumentedRequestRelease(req);
+      return false;
     }
     std::atomic_fetch_add(&pending_request_count_, 1);
 
@@ -644,14 +663,14 @@ void Device::UsbRequestSend(usb_protocol_t* function, usb_request_t* req, usb_ca
   };
 
   usb_request_complete_callback_t internal_completion = {
-      .callback =
-          [](void* ctx, usb_request_t* request) {
-            static_cast<Device*>(ctx)->UsbRequestCallback(request);
-          },
+      .callback = [](void* ctx, usb_request_t* request) {
+        static_cast<Device*>(ctx)->UsbRequestCallback(request);
+      },
       .ctx = this};
   memcpy(reinterpret_cast<unsigned char*>(req) + parent_req_size + sizeof(usb_req_internal_t),
          static_cast<void*>(&callback), sizeof(callback));
   usb_request_queue(function, req, &internal_completion);
+  return true;
 }
 
 void Device::QueueAclReadRequestsLocked() {
@@ -681,8 +700,19 @@ void Device::QueueInterruptRequestsLocked() {
   }
 }
 
-void Device::SnoopChannelWriteLocked(enum SnoopPacketType type, bool is_received,
-                                     const uint8_t* bytes, size_t length) {
+template <typename Callable>
+void Device::PostToDispatcher(Callable&& task) {
+  async::PostTask(dispatcher_,
+                  [alive = dispatcher_alive_, task = std::forward<Callable>(task)] mutable {
+                    if (!*alive) {
+                      return;
+                    }
+                    task();
+                  });
+}
+
+void Device::SnoopChannelWrite(enum SnoopPacketType type, bool is_received, const uint8_t* bytes,
+                               size_t length) {
   if (snoop_server_.has_value()) {
     if ((snoop_seq_ - acked_snoop_seq_) > kSeqNumMaxDiff) {
       if (!snoop_warning_emitted_) {
@@ -747,32 +777,12 @@ void Device::SnoopChannelWriteLocked(enum SnoopPacketType type, bool is_received
   }
 }
 
-void Device::RemoveDeviceLocked() {
-  if (!remove_requested_) {
-    DdkAsyncRemove();
-    remove_requested_ = true;
-  }
-}
-
 void Device::HciEventComplete(usb_request_t* req) {
   zxlogf(TRACE, "bt-transport-usb: Event received");
   std::lock_guard lock(mutex_);
 
   if (req->response.status != ZX_OK) {
     HandleUsbResponseError(req, "hci event");
-    return;
-  }
-
-  // Handle the interrupt as long as either HciTransport protocol or Snoop protocol is open.
-  if (!snoop_server_.has_value() && hci_transport_binding_.size() == 0) {
-    zxlogf(
-        DEBUG,
-        "bt-transport-usb: received hci event while HciTransport connection and Snoop client are "
-        "closed");
-    // Re-queue the HCI event USB request.
-    zx_status_t status = usb_req_list_add_head(&free_event_reqs_, req, parent_req_size_);
-    ZX_ASSERT(status == ZX_OK);
-    QueueInterruptRequestsLocked();
     return;
   }
 
@@ -784,63 +794,75 @@ void Device::HciEventComplete(usb_request_t* req) {
   }
   size_t length = req->response.actual;
   uint8_t* byte_buffer = static_cast<uint8_t*>(buffer);
-  uint8_t event_parameter_total_size = byte_buffer[1];
-  size_t packet_size = event_parameter_total_size + sizeof(HciEventHeader);
+  std::optional<std::vector<uint8_t>> complete_packet;
 
   // simple case - packet fits in received data
   if (event_buffer_offset_ == 0 && length >= sizeof(HciEventHeader)) {
+    uint8_t event_parameter_total_size = byte_buffer[1];
+    size_t packet_size = event_parameter_total_size + sizeof(HciEventHeader);
     if (packet_size == length) {
-      if (hci_transport_binding_.size()) {
-        // When channel is not open, send event through HciTransport protocol events if the
-        // protocol is open.
-        auto fidl_vec_view = fidl::VectorView<uint8_t>::FromExternal(byte_buffer, length);
-        fidl::Arena arena;
-
-        hci_transport_binding_.ForEachBinding(
-            [&](const fidl::ServerBinding<fhbt::HciTransport>& binding) {
-              auto received_packet = fhbt::wire::ReceivedPacket::WithEvent(arena, fidl_vec_view);
-              fidl::OneWayStatus result = fidl::WireSendEvent(binding)->OnReceive(received_packet);
-
-              if (!result.ok()) {
-                zxlogf(ERROR, "Failed to send event packet to host: %s", result.status_string());
-              }
-            });
-      }
-
-      SnoopChannelWriteLocked(SnoopPacketType::kEvent, /*is_received=*/true, byte_buffer, length);
-
-      // Re-queue the HCI event USB request.
-      status = usb_req_list_add_head(&free_event_reqs_, req, parent_req_size_);
-      ZX_ASSERT(status == ZX_OK);
-      QueueInterruptRequestsLocked();
-      return;
+      complete_packet.emplace(byte_buffer, byte_buffer + length);
     }
   }
 
-  // complicated case - need to accumulate into hci->event_buffer
+  if (!complete_packet.has_value()) {
+    // complicated case - need to accumulate into hci->event_buffer
+    if (event_buffer_offset_ + length > sizeof(event_buffer_)) {
+      zxlogf(ERROR, "bt-transport-usb: event_buffer would overflow!");
+      // TODO(https://fxbug.dev/587931814): Re-queue or release req instead of leaking it on
+      // overflow.
+      return;
+    }
 
-  if (event_buffer_offset_ + length > sizeof(event_buffer_)) {
-    zxlogf(ERROR, "bt-transport-usb: event_buffer would overflow!");
+    memcpy(&event_buffer_[event_buffer_offset_], buffer, length);
+    event_buffer_offset_ += length;
+    if (event_buffer_packet_length_ == 0 && event_buffer_offset_ >= sizeof(HciEventHeader)) {
+      uint8_t event_parameter_total_size = event_buffer_[1];
+      event_buffer_packet_length_ = event_parameter_total_size + sizeof(HciEventHeader);
+    }
+
+    // check to see if we have a full packet
+    if (event_buffer_packet_length_ > 0 && event_buffer_packet_length_ <= event_buffer_offset_) {
+      zxlogf(TRACE,
+             "bt-transport-usb: Accumulated full HCI event packet, sending on command & snoop "
+             "channels.");
+      complete_packet.emplace(event_buffer_, event_buffer_ + event_buffer_packet_length_);
+
+      uint32_t remaining =
+          static_cast<uint32_t>(event_buffer_offset_ - event_buffer_packet_length_);
+      memmove(event_buffer_, event_buffer_ + event_buffer_packet_length_, remaining);
+      event_buffer_offset_ = 0;
+      event_buffer_packet_length_ = 0;
+    } else {
+      zxlogf(TRACE,
+             "bt-transport-usb: Received incomplete chunk of HCI event packet. Appended to "
+             "buffer.");
+    }
+  }
+
+  // Re-queue the HCI event USB request.
+  status = usb_req_list_add_head(&free_event_reqs_, req, parent_req_size_);
+  ZX_ASSERT(status == ZX_OK);
+  QueueInterruptRequestsLocked();
+
+  if (!complete_packet.has_value()) {
     return;
   }
 
-  memcpy(&event_buffer_[event_buffer_offset_], buffer, length);
-  if (event_buffer_offset_ == 0) {
-    event_buffer_packet_length_ = packet_size;
-  } else {
-    packet_size = event_buffer_packet_length_;
-  }
-  event_buffer_offset_ += length;
+  // We are on a USB completion thread, so post FIDL calls to the driver dispatcher thread.
+  PostToDispatcher([this, packet = std::move(*complete_packet)] mutable {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
 
-  // check to see if we have a full packet
-  if (packet_size <= event_buffer_offset_) {
-    zxlogf(TRACE,
-           "bt-transport-usb: Accumulated full HCI event packet, sending on command & snoop "
-           "channels.");
+    // Handle the interrupt as long as either HciTransport protocol or Snoop protocol is open.
+    if (!snoop_server_.has_value() && hci_transport_binding_.size() == 0) {
+      zxlogf(DEBUG,
+             "bt-transport-usb: received hci event while HciTransport connection and Snoop client "
+             "are closed");
+      return;
+    }
+
     if (hci_transport_binding_.size()) {
-      // When channel is not open, send event through HciTransport protocol events if the protocol
-      // is open.
-      auto fidl_vec_view = fidl::VectorView<uint8_t>::FromExternal(event_buffer_, packet_size);
+      auto fidl_vec_view = fidl::VectorView<uint8_t>::FromExternal(packet);
       fidl::Arena arena;
 
       hci_transport_binding_.ForEachBinding(
@@ -854,22 +876,8 @@ void Device::HciEventComplete(usb_request_t* req) {
           });
     }
 
-    SnoopChannelWriteLocked(SnoopPacketType::kEvent, /*is_received=*/true, event_buffer_,
-                            packet_size);
-
-    uint32_t remaining = static_cast<uint32_t>(event_buffer_offset_ - packet_size);
-    memmove(event_buffer_, event_buffer_ + packet_size, remaining);
-    event_buffer_offset_ = 0;
-    event_buffer_packet_length_ = 0;
-  } else {
-    zxlogf(TRACE,
-           "bt-transport-usb: Received incomplete chunk of HCI event packet. Appended to buffer.");
-  }
-
-  // Re-queue the HCI event USB request.
-  status = usb_req_list_add_head(&free_event_reqs_, req, parent_req_size_);
-  ZX_ASSERT(status == ZX_OK);
-  QueueInterruptRequestsLocked();
+    SnoopChannelWrite(SnoopPacketType::kEvent, /*is_received=*/true, packet.data(), packet.size());
+  });
 }
 
 void Device::HciAclReadComplete(usb_request_t* req) {
@@ -897,36 +905,39 @@ void Device::HciAclReadComplete(usb_request_t* req) {
     return;
   }
 
-  if (hci_transport_binding_.size()) {
-    // When channel is not open, send event through HciTransport protocol events if the protocol
-    // is open.
-    const uint8_t* byte_buffer = static_cast<uint8_t*>(buffer);
-    auto fidl_vec = std::vector<uint8_t>(byte_buffer,
-                                         byte_buffer + static_cast<uint32_t>(req->response.actual));
-
-    hci_transport_binding_.ForEachBinding(
-        [&](const fidl::ServerBinding<fhbt::HciTransport>& binding) {
-          auto received_packet = fhbt::ReceivedPacket::WithAcl(fidl_vec);
-          fit::result<fidl::OneWayError> result =
-              fidl::SendEvent(binding)->OnReceive(received_packet);
-
-          if (result.is_error()) {
-            zxlogf(ERROR, "Failed to send ACL packet to host: %s",
-                   result.error_value().status_string());
-          }
-        });
-  } else {
-    zxlogf(ERROR, "bt-transport-usb: ACL data received while HciTransport connection is closed");
-  }
-
-  // If the snoop client is available then try to write the packet even if HciTransport connection
-  // was closed.
-  SnoopChannelWriteLocked(SnoopPacketType::kAclData, /*is_received=*/true,
-                          static_cast<uint8_t*>(buffer), req->response.actual);
+  const uint8_t* byte_buffer = static_cast<uint8_t*>(buffer);
+  std::vector<uint8_t> packet(byte_buffer,
+                              byte_buffer + static_cast<uint32_t>(req->response.actual));
 
   status = usb_req_list_add_head(&free_acl_read_reqs_, req, parent_req_size_);
   ZX_DEBUG_ASSERT(status == ZX_OK);
   QueueAclReadRequestsLocked();
+
+  // We are on a USB completion thread, so post FIDL calls to the driver dispatcher thread.
+  PostToDispatcher([this, packet = std::move(packet)] {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
+
+    if (hci_transport_binding_.size()) {
+      hci_transport_binding_.ForEachBinding(
+          [&](const fidl::ServerBinding<fhbt::HciTransport>& binding) {
+            auto received_packet = fhbt::ReceivedPacket::WithAcl(packet);
+            fit::result<fidl::OneWayError> result =
+                fidl::SendEvent(binding)->OnReceive(received_packet);
+
+            if (result.is_error()) {
+              zxlogf(ERROR, "Failed to send ACL packet to host: %s",
+                     result.error_value().status_string());
+            }
+          });
+    } else {
+      zxlogf(ERROR, "bt-transport-usb: ACL data received while HciTransport connection is closed");
+    }
+
+    // If the snoop client is available then try to write the packet even if HciTransport connection
+    // was closed.
+    SnoopChannelWrite(SnoopPacketType::kAclData, /*is_received=*/true, packet.data(),
+                      packet.size());
+  });
 }
 
 void Device::HciAclWriteComplete(usb_request_t* req) {
@@ -937,26 +948,27 @@ void Device::HciAclWriteComplete(usb_request_t* req) {
     return;
   }
 
-  zx_status_t status = usb_req_list_add_tail(&free_acl_write_reqs_, req, parent_req_size_);
+  void* buffer;
+  zx_status_t status = usb_request_mmap(req, &buffer);
+  ZX_ASSERT_MSG(status == ZX_OK, "usb_req_mmap failed: %s", zx_status_get_string(status));
+  const uint8_t* byte_buffer = static_cast<const uint8_t*>(buffer);
+  std::vector<uint8_t> packet(byte_buffer, byte_buffer + req->response.actual);
+
+  status = usb_req_list_add_tail(&free_acl_write_reqs_, req, parent_req_size_);
   ZX_DEBUG_ASSERT(status == ZX_OK);
 
-  if (hci_transport_binding_.size()) {
-    ZX_DEBUG_ASSERT(!acl_completer_queue_.empty());
-    acl_completer_queue_.front().Reply();
-    acl_completer_queue_.pop();
-  }
+  // We are on a USB completion thread, so post FIDL calls to the driver dispatcher thread.
+  PostToDispatcher([this, packet = std::move(packet)] {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
 
-  if (snoop_server_.has_value()) {
-    void* buffer;
-    zx_status_t status = usb_request_mmap(req, &buffer);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "bt-transport-usb: usb_req_mmap failed: %s", zx_status_get_string(status));
-      return;
+    if (!acl_completer_queue_.empty()) {
+      acl_completer_queue_.front().Reply();
+      acl_completer_queue_.pop();
     }
 
-    SnoopChannelWriteLocked(SnoopPacketType::kAclData, /*is_received=*/false,
-                            static_cast<uint8_t*>(buffer), req->response.actual);
-  }
+    SnoopChannelWrite(SnoopPacketType::kAclData, /*is_received=*/false, packet.data(),
+                      packet.size());
+  });
 }
 
 void Device::HciScoReadComplete(usb_request_t* req) {
@@ -994,25 +1006,29 @@ void Device::HciScoReadComplete(usb_request_t* req) {
   QueueScoReadRequestsLocked();
 }
 
-void Device::OnScoReassemblerPacketLocked(cpp20::span<const uint8_t> packet) {
-  if (sco_connection_server_.has_value()) {
-    // When channel is not open, send event through HciTransport protocol events if the protocol
-    // is open.
-    auto fidl_vec =
-        std::vector<uint8_t>(packet.data(), packet.data() + static_cast<uint32_t>(packet.size()));
+void Device::OnScoReassemblerPacket(cpp20::span<const uint8_t> packet) {
+  std::vector<uint8_t> sco_packet(packet.data(),
+                                  packet.data() + static_cast<uint32_t>(packet.size()));
+  // We are on a USB completion thread (via HciScoReadComplete), so post FIDL calls to the driver
+  // dispatcher thread.
+  PostToDispatcher([this, packet = std::move(sco_packet)] {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
 
-    fit::result<fidl::OneWayError> result = sco_connection_server_->OnReceive(fidl_vec);
+    if (sco_connection_server_.has_value()) {
+      fit::result<fidl::OneWayError> result = sco_connection_server_->OnReceive(packet);
 
-    if (result.is_error()) {
-      zxlogf(ERROR, "Failed to send SCO packet to host: %s", result.error_value().status_string());
+      if (result.is_error()) {
+        zxlogf(ERROR, "Failed to send SCO packet to host: %s",
+               result.error_value().status_string());
+      }
+    } else {
+      zxlogf(ERROR, "SCO data received while no connection is available.");
     }
-  } else {
-    zxlogf(ERROR, "SCO data received while no connection is available.");
-  }
 
-  // If the snoop client available then try to write the packet even if sco connection was closed.
-  SnoopChannelWriteLocked(SnoopPacketType::kScoData, /*is_received=*/true, packet.data(),
-                          packet.size());
+    // If the snoop client available then try to write the packet even if sco connection was closed.
+    SnoopChannelWrite(SnoopPacketType::kScoData, /*is_received=*/true, packet.data(),
+                      packet.size());
+  });
 }
 
 void Device::HciScoWriteComplete(usb_request_t* req) {
@@ -1023,35 +1039,47 @@ void Device::HciScoWriteComplete(usb_request_t* req) {
     return;
   }
 
-  zx_status_t status = usb_req_list_add_tail(&free_sco_write_reqs_, req, parent_req_size_);
+  void* buffer;
+  zx_status_t status = usb_request_mmap(req, &buffer);
+  ZX_ASSERT_MSG(status == ZX_OK, "usb_req_mmap failed: %s", zx_status_get_string(status));
+  const uint8_t* byte_buffer = static_cast<const uint8_t*>(buffer);
+  std::vector<uint8_t> packet(byte_buffer, byte_buffer + req->response.actual);
+
+  status = usb_req_list_add_tail(&free_sco_write_reqs_, req, parent_req_size_);
   ZX_ASSERT(status == ZX_OK);
 
-  // Reply the completer for this packet.
-  if (sco_connection_server_.has_value()) {
-    ZX_DEBUG_ASSERT(!sco_callback_queue_.empty());
-    (sco_callback_queue_.front())();
-    sco_callback_queue_.pop();
-  }
+  // We are on a USB completion thread, so post FIDL calls to the driver dispatcher thread.
+  PostToDispatcher([this, packet = std::move(packet)] {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
 
-  if (snoop_server_.has_value()) {
-    void* buffer;
-    zx_status_t status = usb_request_mmap(req, &buffer);
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "usb_req_mmap failed: %s", zx_status_get_string(status));
-      return;
+    // Reply the completer for this packet.
+    if (!sco_callback_queue_.empty()) {
+      sco_callback_queue_.front()();
+      sco_callback_queue_.pop();
     }
 
-    SnoopChannelWriteLocked(SnoopPacketType::kScoData, /*is_received=*/false,
-                            static_cast<uint8_t*>(buffer), req->response.actual);
-  }
+    SnoopChannelWrite(SnoopPacketType::kScoData, /*is_received=*/false, packet.data(),
+                      packet.size());
+  });
 }
 
 void Device::OnScoData(
     std::vector<uint8_t>& packet,
     fidl::Server<fuchsia_hardware_bluetooth::ScoConnection>::SendCompleter::Sync& completer) {
-  std::lock_guard lock(mutex_);
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
 
-  list_node_t* node = list_peek_head(&free_sco_write_reqs_);
+  const size_t& length = packet.size();
+  list_node_t* node;
+  {
+    std::lock_guard lock(mutex_);
+    node = list_peek_head(&free_sco_write_reqs_);
+    if (node && length <= kScoMaxFrameSize) {
+      node = list_remove_head(&free_sco_write_reqs_);
+      // The mutex was held between the peek and the remove, so if we got this far the list must
+      // have a node.
+      ZX_ASSERT(node);
+    }
+  }
 
   // We don't have enough reqs. Simply punt the channel read until later.
   if (!node) {
@@ -1060,33 +1088,30 @@ void Device::OnScoData(
     return;
   }
 
-  sco_callback_queue_.push([completer = completer.ToAsync()]() mutable { completer.Reply(); });
-
-  const size_t& length = packet.size();
-
   if (length > kScoMaxFrameSize) {
     zxlogf(ERROR, "Acl packet too large (%zu), dropping", length);
     return;
   }
-
-  node = list_remove_head(&free_sco_write_reqs_);
-  // The mutex was held between the peek and the remove, so if we got this far the list must
-  // have a node.
-  ZX_ASSERT(node);
 
   usb_req_internal_t* req_int = containerof(node, usb_req_internal_t, node);
   usb_request_t* req = req_internal_to_usb_req(req_int, parent_req_size_);
   size_t result = usb_request_copy_to(req, packet.data(), length, 0);
   ZX_ASSERT(result == length);
   req->header.length = length;
-  // The completion callback will not be called synchronously, so it is safe to hold mutex_ across
-  // UsbRequestSend.
-  UsbRequestSend(&usb_, req, [](void* ctx, usb_request_t* req) {
-    static_cast<Device*>(ctx)->HciScoWriteComplete(req);
-  });
+
+  if (!UsbRequestSend(&usb_, req, [](void* ctx, usb_request_t* req) {
+        static_cast<Device*>(ctx)->HciScoWriteComplete(req);
+      })) {
+    completer.Close(ZX_ERR_CANCELED);
+    return;
+  }
+
+  sco_callback_queue_.push([completer = completer.ToAsync()] mutable { completer.Reply(); });
 }
 
 void Device::OnScoStop() {
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
+
   uint8_t isoc_alt_setting = 0;
   {
     std::lock_guard lock(mutex_);
@@ -1136,6 +1161,8 @@ void Device::OnScoStop() {
 }
 
 void Device::Send(SendRequest& request, SendCompleter::Sync& completer) {
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
+
   switch (request.Which()) {
     case fhbt::SentPacket::Tag::kIso:
       zxlogf(ERROR, "Unexpected ISO data packet.");
@@ -1145,7 +1172,14 @@ void Device::Send(SendRequest& request, SendCompleter::Sync& completer) {
       list_node_t* node;
       const size_t& length = request.acl().value().size();
 
-      node = list_peek_head(&free_acl_write_reqs_);
+      {
+        std::lock_guard lock(mutex_);
+        node = list_peek_head(&free_acl_write_reqs_);
+        if (node && length <= ACL_MAX_FRAME_SIZE) {
+          node = list_remove_head(&free_acl_write_reqs_);
+          ZX_ASSERT(node);
+        }
+      }
 
       // We don't have enough reqs. Simply punt the channel read until later.
       if (!node) {
@@ -1160,25 +1194,20 @@ void Device::Send(SendRequest& request, SendCompleter::Sync& completer) {
         break;
       }
 
-      node = list_remove_head(&free_acl_write_reqs_);
-      // At this point if we don't get a free node from |free_acl_write_reqs| that means that
-      // they were cleaned up in hci_release(). Just drop the packet.
-      if (!node) {
-        completer.Reply();
-        return;
-      }
-
       usb_req_internal_t* req_int = containerof(node, usb_req_internal_t, node);
       usb_request_t* req = req_internal_to_usb_req(req_int, parent_req_size_);
       size_t result = usb_request_copy_to(req, request.acl().value().data(), length, 0);
       ZX_ASSERT(result == length);
       req->header.length = length;
 
-      acl_completer_queue_.push(completer.ToAsync());
+      if (!UsbRequestSend(&usb_, req, [](void* ctx, usb_request_t* req) mutable {
+            static_cast<Device*>(ctx)->HciAclWriteComplete(req);
+          })) {
+        completer.Close(ZX_ERR_CANCELED);
+        break;
+      }
 
-      UsbRequestSend(&usb_, req, [](void* ctx, usb_request_t* req) mutable {
-        static_cast<Device*>(ctx)->HciAclWriteComplete(req);
-      });
+      acl_completer_queue_.push(completer.ToAsync());
 
       break;
     }
@@ -1186,11 +1215,8 @@ void Device::Send(SendRequest& request, SendCompleter::Sync& completer) {
     case fhbt::SentPacket::Tag::kCommand: {
       // There's no callback for command write operation.
       completer.Reply();
-      {
-        std::lock_guard lock(mutex_);
-        SnoopChannelWriteLocked(SnoopPacketType::kCommand, /*is_received=*/false,
-                                request.command().value().data(), request.command().value().size());
-      }
+      SnoopChannelWrite(SnoopPacketType::kCommand, /*is_received=*/false,
+                        request.command().value().data(), request.command().value().size());
 
       if (request.command().value().size() > fhbt::kCommandMax) {
         zxlogf(WARNING, "Command packet too large (%zu), dropping",
@@ -1218,6 +1244,8 @@ void Device::AckReceive(AckReceiveCompleter::Sync& completer) {
 }
 
 void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::Sync& completer) {
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
+
   if (request.connection().has_value()) {
     if (sco_connection_server_.has_value()) {
       zxlogf(WARNING,
@@ -1228,7 +1256,11 @@ void Device::ConfigureSco(ConfigureScoRequest& request, ConfigureScoCompleter::S
           [this](std::vector<uint8_t>& packet,
                  fidl::Server<fuchsia_hardware_bluetooth::ScoConnection>::SendCompleter::Sync&
                      completer) { OnScoData(packet, completer); },
-          [this] { OnScoStop(); }, [this](fidl::UnbindInfo) { sco_connection_server_.reset(); });
+          [this] { OnScoStop(); },
+          [this](fidl::UnbindInfo) {
+            std::lock_guard dispatcher_lock(dispatcher_checker_);
+            sco_connection_server_.reset();
+          });
     }
   }
 
@@ -1307,6 +1339,7 @@ void Device::handle_unknown_method(
 
 void Device::AcknowledgePackets(AcknowledgePacketsRequest& request,
                                 AcknowledgePacketsCompleter::Sync& completer) {
+  std::lock_guard dispatcher_lock(dispatcher_checker_);
   acked_snoop_seq_ = std::max(request.sequence(), acked_snoop_seq_);
 }
 
@@ -1344,7 +1377,15 @@ void Device::HandleUsbResponseError(usb_request_t* req, const char* req_descript
   InstrumentedRequestRelease(req);
   zxlogf(ERROR, "%s request completed with error status (%s). Removing device", req_description,
          zx_status_get_string(status));
-  RemoveDeviceLocked();
+  // We are on a USB completion thread, so post the DDK device removal call to the driver
+  // dispatcher thread.
+  PostToDispatcher([this] {
+    std::lock_guard dispatcher_lock(dispatcher_checker_);
+    if (!remove_requested_) {
+      DdkAsyncRemove();
+      remove_requested_ = true;
+    }
+  });
 }
 
 namespace {

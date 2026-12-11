@@ -30,5 +30,8 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 fidl("fuchsia.hardware.adb") {
   sources = [ "adb.fidl" ]
   visibility = [ "*" ]
-  public_deps = [ "//zircon/vdso/zx" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint",
+    "//zircon/vdso/zx",
+  ]
 }

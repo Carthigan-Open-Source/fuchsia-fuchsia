@@ -7,6 +7,7 @@ use crate::task::{
     CurrentTask, EventHandler, Kernel, MountsWriteToken, TaskContainer, WaitCanceler, Waiter,
     confirm_fs_syscall_trace_if, register_delayed_call,
 };
+use crate::vfs::file_system::WriteCounter;
 use crate::vfs::fs_args::MountParams;
 use crate::vfs::fs_registry::FsRegistry;
 use crate::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
@@ -291,6 +292,9 @@ pub struct Mount {
     /// A count of the number of active clients.
     active_client_counter: MountClientMarker,
 
+    /// Active writers on this mount, packed with a read-only seal bit.
+    writers: WriteCounter,
+
     /// The namespace node that this mount is mounted on. This is a tuple instead of a
     /// NamespaceNode because the Mount pointer has to be weak because this is the pointer to the
     /// parent mount, the parent has a pointer to the children too, and making both strong would be
@@ -307,6 +311,51 @@ pub struct Mount {
 }
 
 type MountHandle = Arc<Mount>;
+
+#[derive(Debug)]
+enum MountWriteGuardTarget {
+    Mount(MountHandle),
+    FileSystem(FileSystemHandle),
+}
+
+/// Scoped guard representing an active writer on a [`FileSystem`] and, for mounted opens, its
+/// [`Mount`].
+///
+/// While held, the [`FileSystem`] (and [`Mount`], when present) cannot be remounted read-only
+/// (`MS_REMOUNT | MS_RDONLY` fails with `EBUSY`).
+#[must_use]
+#[derive(Debug)]
+pub struct MountWriteGuard {
+    target: MountWriteGuardTarget,
+}
+
+impl MountWriteGuard {
+    /// Acquires a filesystem-only writer reservation on `fs` without bumping any per-mount
+    /// counter, for unmounted opens such as OverlayFS upper-layer backing files.
+    ///
+    /// Fails with `EROFS` if `fs` is read-only.
+    pub(super) fn try_new_for_filesystem(fs: FileSystemHandle) -> Result<Self, Errno> {
+        fs.writers.try_acquire()?;
+        Ok(Self { target: MountWriteGuardTarget::FileSystem(fs) })
+    }
+}
+
+impl Drop for MountWriteGuard {
+    fn drop(&mut self) {
+        match &self.target {
+            MountWriteGuardTarget::Mount(mount) => {
+                // Release the per-mount counter before the superblock counter (the reverse of
+                // acquisition order) so that observing `fs.writers == 0` guarantees
+                // `mount.writers == 0` for every mount of `fs`.
+                mount.writers.release();
+                mount.fs.writers.release();
+            }
+            MountWriteGuardTarget::FileSystem(fs) => {
+                fs.writers.release();
+            }
+        }
+    }
+}
 
 /// Public representation of the mount options.
 #[derive(Clone, Debug)]
@@ -337,6 +386,17 @@ impl MountInfo {
             return error!(EROFS);
         }
         Ok(())
+    }
+
+    /// Acquires a [`MountWriteGuard`] if this `MountInfo` refers to a mounted filesystem.
+    ///
+    /// Returns `Ok(None)` for detached or anonymous nodes not associated with a mount, or
+    /// `Err(EROFS)` if either the mount or its backing filesystem is read-only.
+    pub fn try_add_writer(&self) -> Result<Option<MountWriteGuard>, Errno> {
+        match &self.handle {
+            Some(mount) => mount.try_add_writer().map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Checks whether this `MountInfo` represents an executable file system mount.
@@ -552,14 +612,14 @@ impl Mount {
     fn new_with_root(root: DirEntryHandle, flags: MountpointFlags) -> MountHandle {
         let fs = root.node.fs();
         let kernel = fs.kernel.upgrade().expect("can't create mount without kernel");
+        let mount_flags = flags & MountpointFlags::STORED_ON_MOUNT;
         Arc::new(Self {
             id: kernel.get_next_mount_id(),
-            flags: LockGuarded::new(AtomicU32::new(
-                (flags & MountpointFlags::STORED_ON_MOUNT).bits(),
-            )),
+            flags: LockGuarded::new(AtomicU32::new(mount_flags.bits())),
             flags_lock: Default::default(),
             root,
             active_client_counter: Default::default(),
+            writers: WriteCounter::new(mount_flags.contains(MountpointFlags::RDONLY)),
             fs,
             relations: Default::default(),
         })
@@ -796,9 +856,27 @@ impl Mount {
         self.fs.options.flags.load(Ordering::Acquire)
     }
 
+    /// Acquires a [`MountWriteGuard`] on both this mount's [`FileSystem`] and this [`Mount`].
+    ///
+    /// Fails with `EROFS` if either the backing filesystem or this mount is read-only.
+    pub fn try_add_writer(self: &MountHandle) -> Result<MountWriteGuard, Errno> {
+        if self.writers.is_readonly() {
+            return error!(EROFS);
+        }
+        self.fs.writers.try_acquire()?;
+        if let Err(err) = self.writers.try_acquire() {
+            self.fs.writers.release();
+            return Err(err);
+        }
+        Ok(MountWriteGuard { target: MountWriteGuardTarget::Mount(Arc::clone(self)) })
+    }
+
     /// Updates the `Mount` with the per-mount flags specified in `flags`, while preserving the
     /// existing access-time flag if no access-time flag is set in `flags`.
-    pub fn update_flags(&self, mut flags: MountpointFlags) {
+    ///
+    /// Fails with `EBUSY` if `flags` sets [`MountpointFlags::RDONLY`] while writers are active on
+    /// this mount.
+    pub fn update_flags(&self, mut flags: MountpointFlags) -> Result<(), Errno> {
         let guard = self.flags_lock.lock();
         // Since Linux 3.17, if none of MS_NOATIME, MS_NODIRATIME,
         // MS_RELATIME, or MS_STRICTATIME is specified in mountflags, then
@@ -806,7 +884,15 @@ impl Mount {
         // flags (rather than defaulting to MS_RELATIME).
         flags.default_atime_from(self.mount_flags());
         flags &= MountpointFlags::STORED_ON_MOUNT;
-        self.flags.write(&guard).store(flags.bits(), Ordering::Release);
+        if flags.contains(MountpointFlags::RDONLY) {
+            self.writers.try_set_readonly()?;
+            self.flags.write(&guard).store(flags.bits(), Ordering::Release);
+        } else {
+            // Publish writable flags before unsealing writers so new writers see writable flags.
+            self.flags.write(&guard).store(flags.bits(), Ordering::Release);
+            self.writers.clear_readonly();
+        }
+        Ok(())
     }
 
     /// The number of active clients of this mount.
@@ -841,6 +927,10 @@ impl Mount {
 
     /// Reconfigures the `FileSystem` backing this mount and updates this mount's per-mount flags
     /// from `flags` atomically with respect to concurrent superblock remounts.
+    ///
+    /// Fails with `EBUSY` if `flags` (or the effective flags returned by
+    /// [`FileSystemOps::reconfigure`]) sets `RDONLY` while writers are active on the filesystem;
+    /// also propagates any error returned by [`FileSystemOps::reconfigure`].
     pub fn reconfigure(
         &self,
         current_task: &CurrentTask,
@@ -849,8 +939,7 @@ impl Mount {
     ) -> Result<(), Errno> {
         let (_guard, _fs_flags) =
             self.fs.reconfigure_locked(current_task, flags.file_system_flags(), params)?;
-        self.update_flags(flags.mountpoint_flags());
-        Ok(())
+        self.update_flags(flags.mountpoint_flags())
     }
 
     /// Returns true if there is a submount on top of `dir_entry`.
@@ -1529,24 +1618,25 @@ impl NamespaceNode {
         open_check: impl Into<OpenAccessCheck>,
     ) -> Result<FileHandle, Errno> {
         let open_check = open_check.into();
-        let (ops, write_guard) = self.entry.node.open(current_task, self, open_check)?;
+        let (ops, write_guard, mount_write_guard) =
+            self.entry.node.open(current_task, self, open_check)?;
         FileObject::new_with_write_guard(
             current_task,
             ops,
             self.clone(),
             open_check.open_flags(),
             write_guard,
+            mount_write_guard,
         )
     }
 
-    /// Create or open a node in the file system.
+    /// Creates or opens a node in the file system, returning the existing node if there is one and
+    /// its [`CreationStatus`] (carrying any [`MountWriteGuard`] acquired on creation so callers
+    /// can keep the mount writable across subsequent open steps).
     ///
-    /// Works for any type of node other than a symlink.
-    ///
-    /// Returns the existing node if there is one, and whether the node was created. The existence
-    /// check and the creation happen atomically with respect to other VFS operations on this
-    /// directory.
-    pub fn open_create_node(
+    /// Works for any type of node other than a symlink. The existence check and creation happen
+    /// atomically with respect to other VFS operations on this directory.
+    pub(crate) fn open_create_node(
         &self,
         current_task: &CurrentTask,
         name: &FsStr,
@@ -2276,6 +2366,7 @@ impl NamespaceNode {
     /// `file { open }`. Acquires a [`FileWriteGuardMode::WriteFile`] reservation for the duration
     /// of the truncation so actively executing files fail with `ETXTBSY`.
     pub(crate) fn truncate_after_open(&self, current_task: &CurrentTask) -> Result<(), Errno> {
+        let _mount_write_guard = self.mount.try_add_writer()?;
         self.entry.node.truncate_after_open(current_task)?;
         self.entry.notify_ignoring_excl_unlink(InotifyMask::MODIFY);
         Ok(())
@@ -4047,6 +4138,59 @@ mod test {
                 backing_rw.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
                 Ok(())
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_open_anonymous_holds_filesystem_writer() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let file_node = ns
+                .root()
+                .create_node(&current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create file");
+            let fifo_node = ns
+                .root()
+                .create_node(&current_task, "fifo".into(), mode!(IFIFO, 0o666), DeviceId::NONE)
+                .expect("create fifo");
+
+            // Writable anonymous open holds a filesystem-level writer without bumping the mount's
+            // per-mount writer counter.
+            let anon_writer = file_node
+                .entry
+                .open_anonymous(&current_task, OpenFlags::RDWR)
+                .expect("open_anonymous RDWR");
+            assert_eq!(
+                ns.root_mount.reconfigure(&current_task, MountFlags::RDONLY, &Default::default()),
+                Err(errno!(EBUSY))
+            );
+            assert_eq!(ns.root_mount.update_flags(MountpointFlags::RDONLY), Ok(()));
+            assert_eq!(ns.root_mount.update_flags(MountpointFlags::empty()), Ok(()));
+
+            drop(anon_writer);
+            current_task.trigger_delayed_releaser();
+
+            // Once closed, superblock read-only remount succeeds and blocks new writable anonymous
+            // opens on regular files, while read-only and special-file opens still succeed.
+            assert_eq!(
+                ns.root_mount.reconfigure(&current_task, MountFlags::RDONLY, &Default::default()),
+                Ok(())
+            );
+            assert_eq!(
+                file_node.entry.open_anonymous(&current_task, OpenFlags::RDWR).unwrap_err(),
+                errno!(EROFS)
+            );
+            let _ro = file_node
+                .entry
+                .open_anonymous(&current_task, OpenFlags::RDONLY)
+                .expect("open_anonymous RDONLY");
+            let _fifo = fifo_node
+                .entry
+                .open_anonymous(&current_task, OpenFlags::RDWR | OpenFlags::NONBLOCK)
+                .expect("open_anonymous FIFO");
         })
         .await;
     }

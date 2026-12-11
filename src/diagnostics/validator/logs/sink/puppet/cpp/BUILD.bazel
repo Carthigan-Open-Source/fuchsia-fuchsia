@@ -16,7 +16,6 @@ fx_cc_binary(
     name = "cpp-puppet",
     testonly = True,
     srcs = ["puppet.cc"],
-    gn_output_name = "sink_validator_cpp_puppet",
     deps = [
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",

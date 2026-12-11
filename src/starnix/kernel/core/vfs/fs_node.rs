@@ -19,8 +19,8 @@ use crate::vfs::{
     CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryHandle,
     DirEntryOps, FileObject, FileObjectState, FileOps, FileSystem, FileSystemHandle,
     FileWriteGuardMode, FileWriteGuardRef, FileWriteGuardState, FsLockDepType, FsStr, FsString,
-    MAX_LFS_FILESIZE, MountInfo, NamespaceNode, OPathOps, OpenAccessCheck, PosixAcl,
-    RecordLockCommand, RecordLockOwner, RecordLocks, WeakFileHandle, inotify_hook,
+    MAX_LFS_FILESIZE, MountInfo, MountWriteGuard, NamespaceNode, OPathOps, OpenAccessCheck,
+    PosixAcl, RecordLockCommand, RecordLockOwner, RecordLocks, WeakFileHandle, inotify_hook,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -1630,35 +1630,47 @@ impl FsNode {
         self.ops().create_file_ops(self, current_task, flags)
     }
 
-    /// Opens `self` for `namespace_node`, enforcing open-time permission checks and acquiring a
-    /// [`FileWriteGuardMode::WriteFile`] reservation before calling `open_device()` or
-    /// `create_file_ops()` for writable opens.
+    /// Opens `self` for `namespace_node`, enforcing open-time permission checks and acquiring
+    /// mount writer and [`FileWriteGuardMode::WriteFile`] reservations before calling
+    /// `open_device()` or `create_file_ops()` for writable opens.
     ///
-    /// Callers pass the returned [`FileWriteGuardRef`] into [`FileObject::new_with_write_guard`]
-    /// so `FileObject` adopts the reservation directly without re-acquiring or failing with
-    /// `ETXTBSY` after `FileOps` has already been created.
+    /// Callers pass the returned guards into [`FileObject::new_with_write_guard`] so `FileObject`
+    /// adopts the reservations directly without re-acquiring or failing with `ETXTBSY` / `EROFS`
+    /// after `FileOps` has already been created.
     pub(in crate::vfs) fn open(
         &self,
         current_task: &CurrentTask,
         namespace_node: &NamespaceNode,
         open_check: impl Into<OpenAccessCheck>,
-    ) -> Result<(Box<dyn FileOps>, Option<FileWriteGuardRef<'_>>), Errno> {
+    ) -> Result<(Box<dyn FileOps>, Option<FileWriteGuardRef<'_>>, Option<MountWriteGuard>), Errno>
+    {
         let open_check = open_check.into();
         let flags = open_check.open_flags();
         // If O_PATH is set, there is no need to create a real FileOps because
         // most file operations are disabled.
         if flags.contains(OpenFlags::PATH) {
-            return Ok((Box::new(OPathOps::new()), None));
+            return Ok((Box::new(OPathOps::new()), None, None));
         }
 
-        if let Some(access_check) = open_check.access_check() {
+        let access_check = open_check.access_check();
+        if access_check.is_some() && flags.contains(OpenFlags::NOATIME) {
             // Per open(2), `O_NOATIME` requires the caller to own the file or hold `CAP_FOWNER`
             // on all non-`O_PATH` opens, even when `permission_flags` is empty (e.g., access mode
             // 3 / `O_ACCMODE`).
-            if flags.contains(OpenFlags::NOATIME) {
-                self.check_o_noatime_allowed(current_task)?;
-            }
+            self.check_o_noatime_allowed(current_task)?;
+        }
 
+        // Acquire the mount writer guard before `check_access` and `create_file_ops` so
+        // open-time mutations (such as OverlayFS copy-up) cannot race with `MS_REMOUNT |
+        // MS_RDONLY`. Special files (devices, FIFOs, sockets) do not write to the mount and may be
+        // opened for writing on read-only mounts.
+        let mount_write_guard = if flags.can_write() && !self.is_special() {
+            namespace_node.mount.try_add_writer()?
+        } else {
+            None
+        };
+
+        if let Some(access_check) = access_check {
             let permission_flags = access_check.permission_flags();
             if !permission_flags.is_empty() {
                 self.check_access(
@@ -1692,14 +1704,14 @@ impl FsNode {
                     rdev,
                     device_mode,
                 )?;
-                Ok((ops, write_guard))
+                Ok((ops, write_guard, mount_write_guard))
             }
             // UNIX domain sockets can't be opened.
             FileMode::IFSOCK => error!(ENXIO),
             _ => {
                 let write_guard = self.create_write_guard_for_open(flags)?;
                 let ops = self.create_file_ops(current_task, flags)?;
-                Ok((ops, write_guard))
+                Ok((ops, write_guard, mount_write_guard))
             }
         }
     }
@@ -1829,6 +1841,7 @@ impl FsNode {
             "create_node with missing or symlink node type"
         );
 
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -1890,6 +1903,7 @@ impl FsNode {
         name: &FsStr,
         target: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -2018,6 +2032,7 @@ impl FsNode {
         link_behavior: FsNodeLinkBehavior,
         apply_umask: bool,
     ) -> Result<FsNodeHandle, Errno> {
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -2068,6 +2083,7 @@ impl FsNode {
         name: &FsStr,
         child: &FsNodeHandle,
     ) -> Result<FsNodeHandle, Errno> {
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -2143,6 +2159,7 @@ impl FsNode {
         name: &FsStr,
         child: &FsNodeHandle,
     ) -> Result<(), Errno> {
+        let _mount_write_guard = mount.try_add_writer()?;
         // The user must be able to write to the directory; search permission was already
         // verified when looking up `child`.
         self.check_access(
@@ -2222,6 +2239,7 @@ impl FsNode {
         if !self.is_reg() {
             return error!(EINVAL);
         }
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -2717,7 +2735,7 @@ impl FsNode {
         mount: &MountInfo,
         mode: FileMode,
     ) -> Result<(), Errno> {
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
         self.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
             check_owner_or_fowner(current_task, info)?;
             apply_chmod_unchecked(current_task, info, mode);
@@ -2733,7 +2751,7 @@ impl FsNode {
         owner: Option<uid_t>,
         group: Option<gid_t>,
     ) -> Result<(), Errno> {
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
         self.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
             apply_chown(current_task, info, owner, group)
         })?;
@@ -2777,7 +2795,7 @@ impl FsNode {
         if owner == Some(u32::MAX) || group == Some(u32::MAX) {
             return error!(EINVAL);
         }
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
 
         // Pass all explicitly requested flags to `update_attributes` so `check_setattr_access`,
         // `time_status_change`, and `FsNodeOps::update_attributes` run even for no-op updates;
@@ -2907,6 +2925,11 @@ impl FsNode {
     /// Whether this node is a symbolic link.
     pub fn is_lnk(&self) -> bool {
         self.cached_file_mode().is_lnk()
+    }
+
+    /// Whether this node is a special file (device, FIFO, or socket).
+    pub fn is_special(&self) -> bool {
+        self.cached_file_mode().is_special()
     }
 
     pub fn dev(&self) -> DeviceId {
@@ -3144,7 +3167,7 @@ impl FsNode {
         value: &[u8],
         op: XattrOp,
     ) -> Result<(), Errno> {
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
 
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::WRITE)?;
@@ -3172,7 +3195,7 @@ impl FsNode {
         mount: &MountInfo,
         name: &FsStr,
     ) -> Result<(), Errno> {
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
 
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::WRITE)?;
@@ -3369,8 +3392,8 @@ impl FsNode {
         atime: TimeUpdateType,
         mtime: TimeUpdateType,
     ) -> Result<(), Errno> {
-        // If the filesystem is read-only, this always fail.
-        mount.check_readonly_filesystem()?;
+        // If the filesystem is read-only, this always fails.
+        let _mount_write_guard = mount.try_add_writer()?;
 
         let now = matches!((atime, mtime), (TimeUpdateType::Now, TimeUpdateType::Now));
         self.check_access(
@@ -6064,6 +6087,101 @@ mod tests {
                     node.remove_xattr(current_task, &mount, cap_name)
                         .expect("cleanup cap before next killpriv op");
                 }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn check_access_partial_grant_capability_semantics() {
+        spawn_kernel_and_run(async |current_task| {
+            const OWNER_UID: uid_t = 1000;
+            const OWNER_GID: gid_t = 1000;
+
+            let create_owned_node = |name: &str, mode: FileMode| {
+                let node = current_task
+                    .fs()
+                    .root()
+                    .create_node(&current_task, name.into(), mode, DeviceId::NONE)
+                    .expect("create test node");
+                node.entry.node.update_info(|info| {
+                    info.uid = OWNER_UID;
+                    info.gid = OWNER_GID;
+                    info.mode = mode;
+                });
+                node
+            };
+
+            let write_only_file =
+                ("write_only_file", create_owned_node("write_only", mode!(IFREG, 0o200)));
+            let exec_only_file =
+                ("exec_only_file", create_owned_node("exec_only", mode!(IFREG, 0o100)));
+            let other_exec_file =
+                ("other_exec_file", create_owned_node("other_exec", mode!(IFREG, 0o001)));
+            let write_only_dir =
+                ("write_only_dir", create_owned_node("write_only_dir", mode!(IFDIR, 0o200)));
+
+            let check = |node: &NamespaceNode, access: Access| {
+                node.entry.node.check_access(
+                    &current_task,
+                    &node.mount,
+                    access,
+                    CheckAccessReason::InternalPermissionChecks,
+                    node,
+                )
+            };
+
+            // Owner with only CAP_DAC_READ_SEARCH: partial mode grants do not let
+            // CAP_DAC_READ_SEARCH bypass combined masks containing missing bits.
+            let mut read_search_creds = Credentials::with_ids(OWNER_UID, OWNER_GID);
+            read_search_creds.cap_effective = CAP_DAC_READ_SEARCH;
+            current_task.set_creds(read_search_creds);
+
+            let read_search_cases = [
+                (&write_only_file, Access::READ, Ok(())),
+                (&write_only_file, Access::WRITE, Ok(())),
+                (&write_only_file, Access::READ | Access::WRITE, error!(EACCES)),
+                (&write_only_file, Access::WRITE | Access::EXEC, error!(EACCES)),
+                (&exec_only_file, Access::READ, Ok(())),
+                (&exec_only_file, Access::EXEC, Ok(())),
+                (&exec_only_file, Access::READ | Access::EXEC, error!(EACCES)),
+                (&write_only_dir, Access::READ | Access::EXEC, Ok(())),
+                (&write_only_dir, Access::WRITE, Ok(())),
+                (&write_only_dir, Access::READ | Access::WRITE, error!(EACCES)),
+                (&write_only_dir, Access::WRITE | Access::EXEC, error!(EACCES)),
+            ];
+            for ((name, node), access, expected) in read_search_cases {
+                assert_eq!(
+                    check(node, access),
+                    expected,
+                    "CAP_DAC_READ_SEARCH node={name} mode={:?} access={access:?}",
+                    node.entry.node.info().mode,
+                );
+            }
+
+            // Owner with only CAP_DAC_OVERRIDE bypasses RW on regular files, RX/X on files with
+            // any execute bit set (including non-owner `0o001`), and RWX on directories, while
+            // still denying EXEC (alone or combined) on non-executable regular files.
+            let mut override_creds = Credentials::with_ids(OWNER_UID, OWNER_GID);
+            override_creds.cap_effective = CAP_DAC_OVERRIDE;
+            current_task.set_creds(override_creds);
+
+            let override_cases = [
+                (&write_only_file, Access::READ | Access::WRITE, Ok(())),
+                (&write_only_file, Access::EXEC, error!(EACCES)),
+                (&write_only_file, Access::WRITE | Access::EXEC, error!(EACCES)),
+                (&exec_only_file, Access::READ | Access::EXEC, Ok(())),
+                (&other_exec_file, Access::EXEC, Ok(())),
+                (&other_exec_file, Access::READ | Access::EXEC, Ok(())),
+                (&write_only_dir, Access::READ | Access::WRITE | Access::EXEC, Ok(())),
+            ];
+            for ((name, node), access, expected) in override_cases {
+                assert_eq!(
+                    check(node, access),
+                    expected,
+                    "CAP_DAC_OVERRIDE node={name} mode={:?} access={access:?}",
+                    node.entry.node.info().mode,
+                );
             }
         })
         .await;

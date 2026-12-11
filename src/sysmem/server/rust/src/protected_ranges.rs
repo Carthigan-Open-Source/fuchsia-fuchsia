@@ -19,7 +19,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
 use sysmem_protected_ranges_core as pr_core;
 
 /// Represents a half-open byte range `[begin, begin + length)`.
@@ -61,6 +60,7 @@ impl Range {
     }
 
     /// Constructs a range `[begin, end)`. Panics if `end < begin`.
+    #[cfg(test)]
     pub const fn begin_end(begin: u64, end: u64) -> Self {
         Self { begin, length: end - begin }
     }
@@ -93,24 +93,6 @@ impl Range {
     /// Converts from the Lean-verified core [`pr_core::Range`].
     const fn from_core(r: pr_core::Range) -> Self {
         Self::begin_length(r.begin, r.length)
-    }
-}
-
-/// Wrapper ordering non-empty ranges by `(length, begin)`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct RangeByLength(Range);
-
-impl Ord for RangeByLength {
-    fn cmp(&self, other: &Self) -> Ordering {
-        debug_assert!(!self.0.is_empty());
-        debug_assert!(!other.0.is_empty());
-        (self.0.length, self.0.begin).cmp(&(other.0.length, other.0.begin))
-    }
-}
-
-impl PartialOrd for RangeByLength {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -348,8 +330,6 @@ pub trait ProtectedRangesControl {
 /// Checking full inter-op and intra-op invariants is performed by the unit tests (`mini_stress`,
 /// `repro_105541`, `merge_zeroes_gap`) rather than repeated expensive scans in production.
 pub struct ProtectedRanges {
-    // Each range set below is either incrementally updated or bounded by `max_logical_range_count`.
-
     // Ranges the client has requested be protected. Typically page-aligned while
     // `range_granularity` is larger (e.g. 64 KiB). Overlap within `requested_ranges` is forbidden.
     requested_ranges: BTreeSet<Range>,
@@ -361,21 +341,14 @@ pub struct ProtectedRanges {
     // rounds up and the begin of the next rounds down.
     required_ranges: BTreeMap<Range, usize>,
 
-    // Non-overlapping, coalesced set derived incrementally from `required_ranges`.
-    coalesced_required_ranges: BTreeSet<Range>,
+    // Sorted, non-overlapping, maximally coalesced ranges rebuilt from `required_ranges` via
+    // `pr_core::coalesce_sorted_ranges`.
+    coalesced_required_ranges: Vec<pr_core::Range>,
 
-    // Non-overlapping, coalesced interior gaps of `coalesced_required_ranges`, indexed both by
-    // position and by `(length, begin)`. Exterior unused ranges before the first and after the
-    // last range in `coalesced_required_ranges` are free and handled when building `goal_ranges`.
-    interior_unused_ranges: BTreeSet<Range>,
-    interior_unused_ranges_by_length: BTreeSet<RangeByLength>,
-
-    // Current goal set of interior gaps (top `max_logical_range_count - 1` gaps sorted by `begin`).
-    largest_interior_unused_ranges: BTreeSet<Range>,
-
-    // Current optimal set of HW ranges (up to `max_logical_range_count`). `ranges` lags behind
+    // Current optimal set of HW ranges (up to `max_logical_range_count`), rebuilt from
+    // `coalesced_required_ranges` via `pr_core::build_goal_ranges`. `ranges` lags behind
     // `goal_ranges` and advances incrementally via `step_toward_optimal_ranges`.
-    goal_ranges: BTreeSet<Range>,
+    goal_ranges: Vec<pr_core::Range>,
 
     // Current HW protection ranges set via `ProtectedRangesControl`, paired with their pinned
     // memory tokens (`Option<zx::Pmt>`). During a callback to `ProtectedRangesControl`, this holds
@@ -459,11 +432,8 @@ impl ProtectedRanges {
             requested_ranges: BTreeSet::new(),
             requested_bytes: 0,
             required_ranges: BTreeMap::new(),
-            coalesced_required_ranges: BTreeSet::new(),
-            interior_unused_ranges: BTreeSet::new(),
-            interior_unused_ranges_by_length: BTreeSet::new(),
-            largest_interior_unused_ranges: BTreeSet::new(),
-            goal_ranges: BTreeSet::new(),
+            coalesced_required_ranges: Vec::new(),
+            goal_ranges: Vec::new(),
             ranges: BTreeMap::new(),
             ranges_bytes: 0,
             is_dynamic,
@@ -533,7 +503,7 @@ impl ProtectedRanges {
             Range::begin_length(self.base, self.size)
         };
         *self.required_ranges.entry(new_required_range).or_insert(0) += 1;
-        self.propagate_required_ranges_to_goal_ranges(new_required_range);
+        self.propagate_required_ranges_to_goal_ranges();
 
         if !self.fixup_ranges_during_add(control, new_required_range) {
             // When `!is_dynamic`, we won't reach here because pages were never loaned back to
@@ -546,7 +516,7 @@ impl ProtectedRanges {
 
             // Only erase one copy if there are multiple that match.
             remove_one_multiset(&mut self.required_ranges, new_required_range);
-            self.propagate_required_ranges_to_goal_ranges(new_required_range);
+            self.propagate_required_ranges_to_goal_ranges();
             return false;
         }
 
@@ -579,7 +549,7 @@ impl ProtectedRanges {
         let required_range = align_requested_range(range, self.range_granularity);
         // Only erase one copy if there are multiple that match.
         remove_one_multiset(&mut self.required_ranges, required_range);
-        self.propagate_required_ranges_to_goal_ranges(required_range);
+        self.propagate_required_ranges_to_goal_ranges();
         self.fixup_ranges_during_delete(control);
     }
 
@@ -617,26 +587,14 @@ impl ProtectedRanges {
 
     /// `required_ranges` processed to merge overlaps and barely-touching ranges.
     #[cfg(test)]
-    pub fn coalesced_required_ranges(&self) -> &BTreeSet<Range> {
-        &self.coalesced_required_ranges
-    }
-
-    /// Interior gaps of `coalesced_required_ranges`.
-    #[cfg(test)]
-    pub fn interior_unused_ranges(&self) -> &BTreeSet<Range> {
-        &self.interior_unused_ranges
-    }
-
-    /// Largest interior gaps kept uncovered in `goal_ranges`.
-    #[cfg(test)]
-    pub fn largest_interior_unused_ranges(&self) -> &BTreeSet<Range> {
-        &self.largest_interior_unused_ranges
+    pub fn coalesced_required_ranges(&self) -> Vec<Range> {
+        self.coalesced_required_ranges.iter().copied().map(Range::from_core).collect()
     }
 
     /// Current optimal goal ranges.
     #[cfg(test)]
-    pub fn goal_ranges(&self) -> &BTreeSet<Range> {
-        &self.goal_ranges
+    pub fn goal_ranges(&self) -> Vec<Range> {
+        self.goal_ranges.iter().copied().map(Range::from_core).collect()
     }
 
     /// Active HW protection ranges (and their associated PMTs). When called inside a
@@ -721,100 +679,62 @@ impl ProtectedRanges {
         //
         // Before the end of any op, we opportunistically coalesce ranges transiently in `ranges`
         // if we can, so this fixup during add can assume that `ranges` has no touching ranges.
-        if self.ranges.is_empty() {
-            return self.do_op_add_range(control, new_required_range);
-        }
+        //
+        // Preconditions for `pr_core::plan_fixup_add` totality (verified in `fixup_add_spec`):
+        // - `hgoal_cov_new`: `update_goal_ranges` was just called after inserting
+        //   `new_required_range` into `required_ranges`, so `goal_ranges` covers all of
+        //   `new_required_range`.
+        // - `hactive_overlap_goal`: every active range in `self.ranges` covers at least one
+        //   existing required range, which is covered by `goal_ranges`.
+        // - `hno_overshoot`: `new_required_range` is a newly allocated non-overlapping buffer, so
+        //   it cannot span across an existing required range; therefore whenever
+        //   `new_required_range.begin() < r.begin()` for an active range `r` (which ends on a
+        //   required range's end), `new_required_range.end() <= r.end()`.
+        let active_vec: Vec<pr_core::Range> = self.ranges.keys().map(|r| r.to_core()).collect();
+        let plan = pr_core::plan_fixup_add(
+            &active_vec,
+            &self.goal_ranges,
+            new_required_range.to_core(),
+            self.max_logical_range_count as usize,
+        )
+        .expect("plan_fixup_add must return a plan under valid invariants");
 
-        // First range with `begin > new_required_range.begin()`.
-        let probe = Range::begin_length(new_required_range.begin(), u64::MAX);
-        let range_starting_after =
-            self.ranges.range((Bound::Excluded(probe), Bound::Unbounded)).next().map(|(&r, _)| r);
-        let range_starting_at_or_before = self
-            .ranges
-            .range((Bound::Unbounded, Bound::Included(probe)))
-            .next_back()
-            .map(|(&r, _)| r);
-
-        if let Some(prev_range) = range_starting_at_or_before {
-            // Check if covered already.
-            if prev_range.begin() <= new_required_range.begin()
-                && prev_range.end() >= new_required_range.end()
-            {
-                return true;
+        match plan {
+            pr_core::FixupAddPlan::AlreadyCovered => true,
+            pr_core::FixupAddPlan::AddFirst(r) => {
+                self.do_op_add_range(control, Range::from_core(r))
             }
-
-            // `prev_range` can be extended to cover `new_required_range`. We clamp `new_end` to
-            // `next_range.begin()` to avoid creating overlap.
-            //
-            // Invariant: if `next_range.begin() < new_required_range.end()`, then
-            // `new_required_range.end() <= next_range.end()`. Why:
-            // (a) `fixup_ranges_during_delete` maintains the invariant (between ops) that every
-            // range in `ranges` has at least one granularity-sized block of overlap with
-            // `coalesced_required_ranges`.
-            // (b) Because `requested_ranges` has no overlap, `new_required_range` can overlap
-            // pre-existing `coalesced_required_ranges` by at most one granularity-sized block at
-            // each end.
-            // (c) `new_required_range.begin() < next_range.begin()`.
-            // Together (a), (b), and (c) guarantee `new_required_range.end() <= next_range.end()`.
-            let new_begin = prev_range.begin();
-            let mut new_end = new_required_range.end();
-            if let Some(next_range) = range_starting_after {
-                debug_assert!(new_required_range.begin() < next_range.begin());
-                debug_assert!(new_end <= next_range.end());
-                new_end = new_end.min(next_range.begin());
+            pr_core::FixupAddPlan::ExtendEnd(old_r, new_r, _coalesce_next) => {
+                // `do_op_extend_range_end` already calls `try_coalesce_adjacent_active_ranges_at`
+                // at `new_r.end()`.
+                self.do_op_extend_range_end(
+                    control,
+                    Range::from_core(old_r),
+                    Range::from_core(new_r),
+                )
             }
-
-            // Since `RegionBookkeeper` places new allocations as close as possible to a previously
-            // allocated region (best-fit, tie-breaking by lowest base address), extending the
-            // previous range is much more efficient in practice than it would be if ranges were
-            // added completely randomly.
-            // Tests cover adding random ranges for correctness, but efficiency of adding a range
-            // with a large gap after the previous range is not a concern outside of tests.
-            if !self.do_op_extend_range_end(
-                control,
-                prev_range,
-                Range::begin_end(new_begin, new_end),
-            ) {
-                return false;
+            pr_core::FixupAddPlan::Prepend(adjusted, _coalesce_next, merge_pair) => {
+                let adj = Range::from_core(adjusted);
+                if !self.do_op_add_range(control, adj) {
+                    return false;
+                }
+                if let Some((merge_left, merge_right)) = merge_pair {
+                    debug_assert_eq!(self.ranges.len() as u64, self.max_logical_range_count + 1);
+                    debug_assert!(self.ranges.contains_key(&adj));
+                    if !self.do_op_merge_ranges(
+                        control,
+                        Range::from_core(merge_left),
+                        Range::from_core(merge_right),
+                    ) {
+                        // Roll back `do_op_add_range` above (also calls `un_use_range`).
+                        self.do_op_del_range(control, adj);
+                        return false;
+                    }
+                    debug_assert_eq!(self.ranges.len() as u64, self.max_logical_range_count);
+                }
+                true
             }
-
-            // Ensure `ranges` is coalesced between ops.
-            self.try_coalesce_adjacent_active_ranges_at(control, new_end);
-            return true;
         }
-
-        // No prior range exists, so `range_starting_after` must exist (since `ranges` is non-empty).
-        let next_range = range_starting_after.expect("ranges is non-empty with no prior range");
-        // Avoid creating overlap: if `next_range` starts at the last block of `new_required_range`,
-        // trim `new_end` and let `do_op_add_range` coalesce the barely-touching boundary.
-        let new_end = new_required_range.end().min(next_range.begin());
-        let adjusted_range_to_add = Range::begin_end(new_required_range.begin(), new_end);
-
-        // If `new_end == next_range.begin()`, `do_op_add_range` will coalesce so we won't exceed
-        // `max_logical_range_count`. Otherwise, `adjusted_range_to_add` won't be coalesced at
-        // either end (no prior range, gap before `next_range`), so rolling back if a merge fails
-        // below simply deletes `adjusted_range_to_add`.
-        if !self.do_op_add_range(control, adjusted_range_to_add) {
-            return false;
-        }
-
-        if (self.ranges.len() as u64) <= self.max_logical_range_count {
-            return true;
-        }
-        debug_assert_eq!(self.ranges.len() as u64, self.max_logical_range_count + 1);
-        debug_assert!(self.ranges.contains_key(&adjusted_range_to_add));
-
-        // Merge the closest pair of ranges (with a gap covered by `goal_ranges`) to return to
-        // `max_logical_range_count`.
-        let (merge_left, merge_right) = find_best_merge(&self.ranges, &self.goal_ranges)
-            .expect("must have merge candidate when exceeding max_logical_range_count");
-        if !self.do_op_merge_ranges(control, merge_left, merge_right) {
-            // Roll back `do_op_add_range` above (also calls `un_use_range`).
-            self.do_op_del_range(control, adjusted_range_to_add);
-            return false;
-        }
-        debug_assert_eq!(self.ranges.len() as u64, self.max_logical_range_count);
-        true
     }
 
     fn fixup_ranges_during_delete(&mut self, control: &mut impl ProtectedRangesControl) {
@@ -830,9 +750,7 @@ impl ProtectedRanges {
         // (2) Immediately returns those pages to Zircon (even if a later optimization step reuses
         //     them when merging toward `goal_ranges`).
         let active_vec: Vec<pr_core::Range> = self.ranges.keys().map(|r| r.to_core()).collect();
-        let req_vec: Vec<pr_core::Range> =
-            self.coalesced_required_ranges.iter().map(|r| r.to_core()).collect();
-        let keep = pr_core::filter_overlapping_ranges(&active_vec, &req_vec);
+        let keep = pr_core::filter_overlapping_ranges(&active_vec, &self.coalesced_required_ranges);
         let ranges_without_required_overlap: Vec<Range> =
             active_vec.into_iter().filter(|r| !keep.contains(r)).map(Range::from_core).collect();
         for r in ranges_without_required_overlap {
@@ -845,14 +763,25 @@ impl ProtectedRanges {
         control: &mut impl ProtectedRangesControl,
         allow_use_range: bool,
     ) -> bool {
+        // It's fine that checking equality here results in one extra call after the previous call
+        // made the last needed change; short-circuit before allocating `active_vec`.
+        if self.ranges.len() == self.goal_ranges.len()
+            && self.ranges.keys().map(|r| r.to_core()).eq(self.goal_ranges.iter().copied())
+        {
+            return true;
+        }
+
         let active_vec: Vec<pr_core::Range> = self.ranges.keys().map(|r| r.to_core()).collect();
-        let goal_vec: Vec<pr_core::Range> = self.goal_ranges.iter().map(|r| r.to_core()).collect();
         let action = if allow_use_range {
-            pr_core::plan_next_step(&active_vec, &goal_vec, self.max_logical_range_count as usize)
+            pr_core::plan_next_step(
+                &active_vec,
+                &self.goal_ranges,
+                self.max_logical_range_count as usize,
+            )
         } else {
             pr_core::plan_next_step_no_use(
                 &active_vec,
-                &goal_vec,
+                &self.goal_ranges,
                 self.max_logical_range_count as usize,
             )
         };
@@ -880,16 +809,19 @@ impl ProtectedRanges {
                 updated_split,
                 updated_gap,
             )) => {
-                if !allow_use_range {
-                    // Can't do any more immediately during `delete_range` without `use_range`.
-                    return true;
-                }
+                debug_assert!(allow_use_range);
                 if !self.do_op_merge_ranges(
                     control,
                     Range::from_core(first),
                     Range::from_core(second),
                 ) {
-                    // Retry this merge on a later step once memory pressure eases.
+                    // We want to be called again fairly soon to retry this merge. `use_range`
+                    // failed, but should succeed once memory pressure eases; the sooner it
+                    // succeeds, the sooner we can split to loan other pages back to Zircon and
+                    // reach `goal_ranges` (loaning as many pages as possible overall).
+                    // Unfortunately, under tight memory it is still possible to get temporarily
+                    // stuck with too few available pages to play "slider puzzle" toward
+                    // `goal_ranges`.
                     return false;
                 }
                 self.do_op_split_range(
@@ -903,140 +835,110 @@ impl ProtectedRanges {
         }
     }
 
-    fn propagate_required_ranges_to_goal_ranges(&mut self, diff_range: Range) {
-        self.update_coalesced_required_ranges(diff_range);
-        self.update_interior_unused_ranges(diff_range);
-        debug_assert!(
-            self.coalesced_required_ranges.is_empty()
-                || self.interior_unused_ranges.len() + 1 == self.coalesced_required_ranges.len()
-        );
-        self.build_largest_interior_unused_ranges();
-        debug_assert_eq!(
-            self.largest_interior_unused_ranges.len(),
-            ((self.max_logical_range_count - 1) as usize).min(self.interior_unused_ranges.len())
-        );
+    fn propagate_required_ranges_to_goal_ranges(&mut self) {
+        self.update_coalesced_required_ranges();
         self.build_goal_ranges();
-        debug_assert!(
-            self.largest_interior_unused_ranges.is_empty()
-                || self.goal_ranges.len() == self.largest_interior_unused_ranges.len() + 1
-        );
         debug_assert!((self.goal_ranges.len() as u64) <= self.max_logical_range_count);
     }
 
     /// Rebuilds `coalesced_required_ranges` from `required_ranges` using the Lean-verified
     /// [`pr_core::coalesce_sorted_ranges`].
-    fn update_coalesced_required_ranges(&mut self, diff_range: Range) {
-        debug_assert!(!diff_range.is_empty());
+    fn update_coalesced_required_ranges(&mut self) {
         let req_vec: Vec<pr_core::Range> =
             self.required_ranges.keys().map(|r| r.to_core()).collect();
-        self.coalesced_required_ranges.clear();
-        for r in pr_core::coalesce_sorted_ranges(&req_vec) {
-            self.coalesced_required_ranges.insert(Range::from_core(r));
-        }
-    }
-
-    /// Incrementally updates `interior_unused_ranges` and `interior_unused_ranges_by_length` from
-    /// `coalesced_required_ranges`.
-    ///
-    /// Precondition: the protected/unprotected status of aligned blocks in
-    /// `coalesced_required_ranges` outside `diff_range` has not changed since the last update.
-    fn update_interior_unused_ranges(&mut self, diff_range: Range) {
-        // Interior unused ranges are the gaps between adjacent ranges in
-        // `coalesced_required_ranges` (addresses before the first range or after the last range
-        // are exterior unused space, not interior gaps).
-        if self.coalesced_required_ranges.len() < 2 {
-            self.interior_unused_ranges.clear();
-            self.interior_unused_ranges_by_length.clear();
-            return;
-        }
-
-        // `diff_range` is the range that potentially changed in `coalesced_required_ranges` (due
-        // to overlaps in `required_ranges`, some or all of `diff_range` may be unchanged).
-        //
-        // Strategy: carve out and rebuild the affected slice of `interior_unused_ranges`,
-        // expanding `rebuild_begin` and `rebuild_end` to include the adjacent surviving ranges
-        // before (`end <= diff_range.begin()`) and after (`begin >= diff_range.end()`). Expanding
-        // to those neighboring ranges accounts for `interior_unused_ranges` being the inverse of
-        // `coalesced_required_ranges`: a newly added range can create a new interior gap, and a
-        // deleted range can merge two adjacent gaps or turn a previously-interior gap exterior.
-
-        let (first_overlap, end_after) =
-            potential_overlaps_bounds_set(diff_range, &self.coalesced_required_ranges);
-
-        // Expand `rebuild_begin` back by one range to include the range before any gap overlapping
-        // `diff_range`.
-        let rebuild_begin = match first_overlap {
-            Some(first) => {
-                self.coalesced_required_ranges.range(..first).next_back().copied().unwrap_or(first)
-            }
-            None => *self.coalesced_required_ranges.last().unwrap(),
-        };
-        let first_coalesced = *self.coalesced_required_ranges.first().unwrap();
-        let maybe_carve_begin =
-            if rebuild_begin == first_coalesced { None } else { Some(rebuild_begin.end()) };
-
-        // Expand `rebuild_end` to include the first range with `begin >= diff_range.end()`.
-        let maybe_carve_end = end_after.map(|r| r.begin());
-        let rebuild_upper = match end_after {
-            Some(e) => Bound::Included(e),
-            None => Bound::Unbounded,
-        };
-
-        // Remove all `interior_unused_ranges` covered by `[carve_begin, carve_end)`.
-        if !self.interior_unused_ranges.is_empty() {
-            let carve_begin = maybe_carve_begin
-                .unwrap_or_else(|| self.interior_unused_ranges.first().unwrap().begin());
-            let carve_end = maybe_carve_end
-                .unwrap_or_else(|| self.interior_unused_ranges.last().unwrap().end());
-            if carve_begin < carve_end {
-                let carve_range = Range::begin_end(carve_begin, carve_end);
-                let to_remove: Vec<Range> =
-                    potential_overlaps_set(carve_range, &self.interior_unused_ranges).collect();
-                for r in to_remove {
-                    debug_assert!(is_covered_by(r, carve_range));
-                    self.interior_unused_ranges_by_length.remove(&RangeByLength(r));
-                    self.interior_unused_ranges.remove(&r);
-                }
-            }
-        }
-
-        // Rebuild gaps implied by `[rebuild_begin, rebuild_upper]`.
-        let mut prev_end: Option<u64> = None;
-        for &r in
-            self.coalesced_required_ranges.range((Bound::Included(rebuild_begin), rebuild_upper))
-        {
-            if let Some(pe) = prev_end {
-                let gap = Range::begin_end(pe, r.begin());
-                self.interior_unused_ranges.insert(gap);
-                self.interior_unused_ranges_by_length.insert(RangeByLength(gap));
-            }
-            prev_end = Some(r.end());
-        }
-
-        // No coalescing is needed: expanding to the adjacent surviving ranges ensured we carved
-        // out complete ranges from `interior_unused_ranges` in their entirety, and the rebuilt
-        // gaps cannot touch each other or any untouched prior/subsequent gap.
-    }
-
-    fn build_largest_interior_unused_ranges(&mut self) {
-        // Top (up to) `max_logical_range_count - 1` largest gaps, sorted by position.
-        self.largest_interior_unused_ranges.clear();
-        let ranges_to_use = ((self.max_logical_range_count - 1) as usize)
-            .min(self.interior_unused_ranges_by_length.len());
-        for &RangeByLength(gap) in
-            self.interior_unused_ranges_by_length.iter().rev().take(ranges_to_use)
-        {
-            self.largest_interior_unused_ranges.insert(gap);
-        }
+        self.coalesced_required_ranges = pr_core::coalesce_sorted_ranges(&req_vec);
     }
 
     fn build_goal_ranges(&mut self) {
-        self.goal_ranges.clear();
-        let req_vec: Vec<pr_core::Range> =
-            self.coalesced_required_ranges.iter().map(|r| r.to_core()).collect();
-        for g in pr_core::build_goal_ranges(&req_vec, self.max_logical_range_count as usize) {
-            self.goal_ranges.insert(Range::from_core(g));
+        self.goal_ranges = pr_core::build_goal_ranges(
+            &self.coalesced_required_ranges,
+            self.max_logical_range_count as usize,
+        );
+    }
+
+    /// Executes a Lean-verified [`pr_core::HwOp`] sequence emitted by `pr_core::emit_op_*`,
+    /// preserving the callback "before"/"after" `self.ranges` contract and PMT ownership.
+    ///
+    /// Returns `false` if a leading [`pr_core::HwOp::UseRange`] fails (before any HW mutation).
+    fn execute_hw_ops(
+        &mut self,
+        control: &mut impl ProtectedRangesControl,
+        ops: &[pr_core::HwOp],
+    ) -> bool {
+        let mut pending_adds: BTreeMap<Range, Option<zx::Pmt>> = BTreeMap::new();
+        let mut pending_removes: Vec<Range> = Vec::new();
+        let mut committed = false;
+
+        let commit_pending = |this: &mut Self,
+                              pending_adds: &mut BTreeMap<Range, Option<zx::Pmt>>,
+                              pending_removes: &mut Vec<Range>,
+                              committed: &mut bool| {
+            if *committed {
+                return;
+            }
+            *committed = true;
+            for old_r in pending_removes.drain(..) {
+                this.ranges_bytes -= old_r.length();
+                let removed = this.ranges.remove(&old_r);
+                debug_assert!(removed.is_some());
+            }
+            for (new_r, pmt) in std::mem::take(pending_adds) {
+                this.ranges_bytes += new_r.length();
+                let prev = this.ranges.insert(new_r, pmt);
+                debug_assert!(prev.is_none());
+            }
+        };
+
+        for &op in ops {
+            match op {
+                pr_core::HwOp::UseRange(r) => {
+                    debug_assert!(
+                        pending_adds.is_empty() && pending_removes.is_empty() && !committed
+                    );
+                    if !control.use_range(self, Range::from_core(r)) {
+                        return false;
+                    }
+                }
+                pr_core::HwOp::AddProtectedRange(r) => {
+                    debug_assert!(!committed);
+                    let range = Range::from_core(r);
+                    let pmt = control.add_protected_range(self, range);
+                    let prev = pending_adds.insert(range, pmt);
+                    debug_assert!(prev.is_none());
+                }
+                pr_core::HwOp::ModProtectedRange(old_r, new_r) => {
+                    debug_assert!(!committed);
+                    let old_range = Range::from_core(old_r);
+                    let new_range = Range::from_core(new_r);
+                    let old_pmt = self.ranges.get_mut(&old_range).unwrap().take();
+                    pending_removes.push(old_range);
+                    let new_pmt = control.mod_protected_range(self, old_range, old_pmt, new_range);
+                    let prev = pending_adds.insert(new_range, new_pmt);
+                    debug_assert!(prev.is_none());
+                }
+                pr_core::HwOp::DelProtectedRange(r) => {
+                    debug_assert!(!committed);
+                    let range = Range::from_core(r);
+                    let pmt = if let Some(temp_pmt) = pending_adds.remove(&range) {
+                        temp_pmt
+                    } else {
+                        pending_removes.push(range);
+                        self.ranges.get_mut(&range).unwrap().take()
+                    };
+                    control.del_protected_range(self, range, pmt);
+                }
+                pr_core::HwOp::UnUseRange(r) => {
+                    commit_pending(self, &mut pending_adds, &mut pending_removes, &mut committed);
+                    control.un_use_range(self, Range::from_core(r));
+                }
+                pr_core::HwOp::ZeroProtectedSubRange(r) => {
+                    commit_pending(self, &mut pending_adds, &mut pending_removes, &mut committed);
+                    control.zero_protected_sub_range(self, true, Range::from_core(r));
+                }
+            }
         }
+        commit_pending(self, &mut pending_adds, &mut pending_removes, &mut committed);
+        true
     }
 
     // Each `do_op_*` method starts with `ranges` non-overlapping and coalesced, and restores that
@@ -1063,16 +965,9 @@ impl ProtectedRanges {
 
     fn do_op_del_range(&mut self, control: &mut impl ProtectedRangesControl, old_range: Range) {
         debug_assert!(self.ranges.contains_key(&old_range));
-        // Take the PMT before calling `del_protected_range`, leaving `old_range` in `self.ranges`
-        // during the callback so `pr.ranges()` reflects the "before" state.
-        let old_pmt = self.ranges.get_mut(&old_range).unwrap().take();
-        control.del_protected_range(self, old_range, old_pmt);
-
-        self.ranges_bytes -= old_range.length();
-        let removed = self.ranges.remove(&old_range);
-        debug_assert!(removed.is_some());
-
-        control.un_use_range(self, old_range);
+        let ops = pr_core::emit_op_del_range(old_range.to_core());
+        let ok = self.execute_hw_ops(control, &ops);
+        debug_assert!(ok);
     }
 
     fn do_op_shorten_range(
@@ -1083,9 +978,9 @@ impl ProtectedRanges {
     ) {
         // The caller can ask for a shorten where `new_range` is still in active use (ongoing
         // protected DMA to/from `new_range`). To avoid disrupting ongoing DMA to/from `new_range`,
-        // we create `temp_range` covering the portion of `old_range` that is going away, delaying
-        // any TEE zeroing until the final `del_protected_range(temp_range)` when no other range
-        // overlaps `temp_range`.
+        // `emit_op_shorten_range` creates `temp_range` covering the portion of `old_range` that is
+        // going away, delaying any TEE zeroing until the final `del_protected_range(temp_range)`
+        // when no other range overlaps `temp_range`.
         //
         // Precondition: this method is only called when there is guaranteed to be no ongoing DMA
         // to/from `temp_range`.
@@ -1100,54 +995,13 @@ impl ProtectedRanges {
                 >= if self.is_mod_available { 1 } else { 2 }
         );
 
-        let temp_range = if old_range.begin() == new_range.begin() {
-            Range::begin_end(new_range.end(), old_range.end())
-        } else {
-            Range::begin_end(old_range.begin(), new_range.begin())
-        };
-        let temp_pmt = control.add_protected_range(self, temp_range);
-        let new_pmt = if self.is_mod_available {
-            let old_pmt = self.ranges.get_mut(&old_range).unwrap().take();
-            control.mod_protected_range(self, old_range, old_pmt, new_range)
-        } else {
-            let new_pmt = control.add_protected_range(self, new_range);
-            let old_pmt = self.ranges.get_mut(&old_range).unwrap().take();
-            control.del_protected_range(self, old_range, old_pmt);
-            new_pmt
-        };
-        control.del_protected_range(self, temp_range, temp_pmt);
-
-        self.ranges_bytes -= old_range.length();
-        self.ranges.remove(&old_range);
-        self.ranges_bytes += new_range.length();
-        self.ranges.insert(new_range, new_pmt);
-
-        control.un_use_range(self, temp_range);
-    }
-
-    /// Merges two active hardware ranges (`first_range` and `second_range`) into `new_range`,
-    /// using `mod_protected_range` when available to avoid needing an extra hardware slot.
-    fn merge_hw_ranges(
-        &mut self,
-        control: &mut impl ProtectedRangesControl,
-        first_range: Range,
-        second_range: Range,
-        new_range: Range,
-    ) -> Option<zx::Pmt> {
-        if self.is_mod_available {
-            let first_pmt = self.ranges.get_mut(&first_range).unwrap().take();
-            let new_pmt = control.mod_protected_range(self, first_range, first_pmt, new_range);
-            let second_pmt = self.ranges.get_mut(&second_range).unwrap().take();
-            control.del_protected_range(self, second_range, second_pmt);
-            new_pmt
-        } else {
-            let new_pmt = control.add_protected_range(self, new_range);
-            let first_pmt = self.ranges.get_mut(&first_range).unwrap().take();
-            control.del_protected_range(self, first_range, first_pmt);
-            let second_pmt = self.ranges.get_mut(&second_range).unwrap().take();
-            control.del_protected_range(self, second_range, second_pmt);
-            new_pmt
-        }
+        let ops = pr_core::emit_op_shorten_range(
+            old_range.to_core(),
+            new_range.to_core(),
+            self.is_mod_available,
+        );
+        let ok = self.execute_hw_ops(control, &ops);
+        debug_assert!(ok);
     }
 
     fn do_op_merge_ranges(
@@ -1165,27 +1019,15 @@ impl ProtectedRanges {
             self.max_range_count - self.max_logical_range_count
                 >= if self.is_mod_available { 0 } else { 1 }
         );
-
-        let gap_going_away = Range::begin_end(first_range.end(), second_range.begin());
-        if !control.use_range(self, gap_going_away) {
-            return false;
-        }
-
-        let new_range = Range::begin_end(first_range.begin(), second_range.end());
-        let new_pmt = self.merge_hw_ranges(control, first_range, second_range, new_range);
-
-        self.ranges_bytes -= first_range.length();
-        self.ranges.remove(&first_range);
-        self.ranges_bytes -= second_range.length();
-        self.ranges.remove(&second_range);
-        self.ranges_bytes += new_range.length();
-        self.ranges.insert(new_range, new_pmt);
-
         debug_assert!(self.is_dynamic);
-        if self.is_dynamic {
-            control.zero_protected_sub_range(self, true, gap_going_away);
-        }
-        true
+
+        let ops = pr_core::emit_op_merge_ranges(
+            first_range.to_core(),
+            second_range.to_core(),
+            self.is_mod_available,
+            self.is_dynamic,
+        );
+        self.execute_hw_ops(control, &ops)
     }
 
     fn do_op_split_range(
@@ -1195,10 +1037,10 @@ impl ProtectedRanges {
         new_gap_to_stop_using: Range,
     ) {
         // Both `new_left_range` and `new_right_range` may still have ongoing protected DMA, while
-        // `new_gap_to_stop_using` is guaranteed to have no ongoing DMA. We temporarily add
-        // `new_gap_to_stop_using` as a protected range before modifying or deleting
-        // `range_to_split` so that 100% of `range_to_split` is covered by overlapping ranges
-        // during the mod/del - preventing the TEE from zeroing or restricting permissions on
+        // `new_gap_to_stop_using` is guaranteed to have no ongoing DMA. `emit_op_split_range`
+        // temporarily adds `new_gap_to_stop_using` as a protected range before modifying or
+        // deleting `range_to_split` so that 100% of `range_to_split` is covered by overlapping
+        // ranges during the mod/del - preventing the TEE from zeroing or restricting permissions on
         // `range_to_split` and disrupting DMA in `new_left_range` / `new_right_range`. TEE
         // zeroing is deferred to the final `del_protected_range(new_gap_to_stop_using)`, at which
         // point the gap is disjoint from all active ranges.
@@ -1212,31 +1054,13 @@ impl ProtectedRanges {
                 >= if self.is_mod_available { 1 } else { 2 }
         );
 
-        let new_left_range =
-            Range::begin_end(range_to_split.begin(), new_gap_to_stop_using.begin());
-        let new_right_range = Range::begin_end(new_gap_to_stop_using.end(), range_to_split.end());
-
-        let left_pmt = control.add_protected_range(self, new_left_range);
-        let gap_pmt = control.add_protected_range(self, new_gap_to_stop_using);
-        let right_pmt = if self.is_mod_available {
-            let split_pmt = self.ranges.get_mut(&range_to_split).unwrap().take();
-            control.mod_protected_range(self, range_to_split, split_pmt, new_right_range)
-        } else {
-            let right_pmt = control.add_protected_range(self, new_right_range);
-            let split_pmt = self.ranges.get_mut(&range_to_split).unwrap().take();
-            control.del_protected_range(self, range_to_split, split_pmt);
-            right_pmt
-        };
-        control.del_protected_range(self, new_gap_to_stop_using, gap_pmt);
-
-        self.ranges_bytes -= range_to_split.length();
-        self.ranges.remove(&range_to_split);
-        self.ranges_bytes += new_left_range.length();
-        self.ranges.insert(new_left_range, left_pmt);
-        self.ranges_bytes += new_right_range.length();
-        self.ranges.insert(new_right_range, right_pmt);
-
-        control.un_use_range(self, new_gap_to_stop_using);
+        let ops = pr_core::emit_op_split_range(
+            range_to_split.to_core(),
+            new_gap_to_stop_using.to_core(),
+            self.is_mod_available,
+        );
+        let ok = self.execute_hw_ops(control, &ops);
+        debug_assert!(ok);
     }
 
     fn do_op_extend_range_end(
@@ -1247,21 +1071,13 @@ impl ProtectedRanges {
     ) -> bool {
         debug_assert_eq!(old_range.begin(), new_range.begin());
         debug_assert!(new_range.end() > old_range.end());
-        if !control.use_range(self, Range::begin_end(old_range.end(), new_range.end())) {
-            return false;
-        }
         // Since we're only extending the end of a range, deleting `old_range` after adding
         // `new_range` does not need to zero any blocks, so the TEE won't disrupt DMA permissions.
         // Using add/del here uses only 1 transient range (<= 2), so no reason to use mod here.
-        let new_pmt = control.add_protected_range(self, new_range);
-        let old_pmt = self.ranges.get_mut(&old_range).unwrap().take();
-        control.del_protected_range(self, old_range, old_pmt);
-
-        self.ranges_bytes -= old_range.length();
-        self.ranges.remove(&old_range);
-        self.ranges_bytes += new_range.length();
-        self.ranges.insert(new_range, new_pmt);
-
+        let ops = pr_core::emit_op_extend_range_end(old_range.to_core(), new_range.to_core());
+        if !self.execute_hw_ops(control, &ops) {
+            return false;
+        }
         self.try_coalesce_adjacent_active_ranges_at(control, new_range.end());
         true
     }
@@ -1291,13 +1107,16 @@ impl ProtectedRanges {
             return;
         }
 
-        let new_range = Range::begin_end(first_block.begin(), second_block.end());
         // Since we use this in the `add_range` path and may already be at
-        // `max_logical_range_count + 1`, we use `mod_protected_range` when available.
-        let new_pmt = self.merge_hw_ranges(control, first_block, second_block, new_range);
-        self.ranges.remove(&first_block);
-        self.ranges.remove(&second_block);
-        self.ranges.insert(new_range, new_pmt);
+        // `max_logical_range_count + 1`, `emit_op_coalesce_adjacent` uses `mod_protected_range`
+        // when available.
+        let ops = pr_core::emit_op_coalesce_adjacent(
+            first_block.to_core(),
+            second_block.to_core(),
+            self.is_mod_available,
+        );
+        let ok = self.execute_hw_ops(control, &ops);
+        debug_assert!(ok);
     }
 }
 
@@ -1321,11 +1140,6 @@ fn is_any_internal_overlap(ranges: &BTreeSet<Range>) -> bool {
     false
 }
 
-/// Returns `true` if `a` is completely covered by `b`.
-fn is_covered_by(a: Range, b: Range) -> bool {
-    pr_core::is_covered_by(a.to_core(), b.to_core())
-}
-
 fn align_requested_range(range: Range, alignment: u64) -> Range {
     Range::from_core(
         pr_core::align_requested_range(range.to_core(), alignment)
@@ -1333,77 +1147,12 @@ fn align_requested_range(range: Range, alignment: u64) -> Range {
     )
 }
 
-/// Returns `(first_ge_overlap, first_begin_ge_end)` bounding all ranges in `ranges` that may
-/// overlap `range`.
-///
-/// `first_ge_overlap` is the first range in `ranges` with `r.end() > range.begin()` (or `None` if
-/// all ranges end at or before `range.begin()`), relying on `ranges` either being non-overlapping
-/// or satisfying the `required_ranges` monotonic-end invariant
-/// `(a.begin() <= b.begin()) == (a.end() <= b.end())`.
-/// `first_begin_ge_end` is the first range with `r.begin() >= range.end()` (or `None`).
-/// Walks `predecessors` (in descending order of `begin`) to find the earliest range whose `end()`
-/// extends past `begin`.
-fn find_earliest_overlapping_predecessor(
-    predecessors: impl Iterator<Item = Range>,
-    begin: u64,
-) -> Option<Range> {
-    let mut start_before = None;
-    for r in predecessors {
-        if r.end() > begin {
-            start_before = Some(r);
-        } else {
-            break;
-        }
-    }
-    start_before
-}
-
-fn potential_overlaps_bounds_set(
-    range: Range,
-    ranges: &BTreeSet<Range>,
-) -> (Option<Range>, Option<Range>) {
-    let probe_begin = Range::begin_length(range.begin(), 0);
-    let start_before = find_earliest_overlapping_predecessor(
-        ranges.range(..probe_begin).rev().copied(),
-        range.begin(),
-    );
-    let first_overlap = start_before.or_else(|| ranges.range(probe_begin..).next().copied());
-    let first_begin_ge_end = ranges.range(Range::begin_length(range.end(), 0)..).next().copied();
-    (first_overlap, first_begin_ge_end)
-}
-
-fn potential_overlaps_set<'a>(
-    range: Range,
-    ranges: &'a BTreeSet<Range>,
-) -> impl DoubleEndedIterator<Item = Range> + 'a {
-    let probe_begin = Range::begin_length(range.begin(), 0);
-    let start_before = find_earliest_overlapping_predecessor(
-        ranges.range(..probe_begin).rev().copied(),
-        range.begin(),
-    );
-    let lower = match start_before {
-        Some(r) => Bound::Included(r),
-        None => Bound::Included(probe_begin),
-    };
-    let upper = Bound::Excluded(Range::begin_length(range.end(), 0));
-    ranges.range((lower, upper)).copied()
-}
-
-fn find_best_merge<V>(
-    old_ranges: &BTreeMap<Range, V>,
-    new_ranges: &BTreeSet<Range>,
-) -> Option<(Range, Range)> {
-    let old_vec: Vec<pr_core::Range> = old_ranges.keys().map(|r| r.to_core()).collect();
-    let new_vec: Vec<pr_core::Range> = new_ranges.iter().map(|r| r.to_core()).collect();
-    pr_core::find_best_merge(&old_vec, &new_vec)
-        .map(|(prev, next)| (Range::from_core(prev), Range::from_core(next)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::rngs::StdRng;
     use rand::{RngExt as _, SeedableRng as _};
+    use std::ops::Bound;
 
     fn check_no_overlap(ranges: impl IntoIterator<Item = Range>) {
         let mut prev_end: Option<u64> = None;
@@ -1612,19 +1361,22 @@ mod tests {
                 prev_end = Some(lower_range.end());
             }
 
+            let coalesced = pr.coalesced_required_ranges();
+            let goal = pr.goal_ranges();
+            let interior_gaps: Vec<Range> =
+                coalesced.windows(2).map(|w| Range::begin_end(w[0].end(), w[1].begin())).collect();
+
             check_no_overlap(pr.requested_ranges().iter().copied());
             // `required_ranges` is allowed to have overlap.
-            check_no_overlap_and_coalesced(pr.coalesced_required_ranges().iter().copied());
-            check_no_overlap_and_coalesced(pr.interior_unused_ranges().iter().copied());
-            check_no_overlap_and_coalesced(pr.largest_interior_unused_ranges().iter().copied());
-            check_no_overlap_and_coalesced(pr.goal_ranges().iter().copied());
+            check_no_overlap_and_coalesced(coalesced.iter().copied());
+            check_no_overlap_and_coalesced(interior_gaps.iter().copied());
+            check_no_overlap_and_coalesced(goal.iter().copied());
             check_no_overlap_and_coalesced(pr.ranges().keys().copied());
 
             self.check_aligned(pr.required_ranges().keys().copied());
-            self.check_aligned(pr.coalesced_required_ranges().iter().copied());
-            self.check_aligned(pr.interior_unused_ranges().iter().copied());
-            self.check_aligned(pr.largest_interior_unused_ranges().iter().copied());
-            self.check_aligned(pr.goal_ranges().iter().copied());
+            self.check_aligned(coalesced.iter().copied());
+            self.check_aligned(interior_gaps.iter().copied());
+            self.check_aligned(goal.iter().copied());
             self.check_aligned(pr.ranges().keys().copied());
         }
 

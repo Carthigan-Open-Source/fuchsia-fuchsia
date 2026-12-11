@@ -4,6 +4,8 @@
 
 #![recursion_limit = "256"]
 
+mod slot_pool;
+
 use fidl::endpoints::Proxy as _;
 use fidl_fuchsia_hardware_adb as fadb;
 use fuchsia_async as fasync;
@@ -61,21 +63,53 @@ const ADB_DIRECTORY: &str = "/svc/fuchsia.hardware.adb.Service";
 
 // How long to keep Starnix awake after an ADB interaction. If no ADB reads or
 // writes occur within this time period, Starnix will be allowed to suspend.
-const ADB_INTERACTION_TIMEOUT: zx::Duration<zx::MonotonicTimeline> = zx::Duration::from_seconds(2);
+pub(crate) const ADB_INTERACTION_TIMEOUT: zx::Duration<zx::MonotonicTimeline> =
+    zx::Duration::from_seconds(2);
 
-#[derive(Default)]
-struct PendingResult<T: Default> {
-    event: Arc<InterruptibleEvent>,
-    result: LockDepMutex<Option<Result<T, Errno>>, FunctionFsResultLock>,
+enum PendingState<T> {
+    Waiting,
+    Ready(Result<T, Errno>),
+    Cancelled,
 }
 
-impl<T: Default> PendingResult<T> {
-    fn set_result(&self, res: Result<T, Errno>) {
-        let mut result = self.result.lock();
-        debug_assert!(result.is_none(), "PendingResult set more than once");
+pub(crate) struct PendingResult<T> {
+    pub(crate) event: Arc<InterruptibleEvent>,
+    state: LockDepMutex<PendingState<T>, FunctionFsResultLock>,
+}
 
-        result.replace(res);
-        self.event.notify();
+impl<T> Default for PendingResult<T> {
+    fn default() -> Self {
+        Self { event: InterruptibleEvent::new(), state: LockDepMutex::new(PendingState::Waiting) }
+    }
+}
+
+impl<T> PendingResult<T> {
+    pub(crate) fn try_deliver(&self, res: Result<T, Errno>) -> bool {
+        let mut state = self.state.lock();
+        if matches!(*state, PendingState::Waiting) {
+            *state = PendingState::Ready(res);
+            drop(state);
+            self.event.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn take_or_cancel(&self, wait_result: Result<(), Errno>) -> Result<T, Errno> {
+        let prev = std::mem::replace(&mut *self.state.lock(), PendingState::Cancelled);
+        match prev {
+            PendingState::Ready(res) => res,
+            PendingState::Waiting => {
+                wait_result?;
+                error!(EINTR)
+            }
+            PendingState::Cancelled => {
+                debug_assert!(false, "PendingResult::take_or_cancel called more than once");
+                wait_result?;
+                error!(EINTR)
+            }
+        }
     }
 }
 
@@ -355,7 +389,7 @@ async fn handle_adb(
                     }
                 };
 
-                pending.set_result(response);
+                let _ = pending.try_deliver(response);
             })
             .await;
     }
@@ -412,7 +446,7 @@ async fn handle_adb(
                     .await
                     .expect("Should be able to send timeout");
 
-                pending.set_result(response);
+                let _ = pending.try_deliver(response);
             })
             .await;
     }
@@ -571,7 +605,7 @@ async fn connect_to_device(
 
         let timer =
             fasync::Timer::new(zx::MonotonicInstant::after(zx::Duration::from_seconds(5))).fuse();
-        let start_fut = device_proxy.start_adb(server_end).fuse();
+        let start_fut = device_proxy.start_adb(server_end, None, None).fuse();
         pin_mut!(timer, start_fut);
         let start_ok = futures::select! {
             res = start_fut => matches!(res, Ok(Ok(()))),
@@ -896,10 +930,8 @@ impl FunctionFsRootDir {
             return error!(ENODEV);
         }
 
-        current_task.block_until(guard, zx::MonotonicInstant::INFINITE)?;
-
-        let mut result = pending.result.lock();
-        result.take().ok_or_else(|| errno!(EINTR))?
+        let wait_result = current_task.block_until(guard, zx::MonotonicInstant::INFINITE);
+        pending.take_or_cancel(wait_result)
     }
 
     fn read(&self, current_task: &CurrentTask, file: &FileObject) -> Result<Vec<u8>, Errno> {
@@ -925,10 +957,8 @@ impl FunctionFsRootDir {
             return error!(ENODEV);
         }
 
-        current_task.block_until(guard, zx::MonotonicInstant::INFINITE)?;
-
-        let mut result = pending.result.lock();
-        result.take().ok_or_else(|| errno!(EINTR))?
+        let wait_result = current_task.block_until(guard, zx::MonotonicInstant::INFINITE);
+        pending.take_or_cancel(wait_result)
     }
 }
 
@@ -1592,18 +1622,18 @@ mod tests {
                 ),
             ) = futures::join!(adb_fut, driver_fut);
 
-            assert_eq!(read_ok.result.lock().take(), Some(Ok(vec![1, 2, 3, 4])));
-            assert_eq!(read_io_err.result.lock().take(), Some(error!(EINVAL)));
+            assert_eq!(read_ok.take_or_cancel(Ok(())), Ok(vec![1, 2, 3, 4]));
+            assert_eq!(read_io_err.take_or_cancel(Ok(())), error!(EINVAL));
             for pending in read_shutdown_errs {
-                assert_eq!(pending.result.lock().take(), Some(error!(ESHUTDOWN)));
+                assert_eq!(pending.take_or_cancel(Ok(())), error!(ESHUTDOWN));
             }
-            assert_eq!(write_ok.result.lock().take(), Some(Ok(5)));
-            assert_eq!(write_io_err.result.lock().take(), Some(error!(EINVAL)));
+            assert_eq!(write_ok.take_or_cancel(Ok(())), Ok(5));
+            assert_eq!(write_io_err.take_or_cancel(Ok(())), error!(EINVAL));
             for pending in write_shutdown_errs {
-                assert_eq!(pending.result.lock().take(), Some(error!(ESHUTDOWN)));
+                assert_eq!(pending.take_or_cancel(Ok(())), error!(ESHUTDOWN));
             }
-            assert_eq!(read_closed.result.lock().take(), Some(error!(ESHUTDOWN)));
-            assert_eq!(write_closed.result.lock().take(), Some(error!(ESHUTDOWN)));
+            assert_eq!(read_closed.take_or_cancel(Ok(())), error!(ESHUTDOWN));
+            assert_eq!(write_closed.take_or_cancel(Ok(())), error!(ESHUTDOWN));
 
             assert_data_tree!(inspector, root: {
                 "usb-functionfs": {
@@ -1969,5 +1999,35 @@ mod tests {
         assert!(!rootdir.state.lock().has_input_output_endpoints);
         assert!(!rootdir.state.lock().is_online);
         assert_eq!(rootdir.state.lock().control_resets, 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_pending_result_cancel_rejects_late_delivery() {
+        let pending = PendingResult::<usize>::default();
+        assert_eq!(pending.take_or_cancel(error!(ERESTARTSYS)), error!(ERESTARTSYS));
+        assert!(!pending.try_deliver(Ok(42)));
+
+        let ready = PendingResult::<usize>::default();
+        assert!(ready.try_deliver(Ok(99)));
+        assert!(!ready.try_deliver(Ok(100)));
+        assert_eq!(ready.take_or_cancel(error!(ERESTARTSYS)), Ok(99));
+
+        let spurious = PendingResult::<usize>::default();
+        assert_eq!(spurious.take_or_cancel(Ok(())), error!(EINTR));
+
+        // Verify `PendingResult.event` wakes a task blocked in `block_until`.
+        starnix_core::testing::spawn_kernel_and_run_sync(|current_task| {
+            let notified = Arc::new(PendingResult::<usize>::default());
+            let guard = notified.event.begin_wait();
+            let producer = Arc::clone(&notified);
+            let handle = std::thread::spawn(move || {
+                assert!(producer.try_deliver(Ok(7)));
+                assert!(!producer.try_deliver(Ok(8)));
+            });
+            let wait_result = current_task.block_until(guard, zx::MonotonicInstant::INFINITE);
+            handle.join().expect("producer thread joined");
+            assert_eq!(notified.take_or_cancel(wait_result), Ok(7));
+        })
+        .await;
     }
 }

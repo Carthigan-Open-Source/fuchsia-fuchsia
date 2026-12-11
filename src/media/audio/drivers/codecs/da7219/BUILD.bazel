@@ -48,15 +48,12 @@ fx_cc_library(
         "da7219-logging-dfv1.h",
         "da7219-server.h",
     ],
-    # Provided to GN via `public_configs = [":logging-dfv1"]`.
-    # @bazel2gn:skip
     defines = ['LOGGING_PATH=\\"da7219-logging-dfv1.h\\"'],
     implementation_deps = [
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/i2c/lib/hwreg-i2c",
         "//src/devices/lib/acpi",
     ],
-    public_configs = [":logging-dfv1"],
     deps = [
         "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
         "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
@@ -120,8 +117,6 @@ fx_cc_library(
         "da7219-server.cc",
         "da7219-server.h",
     ],
-    # Provided to GN via `public_configs = [":logging-dfv2"]`.
-    # @bazel2gn:skip
     defines = ['LOGGING_PATH=\\"da7219-logging-dfv2.h\\"'],
     implementation_deps = [
         "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_cpp",
@@ -135,7 +130,6 @@ fx_cc_library(
         "//src/devices/i2c/lib/hwreg-i2c",
         "//src/devices/lib/driver:driver_runtime",
     ],
-    public_configs = [":logging-dfv2"],
     alwayslink = True,
 )
 

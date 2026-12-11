@@ -9,11 +9,14 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/async/cpp/sequence_checker.h>
 #include <lib/async/cpp/task.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/sync/completion.h>
 
+#include <memory>
 #include <queue>
+#include <vector>
 
 #include <ddktl/device.h>
 #include <usb/usb.h>
@@ -139,7 +142,9 @@ class Device final : public DeviceType,
 
   void UsbRequestCallback(usb_request_t* req);
 
-  void UsbRequestSend(usb_protocol_t* function, usb_request_t* req, usb_callback_t callback);
+  // Queues |req| to USB if not unbound and returns true. Otherwise releases |req| and returns
+  // false.
+  bool UsbRequestSend(usb_protocol_t* function, usb_request_t* req, usb_callback_t callback);
 
   void QueueAclReadRequestsLocked() __TA_REQUIRES(mutex_);
 
@@ -147,11 +152,13 @@ class Device final : public DeviceType,
 
   void QueueInterruptRequestsLocked() __TA_REQUIRES(mutex_);
 
-  void SnoopChannelWriteLocked(enum SnoopPacketType type, bool is_received, const uint8_t* bytes,
-                               size_t length) __TA_REQUIRES(mutex_);
+  void SnoopChannelWrite(enum SnoopPacketType type, bool is_received, const uint8_t* bytes,
+                         size_t length) __TA_REQUIRES(dispatcher_checker_);
 
-  // Requests removal of this device. Idempotent.
-  void RemoveDeviceLocked() __TA_REQUIRES(mutex_);
+  // Posts |task| to |dispatcher_| and skips execution if |*dispatcher_alive_| was cleared during
+  // DdkUnbind(). Safe to call from any thread.
+  template <typename Callable>
+  void PostToDispatcher(Callable&& task);
 
   void HciEventComplete(usb_request_t* req);
 
@@ -161,12 +168,9 @@ class Device final : public DeviceType,
 
   void HciScoReadComplete(usb_request_t* req);
 
-  // Called by sco_reassembler_ when a packet is recombined.
-  // This method assumes mutex_ is held during invocation. We disable thread safety analysis because
-  // the PacketReassembler callback is too complex for Clang. sco_reassembler_ requires mutex_, so
-  // this method effectively requires mutex_.
-  void OnScoReassemblerPacketLocked(cpp20::span<const uint8_t> packet)
-      __TA_NO_THREAD_SAFETY_ANALYSIS;
+  // Called by |sco_reassembler_| when a packet is recombined. Marshals packet delivery onto
+  // |dispatcher_| without accessing |mutex_|-guarded state.
+  void OnScoReassemblerPacket(cpp20::span<const uint8_t> packet);
 
   void HciScoWriteComplete(usb_request_t* req);
 
@@ -188,8 +192,15 @@ class Device final : public DeviceType,
   usb_protocol_t usb_ __TA_GUARDED(mutex_);
 
   std::optional<async::Loop> loop_;
-  // In production, this is loop_.dispatcher(). In tests, this is the test dispatcher.
-  async_dispatcher_t* dispatcher_ = nullptr;
+  // In production, this is the default FDF driver dispatcher. In tests, this is the test
+  // dispatcher. Immutable after construction.
+  async_dispatcher_t* const dispatcher_;
+  async::synchronization_checker dispatcher_checker_;
+
+  // Accessed only on |dispatcher_| and cleared during DdkUnbind(). Tasks posted via
+  // PostToDispatcher() capture a copy of this shared_ptr and skip execution if
+  // |*dispatcher_alive_| is false so they never dereference |this| after release.
+  const std::shared_ptr<bool> dispatcher_alive_ = std::make_shared<bool>(true);
 
   // Set during binding and never modified after.
   std::optional<usb_endpoint_descriptor_t> bulk_out_endp_desc_;
@@ -219,24 +230,25 @@ class Device final : public DeviceType,
 
   // Enqueue the completer when queuing a ACL packet send request to with |UsbRequestSend|. Take out
   // a completer and reply when the packet is sent(i.e. |HciAclWriteComplete| is called).
-  std::queue<SendCompleter::Async> acl_completer_queue_;
+  std::queue<SendCompleter::Async> acl_completer_queue_ __TA_GUARDED(dispatcher_checker_);
 
   // When SCO data packet gets into sco_send_queue_, the corresponding completer will be queued
   // here, and the callback will be dequeued and called when that packet is sent.
-  std::queue<fit::function<void(void)>> sco_callback_queue_;
+  std::queue<fit::function<void(void)>> sco_callback_queue_ __TA_GUARDED(dispatcher_checker_);
 
   size_t parent_req_size_ = 0u;
   std::atomic_size_t allocated_requests_count_ = 0u;
   std::atomic_size_t pending_request_count_ = 0u;
   std::atomic_size_t pending_sco_write_request_count_ = 0u;
+  std::condition_variable pending_request_count_0_cnd_;
   std::condition_variable pending_sco_write_request_count_0_cnd_;
   sync_completion_t requests_freed_completion_;
 
   // Whether or not we are being unbound.
   bool unbound_ __TA_GUARDED(pending_request_lock_) = false;
 
-  // Set to true when RemoveDeviceLocked() has been called.
-  bool remove_requested_ __TA_GUARDED(mutex_) = false;
+  // Set to true when DdkAsyncRemove() has been called.
+  bool remove_requested_ __TA_GUARDED(dispatcher_checker_) = false;
 
   // Locked while sending a request, when handling a request callback, or when unbinding.
   // Useful when any operation needs to terminate if the driver is being unbound.
@@ -246,7 +258,7 @@ class Device final : public DeviceType,
   // may degrade performance).
   std::mutex pending_request_lock_ __TA_ACQUIRED_AFTER(mutex_);
 
-  std::optional<component::OutgoingDirectory> outgoing_;
+  std::optional<component::OutgoingDirectory> outgoing_ __TA_GUARDED(dispatcher_checker_);
 
   // When |snoop_seq_| - |acked_snoop_seq_| > |kSeqNumMaxDiff|, it means that the receiver of
   // snoop packets can't catch up the speed that the driver sends packets. Drop snoop packets if
@@ -256,18 +268,20 @@ class Device final : public DeviceType,
   // This is the sequence number of the snoop packets that this driver sends out. The receiver will
   // need to ack the packets with their sequence number, and the driver will record the highest
   // acked sequence number with |acked_snoop_seq_|.
-  uint64_t snoop_seq_ = 0;
-  uint64_t acked_snoop_seq_ = 0;
+  uint64_t snoop_seq_ __TA_GUARDED(dispatcher_checker_) = 0;
+  uint64_t acked_snoop_seq_ __TA_GUARDED(dispatcher_checker_) = 0;
 
   // When |acked_snoop_seq_| fails to catch up |snoop_seq_|, the driver will drop the snoop packets
   // until |acked_snoop_seq_| catches up. Only one warning log should be emitted during this
   // process, instead of for all the snoop packets after the failure starts happening. This boolean
   // is to mark whether the log has been emitted in each failure.
-  bool snoop_warning_emitted_ = false;
+  bool snoop_warning_emitted_ __TA_GUARDED(dispatcher_checker_) = false;
 
-  std::optional<ScoConnectionServer> sco_connection_server_;
-  fidl::ServerBindingGroup<fuchsia_hardware_bluetooth::HciTransport> hci_transport_binding_;
-  std::optional<fidl::ServerBinding<fuchsia_hardware_bluetooth::Snoop>> snoop_server_;
+  std::optional<ScoConnectionServer> sco_connection_server_ __TA_GUARDED(dispatcher_checker_);
+  fidl::ServerBindingGroup<fuchsia_hardware_bluetooth::HciTransport> hci_transport_binding_
+      __TA_GUARDED(dispatcher_checker_);
+  std::optional<fidl::ServerBinding<fuchsia_hardware_bluetooth::Snoop>> snoop_server_
+      __TA_GUARDED(dispatcher_checker_);
 };
 
 }  // namespace bt_transport_usb

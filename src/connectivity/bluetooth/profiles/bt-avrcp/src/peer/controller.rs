@@ -938,7 +938,7 @@ pub mod tests {
         let mut get_item_attributes_fut = pin!(get_item_attributes_fut);
 
         let res = exec.run_until_stalled(&mut get_item_attributes_fut);
-        let futures::task::Poll::Pending = res else {
+        let core::task::Poll::Pending = res else {
             panic!("Expected pending and got {res:?}");
         };
         let command = get_next_avctp_command(&mut exec, &mut avctp_cmd_stream);

@@ -10,6 +10,7 @@
 #include <zircon/types.h>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace dma_buffer {
@@ -60,6 +61,28 @@ class PhysIter {
     // Chunk size must be a power-of-2.
     ZX_ASSERT(!(chunk_size_ & (chunk_size_ - 1)));
     ZX_ASSERT(chunk_count_ == 1 || vmo_offset_ < chunk_size_);
+
+    uint64_t end_offset = 0;
+    ZX_ASSERT_MSG(!__builtin_add_overflow(vmo_offset_, buf_length_, &end_offset),
+                  "vmo_offset + buf_length overflow");
+    if (chunk_count_ == 1) {
+      zx_paddr_t end_addr = 0;
+      ZX_ASSERT_MSG(!__builtin_add_overflow(chunk_list_[0], end_offset, &end_addr),
+                    "physical address range overflow");
+    } else {
+      const uint64_t used_chunks = (end_offset - 1) / chunk_size_ + 1;
+      ZX_ASSERT_MSG(used_chunks <= chunk_count_, "buf_length exceeds chunk_list capacity");
+      for (uint64_t i = 0; i < used_chunks - 1; ++i) {
+        zx_paddr_t chunk_end = 0;
+        ZX_ASSERT_MSG(!__builtin_add_overflow(chunk_list_[i], chunk_size_, &chunk_end),
+                      "chunk physical address range overflow");
+      }
+      const uint64_t last_chunk_end = end_offset - (used_chunks - 1) * chunk_size_;
+      zx_paddr_t final_end = 0;
+      ZX_ASSERT_MSG(
+          !__builtin_add_overflow(chunk_list_[used_chunks - 1], last_chunk_end, &final_end),
+          "chunk physical address range overflow");
+    }
   }
 
   // This overload defaults to page-sized chunks.
@@ -116,6 +139,7 @@ class PhysIter {
         size_t next_offset = offset_in_chunk_ + cur_size;
         chunk_index_ += next_offset / iter_->chunk_size_;
         offset_in_chunk_ = next_offset % iter_->chunk_size_;
+        ZX_ASSERT_MSG(chunk_index_ < iter_->chunk_count_, "chunk_index exceeds chunk_count");
         cur_addr = iter_->chunk_list_[chunk_index_] + offset_in_chunk_;
       }
 
@@ -160,7 +184,9 @@ class PhysIter {
         while (end_of_chunk < iter_->max_length_ && end_of_chunk < end_of_buffer &&
                idx + 1 < iter_->chunk_count_ &&
                iter_->chunk_list_[idx] + iter_->chunk_size_ == iter_->chunk_list_[idx + 1]) {
-          end_of_chunk += iter_->chunk_size_;
+          if (__builtin_add_overflow(end_of_chunk, iter_->chunk_size_, &end_of_chunk)) {
+            end_of_chunk = std::numeric_limits<size_t>::max();
+          }
           idx++;
         }
       }

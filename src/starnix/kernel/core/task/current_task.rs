@@ -8,14 +8,14 @@ use crate::mm::{
     AioContextInheritance, CompareExchangeResult, DumpPolicy, ExecOldMappings, MappingAccess,
     MemoryAccessor, MemoryAccessorExt, MemoryManager, TaskMemoryAccessor,
 };
-use crate::ptrace::{PtraceEvent, PtraceEventData, PtraceOptions, StopState};
+use crate::ptrace::{PtraceEvent, PtraceEventData, PtraceOptions, PtraceTracer, StopState, Tracee};
 use crate::security;
 use crate::signals::{SignalInfo, send_standard_signal};
 use crate::task::loader::{
     ResolvedProgram, load_executable, resolve_elf_interpreter, resolve_executable,
 };
 use crate::task::{
-    EventHandler, ExitStatus, PageFaultExceptionReport, RobustList, RobustListHead,
+    EventHandler, ExitStatus, PageFaultExceptionReport, PidTableGuard, RobustList, RobustListHead,
     RobustListHeadPtr, RunState, SeccompFilter, SeccompFilterContainer, SeccompState,
     SeccompStateValue, SignalHandler, SignalHandlerInner, Task, TaskFlags, TaskRunningState,
     ThreadState, Waiter, confirm_fs_syscall_trace_if, register_delayed_call,
@@ -237,13 +237,6 @@ impl CurrentCreds {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenCreationMode {
-    None,
-    Create { must_create: bool },
-    Tmpfile,
-}
-
 impl Releasable for CurrentTask {
     type Context<'a> = ();
 
@@ -355,15 +348,55 @@ impl CurrentTask {
         // We remove from the thread group here because the Weak in the pid
         // table to this task must be valid until this task is removed from the
         // thread group, and the code below will invalidate it.
-        // Moreover, this requires an Arc of the task to ensure the tasks of
-        // the thread group are always valid.
-        self.task.thread_group().remove(self.kernel().pids.lock(), &self.task);
+        // Passing `&mut self` keeps the task's `Arc` alive and proves this runs on
+        // the exiting task's own thread. The thread group and the pid table lock
+        // must not borrow from `self` to allow that.
+        let thread_group = Arc::clone(self.task.thread_group());
+        let kernel = Arc::clone(self.kernel());
+        thread_group.remove(kernel.pids.lock(), &mut self);
 
         // Drain any delayed releases queued while detaching from the thread group or ptrace state
         // (for example, dropping the last reference to a controlling terminal's devpts node).
         // Release actions drained here run after the task has been removed from its thread group
         // and the PID table, so they must not rely on thread-group or PID membership.
         self.trigger_delayed_releaser();
+    }
+
+    /// Detach from any ptraced tasks, killing the ones that set `PTRACE_O_EXITKILL`.
+    ///
+    /// The `&mut self` `CurrentTask` receiver ensures that an exiting tracer task only detaches its
+    /// own tracees, on its own thread.
+    pub(super) fn detach_ptracees(&mut self, pids: &mut PidTableGuard<'_>) {
+        assert!(self.is_exitted(), "only an exiting tracer detaches all its tracees");
+        // Always lock `ptracees`, with no `has_ptracees()` fast path, to wait for any `do_attach()`
+        // that checked `is_exitted()` before this task exited. Later attaches fail with ESRCH.
+        let tracee_tids: Vec<_> =
+            self.ptracees.lock().iter().map(|info| info.tid.clone()).collect();
+        if tracee_tids.is_empty() {
+            return;
+        }
+        for tracee_tid in tracee_tids {
+            // `pids` is held by both `detach_ptracees()` and `ThreadGroup::remove()` (which calls
+            // `ptrace_disconnect()` before removing the task from the PID table), so every tracee
+            // still in `ptracees` must still be present in the PID table and traced by `self`.
+            let tracee = Tracee::new(self, &tracee_tid)
+                .expect("attached tracee must be present while PID table lock is held");
+
+            let should_send_sigkill = tracee
+                .task()
+                .read()
+                .ptrace
+                .as_ref()
+                .is_some_and(|p| p.has_option(PtraceOptions::EXITKILL));
+            if should_send_sigkill {
+                send_standard_signal(tracee.task(), SignalInfo::kernel(SIGKILL));
+            }
+
+            let detached = tracee.detach(pids, PtraceTracer::Exiting, 0);
+            debug_assert_eq!(detached, Ok(()));
+        }
+
+        debug_assert!(self.ptracees.lock().is_empty());
     }
 
     /// Returns the [`TaskRunningState`] for the [`Task`].
@@ -973,10 +1006,12 @@ impl CurrentTask {
     /// the symlink traversal limit has not been reached).
     ///
     /// If the final path component (after following any symlinks, if enabled) does not exist,
-    /// and `creation_mode` is `OpenCreationMode::Create`, a new node is created at the location
-    /// of the final path component.
+    /// and `flags` contains `OpenFlags::CREAT`, a new node is created at the location of the
+    /// final path component.
     ///
-    /// This returns the resolved node and its [`CreationStatus`].
+    /// Returns the resolved node together with its [`CreationStatus`] (`CreationStatus::Created`
+    /// carries any mount write guard acquired during creation so callers can keep the mount
+    /// writable through opening the node).
     fn resolve_open_path(
         &self,
         context: &mut LookupContext,
@@ -984,20 +1019,18 @@ impl CurrentTask {
         path: &FsStr,
         mode: FileMode,
         flags: OpenFlags,
-        creation_mode: OpenCreationMode,
     ) -> Result<(NamespaceNode, CreationStatus), Errno> {
         context.update_for_path(path);
         let mut parent_content = context.with(SymlinkMode::Follow, context.directory_mode);
         let (parent, basename) = self.lookup_parent(&mut parent_content, dir, path)?;
         context.remaining_follows = parent_content.remaining_follows;
 
-        let is_create = matches!(creation_mode, OpenCreationMode::Create { .. });
-        let must_create = matches!(creation_mode, OpenCreationMode::Create { must_create: true });
+        let must_create = flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL);
 
         // Lookup the child, without following a symlink or expecting it to be a directory.
         let mut child_context = context.with(SymlinkMode::NoFollow, DirectoryMode::AllowAny);
 
-        let child = if is_create
+        let child = if flags.contains(OpenFlags::CREAT)
             && context.directory_mode != DirectoryMode::MustBeDirectory
             && !DirEntry::is_reserved_name(basename)
         {
@@ -1010,9 +1043,9 @@ impl CurrentTask {
                 mode.with_type(FileMode::IFREG),
                 DeviceId::NONE,
             ) {
-                Ok((child, CreationStatus::Created)) => {
+                Ok((child, status @ CreationStatus::Created(_))) => {
                     confirm_fs_syscall_trace_if(|| child.entry.node.fs().is_storage_backed());
-                    return Ok((child, CreationStatus::Created));
+                    return Ok((child, status));
                 }
                 Ok((child, CreationStatus::Existed)) => {
                     // The child already exists. Resolve the node that was found rather than looking it
@@ -1061,14 +1094,9 @@ impl CurrentTask {
                     }
 
                     match name.resolve_symlink(self, context)? {
-                        ResolvedSymlink::Path(dir, path) => self.resolve_open_path(
-                            context,
-                            &dir,
-                            path.as_ref(),
-                            mode,
-                            flags,
-                            creation_mode,
-                        ),
+                        ResolvedSymlink::Path(dir, path) => {
+                            self.resolve_open_path(context, &dir, path.as_ref(), mode, flags)
+                        }
                         ResolvedSymlink::Node(target) => {
                             confirm_fs_syscall_trace_if(|| {
                                 target.entry.node.fs().is_storage_backed()
@@ -1088,7 +1116,7 @@ impl CurrentTask {
             }
             Err(e)
                 if e == errno!(ENOENT)
-                    && is_create
+                    && flags.contains(OpenFlags::CREAT)
                     && context.directory_mode == DirectoryMode::MustBeDirectory =>
             {
                 // A path that must be a directory is not created. Other children that did not
@@ -1148,19 +1176,14 @@ impl CurrentTask {
             flags &= ALLOWED_FLAGS;
         }
 
-        let creation_mode =
-            match (flags.contains(OpenFlags::CREAT), flags.contains(OpenFlags::TMPFILE)) {
-                (true, true) => return error!(EINVAL),
-                (false, true) if !flags.can_write() => return error!(EINVAL),
-                (false, true) => OpenCreationMode::Tmpfile,
-                (true, false) => {
-                    OpenCreationMode::Create { must_create: flags.contains(OpenFlags::EXCL) }
-                }
-                (false, false) => OpenCreationMode::None,
-            };
+        if flags.contains(OpenFlags::TMPFILE)
+            && (flags.contains(OpenFlags::CREAT) || !flags.can_write())
+        {
+            return error!(EINVAL);
+        }
 
         let nofollow = flags.contains(OpenFlags::NOFOLLOW);
-        let must_create = matches!(creation_mode, OpenCreationMode::Create { must_create: true });
+        let must_create = flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL);
 
         let symlink_mode =
             if nofollow || must_create { SymlinkMode::NoFollow } else { SymlinkMode::Follow };
@@ -1187,13 +1210,16 @@ impl CurrentTask {
             resolve_base,
         };
         let (name, creation_status) =
-            match self.resolve_open_path(&mut context, &dir, path, mode, flags, creation_mode) {
-                Ok((name, CreationStatus::Existed))
-                    if creation_mode == OpenCreationMode::Tmpfile =>
-                {
+            match self.resolve_open_path(&mut context, &dir, path, mode, flags) {
+                Ok((name, status)) if flags.contains(OpenFlags::TMPFILE) => {
+                    debug_assert!(matches!(status, CreationStatus::Existed));
+                    if !name.entry.node.is_dir() {
+                        return error!(ENOTDIR);
+                    }
+                    let write_guard = name.mount.try_add_writer()?;
                     (
                         name.create_tmpfile(self, mode.with_type(FileMode::IFREG), flags)?,
-                        CreationStatus::Created,
+                        CreationStatus::Created(write_guard),
                     )
                 }
                 Ok(resolved) => resolved,
@@ -1210,8 +1236,8 @@ impl CurrentTask {
         // before `ETXTBSY` and `security::file_open()` checks complete; truncation is performed
         // explicitly below via `truncate_after_open()`.
         let open_flags = flags - OpenFlags::TRUNC;
-        let (open_access_check, should_truncate) = match creation_status {
-            CreationStatus::Created => {
+        let (open_access_check, should_truncate, _open_write_guard) = match creation_status {
+            CreationStatus::Created(write_guard) => {
                 // Both `O_CREAT` (when a new node is created) and `O_TMPFILE` create a new empty
                 // regular file, so existing-node type/symlink checks, truncation, and open-time
                 // access checks do not apply:
@@ -1220,7 +1246,7 @@ impl CurrentTask {
                 // > Note that mode applies only to future accesses of the newly created file; the
                 // > open() call that creates a read-only file may well return a read/write file
                 // > descriptor.
-                (OpenAccessCheck::skip(open_flags), false)
+                (OpenAccessCheck::skip(open_flags), false, write_guard)
             }
             CreationStatus::Existed => {
                 let mode = name.entry.node.info().mode;
@@ -1231,7 +1257,7 @@ impl CurrentTask {
 
                 if mode.is_dir() {
                     if flags.can_write()
-                        || matches!(creation_mode, OpenCreationMode::Create { .. })
+                        || flags.contains(OpenFlags::CREAT)
                         || flags.contains(OpenFlags::TRUNC)
                     {
                         return error!(EISDIR);
@@ -1264,7 +1290,7 @@ impl CurrentTask {
                     }
                     None => OpenAccessCheck::skip(open_flags),
                 };
-                (open_access_check, should_truncate)
+                (open_access_check, should_truncate, None)
             }
         };
         let file = name.open(self, open_access_check)?;

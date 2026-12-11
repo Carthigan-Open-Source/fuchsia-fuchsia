@@ -9,9 +9,10 @@
 //! unbounded MPSC channel to a single background [`PowerWorkerTask`], which acquires
 //! [`PowerControl::lock`] for each transition. `SystemResume` switches parked requests to demand
 //! wake via [`crate::power::PowerGuard::arm_demand_wake`] without powering hardware up. Between
-//! commands, when the device is idle, [`PowerWorkerTask`] steps down on [`IdleModeState`] timers
-//! (`LinkIdle` after `link_idle_timeout`, then `RuntimeSleep` after `runtime_sleep_timeout`) and
-//! services client demand wakes ahead of idle steps.
+//! commands, when the device is idle, [`PowerWorkerTask`] steps down on [`LinkIdleState`] and
+//! [`IdleModeState`] timers (`LinkIdle` after up to [`LINK_IDLE_MAX_CHECKS`] checks, one per
+//! `link_idle_timeout`, then `RuntimeSleep` after `runtime_sleep_timeout`) and services client
+//! demand wakes ahead of idle steps.
 
 use std::fmt;
 use std::ops::ControlFlow;
@@ -28,6 +29,14 @@ use mmio::Mmio;
 
 use crate::power::{Admission, DevicePowerState, PowerControl, PowerGuard, PowerHooks, PowerState};
 use crate::transfer_request_processor::{Activity, ActivityState};
+
+/// Maximum `LinkIdle` checks per idle period while auto-hibernate has not yet settled.
+///
+/// Any software access to a host controller register stops the hardware auto-hibernate idle timer
+/// (UFSHCI 4.0 section 5.2.7), so an `HCS` read that comes too early delays hibernate entry. A
+/// second check gives auto-hibernate time to settle. The limit stops the worker from checking
+/// forever.
+const LINK_IDLE_MAX_CHECKS: u8 = 2;
 
 enum PowerCommand {
     SystemSuspend(OneshotSender<Result<(), zx::Status>>),
@@ -70,7 +79,7 @@ impl PowerWorker {
                 runtime_sleep_timeout,
                 power_rx,
                 phase_generation: 0,
-                link_idle: IdleModeState::Pending,
+                link_idle: LinkIdleState::Pending { checks: 0 },
                 runtime_sleep: IdleModeState::Pending,
                 demand_wake_armed_at: None,
             };
@@ -101,6 +110,54 @@ impl PowerWorker {
         (self.request_stop)();
         if sent {
             let _ = done_rx.await;
+        }
+    }
+}
+
+/// Progress of `LinkIdle` within an idle period (`phase_generation`), combined with cached
+/// permanent availability from [`PowerGuard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkIdleState {
+    /// Available for this boot with `checks` auto-hibernate rechecks already performed in this
+    /// idle period (strictly less than [`LINK_IDLE_MAX_CHECKS`]).
+    Pending { checks: u8 },
+    /// Already attempted in the current idle period; waits for new activity.
+    Tried,
+    /// Permanently unavailable for this boot (missing PHY/AH8 config, or latched disabled).
+    Unavailable,
+}
+
+impl LinkIdleState {
+    fn is_pending(self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+
+    fn reset_if_available(self) -> Self {
+        match self {
+            Self::Pending { .. } | Self::Tried => Self::Pending { checks: 0 },
+            Self::Unavailable => Self::Unavailable,
+        }
+    }
+
+    fn with_availability(self, available: bool) -> Self {
+        // Availability only latches false for the lifetime of a boot, so `Unavailable` is sticky.
+        if !available { Self::Unavailable } else { self }
+    }
+
+    /// Records a check that found auto-hibernate not yet settled, advancing to [`Self::Tried`]
+    /// once [`LINK_IDLE_MAX_CHECKS`] checks have run in this idle period.
+    fn record_unsettled_check(self) -> Self {
+        match self {
+            Self::Pending { checks } => {
+                let next = checks.saturating_add(1);
+                if next >= LINK_IDLE_MAX_CHECKS {
+                    Self::Tried
+                } else {
+                    Self::Pending { checks: next }
+                }
+            }
+            Self::Tried => Self::Tried,
+            Self::Unavailable => Self::Unavailable,
         }
     }
 }
@@ -143,8 +200,10 @@ impl IdleModeState {
 enum IdleStep {
     /// No timer: asleep, stalled on a timed-out slot, or no available idle transition remains.
     Hold,
-    /// Client IO is open and the device is busy: wait out the timeout without ending on activity,
-    /// so the worker runs once per `LinkIdle` timeout at any IO rate.
+    /// Device is busy and client IO is open.
+    ///
+    /// Waits for `link_idle_timeout` without watching activity changes so high IO rates wake the
+    /// worker at most once per timeout.
     Busy,
     LinkIdle,
     RuntimeSleep,
@@ -164,7 +223,7 @@ struct PowerWorkerTask<M: Mmio, H: PowerHooks> {
     power_rx: UnboundedReceiver<PowerCommand>,
     /// Activity generation that `link_idle` and `runtime_sleep` belong to.
     phase_generation: u64,
-    link_idle: IdleModeState,
+    link_idle: LinkIdleState,
     runtime_sleep: IdleModeState,
     /// When `SystemResume` armed demand wake; cleared before hardware bring-up starts or on a
     /// dark-wake re-suspend so the histogram records only the idle wait before the first IO.
@@ -178,20 +237,20 @@ where
 {
     fn sync_availability(
         guard: &PowerGuard<'_, M, H>,
-        link_idle: &mut IdleModeState,
+        link_idle: &mut LinkIdleState,
         runtime_sleep: &mut IdleModeState,
     ) {
         *link_idle = link_idle.with_availability(guard.link_idle_available());
         *runtime_sleep = runtime_sleep.with_availability(guard.runtime_sleep_available());
     }
 
-    fn reset_idle_epoch(link_idle: &mut IdleModeState, runtime_sleep: &mut IdleModeState) {
+    fn reset_idle_epoch(link_idle: &mut LinkIdleState, runtime_sleep: &mut IdleModeState) {
         *link_idle = link_idle.reset_if_available();
         *runtime_sleep = runtime_sleep.reset_if_available();
     }
 
     fn any_idle_mode_available(&self) -> bool {
-        self.link_idle != IdleModeState::Unavailable
+        self.link_idle != LinkIdleState::Unavailable
             || self.runtime_sleep != IdleModeState::Unavailable
     }
 
@@ -208,9 +267,10 @@ where
         if !self.any_idle_mode_available() {
             return (IdleStep::Hold, None);
         }
+        let now = fasync::MonotonicInstant::now().into_zx();
         match activity.state {
             ActivityState::Busy if power.allows_client_io() => {
-                return (IdleStep::Busy, Some(zx::MonotonicInstant::after(self.link_idle_timeout)));
+                return (IdleStep::Busy, Some(now + self.link_idle_timeout));
             }
             ActivityState::Busy | ActivityState::Stalled => {
                 return (IdleStep::Hold, None);
@@ -230,13 +290,10 @@ where
                     !power.needs_reset,
                     "active or link-idle power state must not retain needs_reset"
                 );
-                if power.mode == PowerState::Active && self.link_idle == IdleModeState::Pending {
-                    (IdleStep::LinkIdle, Some(zx::MonotonicInstant::after(self.link_idle_timeout)))
+                if power.mode == PowerState::Active && self.link_idle.is_pending() {
+                    (IdleStep::LinkIdle, Some(now + self.link_idle_timeout))
                 } else if self.runtime_sleep == IdleModeState::Pending {
-                    (
-                        IdleStep::RuntimeSleep,
-                        Some(zx::MonotonicInstant::after(self.runtime_sleep_timeout)),
-                    )
+                    (IdleStep::RuntimeSleep, Some(now + self.runtime_sleep_timeout))
                 } else {
                     (IdleStep::Hold, None)
                 }
@@ -329,25 +386,28 @@ where
         }
     }
 
-    /// Parks the PHY in `LinkIdle` if no activity arrived since `idle_gen`, then marks `link_idle`
-    /// tried (or `Unavailable` if permanently disabled) for this idle period.
+    /// Attempts `LinkIdle` entry via [`PowerGuard::enter_link_idle`] if `idle_gen` is still
+    /// current.
+    ///
+    /// Leaves `link_idle` [`LinkIdleState::Pending`] for up to [`LINK_IDLE_MAX_CHECKS`] checks
+    /// when hardware auto-hibernate has not yet settled.
     async fn try_enter_link_idle(&mut self, idle_gen: u64) {
-        if self.link_idle != IdleModeState::Pending {
+        if !self.link_idle.is_pending() {
             return;
         }
         let mut guard = self.power.lock().await;
         Self::sync_availability(&guard, &mut self.link_idle, &mut self.runtime_sleep);
-        if self.link_idle != IdleModeState::Pending
-            || guard.processor.activity_generation() != idle_gen
-        {
+        if !self.link_idle.is_pending() || guard.processor.activity_generation() != idle_gen {
             return;
         }
-        // Any outcome (entered, deferred, unavailable, or reset) marks `LinkIdle` tried for
-        // `idle_gen`; external activity advances `activity_generation` and resets via
-        // `next_idle_step`.
-        let _ = guard.enter_link_idle().await;
+        let res = guard.enter_link_idle().await;
         self.phase_generation = idle_gen;
-        self.link_idle = IdleModeState::Tried;
+        let not_entered = res.is_ok() && guard.power().mode == PowerState::Active;
+        self.link_idle = if not_entered {
+            self.link_idle.record_unsettled_check()
+        } else {
+            LinkIdleState::Tried
+        };
         Self::sync_availability(&guard, &mut self.link_idle, &mut self.runtime_sleep);
     }
 
@@ -437,7 +497,7 @@ where
 #[cfg(test)]
 pub mod tests {
     use std::cell::Cell;
-    use std::future::Future;
+    use std::future::{Future, pending};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc as sync_mpsc;
     use std::task::Poll;
@@ -453,6 +513,8 @@ pub mod tests {
     use fuchsia_inspect::{self as inspect, reader as inspect_reader};
     use fuchsia_sync::Mutex;
     use futures::{TryStreamExt, poll};
+    use mmio::region::MmioRegion;
+    use mmio::vmo::VmoMemory;
     use mmio::{ReadableRegister, Register};
     use zerocopy::IntoBytes;
     use zerocopy::byteorder::big_endian::U32;
@@ -470,22 +532,23 @@ pub mod tests {
     use crate::query::{Attribute, Flag, QueryOpcode, QueryUpiu};
     use crate::quirks::HostQuirks;
     use crate::registers::{
-        AutoHibernateIdleTimerReg, CapabilityReg, HostControllerEnableReg, PowerModeStatus,
-        UtrListDoorBellReg, UtrListRunStopReg,
+        AutoHibernateIdleTimerReg, CapabilityReg, HostControllerEnableReg, HostControllerStatusReg,
+        PowerModeStatus, UtrListDoorBellReg, UtrListRunStopReg,
     };
     use crate::rpmb::UfsRpmbServer;
     use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
     use crate::server::UfsServer;
     use crate::testing::fake_ufs::{
-        CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, HCS_ACTIVE_LINK, complete_uic_command,
-        hcs_power_mode_status, uic_hardware, uic_opcode, wait_until,
+        CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, HCS_ACTIVE_LINK, HCS_UIC_COMMAND_READY,
+        complete_uic_command, hcs_power_mode_status, uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
-        ADMIN_SLOT, OCS_SUCCESS, PAGE_SIZE, answer_admin_query, answer_runtime_sleep_entry,
-        answer_sleep_resume, answer_start_stop_unit, answer_system_suspend, answer_uic,
-        complete_power_down_reinit, create_test_processor, create_test_processor_with_power_domain,
-        expire_deadline, fake_phy, fake_utp, io_callback, reject_admin_query, scsi_response,
-        ufs_histogram_samples, wait_async, wait_for_any_doorbell,
+        ADMIN_SLOT, OCS_SUCCESS, PAGE_SIZE, TestProcessor, answer_admin_query,
+        answer_runtime_sleep_entry, answer_sleep_resume, answer_start_stop_unit,
+        answer_system_suspend, answer_uic, complete_power_down_reinit, create_test_processor,
+        create_test_processor_with_power_domain, expire_deadline, fake_phy, fake_utp, io_callback,
+        reject_admin_query, scsi_response, ufs_histogram_samples, wait_async,
+        wait_for_any_doorbell,
     };
     use crate::transfer_request_processor::{DataTransfer, TransferRequestProcessor};
     use crate::uic::UicCommandOpcode;
@@ -901,7 +964,7 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_seconds(60),
             power_rx,
             phase_generation: 0,
-            link_idle: IdleModeState::Unavailable,
+            link_idle: LinkIdleState::Unavailable,
             runtime_sleep: IdleModeState::Pending,
             demand_wake_armed_at: None,
         };
@@ -1050,7 +1113,7 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_millis(1000),
             power_rx,
             phase_generation: 0,
-            link_idle: IdleModeState::Pending,
+            link_idle: LinkIdleState::Pending { checks: 0 },
             runtime_sleep: IdleModeState::Pending,
             demand_wake_armed_at: None,
         };
@@ -1061,38 +1124,45 @@ pub mod tests {
             (reqs.power(), reqs.activity())
         };
 
-        // `(Pending, Pending)` when link has not settled marks `link_idle` `Tried`
-        // (`RuntimeSleep`).
+        // `(Pending, Pending)` when link has not settled allows one more check before marking
+        // `link_idle` `Tried` (`RuntimeSleep`).
         assert_eq!(worker_task.next_idle_step(power_state, activity).0, IdleStep::LinkIdle);
         worker_task.try_enter_link_idle(activity.generation).await;
-        assert_eq!(worker_task.link_idle, IdleModeState::Tried);
+        assert_eq!(worker_task.link_idle, LinkIdleState::Pending { checks: 1 });
+        assert_eq!(worker_task.next_idle_step(power_state, activity).0, IdleStep::LinkIdle);
+        worker_task.try_enter_link_idle(activity.generation).await;
+        assert_eq!(worker_task.link_idle, LinkIdleState::Tried);
         assert_eq!(worker_task.runtime_sleep, IdleModeState::Pending);
         assert_eq!(worker_task.next_idle_step(power_state, activity).0, IdleStep::RuntimeSleep);
 
-        // `(Pending, Tried)` when link has not settled holds until next activity (`Hold`).
-        worker_task.link_idle = IdleModeState::Pending;
+        // `(Pending, Tried)` when link has not settled holds after `LINK_IDLE_MAX_CHECKS`.
+        worker_task.link_idle = LinkIdleState::Pending { checks: 0 };
         worker_task.runtime_sleep = IdleModeState::Tried;
-        assert_eq!(worker_task.next_idle_step(power_state, activity).0, IdleStep::LinkIdle);
-        worker_task.try_enter_link_idle(activity.generation).await;
-        assert_eq!(worker_task.link_idle, IdleModeState::Tried);
+        for _ in 0..LINK_IDLE_MAX_CHECKS {
+            assert_eq!(worker_task.next_idle_step(power_state, activity).0, IdleStep::LinkIdle);
+            worker_task.try_enter_link_idle(activity.generation).await;
+        }
+        assert_eq!(worker_task.link_idle, LinkIdleState::Tried);
         assert_eq!(worker_task.next_idle_step(power_state, activity), (IdleStep::Hold, None));
 
         // `(Pending, Unavailable)` when link has not settled holds while preserving `Unavailable`.
         power.lock().await.disable_runtime_sleep("disabled for test");
-        worker_task.link_idle = IdleModeState::Pending;
+        worker_task.link_idle = LinkIdleState::Pending { checks: 0 };
         worker_task.runtime_sleep = IdleModeState::Unavailable;
-        assert_eq!(worker_task.next_idle_step(power_state, activity).0, IdleStep::LinkIdle);
-        worker_task.try_enter_link_idle(activity.generation).await;
-        assert_eq!(worker_task.link_idle, IdleModeState::Tried);
+        for _ in 0..LINK_IDLE_MAX_CHECKS {
+            assert_eq!(worker_task.next_idle_step(power_state, activity).0, IdleStep::LinkIdle);
+            worker_task.try_enter_link_idle(activity.generation).await;
+        }
+        assert_eq!(worker_task.link_idle, LinkIdleState::Tried);
         assert_eq!(worker_task.runtime_sleep, IdleModeState::Unavailable);
         assert_eq!(worker_task.next_idle_step(power_state, activity), (IdleStep::Hold, None));
 
-        // Advancing `activity.generation` resets `link_idle` back to `Pending` while preserving
-        // `runtime_sleep = Unavailable`.
+        // Advancing `activity.generation` resets `link_idle` and its check counter while
+        // preserving `runtime_sleep = Unavailable`.
         let next_activity =
             Activity { state: ActivityState::Idle, generation: activity.generation + 1 };
         assert_eq!(worker_task.next_idle_step(power_state, next_activity).0, IdleStep::LinkIdle);
-        assert_eq!(worker_task.link_idle, IdleModeState::Pending);
+        assert_eq!(worker_task.link_idle, LinkIdleState::Pending { checks: 0 });
         assert_eq!(worker_task.runtime_sleep, IdleModeState::Unavailable);
         assert!(phy_calls.lock().is_empty());
 
@@ -1439,7 +1509,7 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_millis(60_000),
             power_rx,
             phase_generation: 0,
-            link_idle: IdleModeState::Pending,
+            link_idle: LinkIdleState::Pending { checks: 0 },
             runtime_sleep: IdleModeState::Pending,
             demand_wake_armed_at: None,
         };
@@ -1494,7 +1564,7 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_millis(5),
             power_rx,
             phase_generation: 0,
-            link_idle: IdleModeState::Pending,
+            link_idle: LinkIdleState::Pending { checks: 0 },
             runtime_sleep: IdleModeState::Pending,
             demand_wake_armed_at: None,
         };
@@ -1503,7 +1573,7 @@ pub mod tests {
             &mut worker_task.link_idle,
             &mut worker_task.runtime_sleep,
         );
-        assert_eq!(worker_task.link_idle, IdleModeState::Unavailable);
+        assert_eq!(worker_task.link_idle, LinkIdleState::Unavailable);
         assert_eq!(worker_task.runtime_sleep, IdleModeState::Unavailable);
         let idle = Activity { generation: 0, state: ActivityState::Idle };
         let busy = Activity { generation: 1, state: ActivityState::Busy };
@@ -1536,7 +1606,7 @@ pub mod tests {
             &mut worker_task.link_idle,
             &mut worker_task.runtime_sleep,
         );
-        assert_eq!(worker_task.link_idle, IdleModeState::Unavailable);
+        assert_eq!(worker_task.link_idle, LinkIdleState::Unavailable);
         assert_eq!(worker_task.runtime_sleep, IdleModeState::Pending);
         assert_eq!(
             worker_task.next_idle_step(DevicePowerState::ACTIVE, idle).0,
@@ -1690,13 +1760,13 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_millis(5),
             power_rx,
             phase_generation: processor.activity_generation(),
-            link_idle: IdleModeState::Tried,
+            link_idle: LinkIdleState::Tried,
             runtime_sleep: IdleModeState::Pending,
             demand_wake_armed_at: None,
         };
         let idle_gen = processor.activity_generation();
         worker_task.try_enter_runtime_sleep(idle_gen).await;
-        assert_eq!(worker_task.link_idle, IdleModeState::Pending);
+        assert_eq!(worker_task.link_idle, LinkIdleState::Pending { checks: 0 });
         assert_eq!(worker_task.runtime_sleep, IdleModeState::Unavailable);
         let (p_state, activity) = {
             let reqs = processor.requests();
@@ -1744,7 +1814,7 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_millis(5),
             power_rx,
             phase_generation: 0,
-            link_idle: IdleModeState::Tried,
+            link_idle: LinkIdleState::Tried,
             runtime_sleep: IdleModeState::Pending,
             demand_wake_armed_at: None,
         };
@@ -1755,7 +1825,7 @@ pub mod tests {
         // matches `activity_generation` and re-parks in `LinkIdle` once before holding.
         assert_eq!(processor.activity_generation(), gen_before);
         assert_eq!(worker_task.phase_generation, gen_before);
-        assert_eq!(worker_task.link_idle, IdleModeState::Pending);
+        assert_eq!(worker_task.link_idle, LinkIdleState::Pending { checks: 0 });
         assert_eq!(worker_task.runtime_sleep, IdleModeState::Tried);
         let (p_state, activity) = {
             let reqs = processor.requests();
@@ -1763,7 +1833,7 @@ pub mod tests {
         };
         assert_eq!(worker_task.next_idle_step(p_state, activity).0, IdleStep::LinkIdle);
         worker_task.try_enter_link_idle(gen_before).await;
-        assert_eq!(worker_task.link_idle, IdleModeState::Tried);
+        assert_eq!(worker_task.link_idle, LinkIdleState::Tried);
         let (p_state, activity) = {
             let reqs = processor.requests();
             (reqs.power(), reqs.activity())
@@ -1819,7 +1889,7 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_millis(5),
             power_rx,
             phase_generation: 0,
-            link_idle: IdleModeState::Pending,
+            link_idle: LinkIdleState::Pending { checks: 0 },
             runtime_sleep: IdleModeState::Pending,
             demand_wake_armed_at: None,
         };
@@ -2111,7 +2181,7 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_seconds(60),
             power_rx,
             phase_generation: 0,
-            link_idle: IdleModeState::Pending,
+            link_idle: LinkIdleState::Pending { checks: 0 },
             runtime_sleep: IdleModeState::Pending,
             demand_wake_armed_at: None,
         };
@@ -2166,7 +2236,7 @@ pub mod tests {
             runtime_sleep_timeout: zx::MonotonicDuration::from_seconds(60),
             power_rx,
             phase_generation: 0,
-            link_idle: IdleModeState::Unavailable,
+            link_idle: LinkIdleState::Unavailable,
             runtime_sleep: IdleModeState::Unavailable,
             demand_wake_armed_at: None,
         };
@@ -2357,5 +2427,134 @@ pub mod tests {
         scope.cancel().await;
         drop(power);
         hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    fn test_link_idle_rechecks_once_when_ah8_settles_after_first_check() {
+        fn run_ah8_recheck_case(
+            link_idle_timeout: zx::MonotonicDuration,
+            runtime_sleep_timeout: zx::MonotonicDuration,
+            test: impl FnOnce(
+                &mut fasync::TestExecutor,
+                fasync::MonotonicInstant,
+                &Arc<TestProcessor>,
+                &mut MmioRegion<VmoMemory>,
+                &Arc<Mutex<Vec<fufs_phy::PowerState>>>,
+            ),
+        ) {
+            let mut exec = fasync::TestExecutor::new_with_fake_time();
+            let t0 = fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get());
+            exec.set_fake_time(t0);
+
+            let (mmio_vmo, processor) = create_test_processor();
+            processor
+                .controller()
+                .with_mmio(|mmio| mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT));
+            processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+            let mut uic_regs = uic_hardware(&mmio_vmo, HCS_ACTIVE_LINK);
+            let (phy_proxy, phy_calls, phy_task) = fake_phy(0);
+
+            let power = Arc::new(PowerControl::new(
+                DeviceManager::new(HostQuirks::default()),
+                Arc::clone(&processor),
+                Some(phy_proxy),
+                (),
+            ));
+            let scope = fasync::Scope::new();
+            let worker = spawn_test_power_worker_with_timeouts(
+                &scope,
+                Arc::clone(&power),
+                link_idle_timeout,
+                runtime_sleep_timeout,
+            );
+
+            let mut idle_wait = pin!(pending::<()>());
+            assert!(exec.run_until_stalled(&mut idle_wait).is_pending());
+
+            test(&mut exec, t0, &processor, &mut uic_regs, &phy_calls);
+
+            let mut shutdown_fut = pin!(worker.shutdown());
+            assert_eq!(exec.run_until_stalled(&mut shutdown_fut), Poll::Ready(()));
+            let mut cancel_fut = pin!(scope.cancel());
+            assert_eq!(exec.run_until_stalled(&mut cancel_fut), Poll::Ready(()));
+            drop(power);
+            let mut phy_task = pin!(phy_task);
+            assert_eq!(exec.run_until_stalled(&mut phy_task), Poll::Ready(()));
+        }
+
+        let advance_deadline = |exec: &mut fasync::TestExecutor,
+                                deadline: fasync::MonotonicInstant| {
+            assert_eq!(fasync::TestExecutor::next_timer(), Some(deadline));
+            exec.set_fake_time(deadline);
+            assert!(exec.wake_expired_timers());
+            let mut idle_wait = pin!(pending::<()>());
+            assert!(exec.run_until_stalled(&mut idle_wait).is_pending());
+        };
+
+        let link_idle_timeout = zx::MonotonicDuration::from_millis(15);
+        let runtime_sleep_timeout = zx::MonotonicDuration::from_seconds(1);
+
+        // Case A: auto-hibernate is unsettled at check 1 (`HCS_ACTIVE_LINK`), then settles before
+        // check 2 (`HCS_UIC_COMMAND_READY`), parking the PHY in `LinkIdle`.
+        run_ah8_recheck_case(
+            link_idle_timeout,
+            runtime_sleep_timeout,
+            |exec, t0, processor, uic_regs, phy_calls| {
+                let t1 = fasync::MonotonicInstant::from_zx(t0.into_zx() + link_idle_timeout);
+                let t2 = fasync::MonotonicInstant::from_zx(t0.into_zx() + link_idle_timeout * 2);
+
+                // Check 1: HCS is still active, so stay `Active` and schedule one more check.
+                advance_deadline(exec, t1);
+                assert_eq!(processor.requests().power().mode, PowerState::Active);
+                assert!(phy_calls.lock().is_empty());
+                assert_eq!(fasync::TestExecutor::next_timer(), Some(t2));
+
+                // Auto-hibernate settles before check 2, keeping `HCS.UCRDY` ready for UIC checks.
+                uic_regs.store32(HostControllerStatusReg::OFFSET, HCS_UIC_COMMAND_READY);
+                advance_deadline(exec, t2);
+                assert_eq!(processor.requests().power().mode, PowerState::LinkIdle);
+                assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::LinkIdle]);
+            },
+        );
+
+        // Case B: auto-hibernate has not settled at either check, so the worker stops trying
+        // `LinkIdle` and starts the `RuntimeSleep` timer.
+        run_ah8_recheck_case(
+            link_idle_timeout,
+            runtime_sleep_timeout,
+            |exec, t0, processor, _uic_regs, phy_calls| {
+                for attempt in 1..=i64::from(LINK_IDLE_MAX_CHECKS) {
+                    let deadline = fasync::MonotonicInstant::from_zx(
+                        t0.into_zx() + link_idle_timeout * attempt,
+                    );
+                    advance_deadline(exec, deadline);
+                }
+                assert_eq!(processor.requests().power().mode, PowerState::Active);
+                assert!(phy_calls.lock().is_empty());
+                let after_checks =
+                    t0.into_zx() + link_idle_timeout * i64::from(LINK_IDLE_MAX_CHECKS);
+                assert_eq!(
+                    fasync::TestExecutor::next_timer(),
+                    Some(fasync::MonotonicInstant::from_zx(after_checks + runtime_sleep_timeout))
+                );
+            },
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_link_idle_state_unavailable_is_sticky() {
+        assert_eq!(
+            LinkIdleState::Pending { checks: 1 }.with_availability(true),
+            LinkIdleState::Pending { checks: 1 }
+        );
+        assert_eq!(LinkIdleState::Tried.with_availability(true), LinkIdleState::Tried);
+        assert_eq!(LinkIdleState::Unavailable.with_availability(true), LinkIdleState::Unavailable);
+
+        assert_eq!(
+            LinkIdleState::Pending { checks: 1 }.with_availability(false),
+            LinkIdleState::Unavailable
+        );
+        assert_eq!(LinkIdleState::Tried.with_availability(false), LinkIdleState::Unavailable);
+        assert_eq!(LinkIdleState::Unavailable.with_availability(false), LinkIdleState::Unavailable);
     }
 }

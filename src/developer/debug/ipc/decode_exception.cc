@@ -114,7 +114,6 @@ ExceptionType DecodeESR(uint32_t esr) {
   uint32_t ec = esr >> 26;
 
   switch (ec) {
-    case 0b111000: /* BRK from arm32 */
     case 0b111100: /* BRK from arm64 */
       return ExceptionType::kSoftwareBreakpoint;
     case 0b110000: /* HW breakpoint from a lower level */

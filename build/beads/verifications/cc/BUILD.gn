@@ -63,3 +63,23 @@ static_library("beads_cc_no_werror_lib") {
   public_configs = [ ":beads_example_flags" ]
   configs -= [ "//build/config:werror" ]
 }
+
+static_library("beads_cc_no_sanitizers_lib") {
+  sources = [
+    "include/cc_lib.h",
+    "src/cc_lib.cc",
+  ]
+  public_configs = [ ":beads_example_flags" ]
+  configs += [ "//build/config/sanitizers:no_sanitizers" ]
+}
+
+executable("beads_cc_no_inst_bin") {
+  sources = [ "src/main.cc" ]
+  deps = [
+    ":beads_asm_example_lib",
+    ":beads_c_example_lib",
+    ":beads_cc_example_lib",
+  ]
+  configs += [ ":beads_example_flags" ]
+  exclude_toolchain_tags = [ "instrumented" ]
+}

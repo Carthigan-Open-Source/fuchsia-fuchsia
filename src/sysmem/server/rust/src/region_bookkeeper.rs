@@ -4,6 +4,9 @@
 
 //! Contiguous region allocator wrapper for `ContiguousPooledMemoryAllocator`.
 //!
+//! Standalone userspace implementation avoiding kernel allocator/locking dependencies (`kalloc`,
+//! `ksync`) in `/bootstrap/sysmem`.
+//!
 //! Delegates all bookkeeping logic to the Lean 4 formally verified core crate
 //! [`sysmem_region_bookkeeper_core`], adapting [`BookkeeperError`] to [`zx::Status`].
 

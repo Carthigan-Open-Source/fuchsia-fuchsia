@@ -2,12 +2,121 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use diagnostics_log::{Publisher, PublisherOptions};
+use fidl::endpoints::ClientEnd;
+use fidl_fuchsia_logger::LogSinkMarker;
+use fuchsia_sync::RwLock;
 use std::fmt::Write;
 use std::os::fd::AsFd;
 use std::sync::LazyLock;
 use zx::{self as zx, ObjectType};
 
-static LOGGER: LazyLock<KernelLogger> = LazyLock::new(KernelLogger::new);
+static LOGGER: LazyLock<GlobalLogger> = LazyLock::new(GlobalLogger::new);
+
+/// Where the `GlobalLogger` writes.
+enum Destination {
+    /// The debuglog, until `use_log_sink` connects.
+    Debuglog,
+    /// Archivist, as logs of component manager.
+    LogSink(Publisher),
+    /// The debuglog, for the rest of the life of the process.
+    DebuglogUntilExit,
+}
+
+/// The logger that `GlobalLogger::init` installs. It logs through a `KernelLogger`, and to a
+/// `LogSink` instead while `use_log_sink` has given it one.
+pub struct GlobalLogger {
+    kernel_logger: KernelLogger,
+    destination: RwLock<Destination>,
+}
+
+impl GlobalLogger {
+    fn new() -> GlobalLogger {
+        GlobalLogger {
+            kernel_logger: KernelLogger::new(),
+            destination: RwLock::new(Destination::Debuglog),
+        }
+    }
+
+    /// Initialize the global logger to use KernelLogger, until `use_log_sink` gives it a
+    /// `LogSink`.
+    ///
+    /// Registers a panic hook that prints the panic payload to the logger before running the
+    /// default panic hook.
+    pub fn init() {
+        log::set_logger(&*LOGGER).expect("set logger must succeed");
+        log::set_max_level(log::LevelFilter::Info);
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // A panic of component manager takes the system down, and Archivist with it.
+            use_debuglog_until_exit();
+            log::error!("PANIC {info}");
+            previous_hook(info);
+        }));
+    }
+}
+
+impl log::Log for GlobalLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.kernel_logger.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        // The clone lets go of the lock before logging. The panic hook takes it to write.
+        let log_sink = match &*self.destination.read() {
+            Destination::LogSink(publisher) => Some(publisher.clone()),
+            Destination::Debuglog | Destination::DebuglogUntilExit => None,
+        };
+        match log_sink {
+            Some(log_sink) => log_sink.log(record),
+            None => self.kernel_logger.log(record),
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Sends the logs of the global logger to `log_sink` instead of the debuglog, from the moment it
+/// is connected. The global logger is the one that `GlobalLogger::init` installed.
+///
+/// Does nothing after `use_debuglog_until_exit`.
+///
+/// # Panics
+///
+/// Panics if `GlobalLogger::init` was not called.
+pub async fn use_log_sink(log_sink: ClientEnd<LogSinkMarker>) {
+    let logger = LazyLock::get(&LOGGER).expect("GlobalLogger::init was called");
+    let options = PublisherOptions::default().use_log_sink(log_sink);
+    let publisher = match Publisher::new_async(options).await {
+        Ok(publisher) => publisher,
+        Err(error) => {
+            log::warn!(error:%; "Failed to connect to LogSink, still logging to the debuglog");
+            return;
+        }
+    };
+    // Still goes to the debuglog, and tells its readers where the logs that follow are.
+    log::info!("Logging to LogSink from now on");
+    let mut destination = logger.destination.write();
+    if !matches!(*destination, Destination::DebuglogUntilExit) {
+        *destination = Destination::LogSink(publisher);
+    }
+}
+
+/// Sends the logs of the global logger to the debuglog from now on, even if `use_log_sink`
+/// connects later. The global logger is the one that `GlobalLogger::init` installed.
+///
+/// For when the system is going down: Archivist stops before component manager does.
+///
+/// Does nothing if `GlobalLogger::init` was not called. Component manager then logs elsewhere:
+/// its log destination is not the debuglog, or it runs in a test.
+pub fn use_debuglog_until_exit() {
+    if let Some(logger) = LazyLock::get(&LOGGER) {
+        *logger.destination.write() = Destination::DebuglogUntilExit;
+    }
+}
 
 /// KernelLogger is a subscriber implementation for the log crate.
 pub struct KernelLogger {
@@ -20,20 +129,6 @@ impl KernelLogger {
         let debuglog = fdio::clone_fd(std::io::stdout().as_fd()).expect("get handle from stdout");
         assert_eq!(debuglog.basic_info().unwrap().object_type, ObjectType::DEBUGLOG);
         KernelLogger { debuglog: debuglog.into() }
-    }
-
-    /// Initialize the global logger to use KernelLogger.
-    ///
-    /// Registers a panic hook that prints the panic payload to the logger before running the
-    /// default panic hook.
-    pub fn init() {
-        log::set_logger(&*LOGGER).expect("set logger must succeed");
-        log::set_max_level(log::LevelFilter::Info);
-        let previous_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            log::error!("PANIC {info}");
-            previous_hook(info);
-        }));
     }
 }
 
@@ -124,6 +219,8 @@ impl log::kv::VisitValue<'_> for StringValueVisitor<'_> {
 mod tests {
     use super::*;
     use anyhow::Context;
+    use fake_log_sink::FakeLogSink;
+    use fidl::endpoints::create_endpoints;
     use fidl_fuchsia_boot as fboot;
     use fuchsia_component::client::connect_channel_to_protocol;
     use log::{error, info, warn};
@@ -171,7 +268,7 @@ mod tests {
 
     // Userboot passes component manager a debuglog handle tied to fd 0/1/2, which component
     // manager now uses to retrieve the debuglog handle. To simulate that, we need to bind
-    // a handle before calling KernelLogger::init().
+    // a handle before calling GlobalLogger::init().
     fn init() {
         const STDOUT_FD: i32 = 1;
 
@@ -181,7 +278,29 @@ mod tests {
             .unwrap();
         fdio::bind_to_fd(debuglog.into_handle(), STDOUT_FD).unwrap();
 
-        KernelLogger::init();
+        GlobalLogger::init();
+    }
+
+    // Returns whether the debuglog has a record that starts with `prefix`.
+    fn debuglog_contains(prefix: &str) -> bool {
+        let debuglog = get_readonlylog();
+        loop {
+            match debuglog.read() {
+                Ok(record) if record.data().to_string().starts_with(prefix) => return true,
+                Ok(_) => {}
+                Err(zx::Status::SHOULD_WAIT) => return false,
+                Err(status) => panic!("Unexpected error from zx_debuglog_read: {}", status),
+            }
+        }
+    }
+
+    // Gives the logger a fake `LogSink` and returns it once the logger is connected to it.
+    async fn use_fake_log_sink() -> FakeLogSink {
+        let fake_log_sink = FakeLogSink::new();
+        let (client, server) = create_endpoints();
+        fake_log_sink.serve(server);
+        use_log_sink(client).await;
+        fake_log_sink
     }
 
     fn make_str_with_len(prefix: &str, len: usize) -> String {
@@ -335,5 +454,42 @@ mod tests {
 
         init();
         panic!("panic_test {}", logged_value);
+    }
+
+    #[fuchsia::test(logging = false)]
+    async fn logs_to_log_sink_until_use_debuglog_until_exit() {
+        let mut rng = rand::rng();
+        let logged_value: u64 = rng.random();
+
+        init();
+        let mut fake_log_sink = use_fake_log_sink().await;
+
+        // One record in the `LogSink`. The debuglog would hold it in two.
+        let long_message =
+            format!("log_sink_test {logged_value} {}", "a".repeat(MAX_INFO_LINE_LEN));
+        info!("{long_message}");
+        assert!(!debuglog_contains(&format!(
+            "[component_manager] INFO: log_sink_test {logged_value}"
+        )));
+        assert_eq!(fake_log_sink.read_message().await, long_message);
+
+        use_debuglog_until_exit();
+        info!("debuglog_test {logged_value}");
+        expect_message_in_debuglog(format!(
+            "[component_manager] INFO: debuglog_test {logged_value}"
+        ));
+    }
+
+    #[fuchsia::test(logging = false)]
+    async fn log_sink_is_not_used_after_use_debuglog_until_exit() {
+        let mut rng = rand::rng();
+        let logged_value: u64 = rng.random();
+
+        init();
+        use_debuglog_until_exit();
+        let _fake_log_sink = use_fake_log_sink().await;
+
+        info!("log_test {logged_value}");
+        expect_message_in_debuglog(format!("[component_manager] INFO: log_test {logged_value}"));
     }
 }

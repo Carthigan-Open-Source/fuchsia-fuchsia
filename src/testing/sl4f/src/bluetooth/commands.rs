@@ -707,6 +707,19 @@ async fn gattc_toggle_notify_characteristic_async(
     Ok(to_value(toggle_notify_result)?)
 }
 
+/// Maps an HFP signal indicator level (0-5) to the corresponding FIDL `SignalStrength`.
+fn parse_signal_strength(value: u64) -> Result<SignalStrength, Error> {
+    match value {
+        0 => Ok(SignalStrength::None),
+        1 => Ok(SignalStrength::VeryLow),
+        2 => Ok(SignalStrength::Low),
+        3 => Ok(SignalStrength::Medium),
+        4 => Ok(SignalStrength::High),
+        5 => Ok(SignalStrength::VeryHigh),
+        _ => bail!("Value out of range: {}. Signal strength must be 0-5.", value),
+    }
+}
+
 #[async_trait(?Send)]
 impl Facade for HfpFacade {
     async fn handle_request(&self, method: String, args: Value) -> Result<Value, Error> {
@@ -820,15 +833,7 @@ impl Facade for HfpFacade {
             }
             "SetSignalStrength" => {
                 let signal_strength = parse_arg!(args, as_u64, "value")?;
-                let signal_strength = Some(match signal_strength {
-                    0 => SignalStrength::None,
-                    1 => SignalStrength::VeryLow,
-                    2 => SignalStrength::Low,
-                    3 => SignalStrength::Medium,
-                    4 => SignalStrength::High,
-                    5 => SignalStrength::VeryHigh,
-                    _ => panic!(""),
-                });
+                let signal_strength = Some(parse_signal_strength(signal_strength)?);
                 let result = self
                     .update_network_information(NetworkInformation {
                         signal_strength,
@@ -946,5 +951,72 @@ impl Facade for RfcommFacade {
             }
             _ => bail!("Invalid RFCOMM method: {:?}", method),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_matches::assert_matches;
+    use fuchsia_async as fasync;
+    use serde_json::json;
+
+    #[test]
+    fn parse_signal_strength_valid_values() {
+        let expected = [
+            (0, SignalStrength::None),
+            (1, SignalStrength::VeryLow),
+            (2, SignalStrength::Low),
+            (3, SignalStrength::Medium),
+            (4, SignalStrength::High),
+            (5, SignalStrength::VeryHigh),
+        ];
+        for (input, variant) in expected {
+            assert_eq!(parse_signal_strength(input).unwrap(), variant);
+        }
+    }
+
+    #[test]
+    fn parse_signal_strength_out_of_range() {
+        for invalid in [6, 10, u64::MAX] {
+            assert_matches!(parse_signal_strength(invalid), Err(_));
+        }
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn hfp_set_signal_strength_valid_values() {
+        let facade = HfpFacade::new();
+        for value in 0..=5 {
+            let result = facade
+                .handle_request("SetSignalStrength".to_string(), json!({ "value": value }))
+                .await;
+            assert_matches!(result, Ok(_));
+
+            let state = facade.handle_request("GetState".to_string(), json!({})).await.unwrap();
+            assert_eq!(state["manager"]["network"]["signal_strength"], json!(value));
+        }
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn hfp_set_signal_strength_invalid_values_return_err() {
+        let facade = HfpFacade::new();
+        facade
+            .handle_request("SetSignalStrength".to_string(), json!({ "value": 3 }))
+            .await
+            .unwrap();
+
+        for args in [
+            json!({ "value": 6 }),
+            json!({ "value": 10 }),
+            json!({ "value": u64::MAX }),
+            json!({ "value": -1 }),
+            json!({}),
+        ] {
+            let result = facade.handle_request("SetSignalStrength".to_string(), args).await;
+            assert_matches!(result, Err(_));
+        }
+
+        let state = facade.handle_request("GetState".to_string(), json!({})).await.unwrap();
+        assert_eq!(state["manager"]["network"]["signal_strength"], json!(3));
     }
 }

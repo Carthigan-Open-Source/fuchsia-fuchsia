@@ -10,6 +10,38 @@ package(default_applicable_licenses = ["//:license"])
 # SOURCES
 ###############################################################################
 fx_cc_library(
+    name = "attachment_providers",
+    srcs = ["attachment_providers.cc"],
+    hdrs = ["attachment_providers.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+    ],
+    # attachment_providers.h unguardedly uses zx::job and includes Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics/feedback/tests:__pkg__"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/feedback/attachments:disk_backed_system_log",
+        "//src/developer/forensics/feedback/attachments:file_backed_provider",
+        "//src/developer/forensics/feedback/attachments:inspect",
+        "//src/developer/forensics/feedback/attachments:kernel_log",
+        "//src/developer/forensics/feedback/attachments:previous_boot_inspect",
+        "//src/developer/forensics/feedback/attachments:process_tree",
+        "//src/developer/forensics/feedback_data:inspect_budget",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/backoff",
+        "//src/lib/timekeeper",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "config",
     srcs = ["config.cc"],
     hdrs = ["config.h"],
@@ -18,13 +50,12 @@ fx_cc_library(
         "//src/lib/files",
         "//third_party/rapidjson",
     ],
-    # config.h unguardedly includes <lib/inspect/cpp/vmo/types.h> and <lib/zx/time.h>.
+    # config.h unguardedly includes <lib/inspect/cpp/vmo/types.h>.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         ":constants",
         "//zircon/system/ulib/inspect",
-        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )
@@ -74,6 +105,28 @@ fx_cc_library(
         ":config",
         ":constants",
         "//src/developer/forensics/utils/redact",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "stop_signals",
+    srcs = ["stop_signals.cc"],
+    hdrs = ["stop_signals.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+    ],
+    # stop_signals.h unguardedly includes <lib/zx/channel.h> and FIDL C++ headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//src/developer/forensics/feedback/reboot_log",
+        "//src/developer/forensics/utils:errors",
+        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )

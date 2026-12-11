@@ -20,6 +20,11 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+exports_files(
+    ["meta/detect.common_shard.cml"],
+    visibility = ["//src/diagnostics/detect/integration/target:__pkg__"],
+)
+
 rustc_library(
     name = "lib",
     srcs = [

@@ -7,18 +7,25 @@
 
 #include <fidl/fuchsia.debugger/cpp/fidl.h>
 
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
 #include "src/lib/fxl/memory/weak_ptr.h"
 
 namespace debug_agent {
 
 class DebugAgent;
-class DebuggedProcess;
-class DebuggedThread;
+class ProcessHandle;
+class ThreadHandle;
 
 class ProcessInfoIterator : public fidl::Server<fuchsia_debugger::ProcessInfoIterator> {
  public:
-  ProcessInfoIterator(fxl::WeakPtr<DebugAgent> debug_agent, std::vector<DebuggedProcess*> processes,
+  ProcessInfoIterator(fxl::WeakPtr<DebugAgent> debug_agent,
+                      std::vector<std::unique_ptr<ProcessHandle>> processes,
                       std::optional<fuchsia_debugger::ThreadDetailsInterest> interest);
+  ~ProcessInfoIterator() override;
 
   // fidl::Server<ProcessInfoIterator> implementation.
   void GetNext(GetNextCompleter::Sync& completer) override;
@@ -34,23 +41,23 @@ class ProcessInfoIterator : public fidl::Server<fuchsia_debugger::ProcessInfoIte
  private:
   friend class ProcessInfoIteratorTest;
 
+  void SetCurrentProcess(size_t index);
+
   fxl::WeakPtr<DebugAgent> debug_agent_;
   std::optional<fuchsia_debugger::ThreadDetailsInterest> interest_;
 
-  // All pointers are non-owning.
-  std::vector<DebuggedProcess*> processes_;
+  std::vector<std::unique_ptr<ProcessHandle>> processes_;
   // Current position in |processes_|.
   size_t process_index_ = 0;
 
-  // The pointers are non-owning, but we need to keep this vector alive, since DebuggedProcess vends
-  // us the vector from an internal map.
-  std::vector<DebuggedThread*> current_process_threads_;
+  // Threads belonging to |current_process_|.
+  std::vector<std::unique_ptr<ThreadHandle>> current_process_threads_;
   // Current position in |current_process_threads_|.
   size_t thread_index_ = 0;
 
   std::string current_moniker_;
-  DebuggedProcess* current_process_ = nullptr;
-  DebuggedThread* current_thread_ = nullptr;
+  ProcessHandle* current_process_ = nullptr;
+  ThreadHandle* current_thread_ = nullptr;
 };
 
 }  // namespace debug_agent

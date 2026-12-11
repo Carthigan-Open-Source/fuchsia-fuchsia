@@ -602,6 +602,202 @@ fuchsia_component("component") {
 	cm_label = ":manifest"
 }`,
 		},
+		{
+			name: "test package with single renamed_subpackage",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = {
+		"puppet": "//src/diagnostics/validator/logs/encoding/puppet/rust",
+	},
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	renameable_subpackages = [
+		{
+			name = "puppet"
+			package = "//src/diagnostics/validator/logs/encoding/puppet/rust"
+		},
+	]
+}`,
+		},
+		{
+			name: "test package with combined subpackages and multiple renamed_subpackages",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = {
+		"zeta": ":local_subpkg",
+		"alpha": "//third_party/rust_crates/vendor:anyhow",
+		"overwritten-path": "//src/baz:pkg",  # @bazel2gn:path_overwrite://src/gn_only:pkg
+		"overwritten-raw": "//src/raw:pkg",  # @bazel2gn:raw_overwrite:gn_subpkg_var
+	},
+	subpackages = ["//src/bar:package"],
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	subpackages = [
+		"//src/bar:package",
+	]
+	renameable_subpackages = [
+		{
+			name = "zeta"
+			package = ":local_subpkg"
+		},
+		{
+			name = "alpha"
+			package = "//third_party/rust_crates:anyhow"
+		},
+		{
+			name = "overwritten-path"
+			package = "//src/gn_only:pkg"
+		},
+		{
+			name = "overwritten-raw"
+			package = gn_subpkg_var
+		},
+	]
+}`,
+		},
+		{
+			name: "test package with skipped renamed_subpackages entries",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = {
+		# @bazel2gn:skip
+		"bazel-only-before": ":bazel_pkg_1",
+		"kept": ":kept_pkg",
+		"bazel-only-suffix": ":bazel_pkg_2",  # @bazel2gn:skip
+	},
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	renameable_subpackages = [
+		{
+			name = "kept"
+			package = ":kept_pkg"
+		},
+	]
+}`,
+		},
+		{
+			name: "test package with all renamed_subpackages entries skipped or empty",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests-all-skipped",
+	renamed_subpackages = {
+		# @bazel2gn:skip
+		"bazel-only": ":bazel_pkg",
+	},
+	test_components = [":component"],
+)
+
+fx_package(
+	name = "foo-tests-attr-skipped",
+	# @bazel2gn:skip
+	renamed_subpackages = {
+		"bazel-only": ":bazel_pkg",
+	},
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests-all-skipped") {
+	package_name = "foo-tests-all-skipped-gn"
+	test_components = [
+		":component",
+	]
+}
+fuchsia_test_package("foo-tests-attr-skipped") {
+	package_name = "foo-tests-attr-skipped-gn"
+	test_components = [
+		":component",
+	]
+}`,
+		},
+		{
+			name: "test package with select on renamed_subpackages",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = select({
+		"@platforms//cpu:x86_64": {
+			"puppet": ":x64_puppet",
+		},
+		"//conditions:default": {
+			"puppet": ":default_puppet",
+		},
+	}),
+	test_components = [":component"],
+)`,
+			wantGN: `fuchsia_test_component("component") {
+	cm_label = ":manifest"
+}
+fuchsia_test_package("foo-tests") {
+	package_name = "foo-tests-gn"
+	test_components = [
+		":component",
+	]
+	if (current_cpu == "x64") {
+		renameable_subpackages = [
+			{
+				name = "puppet"
+				package = ":x64_puppet"
+			},
+		]
+	} else {
+		renameable_subpackages = [
+			{
+				name = "puppet"
+				package = ":default_puppet"
+			},
+		]
+	}
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)
@@ -1001,6 +1197,101 @@ fx_test(
 	package_resolution_timeout_secs = "660",
 )`,
 			wantErr: "expected an integer literal",
+		},
+		{
+			name: "renamed_subpackages non-dict expression",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = [":pkg"],
+	test_components = [":component"],
+)`,
+			wantErr: "expected dictionary literal or select() for renamed_subpackages",
+		},
+		{
+			name: "renamed_subpackages empty key",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = {
+		"": ":pkg",
+	},
+	test_components = [":component"],
+)`,
+			wantErr: "renamed_subpackages key must not be empty",
+		},
+		{
+			name: "renamed_subpackages non-string key",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = {
+		KEY_NAME: ":pkg",
+	},
+	test_components = [":component"],
+)`,
+			wantErr: "renamed_subpackages key: expected a string literal",
+		},
+		{
+			name: "renamed_subpackages empty value",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = {
+		"puppet": "",
+	},
+	test_components = [":component"],
+)`,
+			wantErr: `renamed_subpackages value for "puppet": subpackage label must not be empty`,
+		},
+		{
+			name: "renamed_subpackages non-string value",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = {
+		"puppet": 123,
+	},
+	test_components = [":component"],
+)`,
+			wantErr: `renamed_subpackages value for "puppet": expected a string literal`,
+		},
+		{
+			name: "renamed_subpackages select with non-dict branch",
+			bazel: `fx_test_component(
+	name = "component",
+	compiled_manifest = ":manifest",
+)
+
+fx_package(
+	name = "foo-tests",
+	renamed_subpackages = select({
+		"@platforms//cpu:x86_64": [":pkg"],
+		"//conditions:default": {},
+	}),
+	test_components = [":component"],
+)`,
+			wantErr: "expected dictionary literal for renamed_subpackages",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

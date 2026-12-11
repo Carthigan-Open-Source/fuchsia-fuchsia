@@ -6,6 +6,7 @@
 """Unit tests for testusb."""
 
 import argparse
+import collections
 import collections.abc
 import contextlib
 import ctypes
@@ -52,8 +53,8 @@ class TestParseTestSelection(unittest.TestCase):
         self.assertEqual(parse_test_selection("0-31"), list(range(32)))
 
     def test_all_keyword(self) -> None:
-        self.assertEqual(parse_test_selection("all"), list(range(41)))
-        self.assertEqual(parse_test_selection("ALL"), list(range(41)))
+        self.assertEqual(parse_test_selection("all"), list(range(43)))
+        self.assertEqual(parse_test_selection("ALL"), list(range(43)))
 
     def test_none_keyword(self) -> None:
         self.assertEqual(parse_test_selection("none"), [])
@@ -72,8 +73,8 @@ class TestParseTestSelection(unittest.TestCase):
             "-5",
             "5-2",  # start > end
             "-1",
-            "41",  # out of range 0..40
-            "1,2,41",
+            "43",  # out of range 0..42
+            "1,2,43",
             "",
             "   ",
         ]
@@ -521,6 +522,14 @@ def _fake_async_bulk_ioctl(
         return 0
 
     return fake_ioctl
+
+
+def _timing_out_poller() -> MagicMock:
+    """Returns a stand-in for select.poll() whose poll() always times out."""
+    poller = MagicMock()
+    no_events: list[tuple[int, int]] = []
+    poller.poll.return_value = no_events
+    return poller
 
 
 class TestIoctlBackendLoopback(unittest.TestCase):
@@ -2046,7 +2055,14 @@ class TestIoctlBackendTestMode(unittest.TestCase):
 
 
 class TestInterruptEndpointSupport(unittest.TestCase):
-    """Tests interrupt endpoint discovery, routing, and userspace test cases 37-40."""
+    """Tests interrupt endpoint discovery, routing, and userspace test cases 37-42."""
+
+    def test_usbdevfs_urb_layout_and_ioctls(self) -> None:
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(ioctl.UsbdevfsUrb), 56)
+            self.assertEqual(ioctl.USBDEVFS_SUBMITURB, 0x8038550A)
+            self.assertEqual(ioctl.USBDEVFS_REAPURBNDELAY, 0x4008550D)
+        self.assertEqual(ioctl.USBDEVFS_DISCARDURB, 0x0000550B)
 
     def test_parse_interrupt_endpoints_descriptor_and_sysfs(self) -> None:
         # Config (9B) + Interface 0 (9B) + Bulk OUT/IN (14B) + Intr OUT/IN (14B) = 46B
@@ -2146,14 +2162,16 @@ class TestInterruptEndpointSupport(unittest.TestCase):
             mode="both",
             quiet=True,
         )
-        results = runner.run([0, 1, 37, 38, 39, 40])
-        self.assertEqual(len(results), 7)
+        results = runner.run([0, 1, 37, 38, 39, 40, 41, 42])
+        self.assertEqual(len(results), 9)
         self.assertEqual(
             config_log,
             [
                 ("cfg", 1),
                 ("test", 0),
                 ("test", 1),
+                ("test", 41),
+                ("test", 42),
                 ("cfg", 2),
                 ("test", 0),
                 ("test", 37),
@@ -2243,12 +2261,13 @@ class TestInterruptEndpointSupport(unittest.TestCase):
         with (
             patch.object(dev, "get_num_configurations", return_value=2),
             patch.object(dev, "get_configuration", return_value=2),
+            patch.object(dev, "set_configuration", return_value=True),
             patch.object(
                 dev, "_find_endpoints", return_value=(None, None, None)
             ),
         ):
             # A bulk-only configuration skips the interrupt tests...
-            for tid in (37, 38, 39, 40):
+            for tid in (37, 38, 39, 40, 41, 42):
                 with self.subTest(tid=tid):
                     res = dev.run_test(tid, TestParams(iterations=1))
                     self.assertEqual(res.status, TestStatus.SKIP)
@@ -2378,8 +2397,520 @@ class TestInterruptEndpointSupport(unittest.TestCase):
             dev._default_maxpacket(ioctl.USB_ENDPOINT_XFER_BULK), 256
         )
 
+    def test_run_interrupt_source_sink_queued(self) -> None:
+        dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+        dev._fd = 123
+        dev.is_open = True
+        dev._intr_maxpacket = 512
+
+        queued_urbs: collections.deque[int] = collections.deque()
+        max_in_flight = 0
+        mock_cdll = MagicMock()
+
+        def ioctl_side_effect(fd: int, request: int, arg_ptr: Any) -> int:
+            nonlocal max_in_flight
+            if request in (
+                ioctl.USBDEVFS_CLAIMINTERFACE,
+                ioctl.USBDEVFS_RELEASEINTERFACE,
+                ioctl.USBDEVFS_IOCTL,
+            ):
+                return 0
+            if request == ioctl.USBDEVFS_SUBMITURB:
+                urb = arg_ptr._obj
+                self.assertEqual(urb.type, ioctl.USBDEVFS_URB_TYPE_INTERRUPT)
+                urb.status = 0
+                urb.actual_length = urb.buffer_length
+                queued_urbs.append(ctypes.addressof(urb))
+                max_in_flight = max(max_in_flight, len(queued_urbs))
+                return 0
+            if request == ioctl.USBDEVFS_REAPURBNDELAY:
+                if not queued_urbs:
+                    ctypes.set_errno(errno.EAGAIN)
+                    return -1
+                arg_ptr._obj.value = queued_urbs.popleft()
+                return 0
+            return -1
+
+        mock_cdll.ioctl.side_effect = ioctl_side_effect
+        params = TestParams(iterations=2, length=1024, sglen=4)
+
+        with (
+            patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+            patch.object(select, "poll", return_value=_timing_out_poller()),
+            patch.object(dev, "get_configuration", return_value=1),
+            patch.object(dev, "_find_endpoints", return_value=(0x02, 0x82, 0)),
+        ):
+            res = dev.run_test(41, params)
+            self.assertEqual(res.status, TestStatus.PASS, res.error_message)
+            self.assertEqual(res.iterations_completed, 2)
+            self.assertEqual(res.bytes_transferred, 2 * 2 * 4 * 1024)
+        # Both IN and OUT pipes stay pipelined concurrently (4 IN + 4 OUT).
+        self.assertEqual(max_in_flight, 8)
+        self.assertEqual(dev._orphaned_urbs, {})
+
+    def test_run_interrupt_source_sink_queued_failure_paths(self) -> None:
+        cases = (
+            ("urb_status", -errno.EPROTO, None, os.strerror(errno.EPROTO)),
+            ("zero_in", 0, 0, "returned 0 bytes"),
+            ("short_out", 0, 256, "was short"),
+        )
+        for case_name, urb_status, override_len, expected_substr in cases:
+            with self.subTest(case=case_name):
+                dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+                dev._fd = 123
+                dev.is_open = True
+                dev._intr_maxpacket = 512
+
+                queued_urbs: collections.deque[int] = collections.deque()
+                mock_cdll = MagicMock()
+
+                def ioctl_side_effect(
+                    fd: int,
+                    request: int,
+                    arg_ptr: Any,
+                    *,
+                    _case_name: str = case_name,
+                    _urb_status: int = urb_status,
+                    _override_len: int | None = override_len,
+                    _queued: collections.deque[int] = queued_urbs,
+                ) -> int:
+                    if request in (
+                        ioctl.USBDEVFS_CLAIMINTERFACE,
+                        ioctl.USBDEVFS_RELEASEINTERFACE,
+                        ioctl.USBDEVFS_IOCTL,
+                        ioctl.USBDEVFS_CLEAR_HALT,
+                        ioctl.USBDEVFS_DISCARDURB,
+                    ):
+                        return 0
+                    if request == ioctl.USBDEVFS_SUBMITURB:
+                        urb = arg_ptr._obj
+                        urb.status = _urb_status
+                        if _override_len is not None and (
+                            (_case_name == "zero_in" and urb.endpoint == 0x82)
+                            or (
+                                _case_name == "short_out"
+                                and urb.endpoint == 0x02
+                            )
+                        ):
+                            urb.actual_length = _override_len
+                        else:
+                            urb.actual_length = urb.buffer_length
+                        _queued.append(ctypes.addressof(urb))
+                        return 0
+                    if request == ioctl.USBDEVFS_REAPURBNDELAY:
+                        if not _queued:
+                            ctypes.set_errno(errno.EAGAIN)
+                            return -1
+                        arg_ptr._obj.value = _queued.popleft()
+                        return 0
+                    return -1
+
+                mock_cdll.ioctl.side_effect = ioctl_side_effect
+                params = TestParams(iterations=1, length=1024, sglen=2)
+
+                with (
+                    patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+                    patch.object(
+                        select, "poll", return_value=_timing_out_poller()
+                    ),
+                    patch.object(dev, "get_configuration", return_value=1),
+                    patch.object(
+                        dev, "_find_endpoints", return_value=(0x02, 0x82, 0)
+                    ),
+                ):
+                    res = dev.run_test(41, params)
+                self.assertEqual(res.status, TestStatus.FAIL)
+                assert res.error_message is not None
+                self.assertIn(expected_substr, res.error_message)
+                self.assertEqual(dev._orphaned_urbs, {})
+
+    def test_run_interrupt_unlink(self) -> None:
+        dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+        dev._fd = 123
+        dev.is_open = True
+        dev._intr_maxpacket = 512
+
+        queued_urbs: collections.deque[int] = collections.deque()
+        discard_count = 0
+        recovery_eps: list[int] = []
+        mock_cdll = MagicMock()
+
+        def ioctl_side_effect(fd: int, request: int, arg_ptr: Any) -> int:
+            nonlocal discard_count
+            if request in (
+                ioctl.USBDEVFS_CLAIMINTERFACE,
+                ioctl.USBDEVFS_RELEASEINTERFACE,
+                ioctl.USBDEVFS_IOCTL,
+            ):
+                return 0
+            if request == ioctl.USBDEVFS_SUBMITURB:
+                urb = arg_ptr._obj
+                self.assertEqual(urb.type, ioctl.USBDEVFS_URB_TYPE_INTERRUPT)
+                queued_urbs.append(ctypes.addressof(urb))
+                return 0
+            if request == ioctl.USBDEVFS_DISCARDURB:
+                discard_count += 1
+                urb = arg_ptr._obj
+                urb.status = -errno.ENOENT
+                urb.actual_length = 0
+                return 0
+            if request == ioctl.USBDEVFS_REAPURBNDELAY:
+                if not queued_urbs:
+                    ctypes.set_errno(errno.EAGAIN)
+                    return -1
+                arg_ptr._obj.value = queued_urbs.popleft()
+                return 0
+            if request == ioctl.USBDEVFS_BULK:
+                xfer = arg_ptr._obj
+                recovery_eps.append(int(xfer.ep))
+                bulk_len: int = xfer.len
+                return bulk_len
+            return -1
+
+        mock_cdll.ioctl.side_effect = ioctl_side_effect
+        params = TestParams(iterations=2, length=1024, sglen=4)
+
+        with (
+            patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+            patch.object(select, "poll", return_value=_timing_out_poller()),
+            patch.object(dev, "get_configuration", return_value=1),
+            patch.object(dev, "_find_endpoints", return_value=(0x02, 0x82, 0)),
+        ):
+            res = dev.run_test(42, params)
+            self.assertEqual(res.status, TestStatus.PASS, res.error_message)
+            self.assertEqual(res.iterations_completed, 2)
+            self.assertEqual(res.bytes_transferred, 2 * 2 * 512)
+        self.assertEqual(discard_count, 2 * 2 * 4)
+        self.assertEqual(recovery_eps, [0x02, 0x82, 0x02, 0x82])
+        self.assertEqual(dev._orphaned_urbs, {})
+
+    def test_run_interrupt_unlink_drains_late_orphaned_urb(self) -> None:
+        dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+        dev._fd = 123
+        dev.is_open = True
+        dev._intr_maxpacket = 512
+
+        stale_addr = 0xDEADBEEF
+        dev._orphaned_urbs[stale_addr] = object()
+        reap_queue: collections.deque[int] = collections.deque([stale_addr])
+        mock_cdll = MagicMock()
+
+        def ioctl_side_effect(fd: int, request: int, arg_ptr: Any) -> int:
+            if request in (
+                ioctl.USBDEVFS_CLAIMINTERFACE,
+                ioctl.USBDEVFS_RELEASEINTERFACE,
+                ioctl.USBDEVFS_IOCTL,
+            ):
+                return 0
+            if request == ioctl.USBDEVFS_SUBMITURB:
+                reap_queue.append(ctypes.addressof(arg_ptr._obj))
+                return 0
+            if request == ioctl.USBDEVFS_DISCARDURB:
+                urb = arg_ptr._obj
+                urb.status = -errno.ENOENT
+                urb.actual_length = 0
+                return 0
+            if request == ioctl.USBDEVFS_REAPURBNDELAY:
+                if not reap_queue:
+                    ctypes.set_errno(errno.EAGAIN)
+                    return -1
+                arg_ptr._obj.value = reap_queue.popleft()
+                return 0
+            if request == ioctl.USBDEVFS_BULK:
+                return int(arg_ptr._obj.len)
+            return -1
+
+        mock_cdll.ioctl.side_effect = ioctl_side_effect
+        params = TestParams(iterations=1, length=1024, sglen=2)
+
+        with (
+            patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+            patch.object(select, "poll", return_value=_timing_out_poller()),
+            patch.object(dev, "get_configuration", return_value=1),
+            patch.object(dev, "_find_endpoints", return_value=(0x02, 0x82, 0)),
+        ):
+            res = dev.run_test(42, params)
+        self.assertEqual(res.status, TestStatus.PASS, res.error_message)
+        self.assertEqual(dev._orphaned_urbs, {})
+
+    def test_run_interrupt_unlink_mid_batch_submit_failure_cancels_prior_urbs(
+        self,
+    ) -> None:
+        dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+        dev._fd = 123
+        dev.is_open = True
+        dev._intr_maxpacket = 512
+
+        submitted: list[int] = []
+        discarded: list[int] = []
+        reap_queue: collections.deque[int] = collections.deque()
+        cleared_eps: list[int] = []
+        mock_cdll = MagicMock()
+
+        def ioctl_side_effect(fd: int, request: int, arg_ptr: Any) -> int:
+            if request in (
+                ioctl.USBDEVFS_CLAIMINTERFACE,
+                ioctl.USBDEVFS_RELEASEINTERFACE,
+                ioctl.USBDEVFS_IOCTL,
+            ):
+                return 0
+            if request == ioctl.USBDEVFS_CLEAR_HALT:
+                cleared_eps.append(int(arg_ptr._obj.value))
+                return 0
+            if request == ioctl.USBDEVFS_SUBMITURB:
+                if len(submitted) == 2:
+                    ctypes.set_errno(errno.ENOMEM)
+                    return -1
+                addr = ctypes.addressof(arg_ptr._obj)
+                submitted.append(addr)
+                reap_queue.append(addr)
+                return 0
+            if request == ioctl.USBDEVFS_DISCARDURB:
+                discarded.append(ctypes.addressof(arg_ptr._obj))
+                return 0
+            if request == ioctl.USBDEVFS_REAPURBNDELAY:
+                if not reap_queue:
+                    ctypes.set_errno(errno.EAGAIN)
+                    return -1
+                arg_ptr._obj.value = reap_queue.popleft()
+                return 0
+            return -1
+
+        mock_cdll.ioctl.side_effect = ioctl_side_effect
+        params = TestParams(iterations=1, length=1024, sglen=4)
+
+        with (
+            patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+            patch.object(select, "poll", return_value=_timing_out_poller()),
+            patch.object(dev, "get_configuration", return_value=1),
+            patch.object(dev, "_find_endpoints", return_value=(0x02, 0x82, 0)),
+        ):
+            res = dev.run_test(42, params)
+        self.assertEqual(res.status, TestStatus.FAIL)
+        assert res.error_message is not None
+        self.assertIn("SUBMITURB (slot 2)", res.error_message)
+        self.assertIn(os.strerror(errno.ENOMEM), res.error_message)
+        self.assertEqual(sorted(discarded), sorted(submitted))
+        self.assertEqual(cleared_eps, [0x02, 0x82])
+        self.assertEqual(dev._orphaned_urbs, {})
+
+    def test_run_interrupt_unlink_batch_failure_paths(self) -> None:
+        cases = (
+            (
+                "unexpected_status",
+                f"{-errno.EPROTO} ({os.strerror(errno.EPROTO)})",
+            ),
+            ("discard_error", "DISCARDURB failed"),
+            ("reap_timeout", "unlink reap timed out"),
+        )
+        for case_name, expected_substr in cases:
+            with self.subTest(case=case_name):
+                dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+                dev._fd = 123
+                dev.is_open = True
+                dev._intr_maxpacket = 512
+
+                queued_urbs: collections.deque[int] = collections.deque()
+                mock_cdll = MagicMock()
+
+                def ioctl_side_effect(
+                    fd: int,
+                    request: int,
+                    arg_ptr: Any,
+                    *,
+                    _case_name: str = case_name,
+                    _queued: collections.deque[int] = queued_urbs,
+                ) -> int:
+                    if request in (
+                        ioctl.USBDEVFS_CLAIMINTERFACE,
+                        ioctl.USBDEVFS_RELEASEINTERFACE,
+                        ioctl.USBDEVFS_IOCTL,
+                        ioctl.USBDEVFS_CLEAR_HALT,
+                    ):
+                        return 0
+                    if request == ioctl.USBDEVFS_SUBMITURB:
+                        _queued.append(ctypes.addressof(arg_ptr._obj))
+                        return 0
+                    if request == ioctl.USBDEVFS_DISCARDURB:
+                        if _case_name == "discard_error":
+                            ctypes.set_errno(errno.EIO)
+                            return -1
+                        urb = arg_ptr._obj
+                        urb.status = (
+                            -errno.EPROTO
+                            if _case_name == "unexpected_status"
+                            else -errno.ENOENT
+                        )
+                        urb.actual_length = 0
+                        return 0
+                    if request == ioctl.USBDEVFS_REAPURBNDELAY:
+                        if _case_name == "reap_timeout" or not _queued:
+                            ctypes.set_errno(errno.EAGAIN)
+                            return -1
+                        arg_ptr._obj.value = _queued.popleft()
+                        return 0
+                    return -1
+
+                mock_cdll.ioctl.side_effect = ioctl_side_effect
+                params = TestParams(iterations=1, length=1024, sglen=2)
+
+                with (
+                    patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+                    patch.object(
+                        select, "poll", return_value=_timing_out_poller()
+                    ),
+                    patch.object(dev, "get_configuration", return_value=1),
+                    patch.object(
+                        dev, "_find_endpoints", return_value=(0x02, 0x82, 0)
+                    ),
+                ):
+                    res = dev.run_test(42, params)
+                self.assertEqual(res.status, TestStatus.FAIL)
+                assert res.error_message is not None
+                self.assertIn(expected_substr, res.error_message)
+
+    def test_run_interrupt_unlink_recovery_failure_paths(self) -> None:
+        cases = (
+            ("out_short", 0x02, 256, 0, "recovery short write"),
+            ("in_zero", 0x82, 0, 0, "recovery zero read"),
+            ("bulk_error", 0x02, -1, errno.EPIPE, os.strerror(errno.EPIPE)),
+        )
+        for case_name, fail_ep, fail_ret, fail_errno, expected_substr in cases:
+            with self.subTest(case=case_name):
+                dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+                dev._fd = 123
+                dev.is_open = True
+                dev._intr_maxpacket = 512
+
+                queued_urbs: collections.deque[int] = collections.deque()
+                mock_cdll = MagicMock()
+
+                def ioctl_side_effect(
+                    fd: int,
+                    request: int,
+                    arg_ptr: Any,
+                    *,
+                    _fail_ep: int = fail_ep,
+                    _fail_ret: int = fail_ret,
+                    _fail_errno: int = fail_errno,
+                    _queued: collections.deque[int] = queued_urbs,
+                ) -> int:
+                    if request in (
+                        ioctl.USBDEVFS_CLAIMINTERFACE,
+                        ioctl.USBDEVFS_RELEASEINTERFACE,
+                        ioctl.USBDEVFS_IOCTL,
+                        ioctl.USBDEVFS_CLEAR_HALT,
+                    ):
+                        return 0
+                    if request == ioctl.USBDEVFS_SUBMITURB:
+                        _queued.append(ctypes.addressof(arg_ptr._obj))
+                        return 0
+                    if request == ioctl.USBDEVFS_DISCARDURB:
+                        urb = arg_ptr._obj
+                        urb.status = -errno.ENOENT
+                        urb.actual_length = 0
+                        return 0
+                    if request == ioctl.USBDEVFS_REAPURBNDELAY:
+                        if not _queued:
+                            ctypes.set_errno(errno.EAGAIN)
+                            return -1
+                        arg_ptr._obj.value = _queued.popleft()
+                        return 0
+                    if request == ioctl.USBDEVFS_BULK:
+                        xfer = arg_ptr._obj
+                        if int(xfer.ep) == _fail_ep:
+                            if _fail_errno:
+                                ctypes.set_errno(_fail_errno)
+                            return _fail_ret
+                        return int(xfer.len)
+                    return -1
+
+                mock_cdll.ioctl.side_effect = ioctl_side_effect
+                params = TestParams(iterations=1, length=1024, sglen=2)
+
+                with (
+                    patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+                    patch.object(
+                        select, "poll", return_value=_timing_out_poller()
+                    ),
+                    patch.object(dev, "get_configuration", return_value=1),
+                    patch.object(
+                        dev, "_find_endpoints", return_value=(0x02, 0x82, 0)
+                    ),
+                ):
+                    res = dev.run_test(42, params)
+                self.assertEqual(res.status, TestStatus.FAIL)
+                assert res.error_message is not None
+                self.assertIn(expected_substr, res.error_message)
+                self.assertEqual(dev._orphaned_urbs, {})
+
+    def test_run_interrupt_source_sink_queued_keeps_unreturned_urbs(
+        self,
+    ) -> None:
+        dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
+        dev._fd = 123
+        dev.is_open = True
+        dev._intr_maxpacket = 512
+
+        submitted_urbs: list[int] = []
+        discarded = False
+        reaped_on_cancel: list[int] = []
+        mock_cdll = MagicMock()
+
+        def ioctl_side_effect(fd: int, request: int, arg_ptr: Any) -> int:
+            nonlocal discarded
+            if request in (
+                ioctl.USBDEVFS_CLAIMINTERFACE,
+                ioctl.USBDEVFS_RELEASEINTERFACE,
+                ioctl.USBDEVFS_IOCTL,
+                ioctl.USBDEVFS_CLEAR_HALT,
+            ):
+                return 0
+            if request == ioctl.USBDEVFS_DISCARDURB:
+                discarded = True
+                return 0
+            if request == ioctl.USBDEVFS_SUBMITURB:
+                submitted_urbs.append(ctypes.addressof(arg_ptr._obj))
+                return 0
+            if request == ioctl.USBDEVFS_REAPURBNDELAY:
+                # Reap 2 URBs during cancellation; the remaining URBs stay stuck
+                # in the kernel so only they should be kept in _orphaned_urbs.
+                if discarded and len(reaped_on_cancel) < 2:
+                    addr = submitted_urbs[len(reaped_on_cancel)]
+                    reaped_on_cancel.append(addr)
+                    arg_ptr._obj.value = addr
+                    return 0
+                ctypes.set_errno(errno.EAGAIN)
+                return -1
+            return -1
+
+        mock_cdll.ioctl.side_effect = ioctl_side_effect
+        params = TestParams(iterations=1, length=1024, sglen=4)
+
+        with (
+            patch.object(ioctl, "_get_libc", return_value=mock_cdll),
+            patch.object(select, "poll", return_value=_timing_out_poller()),
+            patch.object(dev, "get_configuration", return_value=1),
+            patch.object(dev, "_find_endpoints", return_value=(0x02, 0x82, 0)),
+        ):
+            res = dev.run_test(41, params)
+        self.assertEqual(res.status, TestStatus.FAIL)
+        assert res.error_message is not None
+        self.assertIn("Timed out", res.error_message)
+        unreturned = [
+            addr for addr in submitted_urbs if addr not in reaped_on_cancel
+        ]
+        self.assertEqual(len(unreturned), 6)
+        self.assertEqual(sorted(dev._orphaned_urbs), sorted(unreturned))
+        for addr, entry in dev._orphaned_urbs.items():
+            assert isinstance(entry, tuple)
+            self.assertEqual(len(entry), 2)
+            urb, buf = entry
+            self.assertEqual(ctypes.addressof(urb), addr)
+            self.assertEqual(ctypes.addressof(buf), urb.buffer)
+
     def test_clear_halt_runs_before_interface_release_on_failure(self) -> None:
-        for tid in (32, 37):
+        for tid in (32, 37, 41, 42):
             with self.subTest(tid=tid):
                 dev = ioctl.USBTestIoctlBackend("/dev/bus/usb/001/002")
                 dev._fd = 123
@@ -2406,16 +2937,17 @@ class TestInterruptEndpointSupport(unittest.TestCase):
                     if request == ioctl.USBDEVFS_CLEAR_HALT:
                         call_order.append(f"CLEAR_HALT:{arg_ptr._obj.value:#x}")
                         return 0
-                    # Fail the first transfer to trigger cleanup.
+                    # Fail the first transfer/URB submission to trigger cleanup.
                     return -1
 
                 mock_cdll.ioctl.side_effect = ioctl_side_effect
+                cfg = 2 if tid in (32, 37) else 1
 
                 with (
                     patch.object(ioctl, "_get_libc", return_value=mock_cdll),
                     patch("ctypes.get_errno", return_value=errno.EIO),
                     patch.object(dev, "get_num_configurations", return_value=2),
-                    patch.object(dev, "get_configuration", return_value=2),
+                    patch.object(dev, "get_configuration", return_value=cfg),
                     patch.object(
                         dev, "_find_endpoints", return_value=(0x02, 0x82, 0)
                     ),

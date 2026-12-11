@@ -1221,7 +1221,6 @@ mod tests {
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::types::{Channel, ConnectionBackendType};
     use futures::channel::oneshot;
-    use futures::task::Poll;
     use futures::{Future, SinkExt};
     use test_case::test_case;
 

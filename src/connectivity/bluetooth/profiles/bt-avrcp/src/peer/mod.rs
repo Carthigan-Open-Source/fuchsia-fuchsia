@@ -1197,9 +1197,9 @@ pub(crate) mod tests {
         AvrcpControllerFeatures, AvrcpProtocolVersion, AvrcpTargetFeatures,
     };
     use futures::stream::FusedStream;
-    use futures::task::Poll;
     use futures::{SinkExt, TryStreamExt};
     use std::pin::pin;
+    use std::task::Poll;
     use test_case::test_case;
 
     use diagnostics_assertions::assert_data_tree;
@@ -1249,9 +1249,9 @@ pub(crate) mod tests {
     }
 
     #[track_caller]
-    fn assert_write_initiated(res: std::task::Poll<Result<(), zx::Status>>) {
+    fn assert_write_initiated(res: Poll<Result<(), zx::Status>>) {
         match res {
-            std::task::Poll::Ready(Err(e)) => panic!("Write failed: {:?}", e),
+            Poll::Ready(Err(e)) => panic!("Write failed: {:?}", e),
             _ => {}
         }
     }

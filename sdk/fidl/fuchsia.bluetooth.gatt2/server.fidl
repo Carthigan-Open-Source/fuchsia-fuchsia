@@ -146,8 +146,8 @@ closed protocol LocalService {
     /// + request `confirmation` When all peers that will be updated have confirmed the indication,
     ///   `confirmation` is signalled with ZX_EVENTPAIR_SIGNALLED. `confirmation` will be closed if
     ///   indicating any peer fails, such as if the peer hasn't configured indications, is not
-    ///   connected, or does not confirm within the ATT transaction timeout of 30 seconds (Bluetooth
-    ///   5.3 Vol. 3 Part F 3.3.3). To track indication confirmation on a per-peer basis, the
+    ///   connected, or does not confirm within the ATT transaction timeout of 30 seconds (Core Spec
+    ///   v5.3, Vol 3, Part F, Section 3.3.3). To track indication confirmation on a per-peer basis, the
     ///   implementation can send this event with a single ID in `update.peer_ids`.
     // `confirmation` is an EventPair instead of an Event because the language bindings for Events
     // treat them as resources/move-only, but the LocalService will need to retain a handle to the

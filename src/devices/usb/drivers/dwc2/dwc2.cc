@@ -1425,7 +1425,7 @@ void Dwc2::TryUnpinDeferredVmos(Endpoint& ep) {
 }
 
 void Dwc2::CancelAndUnpinEndpoint(Endpoint& ep) {
-  if (ep.CancelAll()) {
+  if (ep.CancelAll(ZX_ERR_IO_NOT_PRESENT)) {
     TryUnpinDeferredVmos(ep);
   }
 }
@@ -1780,7 +1780,7 @@ void Dwc2::CancelAll(CancelAllRequest& request, CancelAllCompleter::Sync& comple
     completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
     return;
   }
-  endpoints_[ep_num]->CancelAll();
+  endpoints_[ep_num]->CancelAll(ZX_ERR_IO_REFUSED);
   completer.Reply(zx::ok());
 }
 
@@ -1828,7 +1828,7 @@ void Dwc2::Endpoint::QueueRequest(usb::FidlRequest request) {
   dwc2_->QueueNextRequest(this);
 }
 
-bool Dwc2::Endpoint::CancelAll() {
+bool Dwc2::Endpoint::CancelAll(zx_status_t status) {
   bool halted = true;
   std::optional<usb::RequestVariant> in_flight_req;
   std::queue<usb::RequestVariant> queue;
@@ -1849,12 +1849,12 @@ bool Dwc2::Endpoint::CancelAll() {
   }
 
   if (in_flight_req.has_value()) {
-    RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(*in_flight_req));
+    RequestComplete(status, 0, std::move(*in_flight_req));
   }
   while (!queue.empty()) {
     auto req = std::move(queue.front());
     queue.pop();
-    RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(req));
+    RequestComplete(status, 0, std::move(req));
   }
   return halted;
 }

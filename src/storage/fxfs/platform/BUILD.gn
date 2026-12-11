@@ -91,6 +91,7 @@ rustc_test("platform_test") {
     "//src/storage/lib/block_client/rust:block-client",
     "//src/storage/lib/block_protocol",
     "//src/storage/lib/block_server",
+    "//src/storage/lib/block_server:block_server_testing",
     "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
     "//src/storage/lib/delivery_blob",
     "//src/storage/lib/fs_inspect",
@@ -312,7 +313,7 @@ rustc_library("platform_testing") {
            "//src/storage/crypt/fxfs/common:lib",
            "//src/storage/fxfs/crypto/insecure",
            "//src/storage/lib/blob_pager_and_verifier",
-           "//src/storage/lib/block_server",
+           "//src/storage/lib/block_server:block_server_testing",
          ]
 }
 

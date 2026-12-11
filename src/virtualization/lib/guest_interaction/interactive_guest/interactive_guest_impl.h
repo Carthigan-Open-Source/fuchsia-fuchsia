@@ -7,18 +7,31 @@
 
 #include <fidl/fuchsia.virtualization.guest.interaction/cpp/fidl.h>
 #include <fidl/fuchsia.virtualization/cpp/fidl.h>
-#include <lib/async-loop/cpp/loop.h>
+#include <lib/zx/result.h>
+#include <lib/zx/time.h>
 
 #include <optional>
+
+#include <fbl/unique_fd.h>
 
 #include "src/virtualization/lib/guest_interaction/interactive_guest/running_guest.h"
 
 namespace interactive_guest {
 
+// Total time to wait for the guest interaction daemon to connect over vsock.
+constexpr zx::duration kInteractionBringupDeadline = zx::sec(90);
+
+// Waits for the guest interaction daemon to dial `acceptor_server` and wraps the accepted host end
+// of the resulting Zircon stream socket in a file descriptor.
+zx::result<fbl::unique_fd> WaitForGuestVsock(
+    const char* guest_name,
+    fidl::ServerEnd<fuchsia_virtualization::HostVsockAcceptor> acceptor_server,
+    zx::duration timeout = kInteractionBringupDeadline);
+
 class InteractiveGuestImpl
     : public fidl::Server<fuchsia_virtualization_guest_interaction::InteractiveGuest> {
  public:
-  explicit InteractiveGuestImpl(async::Loop& loop);
+  InteractiveGuestImpl() = default;
   ~InteractiveGuestImpl();
 
   // Implements `fuchsia_virtualization_guest_interaction::InteractiveGuest`.
@@ -38,7 +51,6 @@ class InteractiveGuestImpl
   void DoShutdown();
 
  private:
-  async::Loop& loop_;
   fidl::SyncClient<fuchsia_virtualization::GuestManager> guest_manager_sync_;
   std::optional<RunningGuest> running_guest_;
 };

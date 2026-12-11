@@ -115,8 +115,6 @@ rustc_test(
     name = "lib_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":lib",
-    # Only used by bazel2gn, to keep the GN `output_name` of the test binary.
-    crate_name = "netcfg_lib_test",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [

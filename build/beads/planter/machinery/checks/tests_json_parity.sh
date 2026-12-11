@@ -11,9 +11,11 @@ set -uo pipefail
 # Key guarantees (implemented with verify_tests_json_parity.py):
 # 1. Primary Product-Root Pass: Runs baseline and post-change `fx gen` against
 #    the true CQ product roots (`//bundles/buildbot/core` and
-#    `//bundles/buildbot/host`, preserving board/product from `args.gn`) WITHOUT
-#    injecting synthetic per-directory `//<dir>:tests` roots, so severing an
-#    ancestor `group("tests")` edge immediately drops the test from `tests.json`.
+#    `//bundles/buildbot/host`, or `//vendor/<name>/bundles/buildbot/{core,host}`
+#    for nested vendor sub-repositories that define them, preserving
+#    board/product from `args.gn`) WITHOUT injecting synthetic per-directory
+#    `//<dir>:tests` roots, so severing an ancestor `group("tests")` edge
+#    immediately drops the test from `tests.json`.
 # 2. Off-CQ Leaf Discovery Pass: Any test target in a touched baseline
 #    `BUILD.gn` absent from the primary product `tests.json` is traced upward
 #    via `fx gn refs` (with static `BUILD.gn` group fallback) to its highest
@@ -42,10 +44,21 @@ WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-}"
 TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
 
-first_dir="${TARGET_DIRS%% *}"
-if [[ -n "$TARGET_DIR" && -n "$first_dir" && "$TARGET_DIR" != "$first_dir" ]]; then
-  echo "[]"
-  exit 0
+if [[ "${PLANTER_IN_TESTS_JSON_PARITY_RESTORE:-}" != "1" ]]; then
+  norm_target_dir="${TARGET_DIR#"${TARGET_DIR%%[![:space:]]*}"}"
+  norm_target_dir="${norm_target_dir%"${norm_target_dir##*[![:space:]]}"}"
+  norm_target_dir="${norm_target_dir#//}"
+  norm_target_dir="${norm_target_dir#./}"
+  norm_target_dir="${norm_target_dir%/}"
+  trimmed_dirs="${TARGET_DIRS#"${TARGET_DIRS%%[![:space:],]*}"}"
+  first_dir="${trimmed_dirs%%[[:space:],]*}"
+  first_dir="${first_dir#//}"
+  first_dir="${first_dir#./}"
+  first_dir="${first_dir%/}"
+  if [[ -n "$norm_target_dir" && -n "$first_dir" && "$norm_target_dir" != "$first_dir" ]]; then
+    echo "[]"
+    exit 0
+  fi
 fi
 
 # exec, so that whoever stops this check signals the process that edits the
@@ -65,15 +78,61 @@ import tempfile
 import time
 
 workdir = os.path.abspath(sys.argv[1])
-target_dirs = [
-    d.strip().strip("/")
-    for d in re.split(r"[\s,]+", sys.argv[2])
-    if d.strip().strip("/")
-]
 script_dir = os.path.abspath(sys.argv[3])
 sys.path.insert(0, script_dir)
 
+# Avoid import-time truncated-worktree open() patching or recursive
+# wait_for_tests_json_parity_restore() spawning when importing planter_check_lib
+# inside tests_json_parity.sh itself.
+_saved_workdir_env = os.environ.pop("PLANTER_WORKDIR", None)
+try:
+    import planter_check_lib as pcl  # noqa: E402
+except ImportError:
+    pcl = None
+finally:
+    if _saved_workdir_env is not None:
+        os.environ["PLANTER_WORKDIR"] = _saved_workdir_env
 import verify_tests_json_parity as vtp  # noqa: E402
+
+if pcl is not None and hasattr(pcl, "parse_target_dirs"):
+    target_dirs = pcl.parse_target_dirs(sys.argv[2], workdir)
+else:
+    target_dirs = [
+        re.sub(r"^(?://|\./)+", "", d.strip()).strip("/")
+        for d in re.split(r"[\s,]+", sys.argv[2])
+        if d.strip().strip("/")
+    ]
+if pcl is not None and hasattr(pcl, "resolve_git_context"):
+    git_root, repo_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=target_dirs or None
+    )
+else:
+    git_root, repo_prefix = workdir, ""
+
+
+def to_workspace_path(rel_path):
+    if pcl is not None and hasattr(pcl, "to_workspace_path"):
+        return pcl.to_workspace_path(rel_path, repo_prefix)
+    norm = (rel_path or "").strip().lstrip("/")
+    return (
+        f"{repo_prefix}/{norm}"
+        if (repo_prefix and norm)
+        else (norm or repo_prefix)
+    )
+
+
+def to_repo_path(ws_path, prefix=None):
+    pref = repo_prefix if prefix is None else prefix
+    if pcl is not None and hasattr(pcl, "to_repo_path"):
+        return pcl.to_repo_path(ws_path, pref)
+    norm = (ws_path or "").strip().lstrip("/")
+    if not pref:
+        return norm
+    if norm == pref:
+        return ""
+    if norm.startswith(pref + "/"):
+        return norm[len(pref) + 1 :]
+    return None
 
 change_base = (
     os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
@@ -134,9 +193,11 @@ for sig in (signal.SIGTERM, signal.SIGHUP):
     signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
 
 
-def git(args, text=True):
+def git(args, text=True, repo_dir=None):
     return subprocess.check_output(
-        ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=text
+        ["git", "-C", repo_dir or git_root] + args,
+        stderr=subprocess.DEVNULL,
+        text=text,
     )
 
 
@@ -154,7 +215,7 @@ def resolve_effective_change_base(raw_base):
             return False
         return (
             subprocess.run(
-                ["git", "-C", workdir, "merge-base", "--is-ancestor", anc_ref, desc_ref],
+                ["git", "-C", git_root, "merge-base", "--is-ancestor", anc_ref, desc_ref],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -163,6 +224,9 @@ def resolve_effective_change_base(raw_base):
         )
 
     base = (raw_base or "").strip() or "HEAD"
+    m_jj = re.fullmatch(r"@(-*)", base)
+    if m_jj:
+        base = f"HEAD~{len(m_jj.group(1))}" if m_jj.group(1) else "HEAD"
     head_sha = _git_str(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
     base_sha = _git_str(["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
     origin_main = _git_str(
@@ -199,8 +263,11 @@ def read(rel):
 
 
 def base_text(rel):
+    repo_rel = to_repo_path(rel)
+    if not repo_rel:
+        return None
     try:
-        return git(["show", f"{change_base}:{rel}"])
+        return git(["show", f"{change_base}:{repo_rel}"])
     except (OSError, subprocess.CalledProcessError):
         return None
 
@@ -230,15 +297,35 @@ def state(path):
 
 try:
     git_dir = git(["rev-parse", "--absolute-git-dir"]).strip()
-except (OSError, subprocess.CalledProcessError):
+    if not git_dir:
+        raise ValueError("empty git dir")
+    if not os.path.isabs(git_dir):
+        git_dir = os.path.abspath(os.path.join(git_root, git_dir))
+except (OSError, subprocess.CalledProcessError, ValueError):
     add(
         "tests_json_parity_skipped",
         "INFO",
-        f"{workdir} is not a git checkout; tests.json parity was not checked.",
+        f"{git_root} is not a git checkout; tests.json parity was not checked.",
     )
     finish()
 
-state_dir = os.path.join(git_dir, "planter-tests-json-parity")
+try:
+    if os.path.realpath(git_root) == os.path.realpath(workdir):
+        workdir_git_dir = git_dir
+    else:
+        workdir_git_dir = git(
+            ["rev-parse", "--absolute-git-dir"], repo_dir=workdir
+        ).strip()
+        if not workdir_git_dir:
+            workdir_git_dir = git_dir
+        elif not os.path.isabs(workdir_git_dir):
+            workdir_git_dir = os.path.abspath(
+                os.path.join(workdir, workdir_git_dir)
+            )
+except (OSError, subprocess.CalledProcessError):
+    workdir_git_dir = git_dir
+
+state_dir = os.path.join(workdir_git_dir, "planter-tests-json-parity")
 journal_path = os.path.join(state_dir, "restore.json")
 backup_dir = os.path.join(state_dir, "backup")
 lock_path = os.path.join(state_dir, "lock")
@@ -430,10 +517,33 @@ def remove_file(path):
         os.unlink(path)
 
 
-def prune_empty_dirs(rel):
-    """Removes directories left empty by deleting `rel`, up to the workdir."""
-    d = os.path.dirname(os.path.join(workdir, rel))
-    while d.startswith(workdir + os.sep):
+def _entry_git_context(rel, j_git_root="", j_repo_prefix=""):
+    """Resolves `(git_root, repo_prefix)` for a journaled workspace-relative path."""
+    if j_git_root and os.path.isdir(j_git_root):
+        return j_git_root, j_repo_prefix
+    if repo_prefix and to_repo_path(rel) is not None:
+        return git_root, repo_prefix
+    if pcl is not None and hasattr(pcl, "resolve_git_context"):
+        parent_rel = os.path.dirname(rel) or rel
+        if parent_rel:
+            eg_root, eg_pref = pcl.resolve_git_context(
+                workdir, target_dirs=[parent_rel]
+            )
+            if eg_root and os.path.isdir(eg_root):
+                return eg_root, eg_pref
+    return git_root, repo_prefix
+
+
+def prune_empty_dirs(rel, j_git_root="", j_repo_prefix=""):
+    """Removes directories left empty by deleting `rel`, up to the owning repo/workdir."""
+    eg_root, eg_pref = _entry_git_context(rel, j_git_root, j_repo_prefix)
+    stop_root = (
+        os.path.realpath(eg_root)
+        if (eg_pref and to_repo_path(rel, eg_pref) is not None)
+        else os.path.realpath(workdir)
+    )
+    d = os.path.realpath(os.path.dirname(os.path.join(workdir, rel)))
+    while d.startswith(stop_root + os.sep):
         try:
             os.rmdir(d)
         except OSError:
@@ -556,7 +666,7 @@ def reconstruct_args_gn_from_json(rel_build_dir, expected_state=""):
 
 
 # Recover backup bytes for a journal entry when `backup_dir` is missing.
-def recover_missing_backup_bytes(entry):
+def recover_missing_backup_bytes(entry, j_git_root="", j_repo_prefix=""):
     rel = entry["path"]
     expected = entry.get("backup_state", "")
     b64 = entry.get("backup_b64")
@@ -579,17 +689,31 @@ def recover_missing_backup_bytes(entry):
         )
         if reconstructed is not None:
             return reconstructed
-    try:
-        blob = git(["cat-file", "blob", f"HEAD:{rel}"], text=False)
-        if not expected or ("file:" + sha(blob)) == expected:
-            return blob
-    except (OSError, subprocess.CalledProcessError):
-        pass
+    eg_root, eg_pref = _entry_git_context(rel, j_git_root, j_repo_prefix)
+    repo_rel = to_repo_path(rel, eg_pref)
+    if repo_rel:
+        try:
+            blob = git(
+                ["cat-file", "blob", f"HEAD:{repo_rel}"],
+                text=False,
+                repo_dir=eg_root,
+            )
+            if not expected or ("file:" + sha(blob)) == expected:
+                return blob
+        except (OSError, subprocess.CalledProcessError):
+            pass
     return None
 
 
-def write_journal(entries):
-    payload = json.dumps({"paths": entries}).encode("utf-8")
+def write_journal(entries, j_git_root=None, j_repo_prefix=None):
+    payload_obj = {"paths": entries}
+    rec_root = git_root if j_git_root is None else j_git_root
+    rec_pref = repo_prefix if j_repo_prefix is None else j_repo_prefix
+    if rec_root:
+        payload_obj["git_root"] = rec_root
+    if rec_pref:
+        payload_obj["repo_prefix"] = rec_pref
+    payload = json.dumps(payload_obj).encode("utf-8")
     atomic_write_bytes(journal_path, payload, 0o600)
 
 
@@ -618,11 +742,15 @@ def back_up(entries):
 # Collect existing directories that `restore_from_journal` will write into so
 # writability is verified before touching any journaled working-tree file.
 def restore_probe_dirs():
-    git_probe = state_dir if os.path.isdir(state_dir) else git_dir
-    dirs_to_probe = [git_probe, workdir]
+    state_probe = state_dir if os.path.isdir(state_dir) else workdir_git_dir
+    dirs_to_probe = [state_probe, git_dir, workdir_git_dir, git_root, workdir]
     try:
         with open(journal_path, encoding="utf-8") as jf:
-            entries = json.load(jf).get("paths") or []
+            jdata = json.load(jf)
+        j_groot = jdata.get("git_root") if isinstance(jdata, dict) else ""
+        if j_groot and os.path.isdir(j_groot):
+            dirs_to_probe.append(j_groot)
+        entries = (jdata.get("paths") if isinstance(jdata, dict) else None) or []
         for e in entries:
             rel = e.get("path") if isinstance(e, dict) else ""
             if not rel:
@@ -643,7 +771,10 @@ def restore_probe_dirs():
 def restore_from_journal():
     """Restores backed-up files; raises RestoreConflict if edited externally."""
     with open(journal_path, encoding="utf-8") as f:
-        entries = json.load(f)["paths"]
+        jdata = json.load(f)
+    entries = jdata["paths"]
+    j_git_root = jdata.get("git_root") or ""
+    j_repo_prefix = jdata.get("repo_prefix") or ""
     conflicts = []
     for e in entries:
         rel = e["path"]
@@ -664,7 +795,7 @@ def restore_from_journal():
             continue
         if backup_st == "absent":
             remove_file(dst)
-            prune_empty_dirs(rel)
+            prune_empty_dirs(rel, j_git_root, j_repo_prefix)
         else:
             bkp_src = os.path.join(backup_dir, rel)
             if os.path.lexists(bkp_src) and (
@@ -672,13 +803,17 @@ def restore_from_journal():
             ):
                 atomic_copy_entry(bkp_src, dst)
             else:
-                recovered = recover_missing_backup_bytes(e)
+                recovered = recover_missing_backup_bytes(
+                    e, j_git_root, j_repo_prefix
+                )
                 if recovered is not None:
                     atomic_write_bytes(dst, recovered, 0o644)
                 else:
                     conflicts.append(e)
     if conflicts:
-        write_journal(conflicts)
+        write_journal(
+            conflicts, j_git_root=j_git_root, j_repo_prefix=j_repo_prefix
+        )
         raise RestoreConflict(", ".join(e["path"] for e in conflicts))
     os.unlink(journal_path)
     shutil.rmtree(backup_dir, ignore_errors=True)
@@ -715,7 +850,7 @@ def acquire_workdir_build_lock(gdir):
         return None
 
 
-_workdir_build_lock = acquire_workdir_build_lock(git_dir)
+_workdir_build_lock = acquire_workdir_build_lock(workdir_git_dir)
 
 if os.path.exists(journal_path) and not dry_run:
     probe_err = probe_workspace_writable(restore_probe_dirs())
@@ -794,17 +929,18 @@ def in_target_dir(rel):
 
 
 def base_entries(paths_list):
-    """Maps each path that exists at $PLANTER_CHANGE_BASE to (mode, blob sha)."""
+    """Maps each workspace-relative path at $PLANTER_CHANGE_BASE to (mode, blob sha)."""
+    repo_paths = [rp for rp in (to_repo_path(p) for p in paths_list) if rp]
     entries = {}
-    for i in range(0, len(paths_list), 500):
+    for i in range(0, len(repo_paths), 500):
         out = git(
-            ["ls-tree", "-z", change_base, "--"] + paths_list[i : i + 500]
+            ["ls-tree", "-z", change_base, "--"] + repo_paths[i : i + 500]
         )
         for rec in out.split("\0"):
             if rec:
-                meta, rel = rec.split("\t", 1)
+                meta, repo_rel = rec.split("\t", 1)
                 mode, _, blob = meta.split()
-                entries[rel] = (mode, blob)
+                entries[to_workspace_path(repo_rel)] = (mode, blob)
     return entries
 
 
@@ -812,12 +948,20 @@ try:
     base_commit = git(
         ["rev-parse", "--verify", change_base + "^{commit}"]
     ).strip()
-    tracked = git(
-        ["diff", "--name-only", "-z", "--no-renames", change_base, "--"]
-    ).split("\0")
-    untracked = git(
-        ["ls-files", "--others", "--exclude-standard", "-z"]
-    ).split("\0")
+    tracked = [
+        to_workspace_path(p)
+        for p in git(
+            ["diff", "--name-only", "-z", "--no-renames", change_base, "--"]
+        ).split("\0")
+        if p
+    ]
+    untracked = [
+        to_workspace_path(p)
+        for p in git(
+            ["ls-files", "--others", "--exclude-standard", "-z"]
+        ).split("\0")
+        if p
+    ]
     paths = sorted(
         {p for p in tracked if p}
         | {
@@ -843,7 +987,7 @@ paths = [
     p
     for p in paths
     if base.get(p, ("",))[0] != "160000"
-    and not os.path.isdir(os.path.join(workdir, p, ".git"))
+    and not os.path.exists(os.path.join(workdir, p, ".git"))
 ]
 if not paths:
     finish()
@@ -964,11 +1108,25 @@ after_gn_by_dir = {d: read(f"{d}/BUILD.gn") for d in sorted(touched_dirs)}
 base_sanitized_args = vtp.sanitize_args_gn(
     original_args, gn_by_dir=base_gn_by_dir
 )
+product_target_roots, product_host_roots = vtp.resolve_product_roots(
+    target_dirs=sorted(touched_dirs),
+    repo_prefix=repo_prefix,
+    workdir=workdir,
+)
+primary_product_roots = list(product_target_roots) + list(product_host_roots)
 product_args = vtp.build_product_args_gn(
-    original_args, gn_by_dir=base_gn_by_dir
+    original_args,
+    gn_by_dir=base_gn_by_dir,
+    target_dirs=sorted(touched_dirs),
+    repo_prefix=repo_prefix,
+    workdir=workdir,
 )
 after_product_args = vtp.build_product_args_gn(
-    original_args, gn_by_dir=after_gn_by_dir
+    original_args,
+    gn_by_dir=after_gn_by_dir,
+    target_dirs=sorted(touched_dirs),
+    repo_prefix=repo_prefix,
+    workdir=workdir,
 )
 
 commit_msg = ""
@@ -995,6 +1153,7 @@ base_key = sha(
     json.dumps(
         [
             BASELINE_VERSION,
+            repo_prefix,
             base_commit,
             os.path.realpath(args_gn),
             sha(product_args.encode()),
@@ -1093,11 +1252,12 @@ baseline = _load_reusable_baseline()
 if dry_run:
     plan = []
     if baseline is None:
+        roots_desc = ", ".join(primary_product_roots)
         plan.append(
             f"write the {change_base} version of {len(paths)} changed files "
-            "and run `fx gen` with CQ product roots (plus scoped developer "
-            "group roots if any touched GN test targets are off-CQ) for the "
-            "baseline"
+            f"and run `fx gen` with CQ product roots ({roots_desc}) (plus "
+            "scoped developer group roots if any touched GN test targets are "
+            "off-CQ) for the baseline"
         )
     plan.append("run `fx gen` against the post-change tree")
     add(
@@ -1118,14 +1278,21 @@ def write_bytes(rel, content, mode="100644"):
         atomic_write_bytes(dst, content, 0o755 if mode == "100755" else 0o644)
 
 
-# Verify that git_dir/state_dir, the build directory, and the checkout accept
+# Verify that state_dir/git_dir, the build directory, and the checkout accept
 # non-empty file writes before backing up or mutating any working-tree files.
-# Probe git_dir when state_dir does not exist yet so failed probes do not leave
-# empty directories behind in .git.
+# Probe workdir_git_dir when state_dir does not exist yet so failed probes do not
+# leave empty directories behind in .git.
 def verify_workspace_writable():
-    git_probe_dir = state_dir if os.path.isdir(state_dir) else git_dir
+    state_probe_dir = state_dir if os.path.isdir(state_dir) else workdir_git_dir
     probe_err = probe_workspace_writable(
-        (git_probe_dir, os.path.dirname(args_gn), workdir)
+        (
+            state_probe_dir,
+            git_dir,
+            workdir_git_dir,
+            os.path.dirname(args_gn),
+            git_root,
+            workdir,
+        )
     )
     if probe_err is not None:
         report_workspace_write_error(
@@ -1354,16 +1521,15 @@ if baseline is None:
                     run_gn_refs,
                     {d: t for d, t in base_gn_by_dir.items() if t},
                     read_gn_fn=_read_gn_dir,
+                    product_roots=primary_product_roots,
                 )
             )
-            # Drop roots already covered by the primary CQ product pass (`//bundles/buildbot/core`
-            # and `//bundles/buildbot/host`, including normalized `:core` / `:host` labels).
-            primary_covered_roots = {
-                vtp.PRODUCT_TARGET_ROOT,
-                vtp.normalize_label(vtp.PRODUCT_TARGET_ROOT),
-                vtp.PRODUCT_HOST_ROOT,
-                vtp.normalize_label(vtp.PRODUCT_HOST_ROOT),
-            }
+            # Drop roots already covered by the primary CQ product pass
+            # (including normalized `:core` / `:host` labels).
+            primary_covered_roots = set()
+            for root_lbl in primary_product_roots:
+                primary_covered_roots.add(root_lbl)
+                primary_covered_roots.add(vtp.normalize_label(root_lbl))
             scoped_host_roots = [
                 r for r in scoped_host_roots if r not in primary_covered_roots
             ]

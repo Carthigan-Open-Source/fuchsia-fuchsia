@@ -3,26 +3,12 @@
 # found in the LICENSE file.
 
 import("//build/testing/host_test.gni")
-import("//build/testing/host_test_data.gni")
 
-# This test binary is always built in the linux_arm-shared toolchain. linux_arm
-# is the only toolchain that will produce 32 bit binaries with the ARM Exception
-# Handling unwinding ABI.
 if (is_host) {
-  host_test_data("test_so") {
-    sources = [ "test_data/libunwind_info_test_data.targetso" ]
-
-    outputs =
-        [ "$root_out_dir/test_data/unwinder/{{source_name_part}}.targetso" ]
-  }
-
   host_test("unwinder_tests_host_test") {
     binary_path = "$root_out_dir/unwinder_tests"
-    args = [ "env UNWINDER_TEST_DATA_DIR=" +
-             rebase_path("$root_out_dir/test_data/unwinder", root_build_dir) ]
     target = get_label_info(":unwinder_tests_bin", "label_with_toolchain")
     deps = [ ":unwinder_tests_bin" ]
-    data_deps = [ ":test_so" ]
   }
 }
 
@@ -63,8 +49,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 static_library("headers") {
   public = []
   public += [
-    "arm_ehabi_module.h",
-    "arm_ehabi_unwinder.h",
     "cfi_unwinder.h",
     "elf_module_cache.h",
     "error.h",
@@ -95,10 +79,7 @@ static_library("headers") {
 }
 
 static_library("internal_headers") {
-  public = [
-    "arm_ehabi_parser.h",
-    "dwarf_expr.h",
-  ]
+  public = [ "dwarf_expr.h" ]
   visibility = [ ":*" ]
   public_deps = [ ":headers" ]
 }
@@ -106,9 +87,6 @@ static_library("internal_headers") {
 static_library("unwinder") {
   sources = []
   sources += [
-    "arm_ehabi_module.cc",
-    "arm_ehabi_parser.cc",
-    "arm_ehabi_unwinder.cc",
     "cfi_module.cc",
     "cfi_module.h",
     "cfi_parser.cc",
@@ -143,18 +121,9 @@ static_library("unwinder") {
     "//zircon/third_party/ulib/safemath",
   ]
 }
-if (is_fuchsia) {
-  resource("test_so") {
-    sources =
-        [ "//src/lib/unwinder/test_data/libunwind_info_test_data.targetso" ]
-    outputs = [ "testdata/libunwind_info_test_data.targetso" ]
-  }
-}
 
 cc_test_executable("unwinder_tests_bin") {
   sources = [
-    "arm_ehabi_module_unittest.cc",
-    "arm_ehabi_parser_unittest.cc",
     "dwarf_expr_unittest.cc",
     "elf_module_cache_unittest.cc",
     "loaded_elf_module_unittest.cc",
@@ -183,6 +152,4 @@ fuchsia_unittest_component("unwinder_tests_component") {
 fuchsia_test_package("unwinder_tests") {
   package_name = "unwinder_tests-gn"
   test_components = [ ":unwinder_tests_component" ]
-  deps = [ ":test_so" ]
-  disable_elf_binaries_checks = true
 }

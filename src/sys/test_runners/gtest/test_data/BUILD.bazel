@@ -313,9 +313,6 @@ fx_packaged_binary(
     binary_name = "gunit_runner_test_with_environ",
 )
 
-# Synced manually with GN `group("gunit_all_bins")` in BUILD.gn (`bazel2gn`
-# does not translate `filegroup` or `fx_packaged_binary`).
-# LINT.IfChange(gunit_all_bins)
 # @bazel2gn:skip
 filegroup(
     name = "gunit_all_bins",
@@ -329,4 +326,3 @@ filegroup(
     ],
     visibility = ["//src/sys/test_runners/gunit:__pkg__"],
 )
-# LINT.ThenChange(BUILD.gn:gunit_all_bins)

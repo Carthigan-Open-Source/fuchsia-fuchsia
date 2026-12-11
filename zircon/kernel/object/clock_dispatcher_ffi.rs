@@ -50,9 +50,9 @@ unsafe extern "C" {
 /// - `ptr` must point to uninitialized memory of at least `size_of::<ClockDispatcherState>()`
 ///   bytes with proper alignment.
 /// - If `vmo` is non-null, it must satisfy [`VmObjectPaged::from_raw`]'s safety contract (a
-///   properly aligned pointer to a live, fully initialized C++-heap-allocated `VmObjectPaged`
-///   with exposed allocation provenance, transferring ownership of one already-adopted reference
-///   count), and meet [`ClockDispatcherState::init`]'s `# Safety`.
+///   properly aligned pointer to a live, fully initialized heap-allocated `VmObjectPaged` with
+///   exposed allocation provenance, transferring ownership of one already-adopted reference count),
+///   and meet [`ClockDispatcherState::init`]'s `# Safety`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_clock_dispatcher_state_init(
     ptr: *mut ClockDispatcherState,
@@ -72,39 +72,4 @@ pub unsafe extern "C" fn rust_clock_dispatcher_state_init(
             ptr,
         );
     }
-}
-
-/// Trampoline callback for `get_name`.
-///
-/// # Safety
-///
-/// `out_name` must point to a buffer of at least `ZX_MAX_NAME_LEN` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_clock_dispatcher_get_name(
-    disp: &ClockDispatcher,
-    out_name: *mut core::ffi::c_char,
-) -> zx_status_t {
-    // SAFETY: `out_name` points to at least `ZX_MAX_NAME_LEN` bytes per caller contract.
-    let name_buf = unsafe { &mut *out_name.cast::<[u8; zx_types::ZX_MAX_NAME_LEN]>() };
-    disp.get_name(name_buf).map(|()| zx_types::ZX_OK).unwrap_or_else(|s| s.into_raw())
-}
-
-/// Trampoline callback for `set_name`.
-///
-/// # Safety
-///
-/// If `len > 0`, `name` must point to at least `len` readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_clock_dispatcher_set_name(
-    disp: &ClockDispatcher,
-    name: *const core::ffi::c_char,
-    len: usize,
-) -> zx_status_t {
-    let slice = if name.is_null() || len == 0 {
-        &[]
-    } else {
-        // SAFETY: `name` is non-null and valid for `len` bytes per caller contract.
-        unsafe { core::slice::from_raw_parts(name.cast::<u8>(), len) }
-    };
-    disp.set_name(slice).map(|()| zx_types::ZX_OK).unwrap_or_else(|s| s.into_raw())
 }

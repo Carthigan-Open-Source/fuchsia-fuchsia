@@ -186,6 +186,11 @@ zx_status_t WithAndWithoutRequestResponseOnWithResponseRequest::Clone(WithAndWit
   return ZX_OK;
 }
 
+#if (__cplusplus < 201703)
+constexpr const ::test::protocols::FlexibleErrorEnum FlexibleErrorEnum::ERR_FOO = ::test::protocols::FlexibleErrorEnum(1u);
+constexpr const ::test::protocols::FlexibleErrorEnum FlexibleErrorEnum::ERR_BAR = ::test::protocols::FlexibleErrorEnum(2u);
+#endif  // (__cplusplus < 201703)
+
 extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ResponseAsStruct_ResponseTable;
 const fidl_type_t* WithErrorSyntax_ResponseAsStruct_Response::FidlType = &test_protocols_WithErrorSyntax_ResponseAsStruct_ResponseTable;
 
@@ -904,6 +909,733 @@ void WithErrorSyntax_ErrorAsEnum_Result::EnsureStorageInitialized(::fidl_union_t
   }
 }
 
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseTable;
+const fidl_type_t* WithErrorSyntax_ErrorAsFlexibleEnum_Response::FidlType = &test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseTable;
+
+::std::unique_ptr<WithErrorSyntax_ErrorAsFlexibleEnum_Response> WithErrorSyntax_ErrorAsFlexibleEnum_Response::New() { return ::std::make_unique<WithErrorSyntax_ErrorAsFlexibleEnum_Response>(); }
+
+void WithErrorSyntax_ErrorAsFlexibleEnum_Response::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<WithErrorSyntax_ErrorAsFlexibleEnum_Response>::value) {
+    memcpy(_encoder->template GetPtr<WithErrorSyntax_ErrorAsFlexibleEnum_Response>(_offset), this, sizeof(WithErrorSyntax_ErrorAsFlexibleEnum_Response));
+  } else {::fidl::Encode(_encoder, &__reserved, _offset + 0);
+
+  }
+}
+
+void WithErrorSyntax_ErrorAsFlexibleEnum_Response::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ErrorAsFlexibleEnum_Response* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<WithErrorSyntax_ErrorAsFlexibleEnum_Response>::value) {
+    memcpy(_value, _decoder->template GetPtr<WithErrorSyntax_ErrorAsFlexibleEnum_Response>(_offset), sizeof(WithErrorSyntax_ErrorAsFlexibleEnum_Response));
+  } else {
+    ::fidl::Decode(_decoder, &_value->__reserved, _offset + 0);
+  }
+}
+
+zx_status_t WithErrorSyntax_ErrorAsFlexibleEnum_Response::Clone(WithErrorSyntax_ErrorAsFlexibleEnum_Response* _result) const {
+  zx_status_t _status = ::fidl::Clone(__reserved, &_result->__reserved);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultTable;
+const fidl_type_t* WithErrorSyntax_ErrorAsFlexibleEnum_Result::FidlType = &test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultTable;
+
+::std::unique_ptr<WithErrorSyntax_ErrorAsFlexibleEnum_Result> WithErrorSyntax_ErrorAsFlexibleEnum_Result::New() { return ::std::make_unique<WithErrorSyntax_ErrorAsFlexibleEnum_Result>(); }
+
+WithErrorSyntax_ErrorAsFlexibleEnum_Result::WithErrorSyntax_ErrorAsFlexibleEnum_Result() {}
+
+WithErrorSyntax_ErrorAsFlexibleEnum_Result::~WithErrorSyntax_ErrorAsFlexibleEnum_Result() {
+  Destroy();
+}
+
+WithErrorSyntax_ErrorAsFlexibleEnum_Result::WithErrorSyntax_ErrorAsFlexibleEnum_Result(WithErrorSyntax_ErrorAsFlexibleEnum_Result&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse:
+      new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response();
+      response_ = std::move(other.response_);
+      break;
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr:
+      new (&err_) ::test::protocols::FlexibleErrorEnum();
+      err_ = std::move(other.err_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::Invalid):
+      break;
+  }
+}
+
+WithErrorSyntax_ErrorAsFlexibleEnum_Result& WithErrorSyntax_ErrorAsFlexibleEnum_Result::operator=(WithErrorSyntax_ErrorAsFlexibleEnum_Result&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response();
+        response_ = std::move(other.response_);
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr:
+        new (&err_) ::test::protocols::FlexibleErrorEnum();
+        err_ = std::move(other.err_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+WithErrorSyntax_ErrorAsFlexibleEnum_Result WithErrorSyntax_ErrorAsFlexibleEnum_Result::WithResponse(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response&& val) {
+  WithErrorSyntax_ErrorAsFlexibleEnum_Result result;
+  result.set_response(std::move(val));
+  return result;
+}
+WithErrorSyntax_ErrorAsFlexibleEnum_Result WithErrorSyntax_ErrorAsFlexibleEnum_Result::WithErr(::test::protocols::FlexibleErrorEnum&& val) {
+  WithErrorSyntax_ErrorAsFlexibleEnum_Result result;
+  result.set_err(std::move(val));
+  return result;
+}
+
+void WithErrorSyntax_ErrorAsFlexibleEnum_Result::Encode(::fidl::Encoder* encoder, size_t offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse: {
+      if (::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &response_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &response_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr: {
+      if (::fidl::EncodingInlineSize<::test::protocols::FlexibleErrorEnum>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &err_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &err_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::test::protocols::FlexibleErrorEnum, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void WithErrorSyntax_ErrorAsFlexibleEnum_Result::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ErrorAsFlexibleEnum_Result* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse: {
+      value->response_.~decltype(value->response_)();
+      new (&value->response_) ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response();
+      ::fidl::Decode(_decoder, &value->response_, value_offset);
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr: {
+      value->err_.~decltype(value->err_)();
+      new (&value->err_) ::test::protocols::FlexibleErrorEnum();
+      ::fidl::Decode(_decoder, &value->err_, value_offset);
+      break;
+    }
+    default: {
+  break;
+    }
+  }
+
+}
+
+zx_status_t WithErrorSyntax_ErrorAsFlexibleEnum_Result::Clone(WithErrorSyntax_ErrorAsFlexibleEnum_Result* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::Invalid:
+      return ZX_OK;
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse:
+      new (&result->response_) ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response();
+      return ::fidl::Clone(response_, &result->response_);
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr:
+      new (&result->err_) ::test::protocols::FlexibleErrorEnum();
+      return ::fidl::Clone(err_, &result->err_);
+    default:return ZX_OK;
+  }
+}
+
+WithErrorSyntax_ErrorAsFlexibleEnum_Result& WithErrorSyntax_ErrorAsFlexibleEnum_Result::set_response(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse);
+  response_ = std::move(value);
+  return *this;
+}
+
+WithErrorSyntax_ErrorAsFlexibleEnum_Result& WithErrorSyntax_ErrorAsFlexibleEnum_Result::set_err(::test::protocols::FlexibleErrorEnum value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr);
+  err_ = std::move(value);
+  return *this;
+}
+
+void WithErrorSyntax_ErrorAsFlexibleEnum_Result::Destroy() {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse:
+      response_.~decltype(response_)();
+      break;
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr:
+      err_.~decltype(err_)();
+      break;
+
+    default:
+      break;
+
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::Invalid);
+}
+
+void WithErrorSyntax_ErrorAsFlexibleEnum_Result::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::Invalid):
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response();
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr:
+        new (&err_) ::test::protocols::FlexibleErrorEnum();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseTable;
+const fidl_type_t* WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response::FidlType = &test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseTable;
+
+::std::unique_ptr<WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response> WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response::New() { return ::std::make_unique<WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response>(); }
+
+void WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response>::value) {
+    memcpy(_encoder->template GetPtr<WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response>(_offset), this, sizeof(WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response));
+  } else {::fidl::Encode(_encoder, &__reserved, _offset + 0);
+
+  }
+}
+
+void WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response>::value) {
+    memcpy(_value, _decoder->template GetPtr<WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response>(_offset), sizeof(WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response));
+  } else {
+    ::fidl::Decode(_decoder, &_value->__reserved, _offset + 0);
+  }
+}
+
+zx_status_t WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response::Clone(WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response* _result) const {
+  zx_status_t _status = ::fidl::Clone(__reserved, &_result->__reserved);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+#if (__cplusplus < 201703)
+#endif  // (__cplusplus < 201703)
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultTable;
+const fidl_type_t* WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::FidlType = &test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultTable;
+
+::std::unique_ptr<WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result> WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::New() { return ::std::make_unique<WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result>(); }
+
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result() {}
+
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::~WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result() {
+  Destroy();
+}
+
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result(WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse:
+      new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response();
+      response_ = std::move(other.response_);
+      break;
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr:
+      new (&err_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error();
+      err_ = std::move(other.err_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::Invalid):
+      break;
+  }
+}
+
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result& WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::operator=(WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response();
+        response_ = std::move(other.response_);
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr:
+        new (&err_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error();
+        err_ = std::move(other.err_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::WithResponse(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response&& val) {
+  WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result result;
+  result.set_response(std::move(val));
+  return result;
+}
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::WithErr(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error&& val) {
+  WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result result;
+  result.set_err(std::move(val));
+  return result;
+}
+
+void WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Encode(::fidl::Encoder* encoder, size_t offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse: {
+      if (::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &response_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &response_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr: {
+      if (::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &err_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &err_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse: {
+      value->response_.~decltype(value->response_)();
+      new (&value->response_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response();
+      ::fidl::Decode(_decoder, &value->response_, value_offset);
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr: {
+      value->err_.~decltype(value->err_)();
+      new (&value->err_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error();
+      ::fidl::Decode(_decoder, &value->err_, value_offset);
+      break;
+    }
+    default: {
+  break;
+    }
+  }
+
+}
+
+zx_status_t WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Clone(WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::Invalid:
+      return ZX_OK;
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse:
+      new (&result->response_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response();
+      return ::fidl::Clone(response_, &result->response_);
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr:
+      new (&result->err_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error();
+      return ::fidl::Clone(err_, &result->err_);
+    default:return ZX_OK;
+  }
+}
+
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result& WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::set_response(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse);
+  response_ = std::move(value);
+  return *this;
+}
+
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result& WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::set_err(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr);
+  err_ = std::move(value);
+  return *this;
+}
+
+void WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Destroy() {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse:
+      response_.~decltype(response_)();
+      break;
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr:
+      err_.~decltype(err_)();
+      break;
+
+    default:
+      break;
+
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::Invalid);
+}
+
+void WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::Invalid):
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response();
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr:
+        new (&err_) ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseTable;
+const fidl_type_t* WithErrorSyntax_ErrorAsGeneratedNameEnum_Response::FidlType = &test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseTable;
+
+::std::unique_ptr<WithErrorSyntax_ErrorAsGeneratedNameEnum_Response> WithErrorSyntax_ErrorAsGeneratedNameEnum_Response::New() { return ::std::make_unique<WithErrorSyntax_ErrorAsGeneratedNameEnum_Response>(); }
+
+void WithErrorSyntax_ErrorAsGeneratedNameEnum_Response::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  if (::fidl::IsMemcpyCompatible<WithErrorSyntax_ErrorAsGeneratedNameEnum_Response>::value) {
+    memcpy(_encoder->template GetPtr<WithErrorSyntax_ErrorAsGeneratedNameEnum_Response>(_offset), this, sizeof(WithErrorSyntax_ErrorAsGeneratedNameEnum_Response));
+  } else {::fidl::Encode(_encoder, &__reserved, _offset + 0);
+
+  }
+}
+
+void WithErrorSyntax_ErrorAsGeneratedNameEnum_Response::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ErrorAsGeneratedNameEnum_Response* _value, size_t _offset) {
+  if (::fidl::IsMemcpyCompatible<WithErrorSyntax_ErrorAsGeneratedNameEnum_Response>::value) {
+    memcpy(_value, _decoder->template GetPtr<WithErrorSyntax_ErrorAsGeneratedNameEnum_Response>(_offset), sizeof(WithErrorSyntax_ErrorAsGeneratedNameEnum_Response));
+  } else {
+    ::fidl::Decode(_decoder, &_value->__reserved, _offset + 0);
+  }
+}
+
+zx_status_t WithErrorSyntax_ErrorAsGeneratedNameEnum_Response::Clone(WithErrorSyntax_ErrorAsGeneratedNameEnum_Response* _result) const {
+  zx_status_t _status = ::fidl::Clone(__reserved, &_result->__reserved);
+  if (_status != ZX_OK)
+    return _status;
+  return ZX_OK;
+}
+
+#if (__cplusplus < 201703)
+constexpr const ::test::protocols::CustomErrorEnum CustomErrorEnum::ERR_FOO = ::test::protocols::CustomErrorEnum(1u);
+#endif  // (__cplusplus < 201703)
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultTable;
+const fidl_type_t* WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::FidlType = &test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultTable;
+
+::std::unique_ptr<WithErrorSyntax_ErrorAsGeneratedNameEnum_Result> WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::New() { return ::std::make_unique<WithErrorSyntax_ErrorAsGeneratedNameEnum_Result>(); }
+
+WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result() {}
+
+WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::~WithErrorSyntax_ErrorAsGeneratedNameEnum_Result() {
+  Destroy();
+}
+
+WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result(WithErrorSyntax_ErrorAsGeneratedNameEnum_Result&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse:
+      new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response();
+      response_ = std::move(other.response_);
+      break;
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr:
+      new (&err_) ::test::protocols::CustomErrorEnum();
+      err_ = std::move(other.err_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::Invalid):
+      break;
+  }
+}
+
+WithErrorSyntax_ErrorAsGeneratedNameEnum_Result& WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::operator=(WithErrorSyntax_ErrorAsGeneratedNameEnum_Result&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response();
+        response_ = std::move(other.response_);
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr:
+        new (&err_) ::test::protocols::CustomErrorEnum();
+        err_ = std::move(other.err_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+WithErrorSyntax_ErrorAsGeneratedNameEnum_Result WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::WithResponse(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response&& val) {
+  WithErrorSyntax_ErrorAsGeneratedNameEnum_Result result;
+  result.set_response(std::move(val));
+  return result;
+}
+WithErrorSyntax_ErrorAsGeneratedNameEnum_Result WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::WithErr(::test::protocols::CustomErrorEnum&& val) {
+  WithErrorSyntax_ErrorAsGeneratedNameEnum_Result result;
+  result.set_err(std::move(val));
+  return result;
+}
+
+void WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Encode(::fidl::Encoder* encoder, size_t offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse: {
+      if (::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &response_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &response_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr: {
+      if (::fidl::EncodingInlineSize<::test::protocols::CustomErrorEnum>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &err_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &err_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::test::protocols::CustomErrorEnum, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ErrorAsGeneratedNameEnum_Result* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse: {
+      value->response_.~decltype(value->response_)();
+      new (&value->response_) ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response();
+      ::fidl::Decode(_decoder, &value->response_, value_offset);
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr: {
+      value->err_.~decltype(value->err_)();
+      new (&value->err_) ::test::protocols::CustomErrorEnum();
+      ::fidl::Decode(_decoder, &value->err_, value_offset);
+      break;
+    }
+    default: {
+  break;
+    }
+  }
+
+}
+
+zx_status_t WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Clone(WithErrorSyntax_ErrorAsGeneratedNameEnum_Result* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::Invalid:
+      return ZX_OK;
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse:
+      new (&result->response_) ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response();
+      return ::fidl::Clone(response_, &result->response_);
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr:
+      new (&result->err_) ::test::protocols::CustomErrorEnum();
+      return ::fidl::Clone(err_, &result->err_);
+    default:return ZX_OK;
+  }
+}
+
+WithErrorSyntax_ErrorAsGeneratedNameEnum_Result& WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::set_response(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse);
+  response_ = std::move(value);
+  return *this;
+}
+
+WithErrorSyntax_ErrorAsGeneratedNameEnum_Result& WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::set_err(::test::protocols::CustomErrorEnum value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr);
+  err_ = std::move(value);
+  return *this;
+}
+
+void WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Destroy() {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse:
+      response_.~decltype(response_)();
+      break;
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr:
+      err_.~decltype(err_)();
+      break;
+
+    default:
+      break;
+
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::Invalid);
+}
+
+void WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::Invalid):
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response();
+        break;
+      case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr:
+        new (&err_) ::test::protocols::CustomErrorEnum();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 #ifdef __Fuchsia__
 
 extern "C" const fidl_type_t test_protocols_WithErrorSyntax_HandleInResult_ResponseTable;
@@ -1136,6 +1868,740 @@ void WithErrorSyntax_HandleInResult_Result::EnsureStorageInitialized(::fidl_unio
         new (&response_) ::test::protocols::WithErrorSyntax_HandleInResult_Response();
         break;
       case ::test::protocols::WithErrorSyntax_HandleInResult_Result::Tag::kErr:
+        new (&err_) uint32_t();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ResourceTableInResult_ResponseTable;
+const fidl_type_t* WithErrorSyntax_ResourceTableInResult_Response::FidlType = &test_protocols_WithErrorSyntax_ResourceTableInResult_ResponseTable;
+
+::std::unique_ptr<WithErrorSyntax_ResourceTableInResult_Response> WithErrorSyntax_ResourceTableInResult_Response::New() { return ::std::make_unique<WithErrorSyntax_ResourceTableInResult_Response>(); }
+
+WithErrorSyntax_ResourceTableInResult_Response::WithErrorSyntax_ResourceTableInResult_Response() {}
+
+WithErrorSyntax_ResourceTableInResult_Response::WithErrorSyntax_ResourceTableInResult_Response(WithErrorSyntax_ResourceTableInResult_Response&& other) {
+  field_presence_ = other.field_presence_;
+  if (field_presence_.IsSet<0>()) {
+    Construct(&h_value_.value, std::move(other.h_value_.value));
+  }
+}
+
+WithErrorSyntax_ResourceTableInResult_Response::~WithErrorSyntax_ResourceTableInResult_Response() {
+  if (field_presence_.IsSet<0>()) {
+    Destruct(&h_value_.value);
+  }
+}
+
+WithErrorSyntax_ResourceTableInResult_Response& WithErrorSyntax_ResourceTableInResult_Response::operator=(WithErrorSyntax_ResourceTableInResult_Response&& other) {
+  if (other.field_presence_.IsSet<0>()) {
+    if (field_presence_.IsSet<0>()) {
+      h_value_.value = std::move(other.h_value_.value);
+    } else {
+      field_presence_.Set<0>();
+      Construct(&h_value_.value, std::move(other.h_value_.value));
+    }
+  } else if (field_presence_.IsSet<0>()) {
+    field_presence_.Clear<0>();
+    Destruct(&h_value_.value);
+  }
+  return *this;
+}
+
+bool WithErrorSyntax_ResourceTableInResult_Response::IsEmpty() const {
+  return field_presence_.IsEmpty();
+}
+WithErrorSyntax_ResourceTableInResult_Response& WithErrorSyntax_ResourceTableInResult_Response::set_h(::zx::handle _value) {
+  if (!field_presence_.IsSet<0>()) {
+    field_presence_.Set<0>();
+    Construct(&h_value_.value, std::move(_value));
+  } else {
+    h_value_.value = std::move(_value);
+  }
+  return *this;
+}
+
+void WithErrorSyntax_ResourceTableInResult_Response::Encode(::fidl::Encoder* _encoder, size_t _offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  size_t max_ordinal = MaxOrdinal();
+  ::fidl::EncodeVectorPointer(_encoder, max_ordinal, _offset);
+  if (max_ordinal == 0) return;
+  [[maybe_unused]] size_t base = _encoder->Alloc(max_ordinal * sizeof(fidl_envelope_t));
+  if (field_presence_.IsSet<0>()) {
+    const size_t length_before = _encoder->CurrentLength();
+    const size_t handles_before = _encoder->CurrentHandleCount();
+
+    size_t envelope_base = base + (1 - 1) * sizeof(fidl_envelope_t);
+
+    if (::fidl::EncodingInlineSize<::zx::handle>(_encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+      ::fidl::Encode(_encoder, &h_value_.value, envelope_base, ::fidl::HandleInformation{
+            .object_type = ZX_OBJ_TYPE_NONE,
+            .rights = 0x80000000
+          });
+
+      fidl_envelope_t* envelope = _encoder->GetPtr<fidl_envelope_t>(envelope_base);
+      envelope->num_handles = static_cast<uint16_t>(_encoder->CurrentHandleCount() - handles_before);
+      envelope->flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+    } else {
+      ::fidl::Encode(
+        _encoder,
+        &h_value_.value,
+        _encoder->Alloc(::fidl::EncodingInlineSize<::zx::handle, ::fidl::Encoder>(_encoder)), ::fidl::HandleInformation{
+          .object_type = ZX_OBJ_TYPE_NONE,
+          .rights = 0x80000000
+        });
+
+      fidl_envelope_t* envelope = _encoder->GetPtr<fidl_envelope_t>(envelope_base);
+      envelope->num_bytes = static_cast<uint32_t>(_encoder->CurrentLength() - length_before);
+      envelope->num_handles = static_cast<uint16_t>(_encoder->CurrentHandleCount() - handles_before);
+      envelope->flags = 0;
+    }
+  }
+}
+
+void WithErrorSyntax_ResourceTableInResult_Response::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ResourceTableInResult_Response* _value, size_t _offset) {
+  fidl_vector_t* encoded = _decoder->GetPtr<fidl_vector_t>(_offset);
+  [[maybe_unused]] size_t base;
+  [[maybe_unused]] size_t count;
+  if (!encoded->data) {
+    _value->clear_h();
+    return;
+  }
+
+  base = _decoder->GetOffset(encoded->data);
+  count = encoded->count;
+
+  for (uint64_t ordinal = 1; ordinal <= count; ordinal++) {
+    [[maybe_unused]] size_t envelope_base = base + (ordinal - 1) * sizeof(fidl_envelope_t);
+    [[maybe_unused]] fidl_envelope_t* envelope = _decoder->GetPtr<fidl_envelope_t>(envelope_base);
+
+    switch (ordinal) {
+      case 1:
+        if (*reinterpret_cast<const void* const*>(envelope) != nullptr) {
+          ::fidl::Decode(_decoder, _value->mutable_h(),
+            _decoder->EnvelopeValueOffset(envelope));
+        } else {
+          _value->clear_h();
+        }
+        break;
+      default:
+        _decoder->CloseUnknownHandlesInEnvelope(envelope);
+        break;
+    }
+  }
+  if (count < 1) {
+    _value->clear_h();
+  }
+
+  return;
+}
+
+zx_status_t WithErrorSyntax_ResourceTableInResult_Response::Clone(WithErrorSyntax_ResourceTableInResult_Response* result) const {
+  if (field_presence_.IsSet<0>()) {
+    zx_status_t _status = ::fidl::Clone(h_value_.value, result->mutable_h());
+    if (_status != ZX_OK)
+      return _status;
+  } else {
+    result->clear_h();
+  }
+  return ZX_OK;
+}
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ResourceTableInResult_ResultTable;
+const fidl_type_t* WithErrorSyntax_ResourceTableInResult_Result::FidlType = &test_protocols_WithErrorSyntax_ResourceTableInResult_ResultTable;
+
+::std::unique_ptr<WithErrorSyntax_ResourceTableInResult_Result> WithErrorSyntax_ResourceTableInResult_Result::New() { return ::std::make_unique<WithErrorSyntax_ResourceTableInResult_Result>(); }
+
+WithErrorSyntax_ResourceTableInResult_Result::WithErrorSyntax_ResourceTableInResult_Result() {}
+
+WithErrorSyntax_ResourceTableInResult_Result::~WithErrorSyntax_ResourceTableInResult_Result() {
+  Destroy();
+}
+
+WithErrorSyntax_ResourceTableInResult_Result::WithErrorSyntax_ResourceTableInResult_Result(WithErrorSyntax_ResourceTableInResult_Result&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse:
+      new (&response_) ::test::protocols::WithErrorSyntax_ResourceTableInResult_Response();
+      response_ = std::move(other.response_);
+      break;
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr:
+      err_ = std::move(other.err_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::Invalid):
+      break;
+  }
+}
+
+WithErrorSyntax_ResourceTableInResult_Result& WithErrorSyntax_ResourceTableInResult_Result::operator=(WithErrorSyntax_ResourceTableInResult_Result&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ResourceTableInResult_Response();
+        response_ = std::move(other.response_);
+        break;
+      case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr:
+        err_ = std::move(other.err_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+WithErrorSyntax_ResourceTableInResult_Result WithErrorSyntax_ResourceTableInResult_Result::WithResponse(::test::protocols::WithErrorSyntax_ResourceTableInResult_Response&& val) {
+  WithErrorSyntax_ResourceTableInResult_Result result;
+  result.set_response(std::move(val));
+  return result;
+}
+WithErrorSyntax_ResourceTableInResult_Result WithErrorSyntax_ResourceTableInResult_Result::WithErr(uint32_t&& val) {
+  WithErrorSyntax_ResourceTableInResult_Result result;
+  result.set_err(std::move(val));
+  return result;
+}
+
+void WithErrorSyntax_ResourceTableInResult_Result::Encode(::fidl::Encoder* encoder, size_t offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse: {
+      if (::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ResourceTableInResult_Response>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &response_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &response_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ResourceTableInResult_Response, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr: {
+      if (::fidl::EncodingInlineSize<uint32_t>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &err_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &err_,
+        encoder->Alloc(::fidl::EncodingInlineSize<uint32_t, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void WithErrorSyntax_ResourceTableInResult_Result::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ResourceTableInResult_Result* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse: {
+      value->response_.~decltype(value->response_)();
+      new (&value->response_) ::test::protocols::WithErrorSyntax_ResourceTableInResult_Response();
+      ::fidl::Decode(_decoder, &value->response_, value_offset);
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr: {
+      ::fidl::Decode(_decoder, &value->err_, value_offset);
+      break;
+    }
+    default: {
+  break;
+    }
+  }
+
+}
+
+zx_status_t WithErrorSyntax_ResourceTableInResult_Result::Clone(WithErrorSyntax_ResourceTableInResult_Result* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::Invalid:
+      return ZX_OK;
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse:
+      new (&result->response_) ::test::protocols::WithErrorSyntax_ResourceTableInResult_Response();
+      return ::fidl::Clone(response_, &result->response_);
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr:
+      return ::fidl::Clone(err_, &result->err_);
+    default:return ZX_OK;
+  }
+}
+
+WithErrorSyntax_ResourceTableInResult_Result& WithErrorSyntax_ResourceTableInResult_Result::set_response(::test::protocols::WithErrorSyntax_ResourceTableInResult_Response value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse);
+  response_ = std::move(value);
+  return *this;
+}
+
+WithErrorSyntax_ResourceTableInResult_Result& WithErrorSyntax_ResourceTableInResult_Result::set_err(uint32_t value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr);
+  err_ = std::move(value);
+  return *this;
+}
+
+void WithErrorSyntax_ResourceTableInResult_Result::Destroy() {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse:
+      response_.~decltype(response_)();
+      break;
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr:
+      break;
+
+    default:
+      break;
+
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::Invalid);
+}
+
+void WithErrorSyntax_ResourceTableInResult_Result::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::Invalid):
+        break;
+      case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ResourceTableInResult_Response();
+        break;
+      case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr:
+        new (&err_) uint32_t();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseTable;
+const fidl_type_t* WithErrorSyntax_ResourceUnionInResult_Response::FidlType = &test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseTable;
+
+::std::unique_ptr<WithErrorSyntax_ResourceUnionInResult_Response> WithErrorSyntax_ResourceUnionInResult_Response::New() { return ::std::make_unique<WithErrorSyntax_ResourceUnionInResult_Response>(); }
+
+WithErrorSyntax_ResourceUnionInResult_Response::WithErrorSyntax_ResourceUnionInResult_Response() {}
+
+WithErrorSyntax_ResourceUnionInResult_Response::~WithErrorSyntax_ResourceUnionInResult_Response() {
+  Destroy();
+}
+
+WithErrorSyntax_ResourceUnionInResult_Response::WithErrorSyntax_ResourceUnionInResult_Response(WithErrorSyntax_ResourceUnionInResult_Response&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH:
+      new (&h_) ::zx::handle();
+      h_ = std::move(other.h_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::Invalid):
+      break;
+    default:
+      new (&unknown_data_) decltype(unknown_data_);
+      unknown_data_ = std::move(other.unknown_data_);
+      break;
+  }
+}
+
+WithErrorSyntax_ResourceUnionInResult_Response& WithErrorSyntax_ResourceUnionInResult_Response::operator=(WithErrorSyntax_ResourceUnionInResult_Response&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH:
+        new (&h_) ::zx::handle();
+        h_ = std::move(other.h_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::Invalid):
+        break;
+      default:
+        new (&unknown_data_) decltype(unknown_data_);
+        unknown_data_= std::move(other.unknown_data_);
+        break;
+    }
+  }
+  return *this;
+}
+
+WithErrorSyntax_ResourceUnionInResult_Response WithErrorSyntax_ResourceUnionInResult_Response::WithH(::zx::handle&& val) {
+  WithErrorSyntax_ResourceUnionInResult_Response result;
+  result.set_h(std::move(val));
+  return result;
+}
+
+void WithErrorSyntax_ResourceUnionInResult_Response::Encode(::fidl::Encoder* encoder, size_t offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH: {
+      if (::fidl::EncodingInlineSize<::zx::handle>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &h_, offset + offsetof(fidl_union_t, envelope), ::fidl::HandleInformation{
+              .object_type = ZX_OBJ_TYPE_NONE,
+              .rights = 0x80000000
+            });
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &h_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::zx::handle, ::fidl::Encoder>(encoder)), ::fidl::HandleInformation{
+          .object_type = ZX_OBJ_TYPE_NONE,
+          .rights = 0x80000000
+        });
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kUnknown: {
+      ::fidl::EncodeUnknownData(encoder, &unknown_data_, offset + offsetof(fidl_union_t, envelope));
+      *encoder->GetPtr<uint64_t>(offset) = tag_;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void WithErrorSyntax_ResourceUnionInResult_Response::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ResourceUnionInResult_Response* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH: {
+      value->h_.~decltype(value->h_)();
+      new (&value->h_) ::zx::handle();
+      ::fidl::Decode(_decoder, &value->h_, value_offset);
+      break;
+    }
+    default: {
+  auto unknown_info = _decoder->EnvelopeUnknownDataInfo(&_union->envelope);
+      value->unknown_data_.bytes.resize(unknown_info.num_bytes);
+      value->unknown_data_.handles.resize(unknown_info.num_handles);
+      ::fidl::DecodeUnknownDataContents(_decoder, &value->unknown_data_, unknown_info.value_offset);
+  break;
+    }
+  }
+
+}
+
+zx_status_t WithErrorSyntax_ResourceUnionInResult_Response::Clone(WithErrorSyntax_ResourceUnionInResult_Response* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::Invalid:
+      return ZX_OK;
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH:
+      new (&result->h_) ::zx::handle();
+      return ::fidl::Clone(h_, &result->h_);
+    default:
+      new (&result->unknown_data_) decltype(unknown_data_);
+      return ::fidl::Clone(unknown_data_, &result->unknown_data_);
+    return ZX_OK;
+  }
+}
+
+WithErrorSyntax_ResourceUnionInResult_Response& WithErrorSyntax_ResourceUnionInResult_Response::set_h(::zx::handle value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH);
+  h_ = std::move(value);
+  return *this;
+}
+WithErrorSyntax_ResourceUnionInResult_Response& WithErrorSyntax_ResourceUnionInResult_Response::SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes, std::vector<zx::handle> handles) {
+  EnsureStorageInitialized(ordinal);
+  unknown_data_.bytes = std::move(bytes);
+  unknown_data_.handles = std::move(handles);
+  return *this;
+}
+
+void WithErrorSyntax_ResourceUnionInResult_Response::Destroy() {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH:
+      h_.~decltype(h_)();
+      break;
+
+    case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::Invalid):
+      break;
+    default:
+      unknown_data_.~decltype(unknown_data_)();
+      break;
+
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::Invalid);
+}
+
+void WithErrorSyntax_ResourceUnionInResult_Response::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::Invalid):
+        break;
+      case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH:
+        new (&h_) ::zx::handle();
+        break;
+      default:
+        new (&unknown_data_) decltype(unknown_data_);
+        break;
+    }
+  }
+}
+
+extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultTable;
+const fidl_type_t* WithErrorSyntax_ResourceUnionInResult_Result::FidlType = &test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultTable;
+
+::std::unique_ptr<WithErrorSyntax_ResourceUnionInResult_Result> WithErrorSyntax_ResourceUnionInResult_Result::New() { return ::std::make_unique<WithErrorSyntax_ResourceUnionInResult_Result>(); }
+
+WithErrorSyntax_ResourceUnionInResult_Result::WithErrorSyntax_ResourceUnionInResult_Result() {}
+
+WithErrorSyntax_ResourceUnionInResult_Result::~WithErrorSyntax_ResourceUnionInResult_Result() {
+  Destroy();
+}
+
+WithErrorSyntax_ResourceUnionInResult_Result::WithErrorSyntax_ResourceUnionInResult_Result(WithErrorSyntax_ResourceUnionInResult_Result&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse:
+      new (&response_) ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response();
+      response_ = std::move(other.response_);
+      break;
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr:
+      err_ = std::move(other.err_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::Invalid):
+      break;
+  }
+}
+
+WithErrorSyntax_ResourceUnionInResult_Result& WithErrorSyntax_ResourceUnionInResult_Result::operator=(WithErrorSyntax_ResourceUnionInResult_Result&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response();
+        response_ = std::move(other.response_);
+        break;
+      case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr:
+        err_ = std::move(other.err_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+WithErrorSyntax_ResourceUnionInResult_Result WithErrorSyntax_ResourceUnionInResult_Result::WithResponse(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response&& val) {
+  WithErrorSyntax_ResourceUnionInResult_Result result;
+  result.set_response(std::move(val));
+  return result;
+}
+WithErrorSyntax_ResourceUnionInResult_Result WithErrorSyntax_ResourceUnionInResult_Result::WithErr(uint32_t&& val) {
+  WithErrorSyntax_ResourceUnionInResult_Result result;
+  result.set_err(std::move(val));
+  return result;
+}
+
+void WithErrorSyntax_ResourceUnionInResult_Result::Encode(::fidl::Encoder* encoder, size_t offset,
+                         std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse: {
+      if (::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &response_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &response_,
+        encoder->Alloc(::fidl::EncodingInlineSize<::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr: {
+      if (::fidl::EncodingInlineSize<uint32_t>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &err_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+        encoder,
+        &err_,
+        encoder->Alloc(::fidl::EncodingInlineSize<uint32_t, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void WithErrorSyntax_ResourceUnionInResult_Result::Decode(::fidl::Decoder* _decoder, WithErrorSyntax_ResourceUnionInResult_Result* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse: {
+      value->response_.~decltype(value->response_)();
+      new (&value->response_) ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response();
+      ::fidl::Decode(_decoder, &value->response_, value_offset);
+      break;
+    }
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr: {
+      ::fidl::Decode(_decoder, &value->err_, value_offset);
+      break;
+    }
+    default: {
+  break;
+    }
+  }
+
+}
+
+zx_status_t WithErrorSyntax_ResourceUnionInResult_Result::Clone(WithErrorSyntax_ResourceUnionInResult_Result* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::Invalid:
+      return ZX_OK;
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse:
+      new (&result->response_) ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response();
+      return ::fidl::Clone(response_, &result->response_);
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr:
+      return ::fidl::Clone(err_, &result->err_);
+    default:return ZX_OK;
+  }
+}
+
+WithErrorSyntax_ResourceUnionInResult_Result& WithErrorSyntax_ResourceUnionInResult_Result::set_response(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse);
+  response_ = std::move(value);
+  return *this;
+}
+
+WithErrorSyntax_ResourceUnionInResult_Result& WithErrorSyntax_ResourceUnionInResult_Result::set_err(uint32_t value) {
+  EnsureStorageInitialized(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr);
+  err_ = std::move(value);
+  return *this;
+}
+
+void WithErrorSyntax_ResourceUnionInResult_Result::Destroy() {
+  switch (tag_) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse:
+      response_.~decltype(response_)();
+      break;
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr:
+      break;
+
+    default:
+      break;
+
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::Invalid);
+}
+
+void WithErrorSyntax_ResourceUnionInResult_Result::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::Invalid):
+        break;
+      case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse:
+        new (&response_) ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response();
+        break;
+      case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr:
         new (&err_) uint32_t();
         break;
       default:
@@ -2582,7 +4048,17 @@ __LOCAL extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsPrimi
 
 __LOCAL extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsEnum_ResultTable;
 
+__LOCAL extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultTable;
+
+__LOCAL extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultTable;
+
+__LOCAL extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultTable;
+
 __LOCAL extern "C" const fidl_type_t test_protocols_WithErrorSyntax_HandleInResult_ResultTable;
+
+__LOCAL extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ResourceTableInResult_ResultTable;
+
+__LOCAL extern "C" const fidl_type_t test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultTable;
 
 }  // namespace _internal
 
@@ -2607,7 +4083,32 @@ const fidl_type_t* ::test::protocols::WithErrorSyntax_RequestDecoder::GetType(ui
       *out_needs_response = true;
       return nullptr;
         ;
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal:
+      *out_is_known = true;
+      *out_needs_response = true;
+      return nullptr;
+        ;
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal:
+      *out_is_known = true;
+      *out_needs_response = true;
+      return nullptr;
+        ;
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal:
+      *out_is_known = true;
+      *out_needs_response = true;
+      return nullptr;
+        ;
     case ::test::protocols::internal::kWithErrorSyntax_HandleInResult_Ordinal:
+      *out_is_known = true;
+      *out_needs_response = true;
+      return nullptr;
+        ;
+    case ::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_Ordinal:
+      *out_is_known = true;
+      *out_needs_response = true;
+      return nullptr;
+        ;
+    case ::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_Ordinal:
       *out_is_known = true;
       *out_needs_response = true;
       return nullptr;
@@ -2628,8 +4129,23 @@ const fidl_type_t* WithErrorSyntax_ResponseDecoder::GetType(uint64_t ordinal) {
     case ::test::protocols::internal::kWithErrorSyntax_ErrorAsEnum_Ordinal:
       return &::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsEnum_ResultTable;
         ;
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal:
+      return &::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultTable;
+        ;
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal:
+      return &::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultTable;
+        ;
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal:
+      return &::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultTable;
+        ;
     case ::test::protocols::internal::kWithErrorSyntax_HandleInResult_Ordinal:
       return &::test::protocols::_internal::test_protocols_WithErrorSyntax_HandleInResult_ResultTable;
+        ;
+    case ::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_Ordinal:
+      return &::test::protocols::_internal::test_protocols_WithErrorSyntax_ResourceTableInResult_ResultTable;
+        ;
+    case ::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_Ordinal:
+      return &::test::protocols::_internal::test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultTable;
         ;
     default:
       return nullptr;
@@ -2721,6 +4237,66 @@ void WithErrorSyntax_Proxy::ErrorAsEnum(ErrorAsEnumCallback callback) {
 namespace {
 
 ::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
+WithErrorSyntax_ErrorAsFlexibleEnum_ResponseHandler(WithErrorSyntax::ErrorAsFlexibleEnumCallback&& callback) {
+  ZX_DEBUG_ASSERT_MSG(callback,
+                      "Callback must not be empty for WithErrorSyntax::ErrorAsFlexibleEnum\n");
+  return ::std::make_unique<::fidl::internal::SingleUseMessageHandler>(
+      [callback_ = std::move(callback)](::fidl::HLCPPIncomingMessage&& message) {
+        ::fidl::Decoder decoder(std::move(message));
+        callback_(::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result>(&decoder, 0 + sizeof(fidl_message_header_t)));
+        return ZX_OK;
+      }, &::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultTable);
+}
+
+}  // namespace
+void WithErrorSyntax_Proxy::ErrorAsFlexibleEnum(ErrorAsFlexibleEnumCallback callback) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_DynamicFlags);
+  const fidl_type_t* req_type =nullptr;
+  controller_->Send(req_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ErrorAsFlexibleEnum(&_encoder), WithErrorSyntax_ErrorAsFlexibleEnum_ResponseHandler(std::move(callback)));
+}
+namespace {
+
+::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
+WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseHandler(WithErrorSyntax::ErrorAsEmptyFlexibleEnumCallback&& callback) {
+  ZX_DEBUG_ASSERT_MSG(callback,
+                      "Callback must not be empty for WithErrorSyntax::ErrorAsEmptyFlexibleEnum\n");
+  return ::std::make_unique<::fidl::internal::SingleUseMessageHandler>(
+      [callback_ = std::move(callback)](::fidl::HLCPPIncomingMessage&& message) {
+        ::fidl::Decoder decoder(std::move(message));
+        callback_(::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result>(&decoder, 0 + sizeof(fidl_message_header_t)));
+        return ZX_OK;
+      }, &::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultTable);
+}
+
+}  // namespace
+void WithErrorSyntax_Proxy::ErrorAsEmptyFlexibleEnum(ErrorAsEmptyFlexibleEnumCallback callback) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_DynamicFlags);
+  const fidl_type_t* req_type =nullptr;
+  controller_->Send(req_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ErrorAsEmptyFlexibleEnum(&_encoder), WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseHandler(std::move(callback)));
+}
+namespace {
+
+::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
+WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseHandler(WithErrorSyntax::ErrorAsGeneratedNameEnumCallback&& callback) {
+  ZX_DEBUG_ASSERT_MSG(callback,
+                      "Callback must not be empty for WithErrorSyntax::ErrorAsGeneratedNameEnum\n");
+  return ::std::make_unique<::fidl::internal::SingleUseMessageHandler>(
+      [callback_ = std::move(callback)](::fidl::HLCPPIncomingMessage&& message) {
+        ::fidl::Decoder decoder(std::move(message));
+        callback_(::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result>(&decoder, 0 + sizeof(fidl_message_header_t)));
+        return ZX_OK;
+      }, &::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultTable);
+}
+
+}  // namespace
+void WithErrorSyntax_Proxy::ErrorAsGeneratedNameEnum(ErrorAsGeneratedNameEnumCallback callback) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_DynamicFlags);
+  const fidl_type_t* req_type =nullptr;
+  controller_->Send(req_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ErrorAsGeneratedNameEnum(&_encoder), WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseHandler(std::move(callback)));
+}
+namespace {
+
+::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
 WithErrorSyntax_HandleInResult_ResponseHandler(WithErrorSyntax::HandleInResultCallback&& callback) {
   ZX_DEBUG_ASSERT_MSG(callback,
                       "Callback must not be empty for WithErrorSyntax::HandleInResult\n");
@@ -2737,6 +4313,46 @@ void WithErrorSyntax_Proxy::HandleInResult(HandleInResultCallback callback) {
   ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_HandleInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_HandleInResult_DynamicFlags);
   const fidl_type_t* req_type =nullptr;
   controller_->Send(req_type, ::test::protocols::WithErrorSyntax_RequestEncoder::HandleInResult(&_encoder), WithErrorSyntax_HandleInResult_ResponseHandler(std::move(callback)));
+}
+namespace {
+
+::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
+WithErrorSyntax_ResourceTableInResult_ResponseHandler(WithErrorSyntax::ResourceTableInResultCallback&& callback) {
+  ZX_DEBUG_ASSERT_MSG(callback,
+                      "Callback must not be empty for WithErrorSyntax::ResourceTableInResult\n");
+  return ::std::make_unique<::fidl::internal::SingleUseMessageHandler>(
+      [callback_ = std::move(callback)](::fidl::HLCPPIncomingMessage&& message) {
+        ::fidl::Decoder decoder(std::move(message));
+        callback_(::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ResourceTableInResult_Result>(&decoder, 0 + sizeof(fidl_message_header_t)));
+        return ZX_OK;
+      }, &::test::protocols::_internal::test_protocols_WithErrorSyntax_ResourceTableInResult_ResultTable);
+}
+
+}  // namespace
+void WithErrorSyntax_Proxy::ResourceTableInResult(ResourceTableInResultCallback callback) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_DynamicFlags);
+  const fidl_type_t* req_type =nullptr;
+  controller_->Send(req_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ResourceTableInResult(&_encoder), WithErrorSyntax_ResourceTableInResult_ResponseHandler(std::move(callback)));
+}
+namespace {
+
+::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
+WithErrorSyntax_ResourceUnionInResult_ResponseHandler(WithErrorSyntax::ResourceUnionInResultCallback&& callback) {
+  ZX_DEBUG_ASSERT_MSG(callback,
+                      "Callback must not be empty for WithErrorSyntax::ResourceUnionInResult\n");
+  return ::std::make_unique<::fidl::internal::SingleUseMessageHandler>(
+      [callback_ = std::move(callback)](::fidl::HLCPPIncomingMessage&& message) {
+        ::fidl::Decoder decoder(std::move(message));
+        callback_(::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result>(&decoder, 0 + sizeof(fidl_message_header_t)));
+        return ZX_OK;
+      }, &::test::protocols::_internal::test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultTable);
+}
+
+}  // namespace
+void WithErrorSyntax_Proxy::ResourceUnionInResult(ResourceUnionInResultCallback callback) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_DynamicFlags);
+  const fidl_type_t* req_type =nullptr;
+  controller_->Send(req_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ResourceUnionInResult(&_encoder), WithErrorSyntax_ResourceUnionInResult_ResponseHandler(std::move(callback)));
 }
 
 WithErrorSyntax_Stub::WithErrorSyntax_Stub(::test::protocols::WithErrorSyntax_Stub::WithErrorSyntax_clazz* impl) : impl_(impl) {
@@ -2792,6 +4408,51 @@ class WithErrorSyntax_ErrorAsEnum_Responder final {
   ::fidl::internal::PendingResponse response_;
 };
 
+class WithErrorSyntax_ErrorAsFlexibleEnum_Responder final {
+ public:
+  WithErrorSyntax_ErrorAsFlexibleEnum_Responder(::fidl::internal::PendingResponse response)
+      : response_(std::move(response)) {}
+
+  void operator()(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result WithErrorSyntax_ErrorAsFlexibleEnum_Result) {
+    ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_DynamicFlags);
+    const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultTable;
+    response_.Send(resp_type, ::test::protocols::WithErrorSyntax_ResponseEncoder::ErrorAsFlexibleEnum(&_encoder, &WithErrorSyntax_ErrorAsFlexibleEnum_Result));
+  }
+
+ private:
+  ::fidl::internal::PendingResponse response_;
+};
+
+class WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Responder final {
+ public:
+  WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Responder(::fidl::internal::PendingResponse response)
+      : response_(std::move(response)) {}
+
+  void operator()(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result) {
+    ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_DynamicFlags);
+    const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultTable;
+    response_.Send(resp_type, ::test::protocols::WithErrorSyntax_ResponseEncoder::ErrorAsEmptyFlexibleEnum(&_encoder, &WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result));
+  }
+
+ private:
+  ::fidl::internal::PendingResponse response_;
+};
+
+class WithErrorSyntax_ErrorAsGeneratedNameEnum_Responder final {
+ public:
+  WithErrorSyntax_ErrorAsGeneratedNameEnum_Responder(::fidl::internal::PendingResponse response)
+      : response_(std::move(response)) {}
+
+  void operator()(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result WithErrorSyntax_ErrorAsGeneratedNameEnum_Result) {
+    ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_DynamicFlags);
+    const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultTable;
+    response_.Send(resp_type, ::test::protocols::WithErrorSyntax_ResponseEncoder::ErrorAsGeneratedNameEnum(&_encoder, &WithErrorSyntax_ErrorAsGeneratedNameEnum_Result));
+  }
+
+ private:
+  ::fidl::internal::PendingResponse response_;
+};
+
 class WithErrorSyntax_HandleInResult_Responder final {
  public:
   WithErrorSyntax_HandleInResult_Responder(::fidl::internal::PendingResponse response)
@@ -2801,6 +4462,36 @@ class WithErrorSyntax_HandleInResult_Responder final {
     ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_HandleInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_HandleInResult_DynamicFlags);
     const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_HandleInResult_ResultTable;
     response_.Send(resp_type, ::test::protocols::WithErrorSyntax_ResponseEncoder::HandleInResult(&_encoder, &WithErrorSyntax_HandleInResult_Result));
+  }
+
+ private:
+  ::fidl::internal::PendingResponse response_;
+};
+
+class WithErrorSyntax_ResourceTableInResult_Responder final {
+ public:
+  WithErrorSyntax_ResourceTableInResult_Responder(::fidl::internal::PendingResponse response)
+      : response_(std::move(response)) {}
+
+  void operator()(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result WithErrorSyntax_ResourceTableInResult_Result) {
+    ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_DynamicFlags);
+    const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ResourceTableInResult_ResultTable;
+    response_.Send(resp_type, ::test::protocols::WithErrorSyntax_ResponseEncoder::ResourceTableInResult(&_encoder, &WithErrorSyntax_ResourceTableInResult_Result));
+  }
+
+ private:
+  ::fidl::internal::PendingResponse response_;
+};
+
+class WithErrorSyntax_ResourceUnionInResult_Responder final {
+ public:
+  WithErrorSyntax_ResourceUnionInResult_Responder(::fidl::internal::PendingResponse response)
+      : response_(std::move(response)) {}
+
+  void operator()(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result WithErrorSyntax_ResourceUnionInResult_Result) {
+    ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_DynamicFlags);
+    const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultTable;
+    response_.Send(resp_type, ::test::protocols::WithErrorSyntax_ResponseEncoder::ResourceUnionInResult(&_encoder, &WithErrorSyntax_ResourceUnionInResult_Result));
   }
 
  private:
@@ -2858,9 +4549,34 @@ zx_status_t WithErrorSyntax_Stub::Dispatch_(
       impl_->ErrorAsEnum(WithErrorSyntax_ErrorAsEnum_Responder(std::move(response)));
       break;
     }
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal:
+    {
+      impl_->ErrorAsFlexibleEnum(WithErrorSyntax_ErrorAsFlexibleEnum_Responder(std::move(response)));
+      break;
+    }
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal:
+    {
+      impl_->ErrorAsEmptyFlexibleEnum(WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Responder(std::move(response)));
+      break;
+    }
+    case ::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal:
+    {
+      impl_->ErrorAsGeneratedNameEnum(WithErrorSyntax_ErrorAsGeneratedNameEnum_Responder(std::move(response)));
+      break;
+    }
     case ::test::protocols::internal::kWithErrorSyntax_HandleInResult_Ordinal:
     {
       impl_->HandleInResult(WithErrorSyntax_HandleInResult_Responder(std::move(response)));
+      break;
+    }
+    case ::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_Ordinal:
+    {
+      impl_->ResourceTableInResult(WithErrorSyntax_ResourceTableInResult_Responder(std::move(response)));
+      break;
+    }
+    case ::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_Ordinal:
+    {
+      impl_->ResourceUnionInResult(WithErrorSyntax_ResourceUnionInResult_Responder(std::move(response)));
       break;
     }
     default: {
@@ -2919,6 +4635,48 @@ zx_status_t WithErrorSyntax_SyncProxy::ErrorAsEnum(::test::protocols::WithErrorS
   return ZX_OK;
 }
 
+zx_status_t WithErrorSyntax_SyncProxy::ErrorAsFlexibleEnum(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result* out_WithErrorSyntax_ErrorAsFlexibleEnum_Result) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsFlexibleEnum_DynamicFlags);
+  ::fidl::IncomingMessageBuffer buffer_;
+  ::fidl::HLCPPIncomingMessage response_ = buffer_.CreateEmptyIncomingMessage();
+  const fidl_type_t* req_type =nullptr;
+  const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultTable;
+  zx_status_t status_ = proxy_.Call(req_type, resp_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ErrorAsFlexibleEnum(&_encoder), &response_);
+  if (status_ != ZX_OK)
+    return status_;
+  ::fidl::Decoder decoder_(std::move(response_));
+  *out_WithErrorSyntax_ErrorAsFlexibleEnum_Result = ::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
+  return ZX_OK;
+}
+
+zx_status_t WithErrorSyntax_SyncProxy::ErrorAsEmptyFlexibleEnum(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result* out_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_DynamicFlags);
+  ::fidl::IncomingMessageBuffer buffer_;
+  ::fidl::HLCPPIncomingMessage response_ = buffer_.CreateEmptyIncomingMessage();
+  const fidl_type_t* req_type =nullptr;
+  const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultTable;
+  zx_status_t status_ = proxy_.Call(req_type, resp_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ErrorAsEmptyFlexibleEnum(&_encoder), &response_);
+  if (status_ != ZX_OK)
+    return status_;
+  ::fidl::Decoder decoder_(std::move(response_));
+  *out_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result = ::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
+  return ZX_OK;
+}
+
+zx_status_t WithErrorSyntax_SyncProxy::ErrorAsGeneratedNameEnum(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result* out_WithErrorSyntax_ErrorAsGeneratedNameEnum_Result) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ErrorAsGeneratedNameEnum_DynamicFlags);
+  ::fidl::IncomingMessageBuffer buffer_;
+  ::fidl::HLCPPIncomingMessage response_ = buffer_.CreateEmptyIncomingMessage();
+  const fidl_type_t* req_type =nullptr;
+  const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultTable;
+  zx_status_t status_ = proxy_.Call(req_type, resp_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ErrorAsGeneratedNameEnum(&_encoder), &response_);
+  if (status_ != ZX_OK)
+    return status_;
+  ::fidl::Decoder decoder_(std::move(response_));
+  *out_WithErrorSyntax_ErrorAsGeneratedNameEnum_Result = ::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
+  return ZX_OK;
+}
+
 zx_status_t WithErrorSyntax_SyncProxy::HandleInResult(::test::protocols::WithErrorSyntax_HandleInResult_Result* out_WithErrorSyntax_HandleInResult_Result) {
   ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_HandleInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_HandleInResult_DynamicFlags);
   ::fidl::IncomingMessageBuffer buffer_;
@@ -2930,6 +4688,34 @@ zx_status_t WithErrorSyntax_SyncProxy::HandleInResult(::test::protocols::WithErr
     return status_;
   ::fidl::Decoder decoder_(std::move(response_));
   *out_WithErrorSyntax_HandleInResult_Result = ::fidl::DecodeAs<::test::protocols::WithErrorSyntax_HandleInResult_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
+  return ZX_OK;
+}
+
+zx_status_t WithErrorSyntax_SyncProxy::ResourceTableInResult(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result* out_WithErrorSyntax_ResourceTableInResult_Result) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ResourceTableInResult_DynamicFlags);
+  ::fidl::IncomingMessageBuffer buffer_;
+  ::fidl::HLCPPIncomingMessage response_ = buffer_.CreateEmptyIncomingMessage();
+  const fidl_type_t* req_type =nullptr;
+  const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ResourceTableInResult_ResultTable;
+  zx_status_t status_ = proxy_.Call(req_type, resp_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ResourceTableInResult(&_encoder), &response_);
+  if (status_ != ZX_OK)
+    return status_;
+  ::fidl::Decoder decoder_(std::move(response_));
+  *out_WithErrorSyntax_ResourceTableInResult_Result = ::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ResourceTableInResult_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
+  return ZX_OK;
+}
+
+zx_status_t WithErrorSyntax_SyncProxy::ResourceUnionInResult(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result* out_WithErrorSyntax_ResourceUnionInResult_Result) {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_Ordinal, ::test::protocols::internal::kWithErrorSyntax_ResourceUnionInResult_DynamicFlags);
+  ::fidl::IncomingMessageBuffer buffer_;
+  ::fidl::HLCPPIncomingMessage response_ = buffer_.CreateEmptyIncomingMessage();
+  const fidl_type_t* req_type =nullptr;
+  const fidl_type_t* resp_type =&::test::protocols::_internal::test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultTable;
+  zx_status_t status_ = proxy_.Call(req_type, resp_type, ::test::protocols::WithErrorSyntax_RequestEncoder::ResourceUnionInResult(&_encoder), &response_);
+  if (status_ != ZX_OK)
+    return status_;
+  ::fidl::Decoder decoder_(std::move(response_));
+  *out_WithErrorSyntax_ResourceUnionInResult_Result = ::fidl::DecodeAs<::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
   return ZX_OK;
 }
 
@@ -3595,6 +5381,343 @@ PlatformServer_SyncProxy::PlatformServer_SyncProxy(::zx::channel channel)
     : proxy_(::std::move(channel)) {}
 
 PlatformServer_SyncProxy::~PlatformServer_SyncProxy() = default;
+
+PlatformClient::~PlatformClient() = default;
+const char PlatformClient::Name_[] = "test.protocols.PlatformClient";
+
+const fidl_type_t* ::test::protocols::PlatformClient_RequestDecoder::GetType(uint64_t ordinal, bool* out_needs_response, bool* out_is_known) {
+  *out_needs_response = false;
+  *out_is_known = false;
+  switch (ordinal) {
+    default:
+      return nullptr;
+  }
+}
+
+const fidl_type_t* PlatformClient_ResponseDecoder::GetType(uint64_t ordinal) {
+  switch (ordinal) {
+    default:
+      return nullptr;
+  }
+}
+
+PlatformClient_EventSender::~PlatformClient_EventSender() = default;
+
+PlatformClient_Sync::~PlatformClient_Sync() = default;
+
+PlatformClient_Proxy::PlatformClient_Proxy(::fidl::internal::ProxyController* controller)
+    : controller_(controller) {
+  (void)controller_;
+}
+
+PlatformClient_Proxy::~PlatformClient_Proxy() = default;
+
+zx_status_t PlatformClient_Proxy::Dispatch_(::fidl::HLCPPIncomingMessage message) {
+  zx_status_t status = ZX_OK;
+  switch (message.ordinal()) {
+    default: {
+      status = ZX_ERR_NOT_SUPPORTED;
+      break;
+    }
+  }
+  return status;
+}
+
+PlatformClient_Stub::PlatformClient_Stub(::test::protocols::PlatformClient_Stub::PlatformClient_clazz* impl) : impl_(impl) {
+  (void)impl_;
+}
+
+PlatformClient_Stub::~PlatformClient_Stub() = default;
+
+namespace {
+
+}  // namespace
+
+zx_status_t PlatformClient_Stub::Dispatch_(
+    ::fidl::HLCPPIncomingMessage message,
+    ::fidl::internal::PendingResponse response) {
+  bool needs_response;
+  bool is_known;
+  const fidl_type_t* request_type = ::test::protocols::PlatformClient_RequestDecoder::GetType(message.ordinal(), &needs_response, &is_known);
+
+  if (!is_known) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+
+  if (!message.has_only_header()) {
+    if (request_type == nullptr) {
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+    const char* error_msg = nullptr;
+    zx_status_t status = message.Decode(request_type, &error_msg);
+    if (status != ZX_OK) {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
+      return status;
+    }
+  }
+
+  if (response.needs_response() != needs_response) {
+    if (needs_response) {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, "Message needing a response with no txid");
+    } else {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, "Message not needing a response with a txid");
+    }
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  uint64_t ordinal = message.ordinal();
+  switch (ordinal) {
+    default: {
+      // Unknown ordinals are handled at the beginning of dispatching, so this
+      // should be unreachable.
+      ZX_PANIC("Unreachable: unknown ordinals handled earlier.");
+    }
+  }
+  return ZX_OK;
+}
+
+PlatformClient_SyncProxy::PlatformClient_SyncProxy(::zx::channel channel)
+    : proxy_(::std::move(channel)) {}
+
+PlatformClient_SyncProxy::~PlatformClient_SyncProxy() = default;
+
+PlatformServerAndExternalClient::~PlatformServerAndExternalClient() = default;
+const char PlatformServerAndExternalClient::Name_[] = "test.protocols.PlatformServerAndExternalClient";
+
+const fidl_type_t* ::test::protocols::PlatformServerAndExternalClient_RequestDecoder::GetType(uint64_t ordinal, bool* out_needs_response, bool* out_is_known) {
+  *out_needs_response = false;
+  *out_is_known = false;
+  switch (ordinal) {
+    default:
+      return nullptr;
+  }
+}
+
+const fidl_type_t* PlatformServerAndExternalClient_ResponseDecoder::GetType(uint64_t ordinal) {
+  switch (ordinal) {
+    default:
+      return nullptr;
+  }
+}
+
+PlatformServerAndExternalClient_EventSender::~PlatformServerAndExternalClient_EventSender() = default;
+
+PlatformServerAndExternalClient_Sync::~PlatformServerAndExternalClient_Sync() = default;
+
+PlatformServerAndExternalClient_Proxy::PlatformServerAndExternalClient_Proxy(::fidl::internal::ProxyController* controller)
+    : controller_(controller) {
+  (void)controller_;
+}
+
+PlatformServerAndExternalClient_Proxy::~PlatformServerAndExternalClient_Proxy() = default;
+
+zx_status_t PlatformServerAndExternalClient_Proxy::Dispatch_(::fidl::HLCPPIncomingMessage message) {
+  zx_status_t status = ZX_OK;
+  switch (message.ordinal()) {
+    default: {
+      status = ZX_ERR_NOT_SUPPORTED;
+      break;
+    }
+  }
+  return status;
+}
+
+PlatformServerAndExternalClient_Stub::PlatformServerAndExternalClient_Stub(::test::protocols::PlatformServerAndExternalClient_Stub::PlatformServerAndExternalClient_clazz* impl) : impl_(impl) {
+  (void)impl_;
+}
+
+PlatformServerAndExternalClient_Stub::~PlatformServerAndExternalClient_Stub() = default;
+
+namespace {
+
+}  // namespace
+
+zx_status_t PlatformServerAndExternalClient_Stub::Dispatch_(
+    ::fidl::HLCPPIncomingMessage message,
+    ::fidl::internal::PendingResponse response) {
+  bool needs_response;
+  bool is_known;
+  const fidl_type_t* request_type = ::test::protocols::PlatformServerAndExternalClient_RequestDecoder::GetType(message.ordinal(), &needs_response, &is_known);
+
+  if (!is_known) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+
+  if (!message.has_only_header()) {
+    if (request_type == nullptr) {
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+    const char* error_msg = nullptr;
+    zx_status_t status = message.Decode(request_type, &error_msg);
+    if (status != ZX_OK) {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
+      return status;
+    }
+  }
+
+  if (response.needs_response() != needs_response) {
+    if (needs_response) {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, "Message needing a response with no txid");
+    } else {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, "Message not needing a response with a txid");
+    }
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  uint64_t ordinal = message.ordinal();
+  switch (ordinal) {
+    default: {
+      // Unknown ordinals are handled at the beginning of dispatching, so this
+      // should be unreachable.
+      ZX_PANIC("Unreachable: unknown ordinals handled earlier.");
+    }
+  }
+  return ZX_OK;
+}
+
+PlatformServerAndExternalClient_SyncProxy::PlatformServerAndExternalClient_SyncProxy(::zx::channel channel)
+    : proxy_(::std::move(channel)) {}
+
+PlatformServerAndExternalClient_SyncProxy::~PlatformServerAndExternalClient_SyncProxy() = default;
+
+WithSelector::~WithSelector() = default;
+
+const fidl_type_t* ::test::protocols::WithSelector_RequestDecoder::GetType(uint64_t ordinal, bool* out_needs_response, bool* out_is_known) {
+  *out_needs_response = false;
+  *out_is_known = false;
+  switch (ordinal) {
+    case ::test::protocols::internal::kWithSelector_FullSelector_Ordinal:
+      *out_is_known = true;
+      return nullptr;
+        ;
+    case ::test::protocols::internal::kWithSelector_ShortSelector_Ordinal:
+      *out_is_known = true;
+      return nullptr;
+        ;
+    default:
+      return nullptr;
+  }
+}
+
+const fidl_type_t* WithSelector_ResponseDecoder::GetType(uint64_t ordinal) {
+  switch (ordinal) {
+    default:
+      return nullptr;
+  }
+}
+
+WithSelector_EventSender::~WithSelector_EventSender() = default;
+
+WithSelector_Sync::~WithSelector_Sync() = default;
+
+WithSelector_Proxy::WithSelector_Proxy(::fidl::internal::ProxyController* controller)
+    : controller_(controller) {
+  (void)controller_;
+}
+
+WithSelector_Proxy::~WithSelector_Proxy() = default;
+
+zx_status_t WithSelector_Proxy::Dispatch_(::fidl::HLCPPIncomingMessage message) {
+  zx_status_t status = ZX_OK;
+  switch (message.ordinal()) {
+    default: {
+      status = ZX_ERR_NOT_SUPPORTED;
+      break;
+    }
+  }
+  return status;
+}
+
+void WithSelector_Proxy::FullSelector() {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithSelector_FullSelector_Ordinal, ::test::protocols::internal::kWithSelector_FullSelector_DynamicFlags);
+  const fidl_type_t* req_type =nullptr;
+  controller_->Send(req_type, ::test::protocols::WithSelector_RequestEncoder::FullSelector(&_encoder), nullptr);
+}
+void WithSelector_Proxy::ShortSelector() {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithSelector_ShortSelector_Ordinal, ::test::protocols::internal::kWithSelector_ShortSelector_DynamicFlags);
+  const fidl_type_t* req_type =nullptr;
+  controller_->Send(req_type, ::test::protocols::WithSelector_RequestEncoder::ShortSelector(&_encoder), nullptr);
+}
+
+WithSelector_Stub::WithSelector_Stub(::test::protocols::WithSelector_Stub::WithSelector_clazz* impl) : impl_(impl) {
+  (void)impl_;
+}
+
+WithSelector_Stub::~WithSelector_Stub() = default;
+
+namespace {
+
+}  // namespace
+
+zx_status_t WithSelector_Stub::Dispatch_(
+    ::fidl::HLCPPIncomingMessage message,
+    ::fidl::internal::PendingResponse response) {
+  bool needs_response;
+  bool is_known;
+  const fidl_type_t* request_type = ::test::protocols::WithSelector_RequestDecoder::GetType(message.ordinal(), &needs_response, &is_known);
+
+  if (!is_known) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+
+  if (!message.has_only_header()) {
+    if (request_type == nullptr) {
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+    const char* error_msg = nullptr;
+    zx_status_t status = message.Decode(request_type, &error_msg);
+    if (status != ZX_OK) {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, error_msg);
+      return status;
+    }
+  }
+
+  if (response.needs_response() != needs_response) {
+    if (needs_response) {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, "Message needing a response with no txid");
+    } else {
+      FIDL_REPORT_DECODING_ERROR(message, request_type, "Message not needing a response with a txid");
+    }
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  uint64_t ordinal = message.ordinal();
+  switch (ordinal) {
+    case ::test::protocols::internal::kWithSelector_FullSelector_Ordinal:
+    {
+      impl_->FullSelector();
+      break;
+    }
+    case ::test::protocols::internal::kWithSelector_ShortSelector_Ordinal:
+    {
+      impl_->ShortSelector();
+      break;
+    }
+    default: {
+      // Unknown ordinals are handled at the beginning of dispatching, so this
+      // should be unreachable.
+      ZX_PANIC("Unreachable: unknown ordinals handled earlier.");
+    }
+  }
+  return ZX_OK;
+}
+
+WithSelector_SyncProxy::WithSelector_SyncProxy(::zx::channel channel)
+    : proxy_(::std::move(channel)) {}
+
+WithSelector_SyncProxy::~WithSelector_SyncProxy() = default;
+
+zx_status_t WithSelector_SyncProxy::FullSelector() {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithSelector_FullSelector_Ordinal, ::test::protocols::internal::kWithSelector_FullSelector_DynamicFlags);
+    const fidl_type_t* req_type =nullptr;
+  return proxy_.Send(req_type, ::test::protocols::WithSelector_RequestEncoder::FullSelector(&_encoder));
+}
+
+zx_status_t WithSelector_SyncProxy::ShortSelector() {
+  ::fidl::MessageEncoder _encoder(::test::protocols::internal::kWithSelector_ShortSelector_Ordinal, ::test::protocols::internal::kWithSelector_ShortSelector_DynamicFlags);
+    const fidl_type_t* req_type =nullptr;
+  return proxy_.Send(req_type, ::test::protocols::WithSelector_RequestEncoder::ShortSelector(&_encoder));
+}
 
   namespace _internal {
 __LOCAL extern "C" const fidl_type_t test_protocols_HandleRightsProtocolNoResponseMethodRequestTable;

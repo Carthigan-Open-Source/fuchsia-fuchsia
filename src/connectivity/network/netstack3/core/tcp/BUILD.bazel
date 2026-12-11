@@ -26,6 +26,7 @@ _COMMON_SRCS = [
     "src/congestion.rs",
     "src/congestion/cubic.rs",
     "src/counters.rs",
+    "src/drs.rs",
     "src/lib.rs",
     "src/rtt.rs",
     "src/sack_scoreboard.rs",

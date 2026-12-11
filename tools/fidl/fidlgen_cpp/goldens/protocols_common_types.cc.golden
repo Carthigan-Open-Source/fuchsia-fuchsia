@@ -24,4 +24,49 @@ size_t fidl::internal::DisplayError<::test_protocols::ErrorEnum>::Format(
   return std::min(written, capacity - 1);
 }
 
+size_t fidl::internal::DisplayError<::test_protocols::FlexibleErrorEnum>::Format(
+    const ::test_protocols::FlexibleErrorEnum& value, char* destination, size_t capacity) {
+  const char* member_name = [&]() -> const char* {
+    switch (static_cast<uint32_t>(value)) {
+      case 1u:
+        return "ERR_FOO";
+      case 2u:
+        return "ERR_BAR";
+      default:
+        return "[UNKNOWN]";
+    }
+  }();
+  size_t written = snprintf(destination, capacity, "%s.%s (value: %u)",
+                            "test.protocols/FlexibleErrorEnum", member_name, static_cast<uint32_t>(value));
+  return std::min(written, capacity - 1);
+}
+
+size_t fidl::internal::DisplayError<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>::Format(
+    const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError& value, char* destination, size_t capacity) {
+  const char* member_name = [&]() -> const char* {
+    switch (static_cast<uint32_t>(value)) {
+      default:
+        return "[UNKNOWN]";
+    }
+  }();
+  size_t written = snprintf(destination, capacity, "%s.%s (value: %u)",
+                            "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error", member_name, static_cast<uint32_t>(value));
+  return std::min(written, capacity - 1);
+}
+
+size_t fidl::internal::DisplayError<::test_protocols::CustomErrorEnum>::Format(
+    const ::test_protocols::CustomErrorEnum& value, char* destination, size_t capacity) {
+  const char* member_name = [&]() -> const char* {
+    switch (static_cast<uint32_t>(value)) {
+      case 1u:
+        return "ERR_FOO";
+      default:
+        return "[UNKNOWN]";
+    }
+  }();
+  size_t written = snprintf(destination, capacity, "%s.%s (value: %u)",
+                            "test.protocols/CustomErrorEnum", member_name, static_cast<uint32_t>(value));
+  return std::min(written, capacity - 1);
+}
+
 #pragma clang diagnostic pop

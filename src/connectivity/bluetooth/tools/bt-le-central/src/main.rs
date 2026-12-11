@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 use anyhow::{Context as _, Error, format_err};
+use argh::FromArgs;
 use bt_gatt::Central;
+use bt_gatt::central::{Filter, ScanFilter};
 use bt_gatt_fuchsia::FuchsiaTypes;
 use fidl_fuchsia_bluetooth_le::CentralMarker;
 use fidl_fuchsia_bluetooth_sys::{AccessMarker, AccessProxy, Peer, TechnologyType};
@@ -11,8 +13,8 @@ use fuchsia_async::{self as fasync, TimeoutExt as _};
 use fuchsia_bluetooth::assigned_numbers;
 use fuchsia_bluetooth::types::{PeerId, Uuid};
 use futures::FutureExt as _;
-use getopts::Options;
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroU64;
 use std::str::FromStr;
 
 use crate::central::{CentralState, CentralStatePtr};
@@ -21,97 +23,97 @@ use crate::gatt::repl::WatchDisconnect;
 mod central;
 mod gatt;
 
+/// Act as a Bluetooth LE central to scan for and connect to peripherals.
+#[derive(Debug, FromArgs, PartialEq)]
+struct Args {
+    #[argh(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, FromArgs, PartialEq)]
+#[argh(subcommand)]
+enum Command {
+    Scan(ScanArgs),
+    Connect(ConnectArgs),
+}
+
+/// Scan for nearby devices and optionally connect to them.
+#[derive(Debug, FromArgs, PartialEq)]
+#[argh(subcommand, name = "scan")]
+struct ScanArgs {
+    /// number of scan results to return before scanning is stopped
+    #[argh(option, short = 's')]
+    scan_count: Option<NonZeroU64>,
+
+    /// connect to the first connectable scan result
+    #[argh(switch, short = 'c')]
+    connect: bool,
+
+    /// filter by device name
+    #[argh(option, short = 'n')]
+    name_filter: Option<String>,
+
+    /// filter by service UUID or assigned name
+    #[argh(option, short = 'u', from_str_fn(parse_service_uuid))]
+    uuid_filter: Option<fidl_fuchsia_bluetooth::Uuid>,
+}
+
+impl ScanArgs {
+    fn validate(&self) -> Result<(), Error> {
+        if self.scan_count.is_some() && self.connect {
+            return Err(format_err!("Cannot use both -s and -c options at the same time"));
+        }
+        Ok(())
+    }
+}
+
+/// Connect to a peer using its ID or unique hex prefix.
+#[derive(Debug, FromArgs, PartialEq)]
+#[argh(subcommand, name = "connect")]
+struct ConnectArgs {
+    /// only discover services that match UUID
+    #[argh(option, short = 'u')]
+    uuid: Option<bt_common::Uuid>,
+
+    /// peer ID or unique hex prefix
+    #[argh(positional)]
+    peer_id: String,
+}
+
+fn parse_service_uuid(val: &str) -> Result<fidl_fuchsia_bluetooth::Uuid, String> {
+    // Try to find the UUID as an assigned number (name, abbreviation, number), and fall back to
+    // constructing a Uuid from a full UUID string.
+    assigned_numbers::find_service_uuid(val)
+        .map(|sn| Uuid::new16(sn.number))
+        .or_else(|| Uuid::from_str(val).ok())
+        .map(Into::into)
+        .ok_or_else(|| format!("invalid service UUID: {val}"))
+}
+
 async fn do_scan<T: bt_gatt::GattTypes>(
-    appname: &String,
-    args: &[String],
+    args: ScanArgs,
     state: CentralStatePtr<T>,
 ) -> Result<(), Error>
 where
     <T as bt_gatt::GattTypes>::Client: Clone + WatchDisconnect,
 {
-    let mut opts = Options::new();
-
-    let _ = opts.optflag("h", "help", "");
-
-    // Options for scan/connection behavior.
-    let _ = opts.optopt(
-        "s",
-        "scan-count",
-        "number of scan results to return before scanning is stopped",
-        "SCAN_COUNT",
-    );
-    let _ = opts.optflag("c", "connect", "connect to the first connectable scan result");
-
-    // Options for filtering scan results.
-    let _ = opts.optopt("n", "name-filter", "filter by device name", "NAME");
-    let _ = opts.optopt("u", "uuid-filter", "filter by UUID", "UUID");
-
-    let matches = opts.parse(args)?;
-
-    if matches.opt_present("h") {
-        let brief = format!(
-            "Usage: {} scan (--connect|--scan-count=N) [--name-filter=NAME] \
-             [--uuid-filter=UUID]",
-            appname
-        );
-        print!("{}", opts.usage(&brief));
-        return Ok(());
-    }
-
-    state.lock().remaining_scan_results = match matches.opt_str("s") {
-        Some(num) => match num.parse() {
-            Err(_) | Ok(0) => {
-                return Err(format_err!(
-                    "{} is not a valid input \
-                     - the value must be a positive non-zero number",
-                    num
-                ));
-            }
-            Ok(num) => Some(num),
-        },
-        None => None,
-    };
-
-    state.lock().connect = matches.opt_present("c");
+    args.validate()?;
 
     {
-        let lock = state.lock();
-        if lock.remaining_scan_results.is_some() && lock.connect {
-            return Err(format_err!("Cannot use both -s and -c options at the same time"));
-        }
+        let mut lock = state.lock();
+        lock.remaining_scan_results = args.scan_count.map(NonZeroU64::get);
+        lock.connect = args.connect;
     }
 
-    let uuid: Option<fidl_fuchsia_bluetooth::Uuid> = match matches.opt_str("u") {
-        None => None,
-        Some(val) => {
-            // Try to find the UUID as an assigned number (name, abbreviation, number), and fall back to
-            // constructing a Uuid from a full UUID string.
-            let uuid: Option<Uuid> = assigned_numbers::find_service_uuid(&val).map_or_else(
-                || Uuid::from_str(val.as_str()).ok(),
-                |sn| Some(Uuid::new16(sn.number)),
-            );
-
-            if uuid.is_none() {
-                return Err(format_err!("invalid service UUID: {}", val));
-            }
-
-            uuid.map(Into::into)
-        }
-    };
-
-    let name = matches.opt_str("n");
-
-    use bt_gatt::central::{Filter, ScanFilter};
-
     let mut filters = ScanFilter::default();
-    if uuid.is_some() {
-        let uuid = bt_gatt_fuchsia::to_gatt_uuid(&uuid.unwrap());
+    if let Some(uuid) = args.uuid_filter {
+        let uuid = bt_gatt_fuchsia::to_gatt_uuid(&uuid);
         println!("Adding {} to the scan filter..", uuid.recognize());
         let _ = filters.add(Filter::ServiceUuid(uuid));
     }
-    if name.is_some() {
-        println!("Filtering by names matching {}", name.as_ref().unwrap());
-        let _ = filters.add(Filter::MatchesName(name.unwrap()));
+    if let Some(name) = args.name_filter {
+        println!("Filtering by names matching {}", name);
+        let _ = filters.add(Filter::MatchesName(name));
     }
     let scan_fut = state.lock().get_central().scan(&[filters]);
 
@@ -201,59 +203,26 @@ where
     match_peer_id_prefix(&normalized, &peers)
 }
 
-async fn do_connect<'a, T: bt_gatt::GattTypes>(
+async fn do_connect<T: bt_gatt::GattTypes>(
     state: CentralStatePtr<T>,
-    args: &'a [String],
+    args: ConnectArgs,
 ) -> Result<(), Error>
 where
     <T as bt_gatt::GattTypes>::Client: Clone + WatchDisconnect,
 {
-    if args.len() < 1 {
-        println!("connect: peer-id is required");
-        return Err(format_err!("invalid connect arguments"));
-    }
-
-    let mut opts = Options::new();
-    let _ = opts.optopt("u", "uuid", "only discover services that match UUID", "UUID");
-
-    let matches = opts.parse(&args[1..])?;
-
-    let possible_uuid = matches.opt_str("u").map(|u| u.parse::<bt_common::Uuid>());
-    let uuid = match possible_uuid {
-        None => None,
-        Some(Ok(uuid)) => Some(uuid),
-        Some(Err(_)) => return Err(format_err!("invalid UUID")),
-    };
-
-    let peer_id = resolve_peer_id(&args[0], || {
+    let peer_id = resolve_peer_id(&args.peer_id, || {
         fuchsia_component::client::connect_to_protocol::<AccessMarker>()
             .context("Failed to connect to Bluetooth Access service")
     })
     .await?;
 
     let central = state.lock().get_central();
-    central::connect::<T>(central, bt_gatt_fuchsia::to_gatt_peer_id(&peer_id.into()), uuid).await
-}
-
-fn usage(appname: &str) -> () {
-    eprintln!(
-        "usage: {} <command>
-commands:
-  scan: Scan for nearby devices and optionally connect to \
-         them (pass -h for additional usage)
-  connect: Connect to a peer using its ID or unique hex prefix",
-        appname
-    );
+    central::connect::<T>(central, bt_gatt_fuchsia::to_gatt_peer_id(&peer_id.into()), args.uuid)
+        .await
 }
 
 fn main() -> Result<(), Error> {
-    let args: Vec<String> = std::env::args().collect();
-    let appname = &args[0];
-
-    if args.len() < 2 {
-        usage(appname);
-        return Ok(());
-    }
+    let args: Args = argh::from_env();
 
     let mut executor = fasync::LocalExecutorBuilder::new().build();
     let central_svc = fuchsia_component::client::connect_to_protocol::<CentralMarker>()
@@ -263,16 +232,10 @@ fn main() -> Result<(), Error> {
 
     let state = CentralState::<FuchsiaTypes>::new(central);
 
-    let command = &args[1];
     let fut = async {
-        match command.as_str() {
-            "scan" => do_scan(appname, &args[2..], state.clone()).await,
-            "connect" => do_connect(state.clone(), &args[2..]).await,
-            _ => {
-                println!("Invalid command: {}", command);
-                usage(appname);
-                Err(format_err!("invalid command input"))
-            }
+        match args.command {
+            Command::Scan(scan_args) => do_scan(scan_args, state.clone()).await,
+            Command::Connect(connect_args) => do_connect(state.clone(), connect_args).await,
         }
     };
 
@@ -319,6 +282,151 @@ mod tests {
 
     async fn resolve_with_peers(input: &str, peers: Vec<Peer>) -> Result<PeerId, Error> {
         resolve_with_pages(input, vec![(peers, vec![])]).await
+    }
+
+    #[fuchsia::test]
+    fn parse_scan_args() {
+        let args = Args::from_args(&["bt-le-central"], &["scan"]).expect("bare scan should parse");
+        assert_eq!(
+            args,
+            Args {
+                command: Command::Scan(ScanArgs {
+                    scan_count: None,
+                    connect: false,
+                    name_filter: None,
+                    uuid_filter: None,
+                }),
+            }
+        );
+
+        let args = Args::from_args(
+            &["bt-le-central"],
+            &["scan", "-s", "5", "-n", "my-device", "-u", "180d"],
+        )
+        .expect("short scan options should parse");
+        let Command::Scan(scan) = args.command else {
+            panic!("expected scan subcommand");
+        };
+        assert_eq!(scan.scan_count, NonZeroU64::new(5));
+        assert!(!scan.connect);
+        assert_eq!(scan.name_filter.as_deref(), Some("my-device"));
+        assert_eq!(scan.uuid_filter, Some(Uuid::new16(0x180d).into()));
+        assert!(scan.validate().is_ok());
+
+        let custom_uuid = "9ec813b4-256b-4090-93a8-a4f0e9107733";
+        assert!(assigned_numbers::find_service_uuid(custom_uuid).is_none());
+        let args = Args::from_args(
+            &["bt-le-central"],
+            &["scan", "--connect", "--name-filter", "other", "--uuid-filter", custom_uuid],
+        )
+        .expect("long scan options should parse");
+        let Command::Scan(scan) = args.command else {
+            panic!("expected scan subcommand");
+        };
+        assert_eq!(scan.scan_count, None);
+        assert!(scan.connect);
+        assert_eq!(scan.name_filter.as_deref(), Some("other"));
+        assert_eq!(
+            scan.uuid_filter,
+            Some(Uuid::from_str(custom_uuid).expect("valid 128-bit UUID").into())
+        );
+        assert!(scan.validate().is_ok());
+
+        let assigned = Args::from_args(&["bt-le-central"], &["scan", "-u", "HRS"])
+            .expect("assigned service abbreviation should parse");
+        let Command::Scan(scan) = assigned.command else {
+            panic!("expected scan subcommand");
+        };
+        assert_eq!(scan.uuid_filter, Some(Uuid::new16(0x180d).into()));
+    }
+
+    #[fuchsia::test]
+    fn parse_scan_conflict_and_errors() {
+        let args = Args::from_args(&["bt-le-central"], &["scan", "-s", "3", "-c"])
+            .expect("conflicting scan flags parse before validation");
+        let Command::Scan(scan) = args.command else {
+            panic!("expected scan subcommand");
+        };
+        let err = scan.validate().expect_err("-s and -c together should fail validation");
+        assert!(err.to_string().contains("Cannot use both -s and -c"), "{err}");
+
+        for invalid in [
+            &["scan", "-s", "0"][..],
+            &["scan", "-s", "-1"],
+            &["scan", "-s", "abc"],
+            &["scan", "-u", "not-a-uuid"],
+            &["scan", "--scan-count=5"],
+            &["scan", "-n", "a", "-n", "b"],
+            &["scan", "-s", "1", "-s", "2"],
+        ] {
+            let Err(err) = Args::from_args(&["bt-le-central"], invalid) else {
+                panic!("expected parse failure for {invalid:?}");
+            };
+            assert_eq!(err.status, Err(()), "expected error exit status for {invalid:?}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn parse_connect_args_and_errors() {
+        let args = Args::from_args(&["bt-le-central"], &["connect", "0123456789abcdef"])
+            .expect("connect with peer id should parse");
+        assert_eq!(
+            args,
+            Args {
+                command: Command::Connect(ConnectArgs {
+                    uuid: None,
+                    peer_id: "0123456789abcdef".to_string(),
+                }),
+            }
+        );
+
+        let expected_uuid: bt_common::Uuid = "180d".parse().expect("valid 16-bit UUID");
+        for argv in [
+            &["connect", "abcd", "-u", "180d"][..],
+            &["connect", "-u", "180d", "abcd"],
+            &["connect", "--uuid", "0000180d-0000-1000-8000-00805f9b34fb", "abcd"],
+        ] {
+            let args = Args::from_args(&["bt-le-central"], argv)
+                .unwrap_or_else(|e| panic!("connect args {argv:?} should parse: {e:?}"));
+            assert_eq!(
+                args,
+                Args {
+                    command: Command::Connect(ConnectArgs {
+                        uuid: Some(expected_uuid),
+                        peer_id: "abcd".to_string(),
+                    }),
+                }
+            );
+        }
+
+        for invalid in [
+            &["connect"][..],
+            &["connect", "abcd", "-u", "not-a-uuid"],
+            &["connect", "abcd", "-u", "180d", "-u", "180f"],
+            &["connect", "--uuid=180d", "abcd"],
+        ] {
+            let Err(err) = Args::from_args(&["bt-le-central"], invalid) else {
+                panic!("expected parse failure for {invalid:?}");
+            };
+            assert_eq!(err.status, Err(()), "expected error exit status for {invalid:?}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn parse_top_level_help_and_errors() {
+        for help_argv in [&["--help"][..], &["scan", "--help"], &["connect", "--help"]] {
+            let Err(exit) = Args::from_args(&["bt-le-central"], help_argv) else {
+                panic!("{help_argv:?} should return EarlyExit");
+            };
+            assert_eq!(exit.status, Ok(()), "expected zero exit status for {help_argv:?}");
+        }
+
+        for invalid in [&[][..], &["unknown"]] {
+            let Err(err) = Args::from_args(&["bt-le-central"], invalid) else {
+                panic!("expected parse failure for {invalid:?}");
+            };
+            assert_eq!(err.status, Err(()), "expected error exit status for {invalid:?}");
+        }
     }
 
     #[fuchsia::test]

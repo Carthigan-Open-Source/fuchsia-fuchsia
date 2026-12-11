@@ -6,6 +6,7 @@
 #define SRC_DEVELOPER_DEBUG_ZXDB_CLIENT_ZXDUMP_MEMORY_H_
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "src/developer/debug/ipc/records.h"
@@ -16,6 +17,21 @@ class Process;
 }  // namespace zxdump
 
 namespace zxdb {
+
+// Identifies the owner process (e.g. starnix_kernel) of a shared VmAspace in a job archive and its
+// [shared_base, shared_end) address range.
+struct SharedAspaceOwner {
+  zxdump::Process* process = nullptr;
+  uint64_t shared_base = 0;
+  uint64_t shared_end = 0;
+};
+
+// Scans |processes| for restricted-mode children (two ZX_INFO_MAPS_TYPE_ASPACE entries) and
+// returns the single-ASPACE owner process covering their shared address space, if present.
+SharedAspaceOwner FindSharedAspaceOwner(std::span<zxdump::Process* const> processes);
+
+// Returns true if |process| is a two-ASPACE child sharing |owner|'s [shared_base, shared_end).
+bool IsSharedAspaceChild(zxdump::Process& process, const SharedAspaceOwner& owner);
 
 // Reads mappings and dumped bytes of one process. Separated from zxdump::Process so that unit
 // tests can build memory layouts without a real core file.
@@ -34,14 +50,18 @@ class ProcessMemorySource {
 // ProcessMemorySource backed by a zxdump::Process.
 class ZxdumpProcessSource : public ProcessMemorySource {
  public:
-  // |process| must outlive this object.
-  explicit ZxdumpProcessSource(zxdump::Process& process);
+  // |process| and |shared_owner.process| (if non-null) must outlive this object. When
+  // |shared_owner.process| is provided, reads in [shared_owner.shared_base,
+  // shared_owner.shared_end) that have no dumped bytes in |process| fall back to
+  // |shared_owner.process| at the same virtual address.
+  explicit ZxdumpProcessSource(zxdump::Process& process, SharedAspaceOwner shared_owner = {});
 
   const std::vector<debug_ipc::AddressRegion>& GetRegions() const override { return regions_; }
   std::vector<uint8_t> ReadDumped(uint64_t address, uint64_t max_size) const override;
 
  private:
   zxdump::Process& process_;
+  SharedAspaceOwner shared_owner_;
   // Virtual memory mappings from the process's ZX_INFO_PROCESS_MAPS note, sorted by base address.
   // Empty if the dump omitted the ZX_INFO_PROCESS_MAPS note (for example, gcore --no-maps).
   std::vector<debug_ipc::AddressRegion> regions_;

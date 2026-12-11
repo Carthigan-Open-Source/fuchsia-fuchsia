@@ -16,8 +16,6 @@ RegisterID GetPcReg(Registers::Arch arch) {
   switch (arch) {
     case Registers::Arch::kX64:
       return RegisterID::kX64_rip;
-    case Registers::Arch::kArm32:
-      return RegisterID::kArm32_pc;
     case Registers::Arch::kArm64:
       return RegisterID::kArm64_pc;
     case Registers::Arch::kRiscv64:
@@ -29,8 +27,6 @@ RegisterID GetSpReg(Registers::Arch arch) {
   switch (arch) {
     case Registers::Arch::kX64:
       return RegisterID::kX64_rsp;
-    case Registers::Arch::kArm32:
-      return RegisterID::kArm32_sp;
     case Registers::Arch::kArm64:
       return RegisterID::kArm64_sp;
     case Registers::Arch::kRiscv64:
@@ -42,8 +38,6 @@ RegisterID GetFpReg(Registers::Arch arch) {
   switch (arch) {
     case Registers::Arch::kX64:
       return RegisterID::kX64_rbp;
-    case Registers::Arch::kArm32:
-      return RegisterID::kArm32_fp;
     case Registers::Arch::kArm64:
       return RegisterID::kArm64_x29;
     case Registers::Arch::kRiscv64:
@@ -54,8 +48,6 @@ RegisterID GetFpReg(Registers::Arch arch) {
 RegisterID GetScsReg(Registers::Arch arch) {
   switch (arch) {
     case Registers::Arch::kX64:
-      return RegisterID::kInvalid;
-    case Registers::Arch::kArm32:
       return RegisterID::kInvalid;
     case Registers::Arch::kArm64:
       return RegisterID::kArm64_x18;
@@ -68,8 +60,6 @@ RegisterID GetReturnAddressRegister(Registers::Arch arch) {
   switch (arch) {
     case Registers::Arch::kX64:
       return RegisterID::kX64_rip;
-    case Registers::Arch::kArm32:
-      return RegisterID::kArm32_lr;
     case Registers::Arch::kArm64:
       return RegisterID::kArm64_lr;
     case Registers::Arch::kRiscv64:
@@ -116,68 +106,6 @@ Error Registers::GetReturnAddress(uint64_t& ra) const {
 
 Error Registers::SetReturnAddress(uint64_t ra) { return Set(GetReturnAddressRegister(arch_), ra); }
 
-fit::result<Error, Registers> Registers::To32Bit() const {
-  Registers result = Registers(Arch::kArm32);
-  uint64_t r_val;
-
-  for (RegisterID reg_id = RegisterID::kArm64_x0; reg_id < RegisterID::kArm32_last;
-       reg_id = static_cast<RegisterID>(static_cast<uint8_t>(reg_id) + 1)) {
-    Get(reg_id, r_val);
-    result.Set(reg_id, r_val);
-  }
-
-  // We should always have all of SP, LR, and PC restored from Starnix's CFI directives.
-  //
-  // TODO(https://fxbug.dev/441470079): Have a better defined contract of what registers will be
-  // where when we're transitioning to a 32 bit restricted mode frame.
-  if (auto err = GetSP(r_val); err.ok()) {
-    result.SetSP(r_val);
-  } else {
-    return fit::error(err);
-  }
-
-  if (auto err = GetReturnAddress(r_val); err.ok()) {
-    result.SetReturnAddress(r_val);
-  } else {
-    return fit::error(err);
-  }
-
-  if (auto err = GetPC(r_val); err.ok()) {
-    result.SetPC(r_val);
-    // This function could be called from unwinders that don't know about or care to account for
-    // THUMB so we do it here as well as in the 32 bit ARM EHABI unwinder. Calling this here will
-    // only fail if PC isn't set or fails to be set for some reason.
-    if (err = result.AdjustPCForThumb(); err.has_err()) {
-      return fit::error(err);
-    }
-  } else {
-    return fit::error(err);
-  }
-
-  return fit::ok(result);
-}
-
-Error Registers::AdjustPCForThumb() {
-  if (arch() != Arch::kArm32) {
-    return Error("Not kArm32 architecture.");
-  }
-
-  uint64_t pc;
-  if (auto err = GetPC(pc); err.has_err()) {
-    return err;
-  }
-
-  // Accounting for THUMB instructions is simply masking away the lowest bit of PC to get the
-  // true address of the instruction.
-  pc &= static_cast<uint64_t>(~1);
-
-  if (auto err = SetPC(pc); err.has_err()) {
-    return err;
-  }
-
-  return Success();
-}
-
 std::string Registers::Describe() const {
   constexpr auto format_reg = [](const auto& reg) {
     const auto& [name, value] = reg;
@@ -209,7 +137,6 @@ std::string Registers::GetRegName(RegisterID reg_id) const {
       names = x64_names;
       length = sizeof(x64_names) / sizeof(char*);
       break;
-    case Arch::kArm32:
     case Arch::kArm64:
       names = arm64_names;
       length = sizeof(arm64_names) / sizeof(char*);
@@ -232,8 +159,6 @@ std::string Registers::GetRegName(RegisterID reg_id) const {
 
 std::string ArchToString(Registers::Arch arch) {
   switch (arch) {
-    case Registers::Arch::kArm32:
-      return "Arm32";
     case Registers::Arch::kArm64:
       return "Arm64";
     case Registers::Arch::kX64:

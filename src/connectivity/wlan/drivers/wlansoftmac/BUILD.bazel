@@ -1,0 +1,144 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "wlansoftmac-dml",
+    dml = "meta/wlansoftmac.dml",
+    driver_name = "wlansoftmac",
+    includes = ["//sdk/lib/trace:client.shard"],
+)
+
+driver_bind_bytecode(
+    name = "wlansoftmac-bind",
+    bind_output = "wlansoftmac.bindbc",
+    dml = ":wlansoftmac-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "source_set",
+    srcs = [
+        "softmac_bridge.cc",
+        "softmac_driver.cc",
+        "softmac_ifc_bridge.cc",
+    ],
+    hdrs = [
+        "softmac_bridge.h",
+        "softmac_driver.h",
+        "softmac_ifc_bridge.h",
+    ],
+    implementation_deps = ["//sdk/lib/fidl/cpp:cpp_base"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/fidl/fuchsia.wlan.driver:fuchsia.wlan.driver_cpp",
+        "//sdk/fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/fidl_driver",
+        "//src/connectivity/wlan/drivers/lib/fidl-bridge/cpp:dfv2",
+        "//src/connectivity/wlan/drivers/lib/log/cpp:dfv2",
+        "//src/connectivity/wlan/drivers/lib/macaddr",
+        "//src/connectivity/wlan/drivers/wlansoftmac/rust_driver/c-binding:wlansoftmac-c_headers",
+        "//src/connectivity/wlan/lib/common/cpp:common",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/devices/lib/dev-operation",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/trace-engine",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "wlansoftmac_driver-driver",
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    output_name = "wlansoftmac",
+    deps = [":source_set"],
+)
+
+driver_component(
+    name = "wlansoftmac_driver",
+    dml = ":wlansoftmac-dml",
+    visibility = [
+        "//src/connectivity/wlan:__pkg__",
+        "//src/connectivity/wlan/tests/helpers/realm-factory:__pkg__",
+    ],
+    deps = [
+        ":wlansoftmac-bind",
+        ":wlansoftmac_driver-driver",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "good-driver-tests",
+    srcs = [
+        "tests/custom_environment.h",
+        "tests/fake_wlansoftmac_server.h",
+        "tests/good_driver_tests.cc",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":source_set",
+        "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
+        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_cpp",
+        "//sdk/fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fidl/cpp",
+        "//src/devices/bind/fuchsia:fuchsia_cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "wlansoftmac-good-driver-tests",
+    unit_tests = [":good-driver-tests"],
+)
+
+fx_cc_test_binary(
+    name = "bad-driver-tests",
+    srcs = [
+        "tests/bad_driver_tests.cc",
+        "tests/custom_environment.h",
+        "tests/fake_wlansoftmac_server.h",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":source_set",
+        "//sdk/fidl/fuchsia.wlan.sme:fuchsia.wlan.sme_cpp",
+        "//sdk/fidl/fuchsia.wlan.softmac:fuchsia.wlan.softmac_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fidl/cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_package(
+    name = "wlansoftmac-bad-driver-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":bad-driver-tests"],
+)

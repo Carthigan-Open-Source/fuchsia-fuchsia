@@ -25,16 +25,44 @@ BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
 python3 - "$WORKDIR" "$TARGET_DIRS" "$BASE" "$SCRIPT_DIR" <<'PYEOF'
 import ast, collections, hashlib, json, os, re, subprocess, sys, tempfile, time
 
-workdir, target_dir, base = sys.argv[1], sys.argv[2], sys.argv[3]
+workdir, target_dir, base = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3]
 sys.path.insert(0, sys.argv[4])
 import planter_check_lib as pcl
 
+raw_dirs = pcl.parse_target_dirs(target_dir, workdir)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=raw_dirs or None
+)
+
 def git(*args):
     try:
-        r = subprocess.run(["git", "-C", workdir, *args], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["git", "-C", git_root, *args], capture_output=True, text=True, timeout=30)
         return r.stdout.strip() if r.returncode == 0 else ""
     except Exception:
         return ""
+
+def git_ws_lines(*args):
+    return pcl.translate_repo_paths(git(*args).splitlines(), repo_prefix)
+
+def git_show(ref, ws_path):
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return ""
+    return git("show", f"{ref}:{repo_rel}")
+
+def git_diff_path(ws_path, rev, *extra):
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return ""
+    return git("diff", *extra, rev, "--", repo_rel)
+
+def to_repo_pathspecs(ws_dirs):
+    out = []
+    for d in ws_dirs or ():
+        spec = pcl.to_repo_pathspec(d, repo_prefix)
+        if spec is not None and spec not in out:
+            out.append(spec)
+    return out
 
 # Resolve a git revision or jj revset (such as @ or @- in a jj colocated checkout) to a git commit SHA.
 def resolve_rev(rev):
@@ -44,7 +72,7 @@ def resolve_rev(rev):
             return sha
     try:
         r = subprocess.run(
-            ["jj", "--no-pager", "--ignore-working-copy", "-R", workdir, "log", "--no-graph", "-r", rev, "-T", "commit_id"],
+            ["jj", "--no-pager", "--ignore-working-copy", "-R", git_root, "log", "--no-graph", "-r", rev, "-T", "commit_id"],
             capture_output=True, text=True, timeout=30,
         )
         if r.returncode == 0 and r.stdout.strip():
@@ -70,13 +98,6 @@ def add(category, line, message, remediation, severity="warning"):
         "message": message,
         "remediation": remediation,
     })
-
-
-raw_dirs = [
-    d.strip().strip("/")
-    for d in re.split(r"[\s,]+", target_dir)
-    if d.strip().strip("/")
-]
 
 
 # Map GN-only build/secondary/<dir> overlays and upstream-relocated package paths.
@@ -109,15 +130,22 @@ def has_uncommitted_worktree_edits():
         + git("diff", "--cached", "--name-only").splitlines()
         + git("ls-files", "--others", "--exclude-standard").splitlines()
     )
-    return any(
-        p.strip()
-        and not p.strip().startswith("third_party/bazel_vendor/")
-        and "/__pycache__/" not in p
-        and not p.strip().startswith("__pycache__/")
-        and not p.strip().endswith(".pyc")
-        and ("/" in p.strip() or not re.fullmatch(r"CoderReport[\w.-]*\.json", p.strip()))
-        for p in raw
-    )
+    for raw_p in raw:
+        p = raw_p.strip()
+        if not p:
+            continue
+        ws_p = pcl.to_workspace_path(p, repo_prefix)
+        if (
+            ws_p.startswith("third_party/bazel_vendor/")
+            or "/__pycache__/" in ws_p
+            or ws_p.startswith("__pycache__/")
+            or ws_p.endswith(".pyc")
+            or ("/" not in p and re.fullmatch(r"CoderReport[\w.-]*\.json", p))
+            or ("/" not in ws_p and re.fullmatch(r"CoderReport[\w.-]*\.json", ws_p))
+        ):
+            continue
+        return True
+    return False
 
 
 # Verify that a migration HEAD commit belongs to this task's target
@@ -140,13 +168,9 @@ def is_task_migration_head(head_sha, parent_sha, subj):
         return False
     if not check_dirs:
         return subj.startswith("[bazel_migration]") or has_mig_footer
-    head_files = [
-        f
-        for f in git(
-            "diff", "--ignore-submodules=none", "--name-only", parent_sha, head_sha
-        ).splitlines()
-        if f
-    ]
+    head_files = git_ws_lines(
+        "diff", "--ignore-submodules=none", "--name-only", parent_sha, head_sha
+    )
     # Do not treat a stacked parent commit as this task's commit when none of its
     # modified files fall under the assigned target directories.
     if head_files and not any(
@@ -163,11 +187,18 @@ def is_task_migration_head(head_sha, parent_sha, subj):
         for f in head_files
         if os.path.basename(f) in ("BUILD.bazel", "BUILD")
     }
-    untracked_bazel_pkgs = {
-        os.path.dirname(f)
-        for f in git("ls-files", "--others", "--exclude-standard", "--", *check_dirs).splitlines()
-        if os.path.basename(f) in ("BUILD.bazel", "BUILD")
-    }
+    check_specs = to_repo_pathspecs(check_dirs)
+    untracked_bazel_pkgs = (
+        {
+            os.path.dirname(f)
+            for f in git_ws_lines(
+                "ls-files", "--others", "--exclude-standard", "--", *check_specs
+            )
+            if os.path.basename(f) in ("BUILD.bazel", "BUILD")
+        }
+        if check_specs
+        else set()
+    )
     if untracked_bazel_pkgs and not (head_bazel_pkgs & set(check_dirs)):
         return False
     sdir = (
@@ -226,7 +257,7 @@ if (
     head
     and base_rev
     and head == base_rev
-    and os.path.isdir(os.path.join(workdir, ".jj"))
+    and os.path.isdir(os.path.join(git_root, ".jj"))
     and (base == "@-" or base_rev == resolve_rev("@-"))
 ):
     at_rev = resolve_rev("@")
@@ -241,7 +272,7 @@ if (
 
 parent_rev = git("rev-parse", "--verify", f"{head}~1^{{commit}}") if head else ""
 head_subj = git("log", "-1", "--format=%s", head) if head else ""
-is_jj = os.path.isdir(os.path.join(workdir, ".jj"))
+is_jj = os.path.isdir(os.path.join(git_root, ".jj"))
 if (
     is_task_migration_head(head, parent_rev, head_subj)
     and (not base_rev or base_rev == head)
@@ -255,9 +286,7 @@ def is_stacked_prerequisite_commit(commit_sha, prev_sha, subj):
     if not (commit_sha and prev_sha and check_dirs):
         return False
     commit_msg = git("log", "-1", "--format=%B", commit_sha)
-    commit_files = [
-        f for f in git("diff", "--name-only", prev_sha, commit_sha).splitlines() if f
-    ]
+    commit_files = git_ws_lines("diff", "--name-only", prev_sha, commit_sha)
     sdir = (
         subj.split(" //", 1)[1].split()[0].split(":", 1)[0].strip().rstrip(".,;:").strip("/")
         if " //" in subj
@@ -305,7 +334,7 @@ def advance_rebased_base(cur_head, cur_base):
     try:
         is_anc = (
             subprocess.run(
-                ["git", "-C", workdir, "merge-base", "--is-ancestor", cur_base, cur_head],
+                ["git", "-C", git_root, "merge-base", "--is-ancestor", cur_base, cur_head],
                 capture_output=True,
                 timeout=15,
             ).returncode
@@ -323,9 +352,7 @@ def advance_rebased_base(cur_head, cur_base):
         and (is_anc or bool(mb and mb != cur_head))
         and is_stacked_prerequisite_commit(cur_head, parent_rev, head_subj)
     ):
-        head_files = [
-            f for f in git("diff", "--name-only", parent_rev, cur_head).splitlines() if f
-        ]
+        head_files = git_ws_lines("diff", "--name-only", parent_rev, cur_head)
         head_touches_dirs = any(
             f == td or f.startswith(td + "/") for td in check_dirs for f in head_files
         )
@@ -357,7 +384,7 @@ def advance_rebased_base(cur_head, cur_base):
         try:
             anc_parent = (
                 subprocess.run(
-                    ["git", "-C", workdir, "merge-base", "--is-ancestor", cur_base, parent_rev],
+                    ["git", "-C", git_root, "merge-base", "--is-ancestor", cur_base, parent_rev],
                     capture_output=True,
                     timeout=15,
                 ).returncode
@@ -378,7 +405,7 @@ def advance_rebased_base(cur_head, cur_base):
         return cur_base
     try:
         r = subprocess.run(
-            ["git", "-C", workdir, "merge-base", "--is-ancestor", cur_base, mb],
+            ["git", "-C", git_root, "merge-base", "--is-ancestor", cur_base, mb],
             capture_output=True,
             timeout=15,
         )
@@ -508,7 +535,7 @@ def check_premature_pre_upload_git_commit(commit_msg):
         return False
     if os.environ.get("PLANTER_UPLOADED_COMMIT", "").strip() or uploaded_rev:
         return False
-    if os.path.isdir(os.path.join(workdir, ".jj")):
+    if os.path.isdir(os.path.join(git_root, ".jj")):
         return False
     if not is_task_migration_head(head, parent_rev, head_subj):
         return False
@@ -523,7 +550,7 @@ def check_premature_pre_upload_git_commit(commit_msg):
             return False
         try:
             anc = subprocess.run(
-                ["git", "-C", workdir, "merge-base", "--is-ancestor", head, origin_main_rev],
+                ["git", "-C", git_root, "merge-base", "--is-ancestor", head, origin_main_rev],
                 capture_output=True,
                 timeout=15,
             )
@@ -554,21 +581,20 @@ def check_premature_pre_upload_git_commit(commit_msg):
 # ahead of PLANTER_CHANGE_BASE) while this task's migration edits remain uncommitted in the
 # working tree, since Planter creates this task's commit and footers on upload.
 def has_uncommitted_git_task_on_foreign_head():
-    if not check_dirs or os.path.isdir(os.path.join(workdir, ".jj")):
+    if not check_dirs or os.path.isdir(os.path.join(git_root, ".jj")):
         return False
     if uploaded_rev and head == uploaded_rev:
         return False
     if is_task_migration_head(head, parent_rev, head_subj):
         return False
     if parent_rev:
-        head_files = [
-            f for f in git("diff", "--name-only", parent_rev, head).splitlines() if f
-        ]
+        head_files = git_ws_lines("diff", "--name-only", parent_rev, head)
         if any(
             f == td or f.startswith(td + "/") for td in check_dirs for f in head_files
         ):
             return False
-    return bool(git("status", "--porcelain", "--", *check_dirs))
+    check_specs = to_repo_pathspecs(check_dirs)
+    return bool(check_specs and git("status", "--porcelain", "--", *check_specs))
 
 
 has_head_commit_to_validate = (
@@ -590,9 +616,15 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip() or base
     )
     changed = (
-        [f.strip() for f in env_changed.splitlines() if f.strip()]
+        [
+            pcl.normalize_workspace_path(
+                f.strip(), workdir, git_root=git_root, repo_prefix=repo_prefix
+            )
+            for f in env_changed.splitlines()
+            if f.strip()
+        ]
         if (env_changed and env_base_rev and env_base_rev == base_rev)
-        else [f for f in git("diff", "--name-only", base_rev, head).splitlines() if f]
+        else git_ws_lines("diff", "--name-only", base_rev, head)
     )
     # Prefer target directories with direct file edits over untouched ancestor dirs.
     direct_changed_dirs = [
@@ -637,7 +669,10 @@ if has_head_commit_to_validate and not is_premature_git_commit:
 
     # Read commit subjects touching path_args, preserving newest-first output if git log times out.
     def read_directory_git_log_subjects(rev, path_args):
-        cmd = ["git", "-C", workdir, "log", "-n", "200", "--format=%s", rev, "--", *path_args]
+        repo_args = to_repo_pathspecs(path_args)
+        if not repo_args:
+            return ""
+        cmd = ["git", "-C", git_root, "log", "-n", "200", "--format=%s", rev, "--", *repo_args]
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             return res.stdout.strip() if res.returncode == 0 else ""
@@ -801,7 +836,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     def _bz_dir_migrated(rel_dir):
         if f"{rel_dir}/BUILD.gn" in changed:
             return True
-        base_btxt = git("show", f"{base_rev}:{rel_dir}/BUILD.bazel")
+        base_btxt = git_show(base_rev, f"{rel_dir}/BUILD.bazel")
         try:
             with open(os.path.join(workdir, rel_dir, "BUILD.bazel")) as fh:
                 cur_btxt = fh.read()
@@ -1337,7 +1372,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 return True
             if os.path.isfile(os.path.join(workdir, pkg_p, "BUILD.gn")):
                 return False
-            base_gn = git("show", f"{base_rev}:{pkg_p}/BUILD.gn")
+            base_gn = git_show(base_rev, f"{pkg_p}/BUILD.gn")
             if not base_gn:
                 return False
             decl_pat = (
@@ -1477,6 +1512,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         "[DO NOT SUBMIT/REVIEW] waiting on uploader acknowledgement of planter findings"
     )
     no_ifttt_re = re.compile(r"^NO_IFTTT\s*[:=]", re.I)
+    intent_line_re = re.compile(r"^Intent:\s+\S+", re.I)
     body = "\n".join(
         l
         for l in lines[1:]
@@ -1484,16 +1520,17 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         and not re.match(
             r"^(Test|Bug|Fixed|Bazel-Migration-Target|Build-Only|Deleted-Tests|"
             r"Renamed-Tests|Skipped-Dual-Tests|Skip-Readme-Check|TAG|CONV|"
-            r"Change-Id|Multiply|Cq-[\w-]+):",
+            r"Change-Id|Intent|Multiply|Cq-[\w-]+):",
             l,
         )
         and not no_ifttt_re.match(l.strip())
+        and not intent_line_re.match(l.strip())
     )
     # Check that the commit body does not restate the [bazel_migration] //<dir> subject line,
     # including when wrapped across multiple lines or when the subject abbreviates with //.../
     footer_line_re = re.compile(
         r"^(Test|Bug|Fixed|Bazel-Migration-Target|Build-Only|Deleted-Tests|Renamed-Tests|"
-        r"Skipped-Dual-Tests|Skip-Readme-Check|TAG|CONV|Change-Id|"
+        r"Skipped-Dual-Tests|Skip-Readme-Check|TAG|CONV|Change-Id|Intent|"
         r"Multiply|Cq-[\w-]+|Reviewed-on|Reviewed-by|Commit-Queue|Fuchsia-Auto-Submit|"
         r"Presubmit-Verified|API-Review):"
     )
@@ -1514,14 +1551,18 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         paragraphs = []
         cur_start, cur_end, cur_parts = None, None, []
         for idx, raw in enumerate(msg_lines[1:], start=2):
-            if footer_line_re.match(raw):
-                break
             stripped = raw.strip()
-            if not stripped or no_ifttt_re.match(stripped):
+            if (
+                not stripped
+                or no_ifttt_re.match(stripped)
+                or intent_line_re.match(stripped)
+            ):
                 if cur_parts:
                     paragraphs.append((cur_start, cur_end, " ".join(cur_parts)))
                     cur_start, cur_end, cur_parts = None, None, []
                 continue
+            if footer_line_re.match(raw):
+                break
             if cur_start is None:
                 cur_start = idx
             cur_end = idx
@@ -1682,14 +1723,14 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             except OSError:
                 disk_txt = ""
         if head and (not disk_txt or (rel_path in changed and disk_txt == base_content)):
-            head_txt = git("show", f"{head}:{rel_path}")
+            head_txt = git_show(head, rel_path)
             if head_txt:
                 return head_txt
         return disk_txt
 
     def inspect_dir_migration(rel_dir):
-        base_gtxt = git("show", f"{base_rev}:{rel_dir}/BUILD.gn")
-        base_btxt = git("show", f"{base_rev}:{rel_dir}/BUILD.bazel")
+        base_gtxt = git_show(base_rev, f"{rel_dir}/BUILD.gn")
+        base_btxt = git_show(base_rev, f"{rel_dir}/BUILD.bazel")
         gtxt = read_committed_or_wt(f"{rel_dir}/BUILD.gn", base_gtxt)
         btxt = read_committed_or_wt(f"{rel_dir}/BUILD.bazel", base_btxt)
         pre_gtxt = gtxt.split("## BAZEL2GN SENTINEL", 1)[0] if gtxt else ""
@@ -1791,7 +1832,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         bz_rel = f"{rel_dir}/BUILD.bazel"
         if not (
             os.path.isfile(os.path.join(workdir, bz_rel))
-            or (head and git("show", f"{head}:{bz_rel}"))
+            or (head and git_show(head, bz_rel))
         ):
             return False
         _, _, new_bz_lbls = inspect_dir_migration(rel_dir)
@@ -1800,7 +1841,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         gn_rel = f"{rel_dir}/BUILD.gn"
         if gn_rel not in changed:
             return False
-        base_gtxt = git("show", f"{base_rev}:{gn_rel}")
+        base_gtxt = git_show(base_rev, gn_rel)
         if not base_gtxt:
             return False
         cur_gtxt = read_committed_or_wt(gn_rel, base_gtxt)
@@ -1827,7 +1868,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         new_pkg_dirs = [
             d
             for d in active_mig_dirs
-            if d.count("/") >= 2 and not git("show", f"{base_rev}:{d}/BUILD.bazel")
+            if d.count("/") >= 2 and not git_show(base_rev, f"{d}/BUILD.bazel")
         ]
         first = (
             new_pkg_dirs[0]
@@ -1907,7 +1948,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 btxt = fh.read()
         except OSError:
             return []
-        base_btxt = git("show", f"{base_rev}:{rel_dir}/BUILD.bazel")
+        base_btxt = git_show(base_rev, f"{rel_dir}/BUILD.bazel")
         out = []
         for m in re.finditer(r"^exports_files\(\s*\[(.*?)\]", btxt, re.M | re.S):
             for exp in re.findall(r'"([^"]+)"', m.group(1)):
@@ -2159,7 +2200,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     def check_unrolled_gn_template_explanation():
         for d in active_mig_dirs:
             gn_rel = f"{d}/BUILD.gn"
-            base_gtxt = git("show", f"{base_rev}:{gn_rel}")
+            base_gtxt = git_show(base_rev, gn_rel)
             if not base_gtxt:
                 continue
             cur_gtxt = ""
@@ -2198,7 +2239,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     )
 
     def _is_ifttt_only_source_diff(rel_path):
-        diff_out = git("diff", "-U0", base_rev, "--", rel_path) or ""
+        diff_out = git_diff_path(rel_path, base_rev, "-U0") or ""
         mod = [
             l[1:].strip()
             for l in diff_out.splitlines()
@@ -2218,8 +2259,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     )
 
     def _deleted_files():
-        out = git("diff", "--name-only", "--diff-filter=D", base_rev) or ""
-        return {l.strip() for l in out.splitlines() if l.strip()}
+        return set(git_ws_lines("diff", "--name-only", "--diff-filter=D", base_rev))
 
     def check_source_bitrot_explanation():
         deleted = _deleted_files()
@@ -2336,7 +2376,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     exempt_subject_re = re.compile(r"^(?:Revert(?:\^\d+)?|Reland|fixup!|squash!|amend!) ")
     exempt_footer_re = re.compile(
         r"^(Bug|Fixed|Test|Bazel-Migration-Target|Build-Only|Deleted-Tests|Renamed-Tests|"
-        r"Skipped-Dual-Tests|Skip-Readme-Check|Change-Id|"
+        r"Skipped-Dual-Tests|Skip-Readme-Check|Change-Id|Intent|"
         r"Cq-Include-Trybots|Fuchsia-Auto-Submit|Multiply|Depends-on|Run-All-Tests|"
         r"Exempt|No-Tree-Checks|No-Presubmit|No-Try|NO_IFTTT|TAG|CONV|Reviewed-on|Reviewed-by|"
         r"Commit-Queue|Presubmit-Verified|API-Review)[:=]",
@@ -2378,7 +2418,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             if re.search(r"https?://[^\s]+", raw):
                 continue
             stripped = raw.strip()
-            if no_ifttt_re.match(stripped):
+            if no_ifttt_re.match(stripped) or intent_line_re.match(stripped):
                 continue
             if idx - 1 >= trailer_start and (
                 exempt_footer_re.match(stripped)
@@ -2430,7 +2470,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             r'\b(?:name|crate_name|binary_name|gn_output_name)\s*=\s*"([^"]+)"'
         )
         for pkg_d in pkg_dirs:
-            base_bz = git("show", f"{base_rev}:{pkg_d}/BUILD.bazel") if base_rev else ""
+            base_bz = git_show(base_rev, f"{pkg_d}/BUILD.bazel") if base_rev else ""
             cur_bz = read_committed_or_wt(f"{pkg_d}/BUILD.bazel", base_bz)
             for bz_txt in (cur_bz, base_bz):
                 if not bz_txt:
@@ -2438,7 +2478,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 bz_names = bz_attr_re.findall(bz_txt)
                 names.update(bz_names)
                 names.update(f"{n}_test" for n in bz_names)
-            base_gn = git("show", f"{base_rev}:{pkg_d}/BUILD.gn") if base_rev else ""
+            base_gn = git_show(base_rev, f"{pkg_d}/BUILD.gn") if base_rev else ""
             cur_gn = read_committed_or_wt(f"{pkg_d}/BUILD.gn", base_gn)
             for gn_txt in (cur_gn, base_gn):
                 if not gn_txt:
@@ -2473,38 +2513,55 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             "static_library",
             "test",
         }
-        bzl_paths = git("ls-files", "*.bzl").splitlines()
-        untracked_bzl = git(
-            "ls-files", "--others", "--exclude-standard", "*.bzl"
-        ).splitlines()
+        def _ls_repo_files(repo_dir, *ls_args):
+            try:
+                r = subprocess.run(
+                    ["git", "-C", repo_dir, "ls-files", *ls_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                return r.stdout.splitlines() if r.returncode == 0 else []
+            except Exception:
+                return []
+
+        scan_repos = [(workdir, "")]
+        if os.path.realpath(git_root) != os.path.realpath(workdir):
+            scan_repos.append((git_root, repo_prefix))
         sym_re = re.compile(
             r"(?m)^([A-Za-z][A-Za-z0-9_]*)\s*=|^def\s+([A-Za-z][A-Za-z0-9_]*)\s*\("
         )
-        for rel in dict.fromkeys(bzl_paths + untracked_bzl):
-            if not rel or rel.startswith("third_party/"):
-                continue
-            try:
-                with open(
-                    os.path.join(workdir, rel), encoding="utf-8", errors="replace"
-                ) as fh:
-                    txt = fh.read()
-            except OSError:
-                continue
-            for m_s in sym_re.finditer(txt):
-                bzl_syms.add(m_s.group(1) or m_s.group(2))
-        gni_paths = git("ls-files", "*.gni").splitlines()
         tmpl_re = re.compile(r'(?m)^\s*template\(\s*"([^"$]+)"\s*\)')
-        for rel in gni_paths:
-            if not rel or rel.startswith("third_party/"):
-                continue
-            try:
-                with open(
-                    os.path.join(workdir, rel), encoding="utf-8", errors="replace"
-                ) as fh:
-                    txt = fh.read()
-            except OSError:
-                continue
-            gn_tmpls.update(tmpl_re.findall(txt))
+        for scan_root, scan_pref in scan_repos:
+            bzl_paths = _ls_repo_files(scan_root, "*.bzl")
+            untracked_bzl = _ls_repo_files(
+                scan_root, "--others", "--exclude-standard", "*.bzl"
+            )
+            for rel in dict.fromkeys(bzl_paths + untracked_bzl):
+                ws_rel = pcl.to_workspace_path(rel, scan_pref)
+                if not ws_rel or ws_rel.startswith("third_party/"):
+                    continue
+                try:
+                    with open(
+                        os.path.join(workdir, ws_rel), encoding="utf-8", errors="replace"
+                    ) as fh:
+                        txt = fh.read()
+                except OSError:
+                    continue
+                for m_s in sym_re.finditer(txt):
+                    bzl_syms.add(m_s.group(1) or m_s.group(2))
+            for rel in _ls_repo_files(scan_root, "*.gni"):
+                ws_rel = pcl.to_workspace_path(rel, scan_pref)
+                if not ws_rel or ws_rel.startswith("third_party/"):
+                    continue
+                try:
+                    with open(
+                        os.path.join(workdir, ws_rel), encoding="utf-8", errors="replace"
+                    ) as fh:
+                        txt = fh.read()
+                except OSError:
+                    continue
+                gn_tmpls.update(tmpl_re.findall(txt))
         _repo_rule_catalog_cache["data"] = (bzl_syms, gn_tmpls)
         return _repo_rule_catalog_cache["data"]
 
@@ -2512,6 +2569,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     def find_body_token_line(msg_lines, token):
         tok_re = re.compile(r"(?<![\w.:/-])" + re.escape(token) + r"(?![\w.{-])")
         for idx, raw in enumerate(msg_lines[1:], start=2):
+            if intent_line_re.match(raw.strip()):
+                continue
             if footer_line_re.match(raw):
                 break
             if tok_re.search(raw):
@@ -2663,7 +2722,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     called = set()
     before_called = set()
     for bz_rel in bz_scan_files:
-        base_bz_txt = git("show", f"{base_rev}:{bz_rel}") if base_rev else ""
+        base_bz_txt = git_show(base_rev, bz_rel) if base_rev else ""
         cur_bz_txt = read_committed_or_wt(bz_rel, base_bz_txt)
         if cur_bz_txt:
             called |= set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", cur_bz_txt))
@@ -2771,8 +2830,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             if grule not in gn_meta_constructs and gname not in cur_suite_names:
                 kept_gn_targets[gname] = grule
         kept_gn_by_dir[d] = kept_gn_targets
-        base_btxt = git("show", f"{base_rev}:{d}/BUILD.bazel")
-        base_gtxt = git("show", f"{base_rev}:{d}/BUILD.gn")
+        base_btxt = git_show(base_rev, f"{d}/BUILD.bazel")
+        base_gtxt = git_show(base_rev, f"{d}/BUILD.gn")
         base_bazel_names = set()
         for m in re.finditer(r"^([A-Za-z_]\w*)\((?:[^\n#]*\)|.*?^\))", base_btxt, re.M | re.S):
             n = re.search(r'^\s*name\s*=\s*"([^"]+)"', m.group(0), re.M)
@@ -3022,13 +3081,13 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     # Bazel target can exist, so don't demand them.
     bazel_file_re = re.compile(r"(?:^|/)(?:BUILD\.bazel|BUILD|MODULE\.bazel|[^/]+\.bzl)$")
     pending = [
-        l[3:].strip()
+        pcl.to_workspace_path(l[3:].strip(), repo_prefix)
         for l in git("status", "--porcelain", "--ignore-submodules=all").splitlines()
         if len(l) > 3
     ]
     has_new_bazel_file = any(
         os.path.basename(f) in ("BUILD.bazel", "BUILD")
-        and not git("show", f"{base_rev}:{f}")
+        and not git_show(base_rev, f)
         for f in list(changed) + pending
     )
     nothing_migrated = (
@@ -3502,12 +3561,12 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     severity="error",
                 )
 
-        all_changed = set(changed) | {f for f in git("diff", "--name-only", base_rev).splitlines() if f}
+        all_changed = set(changed) | set(git_ws_lines("diff", "--name-only", base_rev))
         deleted_dead_gn_files = sorted(
             f
             for f in all_changed
             if os.path.basename(f) == "BUILD.gn"
-            and git("show", f"{base_rev}:{f}")
+            and git_show(base_rev, f)
             and not os.path.isfile(os.path.join(workdir, f))
             and not os.path.isfile(os.path.join(workdir, os.path.dirname(f), "BUILD.bazel"))
             and not os.path.isfile(os.path.join(workdir, os.path.dirname(f), "BUILD"))
@@ -3881,7 +3940,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                         return fh.read()
                 except OSError:
                     pass
-            return git("show", f"{head}:{rel_path}")
+            return git_show(head, rel_path)
 
         def check_test_parity_footers(msg_lines, changed_files):
             has_planter_tag = any(
@@ -3966,14 +4025,14 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 for f in sorted(changed_files):
                     base_b = os.path.basename(f)
                     if base_b == "BUILD.gn":
-                        before_txt = git("show", f"{base_rev}:{f}")
+                        before_txt = git_show(base_rev, f)
                         after_txt = _read_after_file(f)
                         if _gn_test_footprint(before_txt) != _gn_test_footprint(
                             after_txt
                         ):
                             touched_test_files.append(f)
                     elif base_b in ("BUILD.bazel", "BUILD"):
-                        before_txt = git("show", f"{base_rev}:{f}")
+                        before_txt = git_show(base_rev, f)
                         after_txt = _read_after_file(f)
                         if _bazel_test_footprint(
                             before_txt
@@ -4120,14 +4179,12 @@ elif head:
         return (
             not (skip_b or dry_r)
             and raw_cb == "@-"
-            and os.path.isdir(os.path.join(workdir, ".jj"))
+            and os.path.isdir(os.path.join(git_root, ".jj"))
         )
 
     if is_jj_working_copy_check_enabled():
-        wt_changed = [f for f in git("diff", "--name-only", "HEAD").splitlines() if f]
-        wt_untracked = [
-            f for f in git("ls-files", "--others", "--exclude-standard").splitlines() if f
-        ]
+        wt_changed = git_ws_lines("diff", "--name-only", "HEAD")
+        wt_untracked = git_ws_lines("ls-files", "--others", "--exclude-standard")
         wt_all = list(dict.fromkeys(wt_changed + wt_untracked))
         wt_set = set(wt_all)
         cand_wt_dirs = list(
@@ -4269,9 +4326,9 @@ elif head:
                 for gr, gn, _ in _wt_iter_gn_targets(pre_cur_gtxt)
                 if gr not in wt_gn_meta and gn not in cur_suites
             }
-            base_btxt = git("show", f"{head}:{d}/BUILD.bazel")
-            base_gtxt = git("show", f"{head}:{d}/BUILD.gn") or git(
-                "show", f"{head}:build/secondary/{d}/BUILD.gn"
+            base_btxt = git_show(head, f"{d}/BUILD.bazel")
+            base_gtxt = git_show(head, f"{d}/BUILD.gn") or git_show(
+                head, f"build/secondary/{d}/BUILD.gn"
             )
             base_bz = set()
             for m in re.finditer(

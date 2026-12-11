@@ -17,7 +17,6 @@ rustc_library(
     ],
     visibility = [
         "//third_party/lz4/rust:__pkg__",
-        "//zircon/kernel/vm:__pkg__",
     ],
 )
 

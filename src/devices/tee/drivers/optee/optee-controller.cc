@@ -5,6 +5,7 @@
 #include "optee-controller.h"
 
 #include <inttypes.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/ddk/binding_driver.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
@@ -12,6 +13,7 @@
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
 #include <lib/driver/mmio/cpp/mmio-pinned-buffer.h>
+#include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/zx/clock.h>
@@ -19,6 +21,7 @@
 #include <lib/zx/thread.h>
 #include <string.h>
 #include <zircon/assert.h>
+#include <zircon/status.h>
 #include <zircon/threads.h>
 
 #include <limits>
@@ -435,16 +438,158 @@ zx_status_t OpteeController::DiscoverSharedMemoryConfig(zx_paddr_t* out_start_ad
   return status;
 }
 
+// DFv1 child device exposing the unrestricted fuchsia.hardware.tee/Service.
+//
+// `Service` and `DriverService` are published on separate single-service child nodes under the
+// non-bindable "optee" controller node because DFv1/driver-index requires a unique fuchsia.Service
+// property per bindable node and separate nodes prevent peer driver composites from receiving the
+// unrestricted Service offer.
+//
+// Lifetime: `controller_` outlives this child because devmgr unbinds and releases child devices
+// before calling `OpteeController::DdkRelease()`.
+class OpteeController::DeviceConnectorDevice final
+    : public ddk::Device<OpteeController::DeviceConnectorDevice, ddk::Unbindable> {
+ public:
+  DeviceConnectorDevice(zx_device_t* parent, OpteeController* controller)
+      : ddk::Device<DeviceConnectorDevice, ddk::Unbindable>(parent),
+        controller_(controller),
+        outgoing_(fdf::Dispatcher::GetCurrent()->async_dispatcher()) {
+    ZX_DEBUG_ASSERT(controller_ != nullptr);
+  }
+  DeviceConnectorDevice(const DeviceConnectorDevice&) = delete;
+  DeviceConnectorDevice& operator=(const DeviceConnectorDevice&) = delete;
+
+  zx_status_t Bind() {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
+    auto endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
+    if (endpoints.is_error()) {
+      return endpoints.status_value();
+    }
+
+    fuchsia_hardware_tee::Service::InstanceHandler handler({
+        .device_connector =
+            bindings_.CreateHandler(controller_, dispatcher, fidl::kIgnoreBindingClosure),
+    });
+    auto result = outgoing_.AddService<fuchsia_hardware_tee::Service>(std::move(handler));
+    if (result.is_error()) {
+      LOG(ERROR, "Failed to add service to the outgoing directory: %s", result.status_string());
+      return result.status_value();
+    }
+
+    result = outgoing_.Serve(std::move(endpoints->server));
+    if (result.is_error()) {
+      LOG(ERROR, "Failed to serve outgoing directory: %s", result.status_string());
+      return result.status_value();
+    }
+
+    std::array offers = {
+        fuchsia_hardware_tee::Service::Name,
+    };
+    return DdkAdd(ddk::DeviceAddArgs(kDeviceConnectorChildName)
+                      .set_flags(DEVICE_ADD_ALLOW_MULTI_COMPOSITE)
+                      .set_fidl_service_offers(offers)
+                      .set_outgoing_dir(endpoints->client.TakeChannel()));
+  }
+
+  void DdkUnbind(ddk::UnbindTxn txn) { txn.Reply(); }
+  void DdkRelease() { delete this; }
+
+ private:
+  OpteeController* const controller_;
+  // Declared before `outgoing_` so reverse-order destruction tears down the outgoing directory
+  // first, then active bindings, while `controller_` remains valid.
+  fidl::ServerBindingGroup<fuchsia_hardware_tee::DeviceConnector> bindings_;
+  component::OutgoingDirectory outgoing_;
+};
+
+// DFv1 child device exposing the restricted fuchsia.hardware.tee/DriverService for peer drivers.
+//
+// Implements `WireServer<DriverConnector>` directly and forwards to
+// `OpteeController::ConnectToDriverApplication()` to avoid colliding with `OpteeController`'s
+// `DeviceConnector::ConnectToApplication()` override.
+//
+// Lifetime: `controller_` outlives this child because devmgr unbinds and releases child devices
+// before calling `OpteeController::DdkRelease()`.
+class OpteeController::DriverConnectorDevice final
+    : public ddk::Device<OpteeController::DriverConnectorDevice, ddk::Unbindable>,
+      public fidl::WireServer<fuchsia_hardware_tee::DriverConnector> {
+ public:
+  DriverConnectorDevice(zx_device_t* parent, OpteeController* controller)
+      : ddk::Device<DriverConnectorDevice, ddk::Unbindable>(parent),
+        controller_(controller),
+        outgoing_(fdf::Dispatcher::GetCurrent()->async_dispatcher()) {
+    ZX_DEBUG_ASSERT(controller_ != nullptr);
+  }
+  DriverConnectorDevice(const DriverConnectorDevice&) = delete;
+  DriverConnectorDevice& operator=(const DriverConnectorDevice&) = delete;
+
+  zx_status_t Bind() {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
+    auto endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
+    if (endpoints.is_error()) {
+      return endpoints.status_value();
+    }
+
+    fuchsia_hardware_tee::DriverService::InstanceHandler handler({
+        .driver_connector = bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure),
+    });
+    auto result = outgoing_.AddService<fuchsia_hardware_tee::DriverService>(std::move(handler));
+    if (result.is_error()) {
+      LOG(ERROR, "Failed to add driver service to the outgoing directory: %s",
+          result.status_string());
+      return result.status_value();
+    }
+
+    result = outgoing_.Serve(std::move(endpoints->server));
+    if (result.is_error()) {
+      LOG(ERROR, "Failed to serve driver outgoing directory: %s", result.status_string());
+      return result.status_value();
+    }
+
+    std::array offers = {
+        fuchsia_hardware_tee::DriverService::Name,
+    };
+    return DdkAdd(ddk::DeviceAddArgs(kDriverConnectorChildName)
+                      .set_flags(DEVICE_ADD_ALLOW_MULTI_COMPOSITE)
+                      .set_fidl_service_offers(offers)
+                      .set_outgoing_dir(endpoints->client.TakeChannel()));
+  }
+
+  void DdkUnbind(ddk::UnbindTxn txn) { txn.Reply(); }
+  void DdkRelease() { delete this; }
+
+  void ConnectToApplication(
+      ConnectToApplicationRequestView request,
+      [[maybe_unused]] ConnectToApplicationCompleter::Sync& completer) override {
+    controller_->ConnectToDriverApplication(Uuid(request->application_uuid),
+                                            std::move(request->application_request));
+  }
+
+ private:
+  OpteeController* const controller_;
+  // Declared before `outgoing_` so reverse-order destruction tears down the outgoing directory
+  // first, then active bindings, while `this` and `controller_` remain valid.
+  fidl::ServerBindingGroup<fuchsia_hardware_tee::DriverConnector> bindings_;
+  component::OutgoingDirectory outgoing_;
+};
+
 zx_status_t OpteeController::Create(void* ctx, zx_device_t* parent) {
   auto tee = std::make_unique<OpteeController>(parent);
 
-  auto status = tee->Bind();
-  if (status == ZX_OK) {
-    // devmgr is now in charge of the memory for tee
-    [[maybe_unused]] auto ptr = tee.release();
+  zx_status_t status = tee->Bind();
+  if (status != ZX_OK) {
+    return status;
   }
 
-  return status;
+  // devmgr is now in charge of the memory for `tee` once `DdkAdd()` succeeded in `Bind()`.
+  OpteeController* controller = tee.release();
+  status = controller->AddServiceChildren();
+  if (status != ZX_OK) {
+    controller->DdkAsyncRemove();
+    return status;
+  }
+
+  return ZX_OK;
 }
 
 zx_status_t OpteeController::SetProfileByRole(thrd_t& thr, const std::string& role) {
@@ -492,23 +637,41 @@ async_dispatcher_t* OpteeController::GetDispatcherForTa(const Uuid& ta_uuid) {
   return loop_.dispatcher();
 }
 
-zx_status_t OpteeController::InitThreadPools() {
+zx_status_t OpteeController::InitMetadataAndThreadPools() {
   zx_status_t status = ZX_ERR_INTERNAL;
   uint32_t default_pool_size = kDefaultNumThreads;
 
   zx::result metadata_result = pdev_.GetFidlMetadata<fuchsia_hardware_tee::TeeMetadata>();
   if (metadata_result.is_error()) {
-    LOG(INFO, "Using default thread configuration: Failed to get tee metadata for driver: %s",
+    // Fail closed: leave `driver_allowed_trusted_apps_` empty when board metadata is absent.
+    LOG(INFO,
+        "Using default thread configuration and empty driver TA allowlist: "
+        "Failed to get tee metadata for driver: %s",
         metadata_result.status_string());
     return CreateThreadPool(&loop_, default_pool_size, kDefaultRoleName);
   }
   const auto& metadata = metadata_result.value();
 
-  LOG(INFO, "Default thread pool size %d, %zu custom thread pools supplied.",
-      metadata.default_thread_count().value(), metadata.custom_threads().value().size());
+  const uint32_t metadata_default_thread_count = metadata.default_thread_count().value_or(0);
+  const size_t custom_thread_count =
+      metadata.custom_threads().has_value() ? metadata.custom_threads().value().size() : 0;
+  const size_t driver_allowed_ta_count = metadata.driver_allowed_trusted_apps().has_value()
+                                             ? metadata.driver_allowed_trusted_apps().value().size()
+                                             : 0;
+  LOG(INFO,
+      "Default thread pool size %u, %zu custom thread pools supplied, "
+      "%zu driver-allowed trusted apps.",
+      metadata_default_thread_count, custom_thread_count, driver_allowed_ta_count);
 
-  if (metadata.default_thread_count().has_value() && metadata.default_thread_count().value() != 0) {
-    default_pool_size = metadata.default_thread_count().value();
+  if (metadata.driver_allowed_trusted_apps().has_value()) {
+    for (const auto& app : metadata.driver_allowed_trusted_apps().value()) {
+      driver_allowed_trusted_apps_.emplace(app.time_low(), app.time_mid(),
+                                           app.time_hi_and_version(), app.clock_seq_and_node());
+    }
+  }
+
+  if (metadata_default_thread_count != 0) {
+    default_pool_size = metadata_default_thread_count;
   }
 
   status = CreateThreadPool(&loop_, default_pool_size, kDefaultRoleName);
@@ -589,7 +752,7 @@ zx_status_t OpteeController::Bind() {
   }
   pdev_ = fdf::PDev{std::move(pdev_client_end.value())};
 
-  status = InitThreadPools();
+  status = InitMetadataAndThreadPools();
   if (status != ZX_OK) {
     return status;
   }
@@ -634,39 +797,36 @@ zx_status_t OpteeController::Bind() {
     return status;
   }
 
-  async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
-  auto endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
-  if (endpoints.is_error()) {
-    return endpoints.status_value();
-  }
-
-  fuchsia_hardware_tee::Service::InstanceHandler handler({
-      .device_connector = bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure),
-  });
-  auto result = outgoing_.AddService<fuchsia_hardware_tee::Service>(std::move(handler));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to add service to the outgoing directory");
-    return result.status_value();
-  }
-
-  result = outgoing_.Serve(std::move(endpoints->server));
-  if (result.is_error()) {
-    zxlogf(ERROR, "Failed to serve outgoing directory");
-    return result.status_value();
-  }
-
-  std::array offers = {
-      fuchsia_hardware_tee::Service::Name,
-  };
-
-  status = DdkAdd(ddk::DeviceAddArgs(kDeviceName.data())
-                      .set_flags(DEVICE_ADD_ALLOW_MULTI_COMPOSITE)
-                      .set_fidl_service_offers(offers)
-                      .set_outgoing_dir(endpoints->client.TakeChannel()));
+  // Add the parent controller node as non-bindable so each FIDL service can be offered on its own
+  // single-service child node (required for DFv1/driver-index composite binding and to keep the
+  // unrestricted Service isolated from peer driver composites).
+  status = DdkAdd(ddk::DeviceAddArgs(kDeviceName.data()).set_flags(DEVICE_ADD_NON_BINDABLE));
   if (status != ZX_OK) {
     LOG(ERROR, "failed to add device");
     return status;
   }
+
+  return ZX_OK;
+}
+
+zx_status_t OpteeController::AddServiceChildren() {
+  auto device_connector = std::make_unique<DeviceConnectorDevice>(zxdev(), this);
+  zx_status_t status = device_connector->Bind();
+  if (status != ZX_OK) {
+    LOG(ERROR, "failed to add device connector child: %s", zx_status_get_string(status));
+    return status;
+  }
+  // devmgr now owns `device_connector` and will unbind/release it before `this`.
+  [[maybe_unused]] auto* device_connector_ptr = device_connector.release();
+
+  auto driver_connector = std::make_unique<DriverConnectorDevice>(zxdev(), this);
+  status = driver_connector->Bind();
+  if (status != ZX_OK) {
+    LOG(ERROR, "failed to add driver connector child: %s", zx_status_get_string(status));
+    return status;
+  }
+  // devmgr now owns `driver_connector` and will unbind/release it before `this`.
+  [[maybe_unused]] auto* driver_connector_ptr = driver_connector.release();
 
   return ZX_OK;
 }
@@ -715,6 +875,22 @@ void OpteeController::ConnectToApplication(
   ConnectToApplicationInternal(Uuid(request->application_uuid),
                                std::move(request->service_provider),
                                std::move(request->application_request));
+}
+
+void OpteeController::ConnectToDriverApplication(
+    Uuid application_uuid, fidl::ServerEnd<fuchsia_tee::Application> application_request) {
+  ZX_DEBUG_ASSERT(application_request.is_valid());
+  if (!driver_allowed_trusted_apps_.contains(application_uuid)) {
+    LOG(WARNING, "Rejecting DriverConnector request for non-allowlisted TA %s",
+        application_uuid.ToString().c_str());
+    application_request.Close(ZX_ERR_ACCESS_DENIED);
+    return;
+  }
+  // DriverConnector intentionally omits a fuchsia.tee.manager/Provider (the REE callback
+  // interface serving upward persistent-storage RPCs from the TEE) so peer drivers cannot inject
+  // untrusted storage.
+  ConnectToApplicationInternal(application_uuid, fidl::ClientEnd<fuchsia_tee_manager::Provider>(),
+                               std::move(application_request));
 }
 
 zx_status_t OpteeController::ConnectToApplicationInternal(

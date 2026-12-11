@@ -13,7 +13,7 @@ The client object model orders classes from largest to smallest scope.
 ### Session
 
 `Session` is the top-level connection object. It manages the connection to the
-remote system (`Connect`, `Disconnect`, `OpenMinidump`) and dispatches incoming
+remote system (`Connect`, `Disconnect`, `OpenDump`) and dispatches incoming
 `debug_ipc` notifications.
 
 To initialize the debugger client, create a `Session` on a thread with an active
@@ -124,12 +124,15 @@ Public headers expose these client classes and observers:
 - `zxdb::ClientObject`: Base class for all client objects holding a pointer to
   the owning `Session` (`client_object.h`).
 - `zxdb::Session`, `zxdb::SessionConnectionInfo`, `zxdb::SessionConnectionType`:
-  Top-level connection manager (`Connect`, `Disconnect`, `OpenMinidump`,
+  Top-level connection manager (`Connect`, `Disconnect`, `OpenDump`,
   `OnStreamReadable`) owning `System`, `ArchInfo`, and `RemoteAPI`
   (`session.h`).
 - `zxdb::RemoteAPI`, `zxdb::MinidumpRemoteAPI`: Asynchronous `debug_ipc`
   request/reply interface and its Crashpad minidump implementation
   (`remote_api.h`, `minidump_remote_api.h`).
+- `zxdb::ZxdumpRemoteAPI`: `RemoteAPI` implementation for Zircon core dumps
+  (zxdump process dumps and job archives), backed by `zxdb::Dump` and
+  `zxdb::DumpProcess` (`zxdump_remote_api.h`, `zxdump_loader.h`).
 - `zxdb::System`, `zxdb::SystemObserver`: Global system state manager for
   `Target`, `Breakpoint`, `Filter`, `SymbolServer`, `SystemSymbols`, and
   `DownloadManager` (`Pause`, `Continue`, `CancelAllThreadControllers`)
@@ -220,6 +223,21 @@ Callers and implementations must preserve these invariants:
   returning `StopOp`. `kFuture` takes highest precedence (waiting for
   `Thread::ResumeFromAsyncThreadController`), `kStopDone` beats `kContinue`, and
   the thread stops if all controllers return `kUnexpected`.
+- `Session::OpenDump` opens a file with `ZxdumpRemoteAPI` when
+  `IsZxdumpFile` accepts it, else with `MinidumpRemoteAPI`. A
+  single-process zxdump attaches its process at open. A job archive attaches
+  none.
+- `ZxdumpRemoteAPI` returns an error for every request that needs a live
+  target (`Pause`, `Resume`, breakpoints, writes, `Kill`, launches). In
+  `ReadMemory`, dump bytes always win, and invalid blocks inside read-only
+  (non-`PF_W`) `PT_LOAD` segments are filled from the module binaries in
+  `BuildIDIndex` (rebuilt on `OnDownloadsStopped`), while writable (`PF_W`)
+  segments stay invalid.
+- `DispatchCommand` refuses the verbs that resume threads (`continue`, `finish`,
+  `next`, `nexti`, `step`, `stepi`, `steps`, `until`) when `Session::is_dump()`
+  is true (both zxdump and minidump sessions).
+- `RunVerbQuit` quits without a detach confirmation prompt when
+  `Session::is_dump()` is true (both zxdump and minidump sessions).
 - `Process` bounds `stdout_` and `stderr_` capture buffers to
   `Process::kMaxIOBufferSize` (1 MiB) using circular deques.
 - `Tracepoint` sets `StopMode::kNone` on its internal `Breakpoint` so execution
@@ -251,7 +269,10 @@ Callers and implementations must preserve these invariants:
   (`Process::WriteMemory`), writes CPU registers (`Frame::WriteRegister`,
   `Thread::JumpTo`), sets breakpoints, and calls target functions
   (`CallFunctionThreadController`).
-- Reads local Crashpad minidumps (`MinidumpRemoteAPI`), reads local symbols and
+- Reads local Crashpad minidumps (`MinidumpRemoteAPI`) and Zircon core dumps
+  (`ZxdumpRemoteAPI`). `PrepareDump` decompresses a zstd dump into an unlinked
+  temporary file in `std::filesystem::temp_directory_path()`, which the OS
+  reclaims when the dump closes or the session ends. Reads local symbols and
   source files (`SourceFileProviderImpl`), and downloads debug symbols
   (`DownloadManager`, `SymbolServer`).
 - Posts asynchronous tasks to `debug::MessageLoop` and notifies `Session`,

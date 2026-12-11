@@ -6,6 +6,99 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Builds upon gtest_vulkan to provide the functions SetUpTestEscher()
+# and TearDownTestEscher(), which should be called from main(), and
+# GetTestEscher(), which may be called from VK_TEST().  All of these
+# functions are in namespace escher.
+fx_cc_library(
+    name = "gtest_escher",
+    testonly = True,
+    # TODO(https://fxbug.dev/570694755): Depends on Fuchsia-only :gtest_escher_no_runtime_glsl;
+    # skip in bazel2gn to match unconditional GN target definition.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/lib/escher/test:__pkg__",
+        "//src/ui/scenic/lib/flatland/engine/tests/pixeltests:__pkg__",
+        "//src/ui/scenic/lib/flatland/engine/tests/smoketests:__pkg__",
+        "//src/ui/scenic/lib/flatland/renderer/tests:__pkg__",
+        "//src/ui/scenic/lib/screen_capture/tests:__pkg__",
+    ],
+    deps = [":gtest_escher_no_runtime_glsl"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "gtest_escher_no_runtime_glsl",
+    testonly = True,
+    srcs = [
+        "gtest_escher.cc",
+        "test_with_vk_validation_layer.cc",
+        "vk/vk_debug_utils_message_callback_registry.cc",
+        "vk/vk_debug_utils_message_collector.cc",
+    ],
+    hdrs = [
+        "gtest_escher.h",
+        "test_with_vk_validation_layer.h",
+        "test_with_vk_validation_layer_macros.h",
+        "test_with_vk_validation_layer_macros_internal.h",
+        "vk/render_pass_test_utils.h",
+        "vk/vk_debug_utils_message_callback_registry.h",
+        "vk/vk_debug_utils_message_collector.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    # TODO(https://fxbug.dev/570694755): Depends on Fuchsia-only //src/ui/lib/escher:escher_no_glslang;
+    # skip in bazel2gn to match unconditional GN target definition.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    # Explicitly check for runtime glsl here instead of simply
+    # doing "public_deps += [ "//src/ui/lib/escher" ] and letting
+    # it set automatically, so that we can have tests with and without
+    # glsl, regardless of what the rest of Scenic is doing.
+    deps = [
+        ":gtest_vulkan",
+        "//src/ui/lib/escher:escher_no_glslang",
+        "//src/ui/lib/escher:hack_filesystem",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "gtest_escher_with_runtime_glsl",
+    testonly = True,
+    srcs = [
+        "gtest_escher.cc",
+        "test_with_vk_validation_layer.cc",
+        "vk/vk_debug_utils_message_callback_registry.cc",
+        "vk/vk_debug_utils_message_collector.cc",
+    ],
+    hdrs = [
+        "gtest_escher.h",
+        "test_with_vk_validation_layer.h",
+        "test_with_vk_validation_layer_macros.h",
+        "test_with_vk_validation_layer_macros_internal.h",
+        "vk/render_pass_test_utils.h",
+        "vk/vk_debug_utils_message_callback_registry.h",
+        "vk/vk_debug_utils_message_collector.h",
+    ],
+    # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
+    copts = ["-Wno-conversion"],
+    visibility = [
+        "//src/ui/examples/escher/test:__pkg__",
+    ],
+    # Explicitly check for runtime glsl here instead of simply
+    # doing "public_deps += [ "//src/ui/lib/escher" ] and letting
+    # it set automatically, so that we can have tests with and without
+    # glsl, regardless of what the rest of Scenic is doing.
+    deps = [
+        ":gtest_vulkan",
+        "//src/ui/lib/escher:escher_with_glslang",
+        "//src/ui/lib/escher:hack_filesystem",
+    ],
+    alwayslink = True,
+)
+
 # Extends GTest with VK_TEST() and VK_TEST_F() macros, which behave just like
 # TEST() and TEST_F(), except that they are dynamically disabled when Vulkan
 # is not available.
@@ -27,5 +120,26 @@ fx_cc_library(
         "//src/ui/lib/escher/util:check_vulkan_support",
         "@com_google_googletest//:gtest",
     ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "readback_fixtures",
+    testonly = True,
+    srcs = [
+        "readback_test.cc",
+    ],
+    hdrs = [
+        "readback_test.h",
+    ],
+    # TODO(https://fxbug.dev/570694755): Depends on Fuchsia-only :gtest_escher;
+    # skip in bazel2gn to match unconditional GN target definition.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/lib/escher/test:__pkg__",
+        "//src/ui/scenic/lib/flatland/renderer/tests:__pkg__",
+    ],
+    deps = [":gtest_escher"],
     alwayslink = True,
 )

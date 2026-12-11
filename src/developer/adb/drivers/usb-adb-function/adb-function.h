@@ -152,6 +152,8 @@ class UsbAdbDevice : public fdf::DriverBase2,
  private:
   struct PendingStartAdb {
     fidl::ServerEnd<fadb::UsbAdbImpl> interface;
+    fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out;
+    fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in;
     StartAdbCompleter::Async completer;
   };
 
@@ -159,12 +161,18 @@ class UsbAdbDevice : public fdf::DriverBase2,
 
   // State transition helpers.
   void CompleteStartAdb(PendingStartAdb pending);
+  zx::result<> DisconnectEndpointSync(uint8_t ep_addr, const char* context);
+  zx::result<> ConnectExternalEndpoints(
+      fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out,
+      fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in);
+  void DisconnectExternalEndpoints();
   void ResetAdbBinding();
   void OnAdbClientUnbound();
   void SetState(State new_state);
   zx::result<> StartUsb();
   zx::result<> EnableEndpoints();
   void PurgeOfflineQueues();
+  void ResetUsbAndStop();
   void ResetOrStopUsb(State stop_state);
   void CheckUsbStopComplete();
 
@@ -267,37 +275,33 @@ class UsbAdbDevice : public fdf::DriverBase2,
     usb_endpoint_descriptor_t bulk_out_ep;
     usb_endpoint_descriptor_t bulk_in_ep;
   } descriptors_ [[maybe_unused]] = {
-      .adb_intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,  // set later during AllocInterface
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 2,
-              .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
-              .b_interface_sub_class =
-                  fidl::ToUnderlying(fdescriptor::VendorSubclass::kAdbFastboot),
-              .b_interface_protocol = fidl::ToUnderlying(fdescriptor::AdbFastbootProtocol::kAdb),
-              .i_interface = 0,  // This is set in adb
-          },
-      .bulk_out_ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0,  // set later during AllocEp
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(kBulkMaxPacket),
-              .b_interval = 0,
-          },
-      .bulk_in_ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0,  // set later during AllocEp
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(kBulkMaxPacket),
-              .b_interval = 0,
-          },
+      .adb_intf = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,  // set later during AllocInterface
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 2,
+          .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
+          .b_interface_sub_class = fidl::ToUnderlying(fdescriptor::VendorSubclass::kAdbFastboot),
+          .b_interface_protocol = fidl::ToUnderlying(fdescriptor::AdbFastbootProtocol::kAdb),
+          .i_interface = 0,  // This is set in adb
+      },
+      .bulk_out_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0,  // set later during AllocEp
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(kBulkMaxPacket),
+          .b_interval = 0,
+      },
+      .bulk_in_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0,  // set later during AllocEp
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(kBulkMaxPacket),
+          .b_interval = 0,
+      },
   };
 
   zx_status_t InitEndpoint(fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> endpoint_client,
@@ -328,12 +332,29 @@ class UsbAdbDevice : public fdf::DriverBase2,
     kResetUsb,
   };
 
+  enum class EndpointOwnership : uint8_t {
+    kInternal,
+    kExternalDisconnected,
+    kExternalConnected,
+  };
+
   bool bulk_in_cancelled_ = false;
   bool bulk_out_cancelled_ = false;
   zx_status_t disable_endpoints_status_ = ZX_OK;
   uint32_t pending_disable_endpoints_ = 0;
   PostStopAction post_stop_action_ = PostStopAction::kNone;
   bool usb_disconnect_observed_ = false;
+  EndpointOwnership bulk_out_ownership_ = EndpointOwnership::kInternal;
+  EndpointOwnership bulk_in_ownership_ = EndpointOwnership::kInternal;
+
+  bool IsInternalEndpoints() const {
+    return bulk_out_ownership_ == EndpointOwnership::kInternal &&
+           bulk_in_ownership_ == EndpointOwnership::kInternal;
+  }
+  bool BulkOutHandedOff() const { return bulk_out_ownership_ != EndpointOwnership::kInternal; }
+  bool BulkInHandedOff() const { return bulk_in_ownership_ != EndpointOwnership::kInternal; }
+  void SetEndpointOwnership(EndpointOwnership& field, inspect::StringProperty& prop,
+                            std::string_view ep_name, EndpointOwnership new_ownership);
 
   // Whether the host has sent anything since the endpoints were last enabled.
   bool host_data_received_ = false;
@@ -358,14 +379,18 @@ class UsbAdbDevice : public fdf::DriverBase2,
   bool CancelAllCompleted() const { return bulk_in_cancelled_ && bulk_out_cancelled_; }
   bool DisableEndpointsCompleted() const { return pending_disable_endpoints_ == 0; }
   bool AllRequestsReturned() {
-    bool bulk_in_ready = bulk_in_ep_.RequestsFull() || !bulk_in_ep_.client().is_valid();
-    bool bulk_out_ready = bulk_out_ep_.RequestsFull() || !bulk_out_ep_.client().is_valid();
+    bool bulk_in_ready =
+        BulkInHandedOff() || bulk_in_ep_.RequestsFull() || !bulk_in_ep_.client().is_valid();
+    bool bulk_out_ready =
+        BulkOutHandedOff() || bulk_out_ep_.RequestsFull() || !bulk_out_ep_.client().is_valid();
     return bulk_in_ready && bulk_out_ready;
   }
 
   // Inspect diagnostics
   std::optional<inspect::ComponentInspector> component_inspector_;
   inspect::Node inspect_node_;
+  inspect::StringProperty bulk_out_ownership_prop_;
+  inspect::StringProperty bulk_in_ownership_prop_;
   usb_inspect::FunctionDriverInspect function_inspect_;
   usb_inspect::EndpointInspect bulk_in_inspect_;
   usb_inspect::EndpointInspect bulk_out_inspect_;
@@ -379,6 +404,18 @@ class UsbAdbDevice : public fdf::DriverBase2,
 
   // Traffic and throughput calculation
   std::optional<usb_inspect::ThroughputTracker> throughput_tracker_;
+
+  static std::string_view EndpointOwnershipToString(EndpointOwnership ownership) {
+    switch (ownership) {
+      case EndpointOwnership::kInternal:
+        return "internal";
+      case EndpointOwnership::kExternalDisconnected:
+        return "external_disconnected";
+      case EndpointOwnership::kExternalConnected:
+        return "external_connected";
+    }
+    return "unknown";
+  }
 
   static std::string StateToString(State state) {
     switch (state) {

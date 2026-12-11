@@ -9,11 +9,12 @@ use futures::task::AtomicWaker;
 use linux_uapi::{
     AUDIT_CONFIG_CHANGE, AUDIT_FAIL_PANIC, AUDIT_FAIL_PRINTK, AUDIT_FAIL_SILENT,
     AUDIT_FIRST_USER_MSG, AUDIT_FIRST_USER_MSG2, AUDIT_GET, AUDIT_LAST_USER_MSG,
-    AUDIT_LAST_USER_MSG2, AUDIT_SET, AUDIT_STATUS_BACKLOG_LIMIT, AUDIT_STATUS_ENABLED,
-    AUDIT_STATUS_FAILURE, AUDIT_STATUS_LOST, AUDIT_STATUS_PID, AUDIT_STATUS_RATE_LIMIT, AUDIT_USER,
+    AUDIT_LAST_USER_MSG2, AUDIT_SET, AUDIT_STATUS_BACKLOG_LIMIT, AUDIT_STATUS_BACKLOG_WAIT_TIME,
+    AUDIT_STATUS_ENABLED, AUDIT_STATUS_FAILURE, AUDIT_STATUS_LOST, AUDIT_STATUS_PID,
+    AUDIT_STATUS_RATE_LIMIT, AUDIT_USER, AUDIT_USER_AVC,
 };
 use starnix_lifecycle::AtomicCounter;
-use starnix_logging::{log_warn, track_stub};
+use starnix_logging::log_warn;
 use starnix_sync::{AuditSinkLock, LockDepMutex};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{audit_status, error, pid_t};
@@ -61,6 +62,43 @@ enum AuditMode {
     Enabled,
 }
 
+/// Runtime audit enabled state configured via `AUDIT_STATUS_ENABLED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum AuditEnabled {
+    Off = 0,
+    On = 1,
+    Locked = 2,
+}
+
+impl TryFrom<u32> for AuditEnabled {
+    type Error = Errno;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Off),
+            1 => Ok(Self::On),
+            2 => Ok(Self::Locked),
+            _ => error!(EINVAL),
+        }
+    }
+}
+
+/// Returns true for user-space audit message types suppressed when runtime auditing is off.
+///
+/// Matches Linux, where `AUDIT_USER_AVC` and kernel SELinux/config records continue to be logged
+/// even after `AUDIT_STATUS_ENABLED` is set to `0`.
+fn is_suppressed_when_off(audit_type: u16) -> bool {
+    let audit_type = u32::from(audit_type);
+    audit_type != AUDIT_USER_AVC
+        && matches!(
+            audit_type,
+            AUDIT_USER
+                | AUDIT_FIRST_USER_MSG..=AUDIT_LAST_USER_MSG
+                | AUDIT_FIRST_USER_MSG2..=AUDIT_LAST_USER_MSG2
+        )
+}
+
 /// Registered audit daemon client, its PID, and pending wakeup state.
 struct AttachedClient {
     client: Arc<AuditNetlinkClient>,
@@ -73,6 +111,8 @@ struct AttachedClient {
 struct AuditSinkState {
     /// Registered audit daemon, if any.
     attached: Option<AttachedClient>,
+    /// Runtime enabled state (`0` = off, `1` = on, `2` = locked).
+    enabled: AuditEnabled,
     /// Queued audit messages. Retained across daemon detaches when `audit=1`/`on` is set and
     /// cleared on detach when `audit=` is omitted.
     messages: VecDeque<AuditMessage>,
@@ -96,6 +136,7 @@ impl Default for AuditSinkState {
     fn default() -> Self {
         Self {
             attached: None,
+            enabled: AuditEnabled::On,
             messages: VecDeque::new(),
             backlog_limit: DEFAULT_BACKLOG_LIMIT,
             rate_limit: 0,
@@ -252,6 +293,9 @@ impl AuditLogger {
                 _ => (),
             }
         }
+        if audit_mode == AuditMode::Disabled {
+            state.enabled = AuditEnabled::Off;
+        }
         Self {
             audit_mode,
             sink: Arc::new(AuditSink {
@@ -291,6 +335,10 @@ impl AuditLogger {
         if self.is_disabled() {
             return None;
         }
+        if is_suppressed_when_off(audit_type) && self.sink.state.lock().enabled == AuditEnabled::Off
+        {
+            return None;
+        }
 
         // Format outside `AuditSinkLock` because `audit_formatter` may acquire other terminal
         // locks.
@@ -300,6 +348,9 @@ impl AuditLogger {
         let mut loss_reason = None;
         {
             let mut state = self.sink.state.lock();
+            if is_suppressed_when_off(audit_type) && state.enabled == AuditEnabled::Off {
+                return None;
+            }
             let now = now();
             if state.attached.is_some() {
                 // Check backlog capacity before rate limit so backlog drops do not consume rate
@@ -379,7 +430,7 @@ impl AuditLogger {
     ///
     /// Returns `EINVAL` for invalid `enabled`, `failure`, or mismatched `pid` values, `EEXIST` if
     /// another audit daemon is already registered, and `EPERM` if a different PID attempts to
-    /// unregister the active daemon.
+    /// unregister the active daemon or if configuration is locked (`enabled == 2`).
     pub fn set_status(
         &self,
         caller_pid: pid_t,
@@ -388,24 +439,55 @@ impl AuditLogger {
     ) -> Result<(), Errno> {
         // Validate all requested fields before mutating state so failed requests have no side
         // effects.
-        if status.mask & AUDIT_STATUS_ENABLED != 0 {
-            if status.enabled > 1 {
-                return error!(EINVAL);
-            }
-            if (status.enabled != 0) != !self.is_disabled() {
-                track_stub!(TODO("https://fxbug.dev/590095247"), "AUDIT_STATUS_ENABLED");
-            }
-        }
+        let requested_enabled = if status.mask & AUDIT_STATUS_ENABLED != 0 {
+            Some(AuditEnabled::try_from(status.enabled)?)
+        } else {
+            None
+        };
         if status.mask & AUDIT_STATUS_FAILURE != 0
             && !matches!(status.failure, AUDIT_FAIL_SILENT | AUDIT_FAIL_PRINTK | AUDIT_FAIL_PANIC)
         {
             return error!(EINVAL);
         }
 
-        let (config_change, should_wake, _detached) = {
+        let (config_changes, should_wake, _detached) = {
             let mut state = self.sink.state.lock();
 
-            let mut config_change = None;
+            if state.enabled == AuditEnabled::Locked {
+                let locked_fields = [
+                    (AUDIT_STATUS_ENABLED, "audit_enabled", status.enabled, state.enabled as u32),
+                    (AUDIT_STATUS_FAILURE, "audit_failure", status.failure, state.fail_action),
+                    (
+                        AUDIT_STATUS_RATE_LIMIT,
+                        "audit_rate_limit",
+                        status.rate_limit,
+                        state.rate_limit,
+                    ),
+                    (
+                        AUDIT_STATUS_BACKLOG_LIMIT,
+                        "audit_backlog_limit",
+                        status.backlog_limit,
+                        state.backlog_limit,
+                    ),
+                    (
+                        AUDIT_STATUS_BACKLOG_WAIT_TIME,
+                        "audit_backlog_wait_time",
+                        status.backlog_wait_time,
+                        0,
+                    ),
+                ];
+                if let Some((_, field, new, old)) =
+                    locked_fields.into_iter().find(|&(flag, ..)| status.mask & flag != 0)
+                {
+                    drop(state);
+                    self.audit_log(AUDIT_CONFIG_CHANGE as u16, || {
+                        format!("{field}={new} old={old} res=0")
+                    });
+                    return error!(EPERM);
+                }
+            }
+
+            let mut config_changes = [None, None];
             let mut should_wake = false;
             let mut detached = None;
             if status.mask & AUDIT_STATUS_PID != 0 {
@@ -416,7 +498,7 @@ impl AuditLogger {
                         }
                         let pid = attached.pid;
                         detached = state.detach(self.audit_mode == AuditMode::Enabled);
-                        config_change = Some(format!("audit sink detached pid={pid}"));
+                        config_changes[0] = Some(format!("audit sink detached pid={pid}"));
                     }
                 } else if i32::try_from(status.pid).ok() != Some(caller_pid) {
                     return error!(EINVAL);
@@ -430,10 +512,23 @@ impl AuditLogger {
                         notify_pending,
                     });
                     should_wake = notify_pending;
-                    config_change = Some(format!("new audit sink attached pid={caller_pid}"));
+                    config_changes[0] = Some(format!("new audit sink attached pid={caller_pid}"));
                 }
             }
 
+            if let Some(enabled) = requested_enabled {
+                let old_enabled = state.enabled;
+                state.enabled = enabled;
+                // Linux suppresses `AUDIT_CONFIG_CHANGE` when transitioning out of
+                // `AuditEnabled::Off`, while still emitting it on transitions to `Off` and on
+                // `AUDIT_STATUS_PID` attach/detach updates.
+                if old_enabled != AuditEnabled::Off {
+                    config_changes[1] = Some(format!(
+                        "audit_enabled={} old={} res=1",
+                        enabled as u32, old_enabled as u32
+                    ));
+                }
+            }
             if status.mask & AUDIT_STATUS_BACKLOG_LIMIT != 0 {
                 state.backlog_limit = status.backlog_limit;
             }
@@ -451,13 +546,13 @@ impl AuditLogger {
                 state.lost = 0;
             }
 
-            (config_change, should_wake, detached)
+            (config_changes, should_wake, detached)
         };
 
         if should_wake {
             self.sink.waker.wake();
         }
-        if let Some(message) = config_change {
+        for message in config_changes.into_iter().flatten() {
             self.audit_log(AUDIT_CONFIG_CHANGE as u16, || message);
         }
         Ok(())
@@ -468,7 +563,7 @@ impl AuditLogger {
         let state = self.sink.state.lock();
         audit_status {
             mask: Default::default(),
-            enabled: u32::from(!self.is_disabled()),
+            enabled: state.enabled as u32,
             failure: state.fail_action,
             pid: state.attached.as_ref().map_or(0, |attached| attached.pid as u32),
             rate_limit: state.rate_limit,
@@ -675,22 +770,25 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    fn set_status_pid_errors_do_not_mutate_settings() {
+    fn set_status_errors_do_not_mutate_settings() {
         let logger = Arc::new(logger_from_args(&["audit=1", "audit_backlog_limit=1"]));
         let client1 = Arc::new(AuditNetlinkClient::new(logger.clone()));
         let client2 = Arc::new(AuditNetlinkClient::new(logger.clone()));
         attach_client(&logger, 100, &client1);
         logger.audit_log(AUDIT_USER as u16, || "drop_me");
         let before = logger.get_status();
+        assert_eq!(before.enabled, 1);
         assert_eq!(before.lost, 1);
 
         let all_fields = AUDIT_STATUS_PID
+            | AUDIT_STATUS_ENABLED
             | AUDIT_STATUS_BACKLOG_LIMIT
             | AUDIT_STATUS_RATE_LIMIT
             | AUDIT_STATUS_FAILURE
             | AUDIT_STATUS_LOST;
         let mutation = audit_status {
             mask: all_fields,
+            enabled: 2,
             backlog_limit: 99,
             rate_limit: 5,
             failure: AUDIT_FAIL_SILENT,
@@ -709,14 +807,86 @@ mod tests {
             logger.set_status(200, audit_status { pid: 201, ..mutation }, &client2),
             Err(errno!(EINVAL))
         );
+        assert_eq!(
+            logger.set_status(100, audit_status { pid: 0, enabled: 3, ..mutation }, &client1),
+            Err(errno!(EINVAL))
+        );
 
         let after = logger.get_status();
         assert_eq!(after.pid, before.pid);
+        assert_eq!(after.enabled, before.enabled);
         assert_eq!(after.backlog_limit, before.backlog_limit);
         assert_eq!(after.rate_limit, before.rate_limit);
         assert_eq!(after.failure, before.failure);
         assert_eq!(after.lost, before.lost);
-        logger.detach_client(&client1);
+
+        // Lock configuration with room in the backlog so denied `AUDIT_CONFIG_CHANGE` records do
+        // not overflow and perturb `lost`.
+        assert_eq!(
+            logger.set_status(
+                100,
+                audit_status {
+                    mask: AUDIT_STATUS_ENABLED | AUDIT_STATUS_BACKLOG_LIMIT,
+                    enabled: 2,
+                    backlog_limit: 64,
+                    ..Default::default()
+                },
+                &client1,
+            ),
+            Ok(())
+        );
+        let locked_before = logger.get_status();
+        assert_eq!(locked_before.enabled, 2);
+        assert_eq!(locked_before.lost, 1);
+
+        // Mixing a locked config bit with permitted `AUDIT_STATUS_PID` / `AUDIT_STATUS_LOST`
+        // updates must fail with `EPERM` without detaching or clearing `lost`.
+        assert_eq!(
+            logger.set_status(
+                100,
+                audit_status {
+                    mask: AUDIT_STATUS_PID | AUDIT_STATUS_LOST | AUDIT_STATUS_RATE_LIMIT,
+                    pid: 0,
+                    rate_limit: 5,
+                    ..Default::default()
+                },
+                &client1,
+            ),
+            Err(errno!(EPERM))
+        );
+        let after_locked_detach = logger.get_status();
+        assert_eq!(after_locked_detach.pid, 100);
+        assert_eq!(after_locked_detach.enabled, 2);
+        assert_eq!(after_locked_detach.rate_limit, locked_before.rate_limit);
+        assert_eq!(after_locked_detach.lost, locked_before.lost);
+
+        // Detaching without locked config bits still succeeds, and a subsequent mixed locked
+        // request must not attach a new daemon or clear `lost`.
+        assert_eq!(
+            logger.set_status(
+                100,
+                audit_status { mask: AUDIT_STATUS_PID, pid: 0, ..Default::default() },
+                &client1,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            logger.set_status(
+                200,
+                audit_status {
+                    mask: AUDIT_STATUS_PID | AUDIT_STATUS_LOST | AUDIT_STATUS_ENABLED,
+                    pid: 200,
+                    enabled: 0,
+                    ..Default::default()
+                },
+                &client2,
+            ),
+            Err(errno!(EPERM))
+        );
+        let after_locked_attach = logger.get_status();
+        assert_eq!(after_locked_attach.pid, 0);
+        assert_eq!(after_locked_attach.enabled, 2);
+        assert_eq!(after_locked_attach.lost, locked_before.lost);
     }
 
     #[::fuchsia::test]

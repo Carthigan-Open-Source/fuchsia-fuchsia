@@ -147,12 +147,23 @@ std::optional<SnapshotExclusionConfig> ParseSnapshotExclusionConfig(
   return config;
 }
 
+// LINT.IfChange
+// persisted_logs_total_size_kib must be at least 128 KiB (2 * kPersistedLogsFileSize) so multi-boot
+// mode can keep previous boot logs alongside the current boot. Applied to both single-boot and
+// multi-boot configs for simplicity.
+static_assert(kPersistedLogsFileSize == StorageSize::Kilobytes(64));
 constexpr char kFeedbackConfigSchema[] = R"({
   "type": "object",
   "properties": {
     "persisted_logs_total_size_kib": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 128,
+      "maximum": 4294967295
+    },
+    "max_previous_boots": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9
     },
     "report_persistence_max_cache_size_kib": {
       "type": "integer",
@@ -205,6 +216,7 @@ constexpr char kFeedbackConfigSchema[] = R"({
   },
   "required": [
     "persisted_logs_total_size_kib",
+    "max_previous_boots",
     "report_persistence_max_cache_size_kib",
     "report_persistence_max_tmp_size_kib",
     "snapshot_persistence_max_cache_size_mib",
@@ -220,12 +232,15 @@ constexpr char kFeedbackConfigSchema[] = R"({
   ],
   "additionalProperties": false
 })";
+// LINT.ThenChange(//src/lib/assembly/platform_configuration/src/subsystems/forensics.rs)
 
 std::optional<FeedbackConfig> ParseFeedbackConfig(const rapidjson::Document& json) {
   FeedbackConfig config;
 
   const uint64_t persisted_logs_total_size_kib = json[kPersistedLogsTotalSizeKey].GetUint64();
-  config.persisted_logs_total_size = StorageSize::Kilobytes(persisted_logs_total_size_kib);
+  config.persisted_logs_config.total_size = StorageSize::Kilobytes(persisted_logs_total_size_kib);
+
+  config.persisted_logs_config.max_previous_boots = json[kMaxPreviousBootsKey].GetUint64();
 
   const uint64_t max_report_cache_size_kib = json[kReportPersistenceMaxCacheSizeKey].GetUint64();
   config.report_persistence_max_cache_size = StorageSize::Kilobytes(max_report_cache_size_kib);
@@ -336,7 +351,9 @@ void ExposeConfig(inspect::Node& inspect_root, const FeedbackConfig& feedback_co
                         feedback_config.supports_user_initiated_poweroffs);
 
         node.RecordUint(kPersistedLogsTotalSizeKey,
-                        feedback_config.persisted_logs_total_size.ToKilobytes());
+                        feedback_config.persisted_logs_config.total_size.ToKilobytes());
+        node.RecordUint(kMaxPreviousBootsKey,
+                        feedback_config.persisted_logs_config.max_previous_boots);
         node.RecordString(kSnapshotPersistenceMaxTmpSizeKey, snapshot_persistence_tmp_size);
         node.RecordString(kSnapshotPersistenceMaxCacheSizeKey, snapshot_persistence_cache_size);
       });

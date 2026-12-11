@@ -11,6 +11,7 @@
 #include <lib/virtio/ring.h>
 #include <lib/zircon-internal/thread_annotations.h>
 
+#include <array>
 #include <memory>
 
 #include <ddktl/device.h>
@@ -40,12 +41,9 @@ class TransferBuffer {
   zx_status_t Init(const zx::bti& bti, size_t count, uint32_t chunk_size);
 
   TransferDescriptor* GetDescriptor(size_t index);
-  TransferDescriptor* PhysicalToDescriptor(uintptr_t phys);
 
  private:
   size_t count_ = 0;
-  size_t size_ = 0;
-  uint32_t chunk_size_ = 0;
 
   io_buffer_t buf_;
   fbl::Array<TransferDescriptor> descriptor_;
@@ -106,6 +104,17 @@ class ConsoleDevice : public Device,
   constexpr static size_t kDescriptors = 32;
   constexpr static uint32_t kChunkSize = 512;
 
+  zx_status_t QueueTransfer(Ring* ring, std::array<TransferDescriptor*, kDescriptors>& in_flight,
+                            TransferDescriptor* trans, uint32_t len, bool write)
+      TA_REQ(request_lock_);
+  TransferDescriptor* ReclaimUsedDescriptor(
+      Ring& ring, std::array<TransferDescriptor*, kDescriptors>& in_flight, uint32_t id)
+      TA_REQ(request_lock_);
+  void OnReceiveUsedElem(vring_used_elem* elem, bool& rx_added,
+                         std::array<TransferDescriptor*, kDescriptors>& rx_to_recycle,
+                         size_t& rx_to_recycle_count) TA_REQ(request_lock_);
+  void OnTransmitUsedElem(vring_used_elem* elem, bool& tx_added) TA_REQ(request_lock_);
+
   static zx_status_t virtio_console_read(void* ctx, void* buf, size_t len, zx_off_t off,
                                          size_t* actual);
   static zx_status_t virtio_console_write(void* ctx, const void* buf, size_t len, zx_off_t off,
@@ -115,10 +124,14 @@ class ConsoleDevice : public Device,
 
   TransferBuffer port0_receive_buffer_ TA_GUARDED(request_lock_);
   TransferQueue port0_receive_descriptors_ TA_GUARDED(request_lock_);
+  std::array<TransferDescriptor*, kDescriptors> port0_receive_in_flight_
+      TA_GUARDED(request_lock_) = {};
   Ring port0_receive_queue_ TA_GUARDED(request_lock_){this};
 
   TransferBuffer port0_transmit_buffer_ TA_GUARDED(request_lock_);
   TransferQueue port0_transmit_descriptors_ TA_GUARDED(request_lock_);
+  std::array<TransferDescriptor*, kDescriptors> port0_transmit_in_flight_
+      TA_GUARDED(request_lock_) = {};
   Ring port0_transmit_queue_ TA_GUARDED(request_lock_){this};
 
   zx::eventpair event_, event_remote_;

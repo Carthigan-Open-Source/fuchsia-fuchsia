@@ -2,84 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-###############################################################################
-# SOURCES
-###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data:constants migrate
-source_set("lz4_decoder") {
-  sources = [
-    "lz4_decoder.cc",
-    "lz4_decoder.h",
-    "lz4_utils.h",
-  ]
-
-  public_deps = [
-    ":decoder",
-    ":version",
-    "//third_party/lz4",
-  ]
-
-  deps = [
-    ":lz4_utils",
-    ":ring_buffer",
-    "//src/lib/fxl",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data:constants migrate
-source_set("lz4_encoder") {
-  sources = [
-    "lz4_encoder.cc",
-    "lz4_encoder.h",
-    "lz4_utils.h",
-  ]
-
-  public_deps = [
-    ":encoder",
-    ":version",
-    "//third_party/lz4",
-  ]
-
-  deps = [
-    ":lz4_utils",
-    ":ring_buffer",
-    "//sdk/lib/syslog/cpp",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data:constants migrate
-source_set("lz4_utils") {
-  sources = [ "lz4_utils.h" ]
-
-  public_deps = [
-    "//src/developer/forensics/feedback_data:constants",
-    "//third_party/lz4",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data:constants migrate
-source_set("production") {
-  sources = [ "production_encoding.h" ]
-
-  public_deps = [
-    ":lz4_decoder",
-    ":lz4_encoder",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data:constants migrate
-source_set("ring_buffer") {
-  sources = [
-    "ring_buffer.cc",
-    "ring_buffer.h",
-  ]
-
-  deps = [
-    ":lz4_utils",
-    "//sdk/lib/syslog/cpp",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -144,6 +66,77 @@ source_set("identity_encoder") {
   public_deps = [
     ":encoder",
     ":version",
+  ]
+}
+
+source_set("lz4_decoder") {
+  sources = [ "lz4_decoder.cc" ]
+  public = [ "lz4_decoder.h" ]
+  deps = [
+    ":lz4_utils",
+    "//src/lib/fxl",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":decoder",
+    ":ring_buffer",
+    ":version",
+    "//third_party/lz4",
+  ]
+}
+
+source_set("lz4_encoder") {
+  sources = [ "lz4_encoder.cc" ]
+  public = [ "lz4_encoder.h" ]
+  deps = [
+    ":lz4_utils",
+    "//sdk/lib/syslog/cpp",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":encoder",
+    ":ring_buffer",
+    ":version",
+    "//third_party/lz4",
+  ]
+}
+
+source_set("lz4_utils") {
+  public = [ "lz4_utils.h" ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    "//src/developer/forensics/feedback_data:constants",
+    "//third_party/lz4",
+  ]
+}
+
+source_set("production") {
+  public = [ "production_encoding.h" ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":lz4_decoder",
+    ":lz4_encoder",
+  ]
+}
+
+source_set("ring_buffer") {
+  sources = [ "ring_buffer.cc" ]
+  public = [ "ring_buffer.h" ]
+  deps = [
+    ":lz4_utils",
+    "//sdk/lib/syslog/cpp",
   ]
 }
 

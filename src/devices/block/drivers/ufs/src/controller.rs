@@ -18,6 +18,7 @@ use crate::constants::{
     UIC_PHY_ADAPTER_LAYER_LINE_RESET,
 };
 use crate::power::{PowerGuard, PowerHooks};
+use crate::power_stats::HibernateStats;
 use crate::registers::{
     AutoHibernateIdleTimerReg, CapabilityReg, HostControllerEnableReg, HostControllerStatusReg,
     HostUicErrorCodeDataLinkLayerReg, HostUicErrorCodeDmeReg, HostUicErrorCodeNetworkLayerReg,
@@ -359,6 +360,8 @@ pub struct UfsController<M: Mmio> {
     state: Mutex<ControllerState<M>>,
     /// Synchronizes the interrupt thread around `HibernateSleep` and controller power-down.
     interrupt_gate: Arc<InterruptGate>,
+    /// Tracks software UniPro Hibern8 residency across `DME_HIBERNATE_ENTER`/`EXIT` and resets.
+    hibernate_stats: Arc<HibernateStats>,
     hibernate_error_count: AtomicU64,
     uic_error_count: AtomicU64,
     fatal_error_count: AtomicU64,
@@ -388,6 +391,15 @@ impl<M: Mmio> fmt::Debug for UfsController<M> {
 impl<M: Mmio> UfsController<M> {
     /// Creates a new UfsController wrapping the provided MMIO region.
     pub fn new(mmio: M) -> Self {
+        Self::new_inner(mmio, Arc::new(HibernateStats::new()))
+    }
+
+    #[cfg(test)]
+    fn with_hibernate_stats(mmio: M, hibernate_stats: Arc<HibernateStats>) -> Self {
+        Self::new_inner(mmio, hibernate_stats)
+    }
+
+    fn new_inner(mmio: M, hibernate_stats: Arc<HibernateStats>) -> Self {
         Self {
             state: Mutex::new(ControllerState {
                 mmio,
@@ -400,6 +412,7 @@ impl<M: Mmio> UfsController<M> {
                 access: RegisterAccess::Reachable,
             }),
             interrupt_gate: Arc::new(InterruptGate::new()),
+            hibernate_stats,
             hibernate_error_count: AtomicU64::new(0),
             uic_error_count: AtomicU64::new(0),
             fatal_error_count: AtomicU64::new(0),
@@ -409,6 +422,11 @@ impl<M: Mmio> UfsController<M> {
             #[cfg(test)]
             link_startup_timeout_ns: AtomicU64::new(0),
         }
+    }
+
+    /// Returns the controller's software UniPro Hibern8 residency accumulator.
+    pub fn hibernate_stats(&self) -> &Arc<HibernateStats> {
+        &self.hibernate_stats
     }
 
     pub fn interrupt_gate(&self) -> &Arc<InterruptGate> {
@@ -878,6 +896,8 @@ impl<M: Mmio> UfsController<M> {
             }
             enabled
         };
+        // `HCE = 0` resets the UniPro link, which ends any Hibern8 period.
+        self.hibernate_stats.record_exit();
         if was_enabled && let Err(err) = self.wait_for_hce(false).await {
             self.state.lock().access = RegisterAccess::OffUnconfirmed;
             return Err(err);
@@ -907,6 +927,8 @@ impl<M: Mmio> UfsController<M> {
             InterruptEnableReg::from_raw(0).write(&mut state.mmio);
             HostControllerEnableReg::from_raw(0).write(&mut state.mmio);
         }
+        // `HCE = 0` resets the UniPro link, which ends any Hibern8 period.
+        self.hibernate_stats.record_exit();
         // `poll_registers` refuses while access is `OffUnconfirmed`, and `mmio()` asserts
         // `Reachable`, so poll `HCE` here through the field.
         uic::poll_until(self.hce_disable_timeout(), || {
@@ -1275,13 +1297,26 @@ impl<M: Mmio> UfsController<M> {
             .await
         }
         .await;
-        if let Err(ref err) = result {
-            self.hibernate_error_count.fetch_add(1, Ordering::Relaxed);
-            warn!(
-                direction = if is_enter { "enter" } else { "exit" },
-                err:%;
-                "Link hibernate transition failed"
-            );
+        match result {
+            Ok(()) => {
+                // Account only software Hibern8 transitions. Autonomous Auto-Hibernate (`AHIT`) is
+                // omitted because UFSHCI exposes no hardware residency counter and enabling
+                // `UHES`/`UHXS` interrupts would wake the CPU on every idle transition.
+                if is_enter {
+                    self.hibernate_stats.record_enter();
+                } else {
+                    self.hibernate_stats.record_exit();
+                }
+            }
+            Err(ref err) => {
+                // ORDERING: Standalone monotonic telemetry counter read by Inspect and tests.
+                self.hibernate_error_count.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    direction = if is_enter { "enter" } else { "exit" },
+                    err:%;
+                    "Link hibernate transition failed"
+                );
+            }
         }
         result
     }
@@ -1342,18 +1377,23 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
     /// Transitions to [`RegisterAccess::Off`] if `HCE == 0`, or [`RegisterAccess::OffUnconfirmed`]
     /// until [`Self::disable_host_controller`] confirms it has stopped.
     pub fn power_off_after(&mut self, f: impl FnOnce(&mut M)) {
-        let mut state = self.controller().state.lock();
-        debug_assert!(
-            state.access.is_reachable(),
-            "power_off_after called while register access is {:?}",
-            state.access
-        );
-        f(&mut state.mmio);
-        state.access = if HostControllerEnableReg::read(&state.mmio).host_controller_enable() {
-            RegisterAccess::OffUnconfirmed
-        } else {
-            RegisterAccess::Off
-        };
+        let controller = self.controller();
+        {
+            let mut state = controller.state.lock();
+            debug_assert!(
+                state.access.is_reachable(),
+                "power_off_after called while register access is {:?}",
+                state.access
+            );
+            f(&mut state.mmio);
+            state.access = if HostControllerEnableReg::read(&state.mmio).host_controller_enable() {
+                RegisterAccess::OffUnconfirmed
+            } else {
+                RegisterAccess::Off
+            };
+        }
+        // The controller is leaving active operation, so end any open Hibern8 period.
+        controller.hibernate_stats.record_exit();
     }
 
     /// Marks the host controller unreachable and unquiesced without touching MMIO.
@@ -1361,7 +1401,9 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
     /// Used during teardown when waking the PHY fails: `quiesce` will quarantine live DMA buffers
     /// instead of reading or writing unclocked controller registers.
     pub fn mark_unreachable_unquiesced(&mut self) {
-        self.controller().state.lock().access = RegisterAccess::OffUnconfirmed;
+        let controller = self.controller();
+        controller.state.lock().access = RegisterAccess::OffUnconfirmed;
+        controller.hibernate_stats.record_exit();
     }
 
     /// Returns whether autonomous auto-hibernate is currently active in hardware (`AHIT != 0` and
@@ -1511,7 +1553,9 @@ mod tests {
     use crate::constants::{
         HIBERNATE_TIMEOUT, PA_MAXRXHSGEAR, PA_TXGEAR, POWER_MODE_CHANGE_TIMEOUT,
     };
-    use crate::registers::{PowerModeStatus, UicCommandArgument1Reg, UicCommandReg};
+    use crate::registers::{
+        PowerModeStatus, UicCommandArgument1Reg, UicCommandReg, UtrListRunStopReg,
+    };
     use crate::testing::fake_ufs::{
         CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT,
         HCS_UIC_COMMAND_READY, complete_uic_command, hcs_power_mode_status, uic_hardware,
@@ -1524,7 +1568,7 @@ mod tests {
     use std::future::Future;
     use std::pin::pin;
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
     use std::task::Poll;
     use std::thread;
     use std::time::Duration;
@@ -2495,5 +2539,151 @@ mod tests {
             Err(UfsError::Timeout)
         );
         assert_eq!(uccs_clears.load(Ordering::Acquire), 2);
+    }
+
+    #[fuchsia::test]
+    async fn test_hibernate_residency_closes_open_periods_on_power_off_and_excludes_ah8() {
+        let now_ns = Arc::new(AtomicI64::new(100_000_000));
+        let clock_ns = Arc::clone(&now_ns);
+        let stats = Arc::new(HibernateStats::with_clock(move || {
+            zx::BootInstant::from_nanos(clock_ns.load(Ordering::SeqCst))
+        }));
+
+        let vmo = zx::Vmo::create(1024).unwrap();
+        let mut regs = uic_hardware(&vmo, 0);
+        regs.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        let mut run_stop = UtrListRunStopReg::from_raw(0);
+        run_stop.set_value(true);
+        run_stop.write(&mut regs);
+        regs.store32(HostControllerStatusReg::OFFSET, 1 << 3);
+
+        let controller = Arc::new(UfsController::with_hibernate_stats(
+            FakeMmio::new(&vmo, 1024),
+            Arc::clone(&stats),
+        ));
+        controller.configure_auto_hibernate(2000);
+
+        // Autonomous AH8 self-wake does not record software Hibern8 residency.
+        let ready = Arc::new(Barrier::new(2));
+        let ready_hw = Arc::clone(&ready);
+        let wake_hw = thread::spawn(move || {
+            ready_hw.wait();
+            assert!(wait_until(|| AutoHibernateIdleTimerReg::read(&regs).0 == 0));
+            regs.store32(HostControllerStatusReg::OFFSET, HCS_ACTIVE_LINK);
+            regs
+        });
+        ready.wait();
+        let guard = controller.hold_auto_hibernate(HIBERNATE_TIMEOUT).await.unwrap();
+        let mut regs = wake_hw.join().unwrap();
+        drop(guard);
+        assert_eq!(controller.hibernate_stats().snapshot().entry_count, 0);
+        assert_eq!(controller.hibernate_stats().snapshot().last_enter_time, zx::BootInstant::ZERO);
+
+        // Failed `DmeHibernateEnter` does not start a period.
+        let ready = Arc::new(Barrier::new(2));
+        let ready_hw = Arc::clone(&ready);
+        let fail_enter_hw = thread::spawn(move || {
+            ready_hw.wait();
+            assert!(wait_until(|| uic_opcode(&regs) == UicCommandOpcode::DmeHibernateEnter as u32));
+            regs.store32(
+                HostControllerStatusReg::OFFSET,
+                HCS_ACTIVE_LINK | hcs_power_mode_status(PowerModeStatus::PowerFatalError),
+            );
+            complete_uic_command(&mut regs, 0, 0, |is| is.set_uic_hibernate_enter_status(true));
+            regs
+        });
+        ready.wait();
+        assert!(controller.hibernate_enter(HIBERNATE_TIMEOUT).await.is_err());
+        let mut regs = fail_enter_hw.join().unwrap();
+        assert_eq!(controller.hibernate_stats().snapshot().entry_count, 0);
+        assert_eq!(controller.hibernate_stats().snapshot().last_enter_time, zx::BootInstant::ZERO);
+
+        // Successful `DmeHibernateEnter` starts a period immediately; `power_off_after` closes it
+        // once, and a follow-up `disable_host_controller` does not double-count or add more time.
+        let ready = Arc::new(Barrier::new(2));
+        let ready_hw = Arc::clone(&ready);
+        let enter_hw = thread::spawn(move || {
+            ready_hw.wait();
+            assert!(wait_until(|| uic_opcode(&regs) == UicCommandOpcode::DmeHibernateEnter as u32));
+            regs.store32(
+                HostControllerStatusReg::OFFSET,
+                HCS_ACTIVE_LINK | hcs_power_mode_status(PowerModeStatus::PowerLocal),
+            );
+            complete_uic_command(&mut regs, 0, 0, |is| is.set_uic_hibernate_enter_status(true));
+            regs
+        });
+        ready.wait();
+        controller.hibernate_enter(HIBERNATE_TIMEOUT).await.unwrap();
+        let mut regs = enter_hw.join().unwrap();
+        assert_eq!(controller.hibernate_stats().snapshot().entry_count, 1);
+        assert_eq!(
+            controller.hibernate_stats().snapshot().last_enter_time,
+            zx::BootInstant::from_nanos(100_000_000)
+        );
+
+        now_ns.fetch_add(12_000_000, Ordering::SeqCst);
+        assert_eq!(
+            controller.hibernate_stats().snapshot().total_time,
+            zx::BootDuration::from_millis(12)
+        );
+
+        let power = test_power_for(Arc::clone(&controller)).await;
+        {
+            let mut guard = power.lock().await;
+            guard.power_off_after(|_| {});
+            now_ns.fetch_add(20_000_000, Ordering::SeqCst);
+            guard.disable_host_controller().await.unwrap();
+        }
+        let after_power_off = controller.hibernate_stats().snapshot();
+        assert_eq!(after_power_off.entry_count, 1);
+        assert_eq!(after_power_off.total_time, zx::BootDuration::from_millis(12));
+
+        // After controller re-enable, a failed `DmeHibernateExit` leaves the open period active
+        // until `mark_unreachable_unquiesced` closes it, and `reset_and_enable` does not reopen or
+        // double-close it.
+        {
+            let mut guard = power.lock().await;
+            guard.reset_and_enable().await.unwrap();
+        }
+        regs.store32(HostControllerStatusReg::OFFSET, HCS_ACTIVE_LINK);
+        let ready = Arc::new(Barrier::new(2));
+        let ready_hw = Arc::clone(&ready);
+        let enter_and_fail_exit_hw = thread::spawn(move || {
+            ready_hw.wait();
+            assert!(wait_until(|| uic_opcode(&regs) == UicCommandOpcode::DmeHibernateEnter as u32));
+            regs.store32(
+                HostControllerStatusReg::OFFSET,
+                HCS_ACTIVE_LINK | hcs_power_mode_status(PowerModeStatus::PowerLocal),
+            );
+            complete_uic_command(&mut regs, 0, 0, |is| is.set_uic_hibernate_enter_status(true));
+
+            assert!(wait_until(|| uic_opcode(&regs) == UicCommandOpcode::DmeHibernateExit as u32));
+            regs.store32(
+                HostControllerStatusReg::OFFSET,
+                HCS_ACTIVE_LINK | hcs_power_mode_status(PowerModeStatus::PowerFatalError),
+            );
+            complete_uic_command(&mut regs, 0, 0, |is| is.set_uic_hibernate_exit_status(true));
+        });
+        ready.wait();
+        controller.hibernate_enter(HIBERNATE_TIMEOUT).await.unwrap();
+        assert_eq!(controller.hibernate_stats().snapshot().entry_count, 2);
+        now_ns.fetch_add(7_000_000, Ordering::SeqCst);
+        assert!(controller.hibernate_exit(HIBERNATE_TIMEOUT).await.is_err());
+        enter_and_fail_exit_hw.join().unwrap();
+
+        now_ns.fetch_add(3_000_000, Ordering::SeqCst);
+        assert_eq!(
+            controller.hibernate_stats().snapshot().total_time,
+            zx::BootDuration::from_millis(22)
+        );
+        {
+            let mut guard = power.lock().await;
+            guard.mark_unreachable_unquiesced();
+            now_ns.fetch_add(15_000_000, Ordering::SeqCst);
+            guard.reset_and_enable().await.unwrap();
+        }
+        let after_unreachable = controller.hibernate_stats().snapshot();
+        assert_eq!(after_unreachable.entry_count, 2);
+        assert_eq!(after_unreachable.total_time, zx::BootDuration::from_millis(22));
     }
 }

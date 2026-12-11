@@ -1,0 +1,174 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "src",
+    testonly = True,
+    srcs = ["libvulkan_test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fdio",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/fxl/test:test_settings",
+        "//src/lib/vulkan",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "libvulkan_test_bin",
+    deps = [":src"],
+)
+
+fx_packaged_binary(
+    name = "libvulkan_test_bin_packaged",
+    testonly = True,
+    binary = ":libvulkan_test_bin",
+    binary_name = "libvulkan_test",
+)
+
+# IMPORTANT: The fake_vulkan_loader_bin program
+# expects the library to be in /pkg/lib/ at
+# runtime, which disallows using instrumented
+# variants, which will install it it /pkg/lib/<variant>/
+# instead, resulting in a runtime error.
+fx_cc_binary(
+    name = "fake_vulkan_loader_bin",
+    testonly = True,
+    srcs = ["fake_vulkan_loader.cc"],
+    exclude_toolchain_tags = ["instrumented"],
+    deps = [
+        ":libvulkan_fake",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_hlcpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/vfs/cpp",
+        "//src/lib/fxl:fxl_cli",
+        "//src/testing/fidl:placeholders_cpp_testing",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fake_vulkan_loader_bin_packaged",
+    testonly = True,
+    binary = ":fake_vulkan_loader_bin",
+    binary_name = "fake_vulkan_loader",
+)
+
+resource(
+    name = "icd-json",
+    srcs = ["libvulkan_fake.json"],
+    outputs = ["data/manifest/libvulkan_fake.json"],
+)
+
+fx_cc_shared_library(
+    name = "libvulkan_fake",
+    srcs = ["libvulkan_fake.cc"],
+    implementation_deps = [
+        "//src/lib/vulkan",
+        "//src/testing/fidl:placeholders_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    shared_lib_name = "libvulkan_fake.so",
+)
+
+fx_component_manifest(
+    name = "libvulkan_test_manifest",
+    testonly = True,
+    component_name = "libvulkan_test",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/libvulkan_test.cml",
+)
+
+fx_test_component(
+    name = "libvulkan_test_cmp",
+    compiled_manifest = ":libvulkan_test_manifest",
+    deps = [
+        ":libvulkan_test_bin_packaged",
+        "//src/lib/vulkan/validation_layers",
+    ],
+)
+
+# This tests that it's possible to load a hermetic ICD using VK_ICD_FILENAMES.
+fx_component_manifest(
+    name = "libvulkan_test_hermetic_manifest",
+    testonly = True,
+    component_name = "libvulkan_test_hermetic",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/libvulkan_test_hermetic.cml",
+)
+
+fx_test_component(
+    name = "libvulkan_test_hermetic_cmp",
+    compiled_manifest = ":libvulkan_test_hermetic_manifest",
+    deps = [
+        ":icd-json",
+        ":libvulkan_test_bin_packaged",
+        "//src/lib/vulkan/validation_layers",
+    ],
+)
+
+fx_component_manifest(
+    name = "fake_vulkan_loader_manifest",
+    testonly = True,
+    component_name = "fake_vulkan_loader",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/fake_vulkan_loader.cml",
+)
+
+fx_component(
+    name = "fake_vulkan_loader",
+    testonly = True,
+    compiled_manifest = ":fake_vulkan_loader_manifest",
+    deps = [
+        ":fake_vulkan_loader_bin_packaged",
+    ],
+)
+
+fx_package(
+    name = "libvulkan-test",
+    package_name = "libvulkan_test",
+    components = [":fake_vulkan_loader"],
+    test_components = [
+        ":libvulkan_test_cmp",
+        ":libvulkan_test_hermetic_cmp",
+    ],
+)
+
+fx_test(
+    name = "libvulkan_test",
+    package = ":libvulkan-test",
+)

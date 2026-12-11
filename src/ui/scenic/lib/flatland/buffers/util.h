@@ -7,6 +7,8 @@
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
+#include <lib/fpromise/promise.h>
 #include <lib/syslog/cpp/macros.h>
 
 #include "src/ui/scenic/lib/flatland/buffers/buffer_collection.h"
@@ -67,6 +69,25 @@ void SetClientConstraintsAndWaitForAllocated(
     fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, uint32_t image_count = 1,
     uint32_t width = 64, uint32_t height = 32,
+    fuchsia_sysmem2::BufferUsage usage = get_none_usage(),
+    const std::vector<fuchsia_images2::PixelFormatModifier>& additional_format_modifiers = {},
+    std::optional<fuchsia_sysmem2::BufferMemoryConstraints> memory_constraints = std::nullopt);
+
+// Asynchronous variant of `SetClientConstraintsAndWaitForAllocated()`. Sets the same client
+// constraints and returns a promise that completes with `ok()` once sysmem has allocated the
+// buffers, or with `error()` if allocation fails. The wait is serviced by `dispatcher`, so the
+// caller keeps running `dispatcher` instead of blocking its thread. Use this variant when
+// allocation depends on another participant of the collection that is also serviced by
+// `dispatcher` (for example, one that still has to release a token there), since blocking that
+// thread would deadlock.
+//
+// Must be called on the `dispatcher` thread, and the returned promise must be run and destroyed on
+// that thread. Destroying the promise before it completes closes the collection channel without
+// `Release()`, which fails the sysmem collection.
+fpromise::promise<> SetClientConstraintsAndWaitForAllocatedAsync(
+    fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
+    fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token, async_dispatcher_t* dispatcher,
+    uint32_t image_count = 1, uint32_t width = 64, uint32_t height = 32,
     fuchsia_sysmem2::BufferUsage usage = get_none_usage(),
     const std::vector<fuchsia_images2::PixelFormatModifier>& additional_format_modifiers = {},
     std::optional<fuchsia_sysmem2::BufferMemoryConstraints> memory_constraints = std::nullopt);

@@ -9,10 +9,51 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fdf/cpp/arena.h>
 #include <lib/inspect/component/cpp/component.h>
+#include <zircon/compiler.h>
 
 #include <atomic>
+#include <mutex>
+#include <vector>
 
 namespace fdf {
+
+namespace {
+
+// Every instance of a driver that is colocated in one driver host shares this library, and with it
+// the single `Logger::GlobalInstance()` that the `FDF_LOG` macros use. These are the loggers of
+// the instances that are still alive, oldest first, so that when an instance goes away the global
+// can be handed to a survivor instead of being cleared under its feet. Never destroyed, so that an
+// instance torn down during static destruction still finds it.
+struct LiveLoggers {
+  std::mutex lock;
+  std::vector<Logger*> loggers __TA_GUARDED(lock);
+};
+
+LiveLoggers& GetLiveLoggers() {
+  static LiveLoggers* live_loggers = new LiveLoggers();
+  return *live_loggers;
+}
+
+void RegisterGlobalLogger(Logger* logger) {
+  LiveLoggers& live = GetLiveLoggers();
+  std::lock_guard lock(live.lock);
+  live.loggers.push_back(logger);
+  Logger::SetGlobalInstance(logger);
+}
+
+void UnregisterGlobalLogger(Logger* logger) {
+  // An instance destroyed before it was initialized never registered a logger, and must not touch
+  // a global that something else (e.g. a test's ScopedGlobalLogger) installed.
+  if (logger == nullptr) {
+    return;
+  }
+  LiveLoggers& live = GetLiveLoggers();
+  std::lock_guard lock(live.lock);
+  std::erase(live.loggers, logger);
+  Logger::SetGlobalInstance(live.loggers.empty() ? nullptr : live.loggers.back());
+}
+
+}  // namespace
 
 DriverContext::DriverContext(fuchsia_driver_framework::DriverStartArgs start_args)
     : start_args_(std::move(start_args)) {
@@ -272,7 +313,7 @@ void DriverBase2::DriverBaseInternalInit(DriverContext& context,
                             std::move(context.start_args_.log_sink())
 #endif
   );
-  Logger::SetGlobalInstance(logger_.get());
+  RegisterGlobalLogger(logger_.get());
   std::optional outgoing_request = std::move(context.start_args_.outgoing_dir());
   ZX_ASSERT(outgoing_request.has_value());
   outgoing_ =
@@ -346,6 +387,6 @@ void DriverBase2::ReportHealthAlert(fuchsia_driver_framework::HealthAlert alert)
   }
 }
 
-DriverBase2::~DriverBase2() { Logger::SetGlobalInstance(nullptr); }
+DriverBase2::~DriverBase2() { UnregisterGlobalLogger(logger_.get()); }
 
 }  // namespace fdf

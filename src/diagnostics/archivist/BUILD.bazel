@@ -61,6 +61,7 @@ rustc_library(
         "src/events/types.rs",
         "src/formatter.rs",
         "src/identity.rs",
+        "src/inspect/blob_tests.rs",
         "src/inspect/collector.rs",
         "src/inspect/container.rs",
         "src/inspect/mod.rs",

@@ -28,6 +28,30 @@ template <>
 struct WireTypeForNaturalType<::test_protocols::ErrorEnum> {
   using type = ::test_protocols::wire::ErrorEnum;
 };
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::FlexibleErrorEnum> {
+  using type = ::test_protocols::FlexibleErrorEnum;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::FlexibleErrorEnum> {
+  using type = ::test_protocols::wire::FlexibleErrorEnum;
+};
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> {
+  using type = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> {
+  using type = ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError;
+};
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::CustomErrorEnum> {
+  using type = ::test_protocols::CustomErrorEnum;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::CustomErrorEnum> {
+  using type = ::test_protocols::wire::CustomErrorEnum;
+};
 
 template <>
 struct WireNaturalConversionTraits<::test_protocols::wire::WithAndWithoutRequestResponseNoRequestWithResponseResponse, ::test_protocols::WithAndWithoutRequestResponseNoRequestWithResponseResponse> {
@@ -162,6 +186,51 @@ struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxErrorAsEnum
 template <>
 struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsEnumResponse> {
   using type = ::test_protocols::wire::WithErrorSyntaxErrorAsEnumResponse;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse> {
+  static ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse src);
+  static ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse> {
+  using type = ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse> {
+  using type = ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResponse;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse> {
+  static ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse src);
+  static ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse> {
+  using type = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse> {
+  using type = ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse> {
+  static ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse src);
+  static ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse> {
+  using type = ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse> {
+  using type = ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResponse;
 };
 
 #if __FIDL_SUPPORT_HANDLES
@@ -521,6 +590,24 @@ struct WireTypeForNaturalType<::test_protocols::MethodWithUnionUnionMethodRespon
   using type = ::test_protocols::wire::MethodWithUnionUnionMethodResponse;
 };
 
+#if __FIDL_SUPPORT_HANDLES
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse> {
+  static ::test_protocols::WithErrorSyntaxResourceTableInResultResponse ToNatural(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse src);
+  static ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse> {
+  using type = ::test_protocols::WithErrorSyntaxResourceTableInResultResponse;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxResourceTableInResultResponse> {
+  using type = ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse;
+};
+
+#endif  // __FIDL_SUPPORT_HANDLES
+
 template <>
 struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResponseAsStructResult, ::test_protocols::WithErrorSyntaxResponseAsStructResult> {
   static ::test_protocols::WithErrorSyntaxResponseAsStructResult ToNatural(::test_protocols::wire::WithErrorSyntaxResponseAsStructResult src);
@@ -584,6 +671,69 @@ struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsEnumResult
   using type = ::test_protocols::wire::WithErrorSyntaxErrorAsEnumResult;
 };
 
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult> {
+  static ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult src);
+  static ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult>, std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult>> {
+  static std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult> ToNatural(::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult> src);
+  static ::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult> {
+  using type = ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult> {
+  using type = ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> {
+  static ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult src);
+  static ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult>, std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult>> {
+  static std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> ToNatural(::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> src);
+  static ::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> {
+  using type = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> {
+  using type = ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult> {
+  static ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult ToNatural(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult src);
+  static ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult>, std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult>> {
+  static std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult> ToNatural(::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult> src);
+  static ::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult> {
+  using type = ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult> {
+  using type = ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult;
+};
+
 #if __FIDL_SUPPORT_HANDLES
 
 template <>
@@ -605,6 +755,69 @@ struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxHandleInRes
 template <>
 struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxHandleInResultResult> {
   using type = ::test_protocols::wire::WithErrorSyntaxHandleInResultResult;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult, ::test_protocols::WithErrorSyntaxResourceTableInResultResult> {
+  static ::test_protocols::WithErrorSyntaxResourceTableInResultResult ToNatural(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult src);
+  static ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxResourceTableInResultResult src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult>, std::unique_ptr<::test_protocols::WithErrorSyntaxResourceTableInResultResult>> {
+  static std::unique_ptr<::test_protocols::WithErrorSyntaxResourceTableInResultResult> ToNatural(::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult> src);
+  static ::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_protocols::WithErrorSyntaxResourceTableInResultResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult> {
+  using type = ::test_protocols::WithErrorSyntaxResourceTableInResultResult;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxResourceTableInResultResult> {
+  using type = ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> {
+  static ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse ToNatural(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse src);
+  static ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse>, std::unique_ptr<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>> {
+  static std::unique_ptr<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> ToNatural(::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse> src);
+  static ::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse> {
+  using type = ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> {
+  using type = ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult, ::test_protocols::WithErrorSyntaxResourceUnionInResultResult> {
+  static ::test_protocols::WithErrorSyntaxResourceUnionInResultResult ToNatural(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult src);
+  static ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult ToWire(fidl::AnyArena& arena, ::test_protocols::WithErrorSyntaxResourceUnionInResultResult src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult>, std::unique_ptr<::test_protocols::WithErrorSyntaxResourceUnionInResultResult>> {
+  static std::unique_ptr<::test_protocols::WithErrorSyntaxResourceUnionInResultResult> ToNatural(::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult> src);
+  static ::fidl::WireOptional<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_protocols::WithErrorSyntaxResourceUnionInResultResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult> {
+  using type = ::test_protocols::WithErrorSyntaxResourceUnionInResultResult;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocols::WithErrorSyntaxResourceUnionInResultResult> {
+  using type = ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult;
 };
 
 #endif  // __FIDL_SUPPORT_HANDLES
@@ -708,6 +921,51 @@ struct WireTypeForNaturalType<::fidl::Response<::test_protocols::WithErrorSyntax
 };
 
 template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>> {
+  static ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> src);
+  static ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>> {
+  using type = ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>> {
+  using type = ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>;
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>> {
+  static ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> src);
+  static ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>> {
+  using type = ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>> {
+  using type = ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>;
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>> {
+  static ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> src);
+  static ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>> {
+  using type = ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>> {
+  using type = ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>;
+};
+
+template <>
 struct WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult>> {
   static ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult> ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult> src);
   static ::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult> src);
@@ -720,6 +978,36 @@ struct NaturalTypeForWireType<::fidl::WireResponse<::test_protocols::WithErrorSy
 template <>
 struct WireTypeForNaturalType<::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult>> {
   using type = ::fidl::WireResponse<::test_protocols::WithErrorSyntax::HandleInResult>;
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult>> {
+  static ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult> ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult> src);
+  static ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>> {
+  using type = ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult>> {
+  using type = ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>;
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult>> {
+  static ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult> ToNatural(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult> src);
+  static ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>> {
+  using type = ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult>> {
+  using type = ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>;
 };
 
 template <>

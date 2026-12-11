@@ -14,6 +14,11 @@ exports_files(
     visibility = ["//src/graphics/magma/tests/codegen:__pkg__"],
 )
 
+exports_files(
+    ["gnbuild/imported_symbols.allowlist"],
+    visibility = ["//src/graphics/tests/icd_conformance:__pkg__"],
+)
+
 # This config allows inclusion of headers via relative paths from src.
 # LINT.IfChange(magma_src_include_config)
 build_flags(

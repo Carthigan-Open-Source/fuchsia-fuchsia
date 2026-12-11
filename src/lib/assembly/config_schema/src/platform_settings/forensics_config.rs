@@ -6,6 +6,13 @@ use assembly_container::WalkPaths;
 use camino::Utf8PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU8;
+
+const DEFAULT_MAX_PREVIOUS_BOOTS: NonZeroU8 = NonZeroU8::MIN;
+
+fn is_default_max_previous_boots(val: &NonZeroU8) -> bool {
+    *val == DEFAULT_MAX_PREVIOUS_BOOTS
+}
 
 /// Configuration options for the forensics area.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema, WalkPaths)]
@@ -27,6 +34,10 @@ pub struct FeedbackConfig {
     /// as well as on-disk log buffer size.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub disk_size: DiskSize,
+
+    /// Configuration options for persisted system logs across reboots.
+    #[serde(skip_serializing_if = "crate::common::is_default")]
+    pub persisted_logs: PersistedLogsConfig,
 
     /// The URL of the component, if any, that exposes the fuchsia.feedback.DeviceIdProvider
     /// protocol and should be added to the core realm.
@@ -57,6 +68,33 @@ pub struct FeedbackConfig {
     /// Whether the device on which this product runs supports user-initiated poweroffs.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub supports_user_initiated_poweroffs: bool,
+}
+
+/// Configuration options for persisted system logs across reboots.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersistedLogsConfig {
+    /// The maximum number of previous boots for which system logs will be
+    /// persisted. Must be between 1 and 9, inclusive. Defaults to 1.
+    #[serde(skip_serializing_if = "is_default_max_previous_boots")]
+    pub max_previous_boots: NonZeroU8,
+
+    // TODO(https://fxbug.dev/540147629): Remove Option wrapper and fallback to
+    // disk_size once all products set total_size_kib explicitly.
+    /// The total size of persisted system logs in KiB. Must be at least 128.
+    ///
+    /// If `max_previous_boots` is greater than 1, the current boot and all
+    /// retained previous boots share this budget. Otherwise, it only bounds
+    /// the current boot's logs, and previous boot logs do not consume this
+    /// budget. If unset, falls back to the size derived from `disk_size`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_size_kib: Option<u32>,
+}
+
+impl Default for PersistedLogsConfig {
+    fn default() -> Self {
+        Self { max_previous_boots: DEFAULT_MAX_PREVIOUS_BOOTS, total_size_kib: None }
+    }
 }
 
 /// Configuration options for excluding items from snapshots.
@@ -116,4 +154,33 @@ pub enum DiskSize {
     Small,
     Medium,
     Large,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_forensics_config_default_serialization() {
+        assert_eq!(
+            serde_json::to_value(ForensicsConfig::default()).unwrap(),
+            serde_json::json!({})
+        );
+        crate::common::tests::default_serialization_helper::<ForensicsConfig>();
+    }
+
+    #[test]
+    fn test_feedback_config_default_serialization() {
+        assert_eq!(serde_json::to_value(FeedbackConfig::default()).unwrap(), serde_json::json!({}));
+        crate::common::tests::default_serialization_helper::<FeedbackConfig>();
+    }
+
+    #[test]
+    fn test_persisted_logs_config_default_serialization() {
+        assert_eq!(
+            serde_json::to_value(PersistedLogsConfig::default()).unwrap(),
+            serde_json::json!({})
+        );
+        crate::common::tests::default_serialization_helper::<PersistedLogsConfig>();
+    }
 }

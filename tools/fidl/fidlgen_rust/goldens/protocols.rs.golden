@@ -163,6 +163,73 @@ impl fidl::Standalone<fidl::encoding::DefaultFuchsiaResourceDialect>
 {
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub struct WithErrorSyntaxResourceTableInResultResponse {
+    pub h: Option<fidl::NullableHandle>,
+    #[doc(hidden)]
+    pub __source_breaking: fidl::marker::SourceBreaking,
+}
+
+impl fidl::Standalone<fidl::encoding::DefaultFuchsiaResourceDialect>
+    for WithErrorSyntaxResourceTableInResultResponse
+{
+}
+
+#[derive(Debug)]
+pub enum WithErrorSyntaxResourceUnionInResultResponse {
+    H(fidl::NullableHandle),
+    #[doc(hidden)]
+    __SourceBreaking {
+        unknown_ordinal: u64,
+    },
+}
+
+/// Pattern that matches an unknown `WithErrorSyntaxResourceUnionInResultResponse` member.
+#[macro_export]
+macro_rules! WithErrorSyntaxResourceUnionInResultResponseUnknown {
+    () => {
+        _
+    };
+}
+
+// Custom PartialEq so that unknown variants are not equal to themselves.
+impl PartialEq for WithErrorSyntaxResourceUnionInResultResponse {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::H(x), Self::H(y)) => *x == *y,
+            _ => false,
+        }
+    }
+}
+
+impl WithErrorSyntaxResourceUnionInResultResponse {
+    #[inline]
+    pub fn ordinal(&self) -> u64 {
+        match *self {
+            Self::H(_) => 1,
+            Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
+        }
+    }
+
+    #[inline]
+    pub fn unknown_variant_for_testing() -> Self {
+        Self::__SourceBreaking { unknown_ordinal: 0 }
+    }
+
+    #[inline]
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Self::__SourceBreaking { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+impl fidl::Standalone<fidl::encoding::DefaultFuchsiaResourceDialect>
+    for WithErrorSyntaxResourceUnionInResultResponse
+{
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct AnotherDiscoverableProtocolMarker;
 
@@ -3149,6 +3216,314 @@ impl MethodWithUnionUnionMethodResponder {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PlatformClientMarker;
+
+impl fidl::endpoints::ProtocolMarker for PlatformClientMarker {
+    type Proxy = PlatformClientProxy;
+    type RequestStream = PlatformClientRequestStream;
+    #[cfg(target_os = "fuchsia")]
+    type SynchronousProxy = PlatformClientSynchronousProxy;
+
+    const DEBUG_NAME: &'static str = "test.protocols.PlatformClient";
+}
+impl fidl::endpoints::DiscoverableProtocolMarker for PlatformClientMarker {}
+
+pub trait PlatformClientProxyInterface: Send + Sync {}
+#[derive(Debug)]
+#[cfg(target_os = "fuchsia")]
+pub struct PlatformClientSynchronousProxy {
+    client: fidl::client::sync::Client,
+}
+
+#[cfg(target_os = "fuchsia")]
+impl fidl::endpoints::SynchronousProxy for PlatformClientSynchronousProxy {
+    type Proxy = PlatformClientProxy;
+    type Protocol = PlatformClientMarker;
+
+    fn from_channel(inner: fidl::Channel) -> Self {
+        Self::new(inner)
+    }
+
+    fn into_channel(self) -> fidl::Channel {
+        self.client.into_channel()
+    }
+
+    fn as_channel(&self) -> &fidl::Channel {
+        self.client.as_channel()
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl PlatformClientSynchronousProxy {
+    pub fn new(channel: fidl::Channel) -> Self {
+        Self { client: fidl::client::sync::Client::new(channel) }
+    }
+
+    pub fn into_channel(self) -> fidl::Channel {
+        self.client.into_channel()
+    }
+
+    /// Waits until an event arrives and returns it. It is safe for other
+    /// threads to make concurrent requests while waiting for an event.
+    pub fn wait_for_event(
+        &self,
+        deadline: zx::MonotonicInstant,
+    ) -> Result<PlatformClientEvent, fidl::Error> {
+        PlatformClientEvent::decode(self.client.wait_for_event::<PlatformClientMarker>(deadline)?)
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl From<PlatformClientSynchronousProxy> for zx::NullableHandle {
+    fn from(value: PlatformClientSynchronousProxy) -> Self {
+        value.into_channel().into()
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl From<fidl::Channel> for PlatformClientSynchronousProxy {
+    fn from(value: fidl::Channel) -> Self {
+        Self::new(value)
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl fidl::endpoints::FromClient for PlatformClientSynchronousProxy {
+    type Protocol = PlatformClientMarker;
+
+    fn from_client(value: fidl::endpoints::ClientEnd<PlatformClientMarker>) -> Self {
+        Self::new(value.into_channel())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlatformClientProxy {
+    client: fidl::client::Client<fidl::encoding::DefaultFuchsiaResourceDialect>,
+}
+
+impl fidl::endpoints::Proxy for PlatformClientProxy {
+    type Protocol = PlatformClientMarker;
+
+    fn from_channel(inner: ::fidl::AsyncChannel) -> Self {
+        Self::new(inner)
+    }
+
+    fn into_channel(self) -> Result<::fidl::AsyncChannel, Self> {
+        self.client.into_channel().map_err(|client| Self { client })
+    }
+
+    fn as_channel(&self) -> &::fidl::AsyncChannel {
+        self.client.as_channel()
+    }
+}
+
+impl PlatformClientProxy {
+    /// Create a new Proxy for test.protocols/PlatformClient.
+    pub fn new(channel: ::fidl::AsyncChannel) -> Self {
+        let protocol_name = <PlatformClientMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME;
+        Self { client: fidl::client::Client::new(channel, protocol_name) }
+    }
+
+    /// Get a Stream of events from the remote end of the protocol.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the event stream was already taken.
+    pub fn take_event_stream(&self) -> PlatformClientEventStream {
+        PlatformClientEventStream { event_receiver: self.client.take_event_receiver() }
+    }
+}
+
+impl PlatformClientProxyInterface for PlatformClientProxy {}
+
+pub struct PlatformClientEventStream {
+    event_receiver: fidl::client::EventReceiver<fidl::encoding::DefaultFuchsiaResourceDialect>,
+}
+
+impl std::marker::Unpin for PlatformClientEventStream {}
+
+impl futures::stream::FusedStream for PlatformClientEventStream {
+    fn is_terminated(&self) -> bool {
+        self.event_receiver.is_terminated()
+    }
+}
+
+impl futures::Stream for PlatformClientEventStream {
+    type Item = Result<PlatformClientEvent, fidl::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match futures::ready!(futures::stream::StreamExt::poll_next_unpin(
+            &mut self.event_receiver,
+            cx
+        )?) {
+            Some(buf) => std::task::Poll::Ready(Some(PlatformClientEvent::decode(buf))),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PlatformClientEvent {}
+
+impl PlatformClientEvent {
+    /// Decodes a message buffer as a [`PlatformClientEvent`].
+    fn decode(
+        mut buf: <fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc,
+    ) -> Result<PlatformClientEvent, fidl::Error> {
+        let (bytes, _handles) = buf.split_mut();
+        let (tx_header, _body_bytes) = fidl::encoding::decode_transaction_header(bytes)?;
+        debug_assert_eq!(tx_header.tx_id, 0);
+        match tx_header.ordinal {
+            _ => Err(fidl::Error::UnknownOrdinal {
+                ordinal: tx_header.ordinal,
+                protocol_name:
+                    <PlatformClientMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+            }),
+        }
+    }
+}
+
+/// A Stream of incoming requests for test.protocols/PlatformClient.
+pub struct PlatformClientRequestStream {
+    inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+    is_terminated: bool,
+}
+
+impl std::marker::Unpin for PlatformClientRequestStream {}
+
+impl futures::stream::FusedStream for PlatformClientRequestStream {
+    fn is_terminated(&self) -> bool {
+        self.is_terminated
+    }
+}
+
+impl fidl::endpoints::RequestStream for PlatformClientRequestStream {
+    type Protocol = PlatformClientMarker;
+    type ControlHandle = PlatformClientControlHandle;
+
+    fn from_channel(channel: ::fidl::AsyncChannel) -> Self {
+        Self { inner: std::sync::Arc::new(fidl::ServeInner::new(channel)), is_terminated: false }
+    }
+
+    fn control_handle(&self) -> Self::ControlHandle {
+        PlatformClientControlHandle { inner: self.inner.clone() }
+    }
+
+    fn into_inner(
+        self,
+    ) -> (::std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>, bool)
+    {
+        (self.inner, self.is_terminated)
+    }
+
+    fn from_inner(
+        inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+        is_terminated: bool,
+    ) -> Self {
+        Self { inner, is_terminated }
+    }
+}
+
+impl futures::Stream for PlatformClientRequestStream {
+    type Item = Result<PlatformClientRequest, fidl::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if this.inner.check_shutdown(cx) {
+            this.is_terminated = true;
+            return std::task::Poll::Ready(None);
+        }
+        if this.is_terminated {
+            panic!("polled PlatformClientRequestStream after completion");
+        }
+        fidl::encoding::with_tls_decode_buf::<_, fidl::encoding::DefaultFuchsiaResourceDialect>(
+            |bytes, handles| {
+                match this.inner.channel().read_etc(cx, bytes, handles) {
+                    std::task::Poll::Ready(Ok(())) => {}
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Err(zx_status::Status::PEER_CLOSED)) => {
+                        this.is_terminated = true;
+                        return std::task::Poll::Ready(None);
+                    }
+                    std::task::Poll::Ready(Err(e)) => {
+                        return std::task::Poll::Ready(Some(Err(fidl::Error::ServerRequestRead(
+                            e.into(),
+                        ))));
+                    }
+                }
+
+                // A message has been received from the channel
+                let (header, _body_bytes) = fidl::encoding::decode_transaction_header(bytes)?;
+
+                std::task::Poll::Ready(Some(match header.ordinal {
+                    _ => Err(fidl::Error::UnknownOrdinal {
+                        ordinal: header.ordinal,
+                        protocol_name:
+                            <PlatformClientMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+                    }),
+                }))
+            },
+        )
+    }
+}
+
+#[derive(Debug)]
+pub enum PlatformClientRequest {}
+
+impl PlatformClientRequest {
+    /// Name of the method defined in FIDL
+    pub fn method_name(&self) -> &'static str {
+        match *self {}
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlatformClientControlHandle {
+    inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+}
+
+impl PlatformClientControlHandle {
+    pub fn shutdown_with_epitaph(&self, status: impl Into<fidl::Epitaph>) {
+        self.inner.shutdown_with_epitaph(status.into())
+    }
+}
+
+impl fidl::endpoints::ControlHandle for PlatformClientControlHandle {
+    fn shutdown(&self) {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_with_epitaph(&self, status: fidl::Epitaph) {
+        self.inner.shutdown_with_epitaph(status)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.channel().is_closed()
+    }
+    fn on_closed(&self) -> fidl::OnSignalsRef<'_> {
+        self.inner.channel().on_closed()
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    fn signal_peer(
+        &self,
+        clear_mask: zx::Signals,
+        set_mask: zx::Signals,
+    ) -> Result<(), zx_status::Status> {
+        use fidl::Peered;
+        self.inner.channel().signal_peer(clear_mask, set_mask)
+    }
+}
+
+impl PlatformClientControlHandle {}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct PlatformServer_Marker;
 
 impl fidl::endpoints::ProtocolMarker for PlatformServer_Marker {
@@ -3455,6 +3830,321 @@ impl fidl::endpoints::ControlHandle for PlatformServer_ControlHandle {
 }
 
 impl PlatformServer_ControlHandle {}
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PlatformServerAndExternalClientMarker;
+
+impl fidl::endpoints::ProtocolMarker for PlatformServerAndExternalClientMarker {
+    type Proxy = PlatformServerAndExternalClientProxy;
+    type RequestStream = PlatformServerAndExternalClientRequestStream;
+    #[cfg(target_os = "fuchsia")]
+    type SynchronousProxy = PlatformServerAndExternalClientSynchronousProxy;
+
+    const DEBUG_NAME: &'static str = "test.protocols.PlatformServerAndExternalClient";
+}
+impl fidl::endpoints::DiscoverableProtocolMarker for PlatformServerAndExternalClientMarker {}
+
+pub trait PlatformServerAndExternalClientProxyInterface: Send + Sync {}
+#[derive(Debug)]
+#[cfg(target_os = "fuchsia")]
+pub struct PlatformServerAndExternalClientSynchronousProxy {
+    client: fidl::client::sync::Client,
+}
+
+#[cfg(target_os = "fuchsia")]
+impl fidl::endpoints::SynchronousProxy for PlatformServerAndExternalClientSynchronousProxy {
+    type Proxy = PlatformServerAndExternalClientProxy;
+    type Protocol = PlatformServerAndExternalClientMarker;
+
+    fn from_channel(inner: fidl::Channel) -> Self {
+        Self::new(inner)
+    }
+
+    fn into_channel(self) -> fidl::Channel {
+        self.client.into_channel()
+    }
+
+    fn as_channel(&self) -> &fidl::Channel {
+        self.client.as_channel()
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl PlatformServerAndExternalClientSynchronousProxy {
+    pub fn new(channel: fidl::Channel) -> Self {
+        Self { client: fidl::client::sync::Client::new(channel) }
+    }
+
+    pub fn into_channel(self) -> fidl::Channel {
+        self.client.into_channel()
+    }
+
+    /// Waits until an event arrives and returns it. It is safe for other
+    /// threads to make concurrent requests while waiting for an event.
+    pub fn wait_for_event(
+        &self,
+        deadline: zx::MonotonicInstant,
+    ) -> Result<PlatformServerAndExternalClientEvent, fidl::Error> {
+        PlatformServerAndExternalClientEvent::decode(
+            self.client.wait_for_event::<PlatformServerAndExternalClientMarker>(deadline)?,
+        )
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl From<PlatformServerAndExternalClientSynchronousProxy> for zx::NullableHandle {
+    fn from(value: PlatformServerAndExternalClientSynchronousProxy) -> Self {
+        value.into_channel().into()
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl From<fidl::Channel> for PlatformServerAndExternalClientSynchronousProxy {
+    fn from(value: fidl::Channel) -> Self {
+        Self::new(value)
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl fidl::endpoints::FromClient for PlatformServerAndExternalClientSynchronousProxy {
+    type Protocol = PlatformServerAndExternalClientMarker;
+
+    fn from_client(
+        value: fidl::endpoints::ClientEnd<PlatformServerAndExternalClientMarker>,
+    ) -> Self {
+        Self::new(value.into_channel())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlatformServerAndExternalClientProxy {
+    client: fidl::client::Client<fidl::encoding::DefaultFuchsiaResourceDialect>,
+}
+
+impl fidl::endpoints::Proxy for PlatformServerAndExternalClientProxy {
+    type Protocol = PlatformServerAndExternalClientMarker;
+
+    fn from_channel(inner: ::fidl::AsyncChannel) -> Self {
+        Self::new(inner)
+    }
+
+    fn into_channel(self) -> Result<::fidl::AsyncChannel, Self> {
+        self.client.into_channel().map_err(|client| Self { client })
+    }
+
+    fn as_channel(&self) -> &::fidl::AsyncChannel {
+        self.client.as_channel()
+    }
+}
+
+impl PlatformServerAndExternalClientProxy {
+    /// Create a new Proxy for test.protocols/PlatformServerAndExternalClient.
+    pub fn new(channel: ::fidl::AsyncChannel) -> Self {
+        let protocol_name =
+            <PlatformServerAndExternalClientMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME;
+        Self { client: fidl::client::Client::new(channel, protocol_name) }
+    }
+
+    /// Get a Stream of events from the remote end of the protocol.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the event stream was already taken.
+    pub fn take_event_stream(&self) -> PlatformServerAndExternalClientEventStream {
+        PlatformServerAndExternalClientEventStream {
+            event_receiver: self.client.take_event_receiver(),
+        }
+    }
+}
+
+impl PlatformServerAndExternalClientProxyInterface for PlatformServerAndExternalClientProxy {}
+
+pub struct PlatformServerAndExternalClientEventStream {
+    event_receiver: fidl::client::EventReceiver<fidl::encoding::DefaultFuchsiaResourceDialect>,
+}
+
+impl std::marker::Unpin for PlatformServerAndExternalClientEventStream {}
+
+impl futures::stream::FusedStream for PlatformServerAndExternalClientEventStream {
+    fn is_terminated(&self) -> bool {
+        self.event_receiver.is_terminated()
+    }
+}
+
+impl futures::Stream for PlatformServerAndExternalClientEventStream {
+    type Item = Result<PlatformServerAndExternalClientEvent, fidl::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match futures::ready!(futures::stream::StreamExt::poll_next_unpin(
+            &mut self.event_receiver,
+            cx
+        )?) {
+            Some(buf) => {
+                std::task::Poll::Ready(Some(PlatformServerAndExternalClientEvent::decode(buf)))
+            }
+            None => std::task::Poll::Ready(None),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PlatformServerAndExternalClientEvent {}
+
+impl PlatformServerAndExternalClientEvent {
+    /// Decodes a message buffer as a [`PlatformServerAndExternalClientEvent`].
+    fn decode(
+        mut buf: <fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc,
+    ) -> Result<PlatformServerAndExternalClientEvent, fidl::Error> {
+        let (bytes, _handles) = buf.split_mut();
+        let (tx_header, _body_bytes) = fidl::encoding::decode_transaction_header(bytes)?;
+        debug_assert_eq!(tx_header.tx_id, 0);
+        match tx_header.ordinal {
+            _ => Err(fidl::Error::UnknownOrdinal {
+                ordinal: tx_header.ordinal,
+                protocol_name: <PlatformServerAndExternalClientMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+            })
+        }
+    }
+}
+
+/// A Stream of incoming requests for test.protocols/PlatformServerAndExternalClient.
+pub struct PlatformServerAndExternalClientRequestStream {
+    inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+    is_terminated: bool,
+}
+
+impl std::marker::Unpin for PlatformServerAndExternalClientRequestStream {}
+
+impl futures::stream::FusedStream for PlatformServerAndExternalClientRequestStream {
+    fn is_terminated(&self) -> bool {
+        self.is_terminated
+    }
+}
+
+impl fidl::endpoints::RequestStream for PlatformServerAndExternalClientRequestStream {
+    type Protocol = PlatformServerAndExternalClientMarker;
+    type ControlHandle = PlatformServerAndExternalClientControlHandle;
+
+    fn from_channel(channel: ::fidl::AsyncChannel) -> Self {
+        Self { inner: std::sync::Arc::new(fidl::ServeInner::new(channel)), is_terminated: false }
+    }
+
+    fn control_handle(&self) -> Self::ControlHandle {
+        PlatformServerAndExternalClientControlHandle { inner: self.inner.clone() }
+    }
+
+    fn into_inner(
+        self,
+    ) -> (::std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>, bool)
+    {
+        (self.inner, self.is_terminated)
+    }
+
+    fn from_inner(
+        inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+        is_terminated: bool,
+    ) -> Self {
+        Self { inner, is_terminated }
+    }
+}
+
+impl futures::Stream for PlatformServerAndExternalClientRequestStream {
+    type Item = Result<PlatformServerAndExternalClientRequest, fidl::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if this.inner.check_shutdown(cx) {
+            this.is_terminated = true;
+            return std::task::Poll::Ready(None);
+        }
+        if this.is_terminated {
+            panic!("polled PlatformServerAndExternalClientRequestStream after completion");
+        }
+        fidl::encoding::with_tls_decode_buf::<_, fidl::encoding::DefaultFuchsiaResourceDialect>(
+            |bytes, handles| {
+                match this.inner.channel().read_etc(cx, bytes, handles) {
+                    std::task::Poll::Ready(Ok(())) => {}
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Err(zx_status::Status::PEER_CLOSED)) => {
+                        this.is_terminated = true;
+                        return std::task::Poll::Ready(None);
+                    }
+                    std::task::Poll::Ready(Err(e)) => {
+                        return std::task::Poll::Ready(Some(Err(fidl::Error::ServerRequestRead(
+                            e.into(),
+                        ))));
+                    }
+                }
+
+                // A message has been received from the channel
+                let (header, _body_bytes) = fidl::encoding::decode_transaction_header(bytes)?;
+
+                std::task::Poll::Ready(Some(match header.ordinal {
+                _ => Err(fidl::Error::UnknownOrdinal {
+                    ordinal: header.ordinal,
+                    protocol_name: <PlatformServerAndExternalClientMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+                }),
+            }))
+            },
+        )
+    }
+}
+
+#[derive(Debug)]
+pub enum PlatformServerAndExternalClientRequest {}
+
+impl PlatformServerAndExternalClientRequest {
+    /// Name of the method defined in FIDL
+    pub fn method_name(&self) -> &'static str {
+        match *self {}
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlatformServerAndExternalClientControlHandle {
+    inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+}
+
+impl PlatformServerAndExternalClientControlHandle {
+    pub fn shutdown_with_epitaph(&self, status: impl Into<fidl::Epitaph>) {
+        self.inner.shutdown_with_epitaph(status.into())
+    }
+}
+
+impl fidl::endpoints::ControlHandle for PlatformServerAndExternalClientControlHandle {
+    fn shutdown(&self) {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_with_epitaph(&self, status: fidl::Epitaph) {
+        self.inner.shutdown_with_epitaph(status)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.channel().is_closed()
+    }
+    fn on_closed(&self) -> fidl::OnSignalsRef<'_> {
+        self.inner.channel().on_closed()
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    fn signal_peer(
+        &self,
+        clear_mask: zx::Signals,
+        set_mask: zx::Signals,
+    ) -> Result<(), zx_status::Status> {
+        use fidl::Peered;
+        self.inner.channel().signal_peer(clear_mask, set_mask)
+    }
+}
+
+impl PlatformServerAndExternalClientControlHandle {}
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct WithAndWithoutRequestResponseMarker;
@@ -4559,7 +5249,15 @@ impl fidl::endpoints::ProtocolMarker for WithErrorSyntaxMarker {
 pub type WithErrorSyntaxResponseAsStructResult = Result<(i64, i64, i64), u32>;
 pub type WithErrorSyntaxErrorAsPrimitiveResult = Result<(), u32>;
 pub type WithErrorSyntaxErrorAsEnumResult = Result<(), ErrorEnum>;
+pub type WithErrorSyntaxErrorAsFlexibleEnumResult = Result<(), FlexibleErrorEnum>;
+pub type WithErrorSyntaxErrorAsEmptyFlexibleEnumResult =
+    Result<(), WithErrorSyntaxErrorAsEmptyFlexibleEnumError>;
+pub type WithErrorSyntaxErrorAsGeneratedNameEnumResult = Result<(), CustomErrorEnum>;
 pub type WithErrorSyntaxHandleInResultResult = Result<fidl::NullableHandle, u32>;
+pub type WithErrorSyntaxResourceTableInResultResult =
+    Result<WithErrorSyntaxResourceTableInResultResponse, u32>;
+pub type WithErrorSyntaxResourceUnionInResultResult =
+    Result<WithErrorSyntaxResourceUnionInResultResponse, u32>;
 
 pub trait WithErrorSyntaxProxyInterface: Send + Sync {
     type ResponseAsStructResponseFut: std::future::Future<Output = Result<WithErrorSyntaxResponseAsStructResult, fidl::Error>>
@@ -4571,9 +5269,28 @@ pub trait WithErrorSyntaxProxyInterface: Send + Sync {
     type ErrorAsEnumResponseFut: std::future::Future<Output = Result<WithErrorSyntaxErrorAsEnumResult, fidl::Error>>
         + Send;
     fn r#error_as_enum(&self) -> Self::ErrorAsEnumResponseFut;
+    type ErrorAsFlexibleEnumResponseFut: std::future::Future<Output = Result<WithErrorSyntaxErrorAsFlexibleEnumResult, fidl::Error>>
+        + Send;
+    fn r#error_as_flexible_enum(&self) -> Self::ErrorAsFlexibleEnumResponseFut;
+    type ErrorAsEmptyFlexibleEnumResponseFut: std::future::Future<
+            Output = Result<WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, fidl::Error>,
+        > + Send;
+    fn r#error_as_empty_flexible_enum(&self) -> Self::ErrorAsEmptyFlexibleEnumResponseFut;
+    type ErrorAsGeneratedNameEnumResponseFut: std::future::Future<
+            Output = Result<WithErrorSyntaxErrorAsGeneratedNameEnumResult, fidl::Error>,
+        > + Send;
+    fn r#error_as_generated_name_enum(&self) -> Self::ErrorAsGeneratedNameEnumResponseFut;
     type HandleInResultResponseFut: std::future::Future<Output = Result<WithErrorSyntaxHandleInResultResult, fidl::Error>>
         + Send;
     fn r#handle_in_result(&self) -> Self::HandleInResultResponseFut;
+    type ResourceTableInResultResponseFut: std::future::Future<
+            Output = Result<WithErrorSyntaxResourceTableInResultResult, fidl::Error>,
+        > + Send;
+    fn r#resource_table_in_result(&self) -> Self::ResourceTableInResultResponseFut;
+    type ResourceUnionInResultResponseFut: std::future::Future<
+            Output = Result<WithErrorSyntaxResourceUnionInResultResult, fidl::Error>,
+        > + Send;
+    fn r#resource_union_in_result(&self) -> Self::ResourceUnionInResultResponseFut;
 }
 #[derive(Debug)]
 #[cfg(target_os = "fuchsia")]
@@ -4675,6 +5392,63 @@ impl WithErrorSyntaxSynchronousProxy {
     }
     // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEnum:end
 
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum
+    pub fn r#error_as_flexible_enum(
+        &self,
+        ___deadline: zx::MonotonicInstant,
+    ) -> Result<WithErrorSyntaxErrorAsFlexibleEnumResult, fidl::Error> {
+        let _response =
+            self.client.send_query::<fidl::encoding::EmptyPayload, fidl::encoding::ResultType<
+                fidl::encoding::EmptyStruct,
+                FlexibleErrorEnum,
+            >, WithErrorSyntaxMarker>(
+                (),
+                0x1668af84148e53f3,
+                fidl::encoding::DynamicFlags::empty(),
+                ___deadline,
+            )?;
+        Ok(_response.map(|x| x))
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum:end
+
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum
+    pub fn r#error_as_empty_flexible_enum(
+        &self,
+        ___deadline: zx::MonotonicInstant,
+    ) -> Result<WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, fidl::Error> {
+        let _response =
+            self.client.send_query::<fidl::encoding::EmptyPayload, fidl::encoding::ResultType<
+                fidl::encoding::EmptyStruct,
+                WithErrorSyntaxErrorAsEmptyFlexibleEnumError,
+            >, WithErrorSyntaxMarker>(
+                (),
+                0x3e805a0e145a83a8,
+                fidl::encoding::DynamicFlags::empty(),
+                ___deadline,
+            )?;
+        Ok(_response.map(|x| x))
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum:end
+
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum
+    pub fn r#error_as_generated_name_enum(
+        &self,
+        ___deadline: zx::MonotonicInstant,
+    ) -> Result<WithErrorSyntaxErrorAsGeneratedNameEnumResult, fidl::Error> {
+        let _response = self.client.send_query::<
+            fidl::encoding::EmptyPayload,
+            fidl::encoding::ResultType<fidl::encoding::EmptyStruct, CustomErrorEnum>,
+            WithErrorSyntaxMarker,
+        >(
+            (),
+            0x37662f7991c83477,
+            fidl::encoding::DynamicFlags::empty(),
+            ___deadline,
+        )?;
+        Ok(_response.map(|x| x))
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum:end
+
     // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult
     pub fn r#handle_in_result(
         &self,
@@ -4693,6 +5467,44 @@ impl WithErrorSyntaxSynchronousProxy {
         Ok(_response.map(|x| x.h))
     }
     // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult:end
+
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult
+    pub fn r#resource_table_in_result(
+        &self,
+        ___deadline: zx::MonotonicInstant,
+    ) -> Result<WithErrorSyntaxResourceTableInResultResult, fidl::Error> {
+        let _response =
+            self.client.send_query::<fidl::encoding::EmptyPayload, fidl::encoding::ResultType<
+                WithErrorSyntaxResourceTableInResultResponse,
+                u32,
+            >, WithErrorSyntaxMarker>(
+                (),
+                0x72fa0d9fa32b06bf,
+                fidl::encoding::DynamicFlags::empty(),
+                ___deadline,
+            )?;
+        Ok(_response.map(|x| x))
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult:end
+
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult
+    pub fn r#resource_union_in_result(
+        &self,
+        ___deadline: zx::MonotonicInstant,
+    ) -> Result<WithErrorSyntaxResourceUnionInResultResult, fidl::Error> {
+        let _response =
+            self.client.send_query::<fidl::encoding::EmptyPayload, fidl::encoding::ResultType<
+                WithErrorSyntaxResourceUnionInResultResponse,
+                u32,
+            >, WithErrorSyntaxMarker>(
+                (),
+                0x3c18f55fcc7300a6,
+                fidl::encoding::DynamicFlags::empty(),
+                ___deadline,
+            )?;
+        Ok(_response.map(|x| x))
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult:end
 }
 
 #[cfg(target_os = "fuchsia")]
@@ -4782,6 +5594,33 @@ impl WithErrorSyntaxProxy {
         WithErrorSyntaxProxyInterface::r#error_as_enum(self)
     }
 
+    pub fn r#error_as_flexible_enum(
+        &self,
+    ) -> fidl::client::QueryResponseFut<
+        WithErrorSyntaxErrorAsFlexibleEnumResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    > {
+        WithErrorSyntaxProxyInterface::r#error_as_flexible_enum(self)
+    }
+
+    pub fn r#error_as_empty_flexible_enum(
+        &self,
+    ) -> fidl::client::QueryResponseFut<
+        WithErrorSyntaxErrorAsEmptyFlexibleEnumResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    > {
+        WithErrorSyntaxProxyInterface::r#error_as_empty_flexible_enum(self)
+    }
+
+    pub fn r#error_as_generated_name_enum(
+        &self,
+    ) -> fidl::client::QueryResponseFut<
+        WithErrorSyntaxErrorAsGeneratedNameEnumResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    > {
+        WithErrorSyntaxProxyInterface::r#error_as_generated_name_enum(self)
+    }
+
     pub fn r#handle_in_result(
         &self,
     ) -> fidl::client::QueryResponseFut<
@@ -4789,6 +5628,24 @@ impl WithErrorSyntaxProxy {
         fidl::encoding::DefaultFuchsiaResourceDialect,
     > {
         WithErrorSyntaxProxyInterface::r#handle_in_result(self)
+    }
+
+    pub fn r#resource_table_in_result(
+        &self,
+    ) -> fidl::client::QueryResponseFut<
+        WithErrorSyntaxResourceTableInResultResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    > {
+        WithErrorSyntaxProxyInterface::r#resource_table_in_result(self)
+    }
+
+    pub fn r#resource_union_in_result(
+        &self,
+    ) -> fidl::client::QueryResponseFut<
+        WithErrorSyntaxResourceUnionInResultResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    > {
+        WithErrorSyntaxProxyInterface::r#resource_union_in_result(self)
     }
 }
 
@@ -4877,6 +5734,93 @@ impl WithErrorSyntaxProxyInterface for WithErrorSyntaxProxy {
     }
     // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEnum:end
 
+    type ErrorAsFlexibleEnumResponseFut = fidl::client::QueryResponseFut<
+        WithErrorSyntaxErrorAsFlexibleEnumResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    >;
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum
+    fn r#error_as_flexible_enum(&self) -> Self::ErrorAsFlexibleEnumResponseFut {
+        fn _decode(
+            mut _buf: Result<<fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc, fidl::Error>,
+        ) -> Result<WithErrorSyntaxErrorAsFlexibleEnumResult, fidl::Error> {
+            let _response = fidl::client::decode_transaction_body::<
+                fidl::encoding::ResultType<fidl::encoding::EmptyStruct, FlexibleErrorEnum>,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                0x1668af84148e53f3,
+            >(_buf?)?;
+            Ok(_response.map(|x| x))
+        }
+        self.client.send_query_and_decode::<
+            fidl::encoding::EmptyPayload,
+            WithErrorSyntaxErrorAsFlexibleEnumResult,
+        >(
+            (),
+            0x1668af84148e53f3,
+            fidl::encoding::DynamicFlags::empty(),
+            _decode,
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum:end
+
+    type ErrorAsEmptyFlexibleEnumResponseFut = fidl::client::QueryResponseFut<
+        WithErrorSyntaxErrorAsEmptyFlexibleEnumResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    >;
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum
+    fn r#error_as_empty_flexible_enum(&self) -> Self::ErrorAsEmptyFlexibleEnumResponseFut {
+        fn _decode(
+            mut _buf: Result<<fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc, fidl::Error>,
+        ) -> Result<WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, fidl::Error> {
+            let _response = fidl::client::decode_transaction_body::<
+                fidl::encoding::ResultType<
+                    fidl::encoding::EmptyStruct,
+                    WithErrorSyntaxErrorAsEmptyFlexibleEnumError,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                0x3e805a0e145a83a8,
+            >(_buf?)?;
+            Ok(_response.map(|x| x))
+        }
+        self.client.send_query_and_decode::<
+            fidl::encoding::EmptyPayload,
+            WithErrorSyntaxErrorAsEmptyFlexibleEnumResult,
+        >(
+            (),
+            0x3e805a0e145a83a8,
+            fidl::encoding::DynamicFlags::empty(),
+            _decode,
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum:end
+
+    type ErrorAsGeneratedNameEnumResponseFut = fidl::client::QueryResponseFut<
+        WithErrorSyntaxErrorAsGeneratedNameEnumResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    >;
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum
+    fn r#error_as_generated_name_enum(&self) -> Self::ErrorAsGeneratedNameEnumResponseFut {
+        fn _decode(
+            mut _buf: Result<<fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc, fidl::Error>,
+        ) -> Result<WithErrorSyntaxErrorAsGeneratedNameEnumResult, fidl::Error> {
+            let _response = fidl::client::decode_transaction_body::<
+                fidl::encoding::ResultType<fidl::encoding::EmptyStruct, CustomErrorEnum>,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                0x37662f7991c83477,
+            >(_buf?)?;
+            Ok(_response.map(|x| x))
+        }
+        self.client.send_query_and_decode::<
+            fidl::encoding::EmptyPayload,
+            WithErrorSyntaxErrorAsGeneratedNameEnumResult,
+        >(
+            (),
+            0x37662f7991c83477,
+            fidl::encoding::DynamicFlags::empty(),
+            _decode,
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum:end
+
     type HandleInResultResponseFut = fidl::client::QueryResponseFut<
         WithErrorSyntaxHandleInResultResult,
         fidl::encoding::DefaultFuchsiaResourceDialect,
@@ -4904,6 +5848,62 @@ impl WithErrorSyntaxProxyInterface for WithErrorSyntaxProxy {
         )
     }
     // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult:end
+
+    type ResourceTableInResultResponseFut = fidl::client::QueryResponseFut<
+        WithErrorSyntaxResourceTableInResultResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    >;
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult
+    fn r#resource_table_in_result(&self) -> Self::ResourceTableInResultResponseFut {
+        fn _decode(
+            mut _buf: Result<<fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc, fidl::Error>,
+        ) -> Result<WithErrorSyntaxResourceTableInResultResult, fidl::Error> {
+            let _response = fidl::client::decode_transaction_body::<
+                fidl::encoding::ResultType<WithErrorSyntaxResourceTableInResultResponse, u32>,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                0x72fa0d9fa32b06bf,
+            >(_buf?)?;
+            Ok(_response.map(|x| x))
+        }
+        self.client.send_query_and_decode::<
+            fidl::encoding::EmptyPayload,
+            WithErrorSyntaxResourceTableInResultResult,
+        >(
+            (),
+            0x72fa0d9fa32b06bf,
+            fidl::encoding::DynamicFlags::empty(),
+            _decode,
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult:end
+
+    type ResourceUnionInResultResponseFut = fidl::client::QueryResponseFut<
+        WithErrorSyntaxResourceUnionInResultResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    >;
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult
+    fn r#resource_union_in_result(&self) -> Self::ResourceUnionInResultResponseFut {
+        fn _decode(
+            mut _buf: Result<<fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc, fidl::Error>,
+        ) -> Result<WithErrorSyntaxResourceUnionInResultResult, fidl::Error> {
+            let _response = fidl::client::decode_transaction_body::<
+                fidl::encoding::ResultType<WithErrorSyntaxResourceUnionInResultResponse, u32>,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                0x3c18f55fcc7300a6,
+            >(_buf?)?;
+            Ok(_response.map(|x| x))
+        }
+        self.client.send_query_and_decode::<
+            fidl::encoding::EmptyPayload,
+            WithErrorSyntaxResourceUnionInResultResult,
+        >(
+            (),
+            0x3c18f55fcc7300a6,
+            fidl::encoding::DynamicFlags::empty(),
+            _decode,
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult:end
 }
 
 pub struct WithErrorSyntaxEventStream {
@@ -5080,6 +6080,54 @@ impl futures::Stream for WithErrorSyntaxRequestStream {
                             },
                         })
                     }
+                    0x1668af84148e53f3 => {
+                        header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
+                        let mut req = fidl::new_empty!(
+                            fidl::encoding::EmptyPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            WithErrorSyntaxControlHandle { inner: this.inner.clone() };
+                        Ok(WithErrorSyntaxRequest::ErrorAsFlexibleEnum {
+                            responder: WithErrorSyntaxErrorAsFlexibleEnumResponder {
+                                control_handle: std::mem::ManuallyDrop::new(control_handle),
+                                tx_id: header.tx_id,
+                            },
+                        })
+                    }
+                    0x3e805a0e145a83a8 => {
+                        header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
+                        let mut req = fidl::new_empty!(
+                            fidl::encoding::EmptyPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            WithErrorSyntaxControlHandle { inner: this.inner.clone() };
+                        Ok(WithErrorSyntaxRequest::ErrorAsEmptyFlexibleEnum {
+                            responder: WithErrorSyntaxErrorAsEmptyFlexibleEnumResponder {
+                                control_handle: std::mem::ManuallyDrop::new(control_handle),
+                                tx_id: header.tx_id,
+                            },
+                        })
+                    }
+                    0x37662f7991c83477 => {
+                        header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
+                        let mut req = fidl::new_empty!(
+                            fidl::encoding::EmptyPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            WithErrorSyntaxControlHandle { inner: this.inner.clone() };
+                        Ok(WithErrorSyntaxRequest::ErrorAsGeneratedNameEnum {
+                            responder: WithErrorSyntaxErrorAsGeneratedNameEnumResponder {
+                                control_handle: std::mem::ManuallyDrop::new(control_handle),
+                                tx_id: header.tx_id,
+                            },
+                        })
+                    }
                     0x13092c5b835b0cbf => {
                         header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
                         let mut req = fidl::new_empty!(
@@ -5091,6 +6139,38 @@ impl futures::Stream for WithErrorSyntaxRequestStream {
                             WithErrorSyntaxControlHandle { inner: this.inner.clone() };
                         Ok(WithErrorSyntaxRequest::HandleInResult {
                             responder: WithErrorSyntaxHandleInResultResponder {
+                                control_handle: std::mem::ManuallyDrop::new(control_handle),
+                                tx_id: header.tx_id,
+                            },
+                        })
+                    }
+                    0x72fa0d9fa32b06bf => {
+                        header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
+                        let mut req = fidl::new_empty!(
+                            fidl::encoding::EmptyPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            WithErrorSyntaxControlHandle { inner: this.inner.clone() };
+                        Ok(WithErrorSyntaxRequest::ResourceTableInResult {
+                            responder: WithErrorSyntaxResourceTableInResultResponder {
+                                control_handle: std::mem::ManuallyDrop::new(control_handle),
+                                tx_id: header.tx_id,
+                            },
+                        })
+                    }
+                    0x3c18f55fcc7300a6 => {
+                        header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
+                        let mut req = fidl::new_empty!(
+                            fidl::encoding::EmptyPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            WithErrorSyntaxControlHandle { inner: this.inner.clone() };
+                        Ok(WithErrorSyntaxRequest::ResourceUnionInResult {
+                            responder: WithErrorSyntaxResourceUnionInResultResponder {
                                 control_handle: std::mem::ManuallyDrop::new(control_handle),
                                 tx_id: header.tx_id,
                             },
@@ -5112,7 +6192,12 @@ pub enum WithErrorSyntaxRequest {
     ResponseAsStruct { responder: WithErrorSyntaxResponseAsStructResponder },
     ErrorAsPrimitive { responder: WithErrorSyntaxErrorAsPrimitiveResponder },
     ErrorAsEnum { responder: WithErrorSyntaxErrorAsEnumResponder },
+    ErrorAsFlexibleEnum { responder: WithErrorSyntaxErrorAsFlexibleEnumResponder },
+    ErrorAsEmptyFlexibleEnum { responder: WithErrorSyntaxErrorAsEmptyFlexibleEnumResponder },
+    ErrorAsGeneratedNameEnum { responder: WithErrorSyntaxErrorAsGeneratedNameEnumResponder },
     HandleInResult { responder: WithErrorSyntaxHandleInResultResponder },
+    ResourceTableInResult { responder: WithErrorSyntaxResourceTableInResultResponder },
+    ResourceUnionInResult { responder: WithErrorSyntaxResourceUnionInResultResponder },
 }
 
 impl WithErrorSyntaxRequest {
@@ -5144,8 +6229,63 @@ impl WithErrorSyntaxRequest {
     }
 
     #[allow(irrefutable_let_patterns)]
+    pub fn into_error_as_flexible_enum(
+        self,
+    ) -> Option<(WithErrorSyntaxErrorAsFlexibleEnumResponder)> {
+        if let WithErrorSyntaxRequest::ErrorAsFlexibleEnum { responder } = self {
+            Some((responder))
+        } else {
+            None
+        }
+    }
+
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_error_as_empty_flexible_enum(
+        self,
+    ) -> Option<(WithErrorSyntaxErrorAsEmptyFlexibleEnumResponder)> {
+        if let WithErrorSyntaxRequest::ErrorAsEmptyFlexibleEnum { responder } = self {
+            Some((responder))
+        } else {
+            None
+        }
+    }
+
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_error_as_generated_name_enum(
+        self,
+    ) -> Option<(WithErrorSyntaxErrorAsGeneratedNameEnumResponder)> {
+        if let WithErrorSyntaxRequest::ErrorAsGeneratedNameEnum { responder } = self {
+            Some((responder))
+        } else {
+            None
+        }
+    }
+
+    #[allow(irrefutable_let_patterns)]
     pub fn into_handle_in_result(self) -> Option<(WithErrorSyntaxHandleInResultResponder)> {
         if let WithErrorSyntaxRequest::HandleInResult { responder } = self {
+            Some((responder))
+        } else {
+            None
+        }
+    }
+
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_resource_table_in_result(
+        self,
+    ) -> Option<(WithErrorSyntaxResourceTableInResultResponder)> {
+        if let WithErrorSyntaxRequest::ResourceTableInResult { responder } = self {
+            Some((responder))
+        } else {
+            None
+        }
+    }
+
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_resource_union_in_result(
+        self,
+    ) -> Option<(WithErrorSyntaxResourceUnionInResultResponder)> {
+        if let WithErrorSyntaxRequest::ResourceUnionInResult { responder } = self {
             Some((responder))
         } else {
             None
@@ -5158,7 +6298,16 @@ impl WithErrorSyntaxRequest {
             WithErrorSyntaxRequest::ResponseAsStruct { .. } => "response_as_struct",
             WithErrorSyntaxRequest::ErrorAsPrimitive { .. } => "error_as_primitive",
             WithErrorSyntaxRequest::ErrorAsEnum { .. } => "error_as_enum",
+            WithErrorSyntaxRequest::ErrorAsFlexibleEnum { .. } => "error_as_flexible_enum",
+            WithErrorSyntaxRequest::ErrorAsEmptyFlexibleEnum { .. } => {
+                "error_as_empty_flexible_enum"
+            }
+            WithErrorSyntaxRequest::ErrorAsGeneratedNameEnum { .. } => {
+                "error_as_generated_name_enum"
+            }
             WithErrorSyntaxRequest::HandleInResult { .. } => "handle_in_result",
+            WithErrorSyntaxRequest::ResourceTableInResult { .. } => "resource_table_in_result",
+            WithErrorSyntaxRequest::ResourceUnionInResult { .. } => "resource_union_in_result",
         }
     }
 }
@@ -5407,6 +6556,219 @@ impl WithErrorSyntaxErrorAsEnumResponder {
 
 #[must_use = "FIDL methods require a response to be sent"]
 #[derive(Debug)]
+pub struct WithErrorSyntaxErrorAsFlexibleEnumResponder {
+    control_handle: std::mem::ManuallyDrop<WithErrorSyntaxControlHandle>,
+    tx_id: u32,
+}
+
+/// Set the the channel to be shutdown (see [`WithErrorSyntaxControlHandle::shutdown`])
+/// if the responder is dropped without sending a response, so that the client
+/// doesn't hang. To prevent this behavior, call `drop_without_shutdown`.
+impl std::ops::Drop for WithErrorSyntaxErrorAsFlexibleEnumResponder {
+    fn drop(&mut self) {
+        self.control_handle.shutdown();
+        // Safety: drops once, never accessed again
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+    }
+}
+
+impl fidl::endpoints::Responder for WithErrorSyntaxErrorAsFlexibleEnumResponder {
+    type ControlHandle = WithErrorSyntaxControlHandle;
+
+    fn control_handle(&self) -> &WithErrorSyntaxControlHandle {
+        &self.control_handle
+    }
+
+    fn drop_without_shutdown(mut self) {
+        // Safety: drops once, never accessed again due to mem::forget
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+        // Prevent Drop from running (which would shut down the channel)
+        std::mem::forget(self);
+    }
+}
+
+impl WithErrorSyntaxErrorAsFlexibleEnumResponder {
+    /// Sends a response to the FIDL transaction.
+    ///
+    /// Sets the channel to shutdown if an error occurs.
+    pub fn send(self, mut result: Result<(), FlexibleErrorEnum>) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        if _result.is_err() {
+            self.control_handle.shutdown();
+        }
+        self.drop_without_shutdown();
+        _result
+    }
+
+    /// Similar to "send" but does not shutdown the channel if an error occurs.
+    pub fn send_no_shutdown_on_err(
+        self,
+        mut result: Result<(), FlexibleErrorEnum>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        self.drop_without_shutdown();
+        _result
+    }
+
+    fn send_raw(&self, mut result: Result<(), FlexibleErrorEnum>) -> Result<(), fidl::Error> {
+        self.control_handle.inner.send::<fidl::encoding::ResultType<
+            fidl::encoding::EmptyStruct,
+            FlexibleErrorEnum,
+        >>(
+            result,
+            self.tx_id,
+            0x1668af84148e53f3,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+}
+
+#[must_use = "FIDL methods require a response to be sent"]
+#[derive(Debug)]
+pub struct WithErrorSyntaxErrorAsEmptyFlexibleEnumResponder {
+    control_handle: std::mem::ManuallyDrop<WithErrorSyntaxControlHandle>,
+    tx_id: u32,
+}
+
+/// Set the the channel to be shutdown (see [`WithErrorSyntaxControlHandle::shutdown`])
+/// if the responder is dropped without sending a response, so that the client
+/// doesn't hang. To prevent this behavior, call `drop_without_shutdown`.
+impl std::ops::Drop for WithErrorSyntaxErrorAsEmptyFlexibleEnumResponder {
+    fn drop(&mut self) {
+        self.control_handle.shutdown();
+        // Safety: drops once, never accessed again
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+    }
+}
+
+impl fidl::endpoints::Responder for WithErrorSyntaxErrorAsEmptyFlexibleEnumResponder {
+    type ControlHandle = WithErrorSyntaxControlHandle;
+
+    fn control_handle(&self) -> &WithErrorSyntaxControlHandle {
+        &self.control_handle
+    }
+
+    fn drop_without_shutdown(mut self) {
+        // Safety: drops once, never accessed again due to mem::forget
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+        // Prevent Drop from running (which would shut down the channel)
+        std::mem::forget(self);
+    }
+}
+
+impl WithErrorSyntaxErrorAsEmptyFlexibleEnumResponder {
+    /// Sends a response to the FIDL transaction.
+    ///
+    /// Sets the channel to shutdown if an error occurs.
+    pub fn send(
+        self,
+        mut result: Result<(), WithErrorSyntaxErrorAsEmptyFlexibleEnumError>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        if _result.is_err() {
+            self.control_handle.shutdown();
+        }
+        self.drop_without_shutdown();
+        _result
+    }
+
+    /// Similar to "send" but does not shutdown the channel if an error occurs.
+    pub fn send_no_shutdown_on_err(
+        self,
+        mut result: Result<(), WithErrorSyntaxErrorAsEmptyFlexibleEnumError>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        self.drop_without_shutdown();
+        _result
+    }
+
+    fn send_raw(
+        &self,
+        mut result: Result<(), WithErrorSyntaxErrorAsEmptyFlexibleEnumError>,
+    ) -> Result<(), fidl::Error> {
+        self.control_handle.inner.send::<fidl::encoding::ResultType<
+            fidl::encoding::EmptyStruct,
+            WithErrorSyntaxErrorAsEmptyFlexibleEnumError,
+        >>(
+            result,
+            self.tx_id,
+            0x3e805a0e145a83a8,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+}
+
+#[must_use = "FIDL methods require a response to be sent"]
+#[derive(Debug)]
+pub struct WithErrorSyntaxErrorAsGeneratedNameEnumResponder {
+    control_handle: std::mem::ManuallyDrop<WithErrorSyntaxControlHandle>,
+    tx_id: u32,
+}
+
+/// Set the the channel to be shutdown (see [`WithErrorSyntaxControlHandle::shutdown`])
+/// if the responder is dropped without sending a response, so that the client
+/// doesn't hang. To prevent this behavior, call `drop_without_shutdown`.
+impl std::ops::Drop for WithErrorSyntaxErrorAsGeneratedNameEnumResponder {
+    fn drop(&mut self) {
+        self.control_handle.shutdown();
+        // Safety: drops once, never accessed again
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+    }
+}
+
+impl fidl::endpoints::Responder for WithErrorSyntaxErrorAsGeneratedNameEnumResponder {
+    type ControlHandle = WithErrorSyntaxControlHandle;
+
+    fn control_handle(&self) -> &WithErrorSyntaxControlHandle {
+        &self.control_handle
+    }
+
+    fn drop_without_shutdown(mut self) {
+        // Safety: drops once, never accessed again due to mem::forget
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+        // Prevent Drop from running (which would shut down the channel)
+        std::mem::forget(self);
+    }
+}
+
+impl WithErrorSyntaxErrorAsGeneratedNameEnumResponder {
+    /// Sends a response to the FIDL transaction.
+    ///
+    /// Sets the channel to shutdown if an error occurs.
+    pub fn send(self, mut result: Result<(), CustomErrorEnum>) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        if _result.is_err() {
+            self.control_handle.shutdown();
+        }
+        self.drop_without_shutdown();
+        _result
+    }
+
+    /// Similar to "send" but does not shutdown the channel if an error occurs.
+    pub fn send_no_shutdown_on_err(
+        self,
+        mut result: Result<(), CustomErrorEnum>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        self.drop_without_shutdown();
+        _result
+    }
+
+    fn send_raw(&self, mut result: Result<(), CustomErrorEnum>) -> Result<(), fidl::Error> {
+        self.control_handle.inner.send::<fidl::encoding::ResultType<
+            fidl::encoding::EmptyStruct,
+            CustomErrorEnum,
+        >>(
+            result,
+            self.tx_id,
+            0x37662f7991c83477,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+}
+
+#[must_use = "FIDL methods require a response to be sent"]
+#[derive(Debug)]
 pub struct WithErrorSyntaxHandleInResultResponder {
     control_handle: std::mem::ManuallyDrop<WithErrorSyntaxControlHandle>,
     tx_id: u32,
@@ -5469,6 +6831,156 @@ impl WithErrorSyntaxHandleInResultResponder {
             result.map(|h| (h,)),
             self.tx_id,
             0x13092c5b835b0cbf,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+}
+
+#[must_use = "FIDL methods require a response to be sent"]
+#[derive(Debug)]
+pub struct WithErrorSyntaxResourceTableInResultResponder {
+    control_handle: std::mem::ManuallyDrop<WithErrorSyntaxControlHandle>,
+    tx_id: u32,
+}
+
+/// Set the the channel to be shutdown (see [`WithErrorSyntaxControlHandle::shutdown`])
+/// if the responder is dropped without sending a response, so that the client
+/// doesn't hang. To prevent this behavior, call `drop_without_shutdown`.
+impl std::ops::Drop for WithErrorSyntaxResourceTableInResultResponder {
+    fn drop(&mut self) {
+        self.control_handle.shutdown();
+        // Safety: drops once, never accessed again
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+    }
+}
+
+impl fidl::endpoints::Responder for WithErrorSyntaxResourceTableInResultResponder {
+    type ControlHandle = WithErrorSyntaxControlHandle;
+
+    fn control_handle(&self) -> &WithErrorSyntaxControlHandle {
+        &self.control_handle
+    }
+
+    fn drop_without_shutdown(mut self) {
+        // Safety: drops once, never accessed again due to mem::forget
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+        // Prevent Drop from running (which would shut down the channel)
+        std::mem::forget(self);
+    }
+}
+
+impl WithErrorSyntaxResourceTableInResultResponder {
+    /// Sends a response to the FIDL transaction.
+    ///
+    /// Sets the channel to shutdown if an error occurs.
+    pub fn send(
+        self,
+        mut result: Result<WithErrorSyntaxResourceTableInResultResponse, u32>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        if _result.is_err() {
+            self.control_handle.shutdown();
+        }
+        self.drop_without_shutdown();
+        _result
+    }
+
+    /// Similar to "send" but does not shutdown the channel if an error occurs.
+    pub fn send_no_shutdown_on_err(
+        self,
+        mut result: Result<WithErrorSyntaxResourceTableInResultResponse, u32>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        self.drop_without_shutdown();
+        _result
+    }
+
+    fn send_raw(
+        &self,
+        mut result: Result<WithErrorSyntaxResourceTableInResultResponse, u32>,
+    ) -> Result<(), fidl::Error> {
+        self.control_handle.inner.send::<fidl::encoding::ResultType<
+            WithErrorSyntaxResourceTableInResultResponse,
+            u32,
+        >>(
+            result.as_mut().map_err(|e| *e),
+            self.tx_id,
+            0x72fa0d9fa32b06bf,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+}
+
+#[must_use = "FIDL methods require a response to be sent"]
+#[derive(Debug)]
+pub struct WithErrorSyntaxResourceUnionInResultResponder {
+    control_handle: std::mem::ManuallyDrop<WithErrorSyntaxControlHandle>,
+    tx_id: u32,
+}
+
+/// Set the the channel to be shutdown (see [`WithErrorSyntaxControlHandle::shutdown`])
+/// if the responder is dropped without sending a response, so that the client
+/// doesn't hang. To prevent this behavior, call `drop_without_shutdown`.
+impl std::ops::Drop for WithErrorSyntaxResourceUnionInResultResponder {
+    fn drop(&mut self) {
+        self.control_handle.shutdown();
+        // Safety: drops once, never accessed again
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+    }
+}
+
+impl fidl::endpoints::Responder for WithErrorSyntaxResourceUnionInResultResponder {
+    type ControlHandle = WithErrorSyntaxControlHandle;
+
+    fn control_handle(&self) -> &WithErrorSyntaxControlHandle {
+        &self.control_handle
+    }
+
+    fn drop_without_shutdown(mut self) {
+        // Safety: drops once, never accessed again due to mem::forget
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+        // Prevent Drop from running (which would shut down the channel)
+        std::mem::forget(self);
+    }
+}
+
+impl WithErrorSyntaxResourceUnionInResultResponder {
+    /// Sends a response to the FIDL transaction.
+    ///
+    /// Sets the channel to shutdown if an error occurs.
+    pub fn send(
+        self,
+        mut result: Result<WithErrorSyntaxResourceUnionInResultResponse, u32>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        if _result.is_err() {
+            self.control_handle.shutdown();
+        }
+        self.drop_without_shutdown();
+        _result
+    }
+
+    /// Similar to "send" but does not shutdown the channel if an error occurs.
+    pub fn send_no_shutdown_on_err(
+        self,
+        mut result: Result<WithErrorSyntaxResourceUnionInResultResponse, u32>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        self.drop_without_shutdown();
+        _result
+    }
+
+    fn send_raw(
+        &self,
+        mut result: Result<WithErrorSyntaxResourceUnionInResultResponse, u32>,
+    ) -> Result<(), fidl::Error> {
+        self.control_handle.inner.send::<fidl::encoding::ResultType<
+            WithErrorSyntaxResourceUnionInResultResponse,
+            u32,
+        >>(
+            result.as_mut().map_err(|e| *e),
+            self.tx_id,
+            0x3c18f55fcc7300a6,
             fidl::encoding::DynamicFlags::empty(),
         )
     }
@@ -6298,6 +7810,409 @@ impl WithProtocolEndsStructContainingEndsResponder {
         )
     }
 }
+
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct WithSelectorMarker;
+
+impl fidl::endpoints::ProtocolMarker for WithSelectorMarker {
+    type Proxy = WithSelectorProxy;
+    type RequestStream = WithSelectorRequestStream;
+    #[cfg(target_os = "fuchsia")]
+    type SynchronousProxy = WithSelectorSynchronousProxy;
+
+    const DEBUG_NAME: &'static str = "(anonymous) WithSelector";
+}
+
+pub trait WithSelectorProxyInterface: Send + Sync {
+    fn r#full_selector(&self) -> Result<(), fidl::Error>;
+    fn r#short_selector(&self) -> Result<(), fidl::Error>;
+}
+#[derive(Debug)]
+#[cfg(target_os = "fuchsia")]
+pub struct WithSelectorSynchronousProxy {
+    client: fidl::client::sync::Client,
+}
+
+#[cfg(target_os = "fuchsia")]
+impl fidl::endpoints::SynchronousProxy for WithSelectorSynchronousProxy {
+    type Proxy = WithSelectorProxy;
+    type Protocol = WithSelectorMarker;
+
+    fn from_channel(inner: fidl::Channel) -> Self {
+        Self::new(inner)
+    }
+
+    fn into_channel(self) -> fidl::Channel {
+        self.client.into_channel()
+    }
+
+    fn as_channel(&self) -> &fidl::Channel {
+        self.client.as_channel()
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl WithSelectorSynchronousProxy {
+    pub fn new(channel: fidl::Channel) -> Self {
+        Self { client: fidl::client::sync::Client::new(channel) }
+    }
+
+    pub fn into_channel(self) -> fidl::Channel {
+        self.client.into_channel()
+    }
+
+    /// Waits until an event arrives and returns it. It is safe for other
+    /// threads to make concurrent requests while waiting for an event.
+    pub fn wait_for_event(
+        &self,
+        deadline: zx::MonotonicInstant,
+    ) -> Result<WithSelectorEvent, fidl::Error> {
+        WithSelectorEvent::decode(self.client.wait_for_event::<WithSelectorMarker>(deadline)?)
+    }
+
+    // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector
+    pub fn r#full_selector(&self) -> Result<(), fidl::Error> {
+        self.client.send::<fidl::encoding::EmptyPayload>(
+            (),
+            0x7604c6d8abb59ac8,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector:end
+
+    // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector
+    pub fn r#short_selector(&self) -> Result<(), fidl::Error> {
+        self.client.send::<fidl::encoding::EmptyPayload>(
+            (),
+            0x42066c4c75686d78,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector:end
+}
+
+#[cfg(target_os = "fuchsia")]
+impl From<WithSelectorSynchronousProxy> for zx::NullableHandle {
+    fn from(value: WithSelectorSynchronousProxy) -> Self {
+        value.into_channel().into()
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl From<fidl::Channel> for WithSelectorSynchronousProxy {
+    fn from(value: fidl::Channel) -> Self {
+        Self::new(value)
+    }
+}
+
+#[cfg(target_os = "fuchsia")]
+impl fidl::endpoints::FromClient for WithSelectorSynchronousProxy {
+    type Protocol = WithSelectorMarker;
+
+    fn from_client(value: fidl::endpoints::ClientEnd<WithSelectorMarker>) -> Self {
+        Self::new(value.into_channel())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WithSelectorProxy {
+    client: fidl::client::Client<fidl::encoding::DefaultFuchsiaResourceDialect>,
+}
+
+impl fidl::endpoints::Proxy for WithSelectorProxy {
+    type Protocol = WithSelectorMarker;
+
+    fn from_channel(inner: ::fidl::AsyncChannel) -> Self {
+        Self::new(inner)
+    }
+
+    fn into_channel(self) -> Result<::fidl::AsyncChannel, Self> {
+        self.client.into_channel().map_err(|client| Self { client })
+    }
+
+    fn as_channel(&self) -> &::fidl::AsyncChannel {
+        self.client.as_channel()
+    }
+}
+
+impl WithSelectorProxy {
+    /// Create a new Proxy for test.protocols/WithSelector.
+    pub fn new(channel: ::fidl::AsyncChannel) -> Self {
+        let protocol_name = <WithSelectorMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME;
+        Self { client: fidl::client::Client::new(channel, protocol_name) }
+    }
+
+    /// Get a Stream of events from the remote end of the protocol.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the event stream was already taken.
+    pub fn take_event_stream(&self) -> WithSelectorEventStream {
+        WithSelectorEventStream { event_receiver: self.client.take_event_receiver() }
+    }
+
+    pub fn r#full_selector(&self) -> Result<(), fidl::Error> {
+        WithSelectorProxyInterface::r#full_selector(self)
+    }
+
+    pub fn r#short_selector(&self) -> Result<(), fidl::Error> {
+        WithSelectorProxyInterface::r#short_selector(self)
+    }
+}
+
+impl WithSelectorProxyInterface for WithSelectorProxy {
+    // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector
+    fn r#full_selector(&self) -> Result<(), fidl::Error> {
+        self.client.send::<fidl::encoding::EmptyPayload>(
+            (),
+            0x7604c6d8abb59ac8,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector:end
+
+    // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector
+    fn r#short_selector(&self) -> Result<(), fidl::Error> {
+        self.client.send::<fidl::encoding::EmptyPayload>(
+            (),
+            0x42066c4c75686d78,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+    // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector:end
+}
+
+pub struct WithSelectorEventStream {
+    event_receiver: fidl::client::EventReceiver<fidl::encoding::DefaultFuchsiaResourceDialect>,
+}
+
+impl std::marker::Unpin for WithSelectorEventStream {}
+
+impl futures::stream::FusedStream for WithSelectorEventStream {
+    fn is_terminated(&self) -> bool {
+        self.event_receiver.is_terminated()
+    }
+}
+
+impl futures::Stream for WithSelectorEventStream {
+    type Item = Result<WithSelectorEvent, fidl::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match futures::ready!(futures::stream::StreamExt::poll_next_unpin(
+            &mut self.event_receiver,
+            cx
+        )?) {
+            Some(buf) => std::task::Poll::Ready(Some(WithSelectorEvent::decode(buf))),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum WithSelectorEvent {}
+
+impl WithSelectorEvent {
+    /// Decodes a message buffer as a [`WithSelectorEvent`].
+    fn decode(
+        mut buf: <fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc,
+    ) -> Result<WithSelectorEvent, fidl::Error> {
+        let (bytes, _handles) = buf.split_mut();
+        let (tx_header, _body_bytes) = fidl::encoding::decode_transaction_header(bytes)?;
+        debug_assert_eq!(tx_header.tx_id, 0);
+        match tx_header.ordinal {
+            _ => Err(fidl::Error::UnknownOrdinal {
+                ordinal: tx_header.ordinal,
+                protocol_name: <WithSelectorMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+            }),
+        }
+    }
+}
+
+/// A Stream of incoming requests for test.protocols/WithSelector.
+pub struct WithSelectorRequestStream {
+    inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+    is_terminated: bool,
+}
+
+impl std::marker::Unpin for WithSelectorRequestStream {}
+
+impl futures::stream::FusedStream for WithSelectorRequestStream {
+    fn is_terminated(&self) -> bool {
+        self.is_terminated
+    }
+}
+
+impl fidl::endpoints::RequestStream for WithSelectorRequestStream {
+    type Protocol = WithSelectorMarker;
+    type ControlHandle = WithSelectorControlHandle;
+
+    fn from_channel(channel: ::fidl::AsyncChannel) -> Self {
+        Self { inner: std::sync::Arc::new(fidl::ServeInner::new(channel)), is_terminated: false }
+    }
+
+    fn control_handle(&self) -> Self::ControlHandle {
+        WithSelectorControlHandle { inner: self.inner.clone() }
+    }
+
+    fn into_inner(
+        self,
+    ) -> (::std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>, bool)
+    {
+        (self.inner, self.is_terminated)
+    }
+
+    fn from_inner(
+        inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+        is_terminated: bool,
+    ) -> Self {
+        Self { inner, is_terminated }
+    }
+}
+
+impl futures::Stream for WithSelectorRequestStream {
+    type Item = Result<WithSelectorRequest, fidl::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if this.inner.check_shutdown(cx) {
+            this.is_terminated = true;
+            return std::task::Poll::Ready(None);
+        }
+        if this.is_terminated {
+            panic!("polled WithSelectorRequestStream after completion");
+        }
+        fidl::encoding::with_tls_decode_buf::<_, fidl::encoding::DefaultFuchsiaResourceDialect>(
+            |bytes, handles| {
+                match this.inner.channel().read_etc(cx, bytes, handles) {
+                    std::task::Poll::Ready(Ok(())) => {}
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(Err(zx_status::Status::PEER_CLOSED)) => {
+                        this.is_terminated = true;
+                        return std::task::Poll::Ready(None);
+                    }
+                    std::task::Poll::Ready(Err(e)) => {
+                        return std::task::Poll::Ready(Some(Err(fidl::Error::ServerRequestRead(
+                            e.into(),
+                        ))));
+                    }
+                }
+
+                // A message has been received from the channel
+                let (header, _body_bytes) = fidl::encoding::decode_transaction_header(bytes)?;
+
+                std::task::Poll::Ready(Some(match header.ordinal {
+                    0x7604c6d8abb59ac8 => {
+                        header.validate_request_tx_id(fidl::MethodType::OneWay)?;
+                        let mut req = fidl::new_empty!(
+                            fidl::encoding::EmptyPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            WithSelectorControlHandle { inner: this.inner.clone() };
+                        Ok(WithSelectorRequest::FullSelector { control_handle })
+                    }
+                    0x42066c4c75686d78 => {
+                        header.validate_request_tx_id(fidl::MethodType::OneWay)?;
+                        let mut req = fidl::new_empty!(
+                            fidl::encoding::EmptyPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            WithSelectorControlHandle { inner: this.inner.clone() };
+                        Ok(WithSelectorRequest::ShortSelector { control_handle })
+                    }
+                    _ => Err(fidl::Error::UnknownOrdinal {
+                        ordinal: header.ordinal,
+                        protocol_name:
+                            <WithSelectorMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
+                    }),
+                }))
+            },
+        )
+    }
+}
+
+#[derive(Debug)]
+pub enum WithSelectorRequest {
+    FullSelector { control_handle: WithSelectorControlHandle },
+    ShortSelector { control_handle: WithSelectorControlHandle },
+}
+
+impl WithSelectorRequest {
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_full_selector(self) -> Option<(WithSelectorControlHandle)> {
+        if let WithSelectorRequest::FullSelector { control_handle } = self {
+            Some((control_handle))
+        } else {
+            None
+        }
+    }
+
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_short_selector(self) -> Option<(WithSelectorControlHandle)> {
+        if let WithSelectorRequest::ShortSelector { control_handle } = self {
+            Some((control_handle))
+        } else {
+            None
+        }
+    }
+
+    /// Name of the method defined in FIDL
+    pub fn method_name(&self) -> &'static str {
+        match *self {
+            WithSelectorRequest::FullSelector { .. } => "full_selector",
+            WithSelectorRequest::ShortSelector { .. } => "short_selector",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WithSelectorControlHandle {
+    inner: std::sync::Arc<fidl::ServeInner<fidl::encoding::DefaultFuchsiaResourceDialect>>,
+}
+
+impl WithSelectorControlHandle {
+    pub fn shutdown_with_epitaph(&self, status: impl Into<fidl::Epitaph>) {
+        self.inner.shutdown_with_epitaph(status.into())
+    }
+}
+
+impl fidl::endpoints::ControlHandle for WithSelectorControlHandle {
+    fn shutdown(&self) {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_with_epitaph(&self, status: fidl::Epitaph) {
+        self.inner.shutdown_with_epitaph(status)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.channel().is_closed()
+    }
+    fn on_closed(&self) -> fidl::OnSignalsRef<'_> {
+        self.inner.channel().on_closed()
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    fn signal_peer(
+        &self,
+        clear_mask: zx::Signals,
+        set_mask: zx::Signals,
+    ) -> Result<(), zx_status::Status> {
+        use fidl::Peered;
+        self.inner.channel().signal_peer(clear_mask, set_mask)
+    }
+}
+
+impl WithSelectorControlHandle {}
 
 mod internal {
     use super::*;
@@ -8198,6 +10113,359 @@ mod internal {
                 offset + 0,
                 _depth
             )?;
+            Ok(())
+        }
+    }
+
+    impl WithErrorSyntaxResourceTableInResultResponse {
+        #[inline(always)]
+        fn max_ordinal_present(&self) -> u64 {
+            if let Some(_) = self.h {
+                return 1;
+            }
+            0
+        }
+    }
+
+    impl fidl::encoding::ResourceTypeMarker for WithErrorSyntaxResourceTableInResultResponse {
+        type Borrowed<'a> = &'a mut Self;
+        fn take_or_borrow<'a>(
+            value: &'a mut <Self as fidl::encoding::TypeMarker>::Owned,
+        ) -> Self::Borrowed<'a> {
+            value
+        }
+    }
+
+    unsafe impl fidl::encoding::TypeMarker for WithErrorSyntaxResourceTableInResultResponse {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            8
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            16
+        }
+    }
+
+    unsafe impl
+        fidl::encoding::Encode<
+            WithErrorSyntaxResourceTableInResultResponse,
+            fidl::encoding::DefaultFuchsiaResourceDialect,
+        > for &mut WithErrorSyntaxResourceTableInResultResponse
+    {
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<
+                '_,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+            offset: usize,
+            mut depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<WithErrorSyntaxResourceTableInResultResponse>(offset);
+            // Vector header
+            let max_ordinal: u64 = self.max_ordinal_present();
+            encoder.write_num(max_ordinal, offset);
+            encoder.write_num(fidl::encoding::ALLOC_PRESENT_U64, offset + 8);
+            // Calling encoder.out_of_line_offset(0) is not allowed.
+            if max_ordinal == 0 {
+                return Ok(());
+            }
+            depth.increment()?;
+            let envelope_size = 8;
+            let bytes_len = max_ordinal as usize * envelope_size;
+            #[allow(unused_variables)]
+            let offset = encoder.out_of_line_offset(bytes_len);
+            let mut _prev_end_offset: usize = 0;
+            if 1 > max_ordinal {
+                return Ok(());
+            }
+
+            // Write at offset+(ordinal-1)*envelope_size, since ordinals are one-based and envelopes
+            // are envelope_size bytes.
+            let cur_offset: usize = (1 - 1) * envelope_size;
+
+            // Zero reserved fields.
+            encoder.padding(offset + _prev_end_offset, cur_offset - _prev_end_offset);
+
+            // Safety:
+            // - bytes_len is calculated to fit envelope_size*max(member.ordinal).
+            // - Since cur_offset is envelope_size*(member.ordinal - 1) and the envelope takes
+            //   envelope_size bytes, there is always sufficient room.
+            fidl::encoding::encode_in_envelope_optional::<
+                fidl::encoding::HandleType<
+                    fidl::NullableHandle,
+                    { fidl::ObjectType::NONE.into_raw() },
+                    2147483648,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >(
+                self.h.as_mut().map(
+                    <fidl::encoding::HandleType<
+                        fidl::NullableHandle,
+                        { fidl::ObjectType::NONE.into_raw() },
+                        2147483648,
+                    > as fidl::encoding::ResourceTypeMarker>::take_or_borrow,
+                ),
+                encoder,
+                offset + cur_offset,
+                depth,
+            )?;
+
+            _prev_end_offset = cur_offset + envelope_size;
+
+            Ok(())
+        }
+    }
+
+    impl fidl::encoding::Decode<Self, fidl::encoding::DefaultFuchsiaResourceDialect>
+        for WithErrorSyntaxResourceTableInResultResponse
+    {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::default()
+        }
+
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<
+                '_,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+            offset: usize,
+            mut depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let len = match fidl::encoding::decode_vector_header(decoder, offset)? {
+                None => return Err(fidl::Error::NotNullable),
+                Some(len) => len,
+            };
+            // Calling decoder.out_of_line_offset(0) is not allowed.
+            if len == 0 {
+                return Ok(());
+            };
+            depth.increment()?;
+            let envelope_size = 8;
+            let bytes_len = len * envelope_size;
+            let offset = decoder.out_of_line_offset(bytes_len)?;
+            // Decode the envelope for each type.
+            let mut _next_ordinal_to_read = 0;
+            let mut next_offset = offset;
+            let end_offset = offset + bytes_len;
+            _next_ordinal_to_read += 1;
+
+            // Decode unknown envelopes for gaps in ordinals.
+            while _next_ordinal_to_read < 1 && next_offset < end_offset {
+                fidl::encoding::decode_unknown_envelope(decoder, next_offset, depth)?;
+                _next_ordinal_to_read += 1;
+                next_offset += envelope_size;
+            }
+            if next_offset >= end_offset {
+                return Ok(());
+            }
+
+            let next_out_of_line = decoder.next_out_of_line();
+            let handles_before = decoder.remaining_handles();
+            if let Some((inlined, num_bytes, num_handles)) =
+                fidl::encoding::decode_envelope_header(decoder, next_offset)?
+            {
+                let member_inline_size = <fidl::encoding::HandleType<
+                    fidl::NullableHandle,
+                    { fidl::ObjectType::NONE.into_raw() },
+                    2147483648,
+                > as fidl::encoding::TypeMarker>::inline_size(
+                    decoder.context
+                );
+                if inlined != (member_inline_size <= 4) {
+                    return Err(fidl::Error::InvalidInlineBitInEnvelope);
+                }
+                let inner_offset;
+                let mut inner_depth = depth.clone();
+                if inlined {
+                    decoder.check_inline_envelope_padding(next_offset, member_inline_size)?;
+                    inner_offset = next_offset;
+                } else {
+                    inner_offset = decoder.out_of_line_offset(member_inline_size)?;
+                    inner_depth.increment()?;
+                }
+                let val_ref =
+                self.h.get_or_insert_with(|| fidl::new_empty!(fidl::encoding::HandleType<fidl::NullableHandle, { fidl::ObjectType::NONE.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect));
+                fidl::decode!(fidl::encoding::HandleType<fidl::NullableHandle, { fidl::ObjectType::NONE.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, val_ref, decoder, inner_offset, inner_depth)?;
+                if !inlined && decoder.next_out_of_line() != next_out_of_line + (num_bytes as usize)
+                {
+                    return Err(fidl::Error::InvalidNumBytesInEnvelope);
+                }
+                if handles_before != decoder.remaining_handles() + (num_handles as usize) {
+                    return Err(fidl::Error::InvalidNumHandlesInEnvelope);
+                }
+            }
+
+            next_offset += envelope_size;
+
+            // Decode the remaining unknown envelopes.
+            while next_offset < end_offset {
+                _next_ordinal_to_read += 1;
+                fidl::encoding::decode_unknown_envelope(decoder, next_offset, depth)?;
+                next_offset += envelope_size;
+            }
+
+            Ok(())
+        }
+    }
+
+    impl fidl::encoding::ResourceTypeMarker for WithErrorSyntaxResourceUnionInResultResponse {
+        type Borrowed<'a> = &'a mut Self;
+        fn take_or_borrow<'a>(
+            value: &'a mut <Self as fidl::encoding::TypeMarker>::Owned,
+        ) -> Self::Borrowed<'a> {
+            value
+        }
+    }
+
+    unsafe impl fidl::encoding::TypeMarker for WithErrorSyntaxResourceUnionInResultResponse {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            8
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            16
+        }
+    }
+
+    unsafe impl
+        fidl::encoding::Encode<
+            WithErrorSyntaxResourceUnionInResultResponse,
+            fidl::encoding::DefaultFuchsiaResourceDialect,
+        > for &mut WithErrorSyntaxResourceUnionInResultResponse
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<
+                '_,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<WithErrorSyntaxResourceUnionInResultResponse>(offset);
+            encoder.write_num::<u64>(self.ordinal(), offset);
+            match self {
+                WithErrorSyntaxResourceUnionInResultResponse::H(ref mut val) => {
+                    fidl::encoding::encode_in_envelope::<
+                        fidl::encoding::HandleType<
+                            fidl::NullableHandle,
+                            { fidl::ObjectType::NONE.into_raw() },
+                            2147483648,
+                        >,
+                        fidl::encoding::DefaultFuchsiaResourceDialect,
+                    >(
+                        <fidl::encoding::HandleType<
+                            fidl::NullableHandle,
+                            { fidl::ObjectType::NONE.into_raw() },
+                            2147483648,
+                        > as fidl::encoding::ResourceTypeMarker>::take_or_borrow(
+                            val
+                        ),
+                        encoder,
+                        offset + 8,
+                        _depth,
+                    )
+                }
+                WithErrorSyntaxResourceUnionInResultResponse::__SourceBreaking { .. } => {
+                    Err(fidl::Error::UnknownUnionTag)
+                }
+            }
+        }
+    }
+
+    impl fidl::encoding::Decode<Self, fidl::encoding::DefaultFuchsiaResourceDialect>
+        for WithErrorSyntaxResourceUnionInResultResponse
+    {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::__SourceBreaking { unknown_ordinal: 0 }
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<
+                '_,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >,
+            offset: usize,
+            mut depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            #[allow(unused_variables)]
+            let next_out_of_line = decoder.next_out_of_line();
+            let handles_before = decoder.remaining_handles();
+            let (ordinal, inlined, num_bytes, num_handles) =
+                fidl::encoding::decode_union_inline_portion(decoder, offset)?;
+
+            let member_inline_size = match ordinal {
+                1 => <fidl::encoding::HandleType<
+                    fidl::NullableHandle,
+                    { fidl::ObjectType::NONE.into_raw() },
+                    2147483648,
+                > as fidl::encoding::TypeMarker>::inline_size(decoder.context),
+                0 => return Err(fidl::Error::UnknownUnionTag),
+                _ => num_bytes as usize,
+            };
+
+            if inlined != (member_inline_size <= 4) {
+                return Err(fidl::Error::InvalidInlineBitInEnvelope);
+            }
+            let _inner_offset;
+            if inlined {
+                decoder.check_inline_envelope_padding(offset + 8, member_inline_size)?;
+                _inner_offset = offset + 8;
+            } else {
+                depth.increment()?;
+                _inner_offset = decoder.out_of_line_offset(member_inline_size)?;
+            }
+            match ordinal {
+                1 => {
+                    #[allow(irrefutable_let_patterns)]
+                    if let WithErrorSyntaxResourceUnionInResultResponse::H(_) = self {
+                        // Do nothing, read the value into the object
+                    } else {
+                        // Initialize `self` to the right variant
+                        *self = WithErrorSyntaxResourceUnionInResultResponse::H(
+                            fidl::new_empty!(fidl::encoding::HandleType<fidl::NullableHandle, { fidl::ObjectType::NONE.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect),
+                        );
+                    }
+                    #[allow(irrefutable_let_patterns)]
+                    if let WithErrorSyntaxResourceUnionInResultResponse::H(ref mut val) = self {
+                        fidl::decode!(fidl::encoding::HandleType<fidl::NullableHandle, { fidl::ObjectType::NONE.into_raw() }, 2147483648>, fidl::encoding::DefaultFuchsiaResourceDialect, val, decoder, _inner_offset, depth)?;
+                    } else {
+                        unreachable!()
+                    }
+                }
+                #[allow(deprecated)]
+                ordinal => {
+                    for _ in 0..num_handles {
+                        decoder.drop_next_handle()?;
+                    }
+                    *self = WithErrorSyntaxResourceUnionInResultResponse::__SourceBreaking {
+                        unknown_ordinal: ordinal,
+                    };
+                }
+            }
+            if !inlined && decoder.next_out_of_line() != next_out_of_line + (num_bytes as usize) {
+                return Err(fidl::Error::InvalidNumBytesInEnvelope);
+            }
+            if handles_before != decoder.remaining_handles() + (num_handles as usize) {
+                return Err(fidl::Error::InvalidNumHandlesInEnvelope);
+            }
             Ok(())
         }
     }

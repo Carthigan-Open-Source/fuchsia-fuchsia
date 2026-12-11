@@ -7,6 +7,7 @@ import("//tools/fidl/fidlc/testdata/fidl_golden_library.gni")
 # LINT.IfChange
 standalone_libraries = [
   "anonymous.test.fidl",
+  "arbitrary_error_types.test.fidl",
   "arrays.test.fidl",
   "bits_constants.test.fidl",
   "bits.test.fidl",
@@ -75,7 +76,12 @@ foreach(filename, standalone_libraries) {
     }
 
     experimental_flags = []
-    if (filename == "new_type.test.fidl") {
+    if (filename == "arbitrary_error_types.test.fidl") {
+      experimental_flags += [
+        "allow_arbitrary_error_types",
+        "no_resource_attribute",
+      ]
+    } else if (filename == "new_type.test.fidl") {
       experimental_flags += [ "allow_new_types" ]
     } else if (filename == "experimental_zx_c_types.test.fidl") {
       experimental_flags += [ "zx_c_types" ]

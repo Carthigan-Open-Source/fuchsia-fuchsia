@@ -40,7 +40,6 @@ use fuchsia_async as fasync;
 use fuchsia_component::client;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_sync::Mutex;
-use fuchsia_trace_provider as trace_provider;
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt, TryFutureExt, future, select};
 use ieee80211::{Bssid, MacAddrBytes, Ssid};
@@ -3849,10 +3848,9 @@ where
     Ok(())
 }
 
-#[fuchsia::main(logging = false)]
+#[fuchsia::main(logging = false, tracing = true)]
 #[allow(clippy::expect_used)]
 async fn main() {
-    trace_provider::trace_provider_create_with_fdio();
     diagnostics_log::initialize(
         diagnostics_log::PublishOptions::default()
             .tags(&["wlan", "wlanix"])

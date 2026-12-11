@@ -30,6 +30,11 @@ type ErrorEnum = strict enum {
     ERR_BAR = 2;
 };
 
+type FlexibleErrorEnum = flexible enum {
+    ERR_FOO = 1;
+    ERR_BAR = 2;
+};
+
 closed protocol WithErrorSyntax {
     strict ResponseAsStruct() -> (struct {
         a int64;
@@ -38,8 +43,19 @@ closed protocol WithErrorSyntax {
     }) error uint32;
     strict ErrorAsPrimitive() -> () error uint32;
     strict ErrorAsEnum() -> () error ErrorEnum;
+    strict ErrorAsFlexibleEnum() -> () error FlexibleErrorEnum;
+    strict ErrorAsEmptyFlexibleEnum() -> () error flexible enum {};
+    strict ErrorAsGeneratedNameEnum() -> () error @generated_name("CustomErrorEnum") flexible enum {
+        ERR_FOO = 1;
+    };
     strict HandleInResult() -> (resource struct {
         h zx.Handle;
+    }) error uint32;
+    strict ResourceTableInResult() -> (resource table {
+        1: h zx.Handle;
+    }) error uint32;
+    strict ResourceUnionInResult() -> (flexible resource union {
+        1: h zx.Handle;
     }) error uint32;
 };
 
@@ -87,6 +103,19 @@ closed protocol AnotherDiscoverableProtocol {};
 
 @discoverable(server="platform")
 closed protocol PlatformServer {};
+
+@discoverable(client="platform")
+closed protocol PlatformClient {};
+
+@discoverable(client="platform,external", server="platform")
+closed protocol PlatformServerAndExternalClient {};
+
+closed protocol WithSelector {
+    @selector("other.library/OtherProtocol.RenamedMethod")
+    strict FullSelector();
+    @selector("ShortName")
+    strict ShortSelector();
+};
 
 closed protocol HandleRightsProtocol {
     strict NoResponseMethod(resource struct {

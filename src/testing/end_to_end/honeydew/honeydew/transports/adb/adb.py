@@ -26,7 +26,10 @@ from honeydew import errors
 from honeydew.affordances.usb import usb as usb_affordance
 from honeydew.transports import transport
 from honeydew.transports.adb import errors as adb_errors
-from honeydew.transports.adb.adb_server import AdbServer
+from honeydew.transports.adb.adb_server import (
+    AdbServer,
+)
+from honeydew.transports.adb.adb_server import is_tcp_serial as is_tcp_serial
 from honeydew.transports.ffx import ffx
 from honeydew.utils import common, host_shell
 
@@ -270,32 +273,6 @@ def _check_adb_sysfs(target_serial: str | None = None) -> bool:
     if dev_path:
         return _has_adb_interface(dev_path)
     return False
-
-
-def is_tcp_serial(serial_number: str | None) -> bool:
-    """Returns True if the given serial number is a TCP host:port address.
-
-    Args:
-        serial_number: The ADB device serial number or TCP address.
-
-    Returns:
-        True if the given serial number is a TCP host:port address, False
-        otherwise.
-    """
-    if not serial_number:
-        return False
-    host, sep, port_str = serial_number.rpartition(":")
-    if not (
-        sep
-        and host
-        and port_str.isascii()
-        and port_str.isdigit()
-        and 1 <= int(port_str) <= 65535
-    ):
-        return False
-    if host.startswith("[") or host.endswith("]"):
-        return host.startswith("[") and host.endswith("]") and ":" in host[1:-1]
-    return ":" not in host
 
 
 def _parse_is_root_uid(device_name: str, output: str) -> bool:

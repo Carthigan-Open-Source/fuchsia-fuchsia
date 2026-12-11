@@ -1122,12 +1122,11 @@ class JobserverCliAndDaemonTest(unittest.TestCase):
             jobserver.SystemdUserService, instance=True
         )
         fake_svc_other.matches_fifo.return_value = False
-        ready_custom = iter([False, True])
         with (
             mock.patch.object(
                 jobserver,
                 "_is_daemon_ready",
-                side_effect=lambda _p: next(ready_custom),
+                side_effect=(False, True),
             ),
             mock.patch.object(subprocess, "Popen", autospec=True) as mock_popen,
             mock.patch.object(jobserver, "time", autospec=True),
@@ -1149,12 +1148,11 @@ class JobserverCliAndDaemonTest(unittest.TestCase):
         )
         fake_svc_failed.matches_fifo.return_value = True
         fake_svc_failed.start.return_value = False
-        ready_states = iter([False, False, True])
         with (
             mock.patch.object(
                 jobserver,
                 "_is_daemon_ready",
-                side_effect=lambda _p: next(ready_states),
+                side_effect=(False, False, True),
             ),
             mock.patch.object(subprocess, "Popen", autospec=True) as mock_popen,
             mock.patch.object(jobserver, "time", autospec=True),

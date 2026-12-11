@@ -50,6 +50,54 @@ struct WireTypeForNaturalType<::test_drivertwoway::TwoWayAddResponse> {
   using type = ::test_drivertwoway::wire::TwoWayAddResponse;
 };
 
+template <>
+struct WireNaturalConversionTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::test_drivertwoway::ChannelBaseEchoRequest> {
+  static ::test_drivertwoway::ChannelBaseEchoRequest ToNatural(::test_drivertwoway::wire::ChannelBaseEchoRequest src);
+  static ::test_drivertwoway::wire::ChannelBaseEchoRequest ToWire(fidl::AnyArena& arena, ::test_drivertwoway::ChannelBaseEchoRequest src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_drivertwoway::wire::ChannelBaseEchoRequest> {
+  using type = ::test_drivertwoway::ChannelBaseEchoRequest;
+};
+template <>
+struct WireTypeForNaturalType<::test_drivertwoway::ChannelBaseEchoRequest> {
+  using type = ::test_drivertwoway::wire::ChannelBaseEchoRequest;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::test_drivertwoway::ChannelBaseEchoResponse> {
+  static ::test_drivertwoway::ChannelBaseEchoResponse ToNatural(::test_drivertwoway::wire::ChannelBaseEchoResponse src);
+  static ::test_drivertwoway::wire::ChannelBaseEchoResponse ToWire(fidl::AnyArena& arena, ::test_drivertwoway::ChannelBaseEchoResponse src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_drivertwoway::wire::ChannelBaseEchoResponse> {
+  using type = ::test_drivertwoway::ChannelBaseEchoResponse;
+};
+template <>
+struct WireTypeForNaturalType<::test_drivertwoway::ChannelBaseEchoResponse> {
+  using type = ::test_drivertwoway::wire::ChannelBaseEchoResponse;
+};
+
+#if __FIDL_SUPPORT_HANDLES
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo>, ::fidl::Response<::test_drivertwoway::ChannelBase::Echo>> {
+  static ::fidl::Response<::test_drivertwoway::ChannelBase::Echo> ToNatural(::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo> src);
+  static ::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_drivertwoway::ChannelBase::Echo> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo>> {
+  using type = ::fidl::Response<::test_drivertwoway::ChannelBase::Echo>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_drivertwoway::ChannelBase::Echo>> {
+  using type = ::fidl::WireResponse<::test_drivertwoway::ChannelBase::Echo>;
+};
+
+#endif  // __FIDL_SUPPORT_HANDLES
 #pragma clang diagnostic pop
 
 }  // namespace internal

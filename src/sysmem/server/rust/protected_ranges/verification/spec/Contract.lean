@@ -503,36 +503,41 @@ theorem coalesce_sorted_ranges_spec
 #print axioms coalesce_sorted_ranges_spec
 
 /--
-**Informal**: Soundness and OOM rollback of `plan_fixup_add` +
+**Informal**: Totality, soundness, and OOM rollback of `plan_fixup_add` +
 `apply_fixup_add`: on valid `ranges` (`ranges.len ≤ K`, `K + 1 ≤ Usize.max`),
-`goal`, and a valid `new_req` that does not overshoot the next active range
-(`∀ r ∈ ranges, new_req.begin < r.begin → RangeEnd new_req ≤ RangeEnd r`), if
-`plan_fixup_add` returns `some plan`, then for any `use_range` outcomes
+valid `goal` (`goal.len ≤ K`, covering `new_req` and overlapping every active
+range in `ranges`), and a valid `new_req` that does not overshoot the next
+active range (`∀ r ∈ ranges, new_req.begin < r.begin → RangeEnd new_req ≤
+RangeEnd r`), `plan_fixup_add` is total (always returns `some plan`, never
+panicking or returning `none`), and for any `use_range` outcomes
 `(primary_use_ok, merge_use_ok)`, `apply_fixup_add` never panics, preserves
 `SortedCoalesced` and `out.len ≤ K`, rolls back cleanly to `out = ranges` on
 `ok = false`, and covers `ranges ∪ new_req` on `ok = true`.
 -/
 theorem fixup_add_spec
     (ranges goal : Slice Range) (new_req : Range) (K : Usize)
-    (plan : FixupAddPlan) (primary_use_ok merge_use_ok : Bool)
+    (primary_use_ok merge_use_ok : Bool)
     (hranges : SortedCoalesced ranges.val)
     (hgoal : SortedCoalesced goal.val)
     (hnew : RangeValid new_req)
     (hK : 1 ≤ K.val)
     (hrlen : ranges.val.length ≤ K.val)
+    (hglen : goal.val.length ≤ K.val)
     (hKcap : K.val + 1 ≤ Usize.max)
+    (hgoal_cov_new : ∀ a, InRange new_req a → InRangeList goal.val a)
+    (hactive_overlap_goal : ∀ r ∈ ranges.val, ∃ g ∈ goal.val, RangesOverlap r g)
     (hno_overshoot : ∀ r ∈ ranges.val, new_req.begin.val < r.begin.val →
-      RangeEnd new_req ≤ RangeEnd r)
-    (hplan : plan_fixup_add ranges goal new_req K = .ok (some plan)) :
-    ∃ ok out, apply_fixup_add ranges plan primary_use_ok merge_use_ok = .ok (ok, out) ∧
-      SortedCoalesced out.val ∧
-      out.val.length ≤ K.val ∧
-      (ok = false → out.val = ranges.val) ∧
-      (ok = true → ∀ addr,
-        (InRangeList ranges.val addr ∨ InRange new_req addr) → InRangeList out.val addr) := by
+      RangeEnd new_req ≤ RangeEnd r) :
+    ∃ plan, plan_fixup_add ranges goal new_req K = .ok (some plan) ∧
+      ∃ ok out, apply_fixup_add ranges plan primary_use_ok merge_use_ok = .ok (ok, out) ∧
+        SortedCoalesced out.val ∧
+        out.val.length ≤ K.val ∧
+        (ok = false → out.val = ranges.val) ∧
+        (ok = true → ∀ addr,
+          (InRangeList ranges.val addr ∨ InRange new_req addr) → InRangeList out.val addr) := by
   exact SysmemProtectedRanges.Proof.fixup_add_spec
-    ranges goal new_req K plan primary_use_ok merge_use_ok
-    hranges hgoal hnew hK hrlen hKcap hno_overshoot hplan
+    ranges goal new_req K primary_use_ok merge_use_ok
+    hranges hgoal hnew hK hrlen hglen hKcap hgoal_cov_new hactive_overlap_goal hno_overshoot
 
 #print axioms fixup_add_spec
 

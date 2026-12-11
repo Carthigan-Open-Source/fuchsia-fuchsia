@@ -394,6 +394,11 @@ impl<C: Borrow<CompressionInfo>, B: DataBuffer> StreamingDecompressor<C, B> {
         Ok((decompressor, aligned))
     }
 
+    /// Returns a mutable reference to the underlying [`DataBuffer`].
+    pub fn data_buffer_mut(&mut self) -> &mut B {
+        &mut self.data_buffer
+    }
+
     /// Pushes a newly read compressed block buffer slice and decompresses any complete chunks.
     /// Fuses on error: if an error occurs or has previously occurred, returns `Err`.
     pub fn push<'b>(
@@ -461,7 +466,7 @@ impl<C: Borrow<CompressionInfo>, B: DataBuffer> StreamingDecompressor<C, B> {
                 let dst_slice = unsafe { &mut *dest_buffer.as_raw_mut_slice_ptr() };
 
                 info.decompress_chunk(self.chunk_index, is_raw, compressed_src, dst_slice)?;
-                data_buffer.commit(buffer_len)?;
+                data_buffer.commit(buffer_len).map_err(|_| ChunkedArchiveError::CommitError)?;
                 Ok(std::cmp::min(self.range.end - self.range.start, buffer_len as u64))
             };
 
@@ -1151,5 +1156,50 @@ mod tests {
         assert_eq!(decompressor.data_buffer.committed, 16384);
         assert_eq!(&decompressor.data_buffer.data[..5000], &uncompressed_data[..]);
         assert!(decompressor.data_buffer.data[5000..16384].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_streaming_decompressor_commit_error_distinguished() {
+        struct FailingCommitBuffer(TestBuffer);
+
+        impl DataBuffer for FailingCommitBuffer {
+            fn range(&self) -> Range<u64> {
+                self.0.range()
+            }
+            fn mut_ptr_slice(&mut self) -> MutPtrByteSlice<'_> {
+                self.0.mut_ptr_slice()
+            }
+            fn commit(&mut self, _size: usize) -> Result<(), ChunkedArchiveError> {
+                Err(ChunkedArchiveError::IntegrityError)
+            }
+        }
+
+        let uncompressed_data: Vec<u8> = (0..32768).map(|i| (i % 251) as u8).collect();
+        let options = crate::compression::ChunkedArchiveOptions::V3 {
+            compression_algorithm: CompressionAlgorithm::Zstd,
+        };
+        let archive = crate::compression::ChunkedArchive::new(&uncompressed_data, options).unwrap();
+
+        let mut compressed_offsets = vec![0];
+        let mut compressed_data = vec![];
+        for chunk in archive.chunks() {
+            compressed_data.extend_from_slice(&chunk.compressed_data);
+            compressed_offsets.push(compressed_data.len() as u64);
+        }
+        compressed_offsets.pop();
+
+        let info = CompressionInfo::new(
+            archive.chunk_size() as u64,
+            compressed_data.len() as u64,
+            &compressed_offsets,
+            CompressionAlgorithm::Zstd,
+        )
+        .unwrap();
+
+        let buf = FailingCommitBuffer(TestBuffer::new(32768));
+        let (mut decompressor, aligned) = StreamingDecompressor::new(&info, 32768, buf).unwrap();
+        let mut device_data = compressed_data;
+        device_data.resize(aligned.end as usize, 0);
+        assert!(matches!(decompressor.push(&device_data), Err(ChunkedArchiveError::CommitError)));
     }
 }

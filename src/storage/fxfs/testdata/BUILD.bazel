@@ -20,9 +20,6 @@ resource(
     visibility = ["//src/storage/fxfs/tools:__pkg__"],
 )
 
-# GN keeps `generated_file("golden_image_manifest_gen")` above the sentinel
-# because `bazel2gn` does not convert `write_file()`.
-# @bazel2gn:skip
 write_file(
     name = "golden_image_manifest_gen",
     out = "golden_image_manifest.json",
@@ -32,9 +29,7 @@ write_file(
 resource(
     name = "golden_image_manifest",
     srcs = [
-        # TODO(https://fxbug.dev/584478079): GN produces the manifest via
-        # `generated_file("golden_image_manifest_gen")` in `$target_gen_dir`.
-        "golden_image_manifest.json",  # @bazel2gn:path_overwrite:$target_gen_dir/golden_image_manifest.json
+        "golden_image_manifest.json",
     ],
     outputs = ["data/fxfs_golden_images/{{source_file_part}}"],
     visibility = ["//src/storage/fxfs/tools:__pkg__"],

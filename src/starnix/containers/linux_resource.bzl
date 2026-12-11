@@ -8,13 +8,22 @@ load("@fuchsia_build_info//:args.bzl", "target_cpu")
 load("@fuchsia_rules_common//:utils.bzl", "make_resource_struct")
 load("@fuchsia_rules_common//build_flags:variant_defs.bzl", "INSTRUMENTED_TAG_FEATURES")
 load(
+    "@fuchsia_rules_common//debug_symbols:debug_symbols.bzl",
+    "STRIP_RESOURCES_ATTRS",
+    "strip_resources",
+)
+load(
     "@fuchsia_rules_common//packages:resources.bzl",
     "package_resources_providers",
 )
 
 visibility([
     "//build/bazel/toolchains/tests",
+    "//src/connectivity/network/tests/benchmarks/socket-loopback/...",
+    "//src/developer/debug/e2e_tests/inferiors/...",
     "//src/starnix/...",
+    "//src/tests/microbenchmarks/...",
+    "//vendor/google/...",
 ])
 
 # The CPUs that have a //build/bazel/platforms:linux_starnix_${cpu} platform
@@ -74,10 +83,13 @@ def _linux_resource_impl(ctx):
     if len(ctx.attr.dest) == 0:
         fail("dest must not be an empty string")
 
-    return package_resources_providers(ctx, [make_resource_struct(
+    resources = [make_resource_struct(
         src = ctx.files.src[0],
         dest = ctx.attr.dest,
-    )])
+    )]
+
+    stripped_resources, debug_symbol_info = strip_resources(ctx, resources)
+    return package_resources_providers(ctx, stripped_resources) + [debug_symbol_info]
 
 linux_resource = rule(
     doc = """Declares a Linux binary resource to be included in a Fuchsia package.
@@ -85,6 +97,7 @@ linux_resource = rule(
     `src` is built for the Starnix Linux platform with the same CPU as the
     current Fuchsia target (//build/bazel/platforms:linux_starnix_${cpu}).""",
     implementation = _linux_resource_impl,
+    toolchains = ["@bazel_tools//tools/cpp:toolchain_type"],
     attrs = {
         "src": attr.label(
             doc = "The Linux target to include in the package.",
@@ -96,5 +109,5 @@ linux_resource = rule(
             doc = "The path where this will be installed in the package.",
             mandatory = True,
         ),
-    },
+    } | STRIP_RESOURCES_ATTRS,
 )

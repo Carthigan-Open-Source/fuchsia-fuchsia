@@ -30,6 +30,10 @@ rust_lean_verification_test(
         "proof/Proof/CoalesceAndFixup.lean",
     ],
     spec_lean = "spec/Spec.lean",
+    # TODO(https://fxbug.dev/595806536): Allowlist in
+    # //build/testing/timeouts:per_test_timeout_allowlist and set explicit
+    # timeout_secs (e.g., 900) before Charon/Aeneas/Lean 4 prebuilt toolchains
+    # are deployed on CQ bots (today CQ only runs fast static checks via
+    # --if-toolchains-present).
     timeout_secs = None,
-    visibility = ["//src/sysmem:__subpackages__"],
 )

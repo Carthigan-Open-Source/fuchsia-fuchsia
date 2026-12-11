@@ -31,12 +31,12 @@ rustc_binary(
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:bt-common",
         "//third_party/rust_crates/vendor:bt-gatt",
         "//third_party/rust_crates/vendor:bt-pacs",
         "//third_party/rust_crates/vendor:bt-vcs",
         "//third_party/rust_crates/vendor:futures",
-        "//third_party/rust_crates/vendor:getopts",
         "//third_party/rust_crates/vendor:num-traits",
     ],
 )

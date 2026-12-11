@@ -435,6 +435,10 @@ type VolumeInfo = resource struct {
     block_size uint64;
 };
 
+/// Maximum number of object IDs that can be requested in a single `RemoteVolume.AllocateObjectIds`
+/// call.
+const MAX_ALLOCATE_OBJECT_IDS uint32 = 1024;
+
 /// Maximum size in bytes of an attribute value transferred via `RemoteVolume.WriteAttribute` or
 /// `RemoteVolume.ReadAttribute`.
 const MAX_ATTRIBUTE_VALUE_SIZE uint32 = 64000;
@@ -468,6 +472,22 @@ type AttributeTarget = strict enum {
 ///   extended attribute) before publishing the object or attribute to concurrent readers
 ///   (`ReadAttribute`).
 closed protocol RemoteVolume {
+    /// Allocates between `1` and `count` unused object IDs for the remote volume.
+    ///
+    /// Returned IDs are leased to this connection until consumed by an `Operation::Insert`
+    /// `ObjectKeyData::Object` FIFO mutation or released when the volume closes. Returns:
+    /// - `ZX_ERR_INVALID_ARGS` if `count == 0` or `count > MAX_ALLOCATE_OBJECT_IDS`.
+    /// - `ZX_ERR_ACCESS_DENIED` on read-only mounts.
+    /// - `ZX_ERR_NO_RESOURCES` if the per-volume outstanding lease cap is full.
+    /// - `ZX_ERR_NO_SPACE` if no object ID can be allocated (e.g. exhausted 32-bit space or
+    ///   out of space rolling the encrypted object-ID cipher).
+    /// - `ZX_ERR_BAD_STATE` if the volume is closing/closed or the journal is terminated.
+    strict AllocateObjectIds(struct {
+        count uint32;
+    }) -> (struct {
+        object_ids vector<uint64>:MAX_ALLOCATE_OBJECT_IDS;
+    }) error zx.Status;
+
     /// Returns a pager-backed VMO handle for the primary data attribute (`AttributeId::DATA`)
     /// of regular file `object_id`.
     ///

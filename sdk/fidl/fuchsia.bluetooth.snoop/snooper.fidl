@@ -8,7 +8,7 @@ using fuchsia.io as io;
 using zx;
 
 /// HCI packet format
-/// Defined by the Core Specification (v5.4: Vol 4, Part E, Sec 5.4)
+/// Defined by Core Spec v5.4, Vol 4, Part E, Section 5.4
 type PacketFormat = flexible enum {
     /// Command sent to the controller from the host.
     COMMAND = 1;

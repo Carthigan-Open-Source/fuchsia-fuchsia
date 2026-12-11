@@ -55,12 +55,6 @@ pub fn dispatch_syscall(
     syscall: &Syscall,
 ) -> Result<SyscallResult, Errno> {
     use starnix_core::bpf::syscalls::sys_bpf;
-    use starnix_core::mm::syscalls::{
-        sys_brk, sys_futex, sys_get_robust_list, sys_madvise, sys_membarrier, sys_mincore,
-        sys_mlock, sys_mlock2, sys_mlockall, sys_mmap, sys_mprotect, sys_mremap, sys_msync,
-        sys_munlock, sys_munlockall, sys_munmap, sys_process_madvise, sys_process_mrelease,
-        sys_process_vm_readv, sys_process_vm_writev, sys_set_robust_list,
-    };
     use starnix_core::signals::syscalls::{
         sys_kill, sys_pidfd_send_signal, sys_restart_syscall, sys_rt_sigaction, sys_rt_sigpending,
         sys_rt_sigprocmask, sys_rt_sigqueueinfo, sys_rt_sigreturn, sys_rt_sigsuspend,
@@ -118,6 +112,12 @@ pub fn dispatch_syscall(
     use starnix_modules_syscalls::misc::{
         sys_delete_module, sys_getrandom, sys_personality, sys_sched_yield, sys_setdomainname,
         sys_sethostname, sys_sysinfo, sys_uname, sys_unknown,
+    };
+    use starnix_modules_syscalls::mm::{
+        sys_brk, sys_futex, sys_get_robust_list, sys_madvise, sys_membarrier, sys_mincore,
+        sys_mlock, sys_mlock2, sys_mlockall, sys_mmap, sys_mprotect, sys_mremap, sys_msync,
+        sys_munlock, sys_munlockall, sys_munmap, sys_process_madvise, sys_process_mrelease,
+        sys_process_vm_readv, sys_process_vm_writev, sys_set_robust_list,
     };
     use starnix_modules_syscalls::reboot::sys_reboot;
     use starnix_modules_userfaultfd::syscalls::sys_userfaultfd;

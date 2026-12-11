@@ -11,6 +11,62 @@ use futures::future::{self, MaybeDone, TryFutureExt};
 use zx_status;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum CustomErrorEnum {
+    ErrFoo,
+    #[doc(hidden)]
+    __SourceBreaking {
+        unknown_ordinal: u32,
+    },
+}
+
+/// Pattern that matches an unknown `CustomErrorEnum` member.
+#[macro_export]
+macro_rules! CustomErrorEnumUnknown {
+    () => {
+        _
+    };
+}
+
+impl CustomErrorEnum {
+    #[inline]
+    pub fn from_primitive(prim: u32) -> Option<Self> {
+        match prim {
+            1 => Some(Self::ErrFoo),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn from_primitive_allow_unknown(prim: u32) -> Self {
+        match prim {
+            1 => Self::ErrFoo,
+            unknown_ordinal => Self::__SourceBreaking { unknown_ordinal },
+        }
+    }
+
+    #[inline]
+    pub fn unknown() -> Self {
+        Self::__SourceBreaking { unknown_ordinal: 0xffffffff }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> u32 {
+        match self {
+            Self::ErrFoo => 1,
+            Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
+        }
+    }
+
+    #[inline]
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Self::__SourceBreaking { unknown_ordinal: _ } => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(u32)]
 pub enum ErrorEnum {
     ErrFoo = 1,
@@ -30,6 +86,115 @@ impl ErrorEnum {
     #[inline]
     pub const fn into_primitive(self) -> u32 {
         self as u32
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum FlexibleErrorEnum {
+    ErrFoo,
+    ErrBar,
+    #[doc(hidden)]
+    __SourceBreaking {
+        unknown_ordinal: u32,
+    },
+}
+
+/// Pattern that matches an unknown `FlexibleErrorEnum` member.
+#[macro_export]
+macro_rules! FlexibleErrorEnumUnknown {
+    () => {
+        _
+    };
+}
+
+impl FlexibleErrorEnum {
+    #[inline]
+    pub fn from_primitive(prim: u32) -> Option<Self> {
+        match prim {
+            1 => Some(Self::ErrFoo),
+            2 => Some(Self::ErrBar),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn from_primitive_allow_unknown(prim: u32) -> Self {
+        match prim {
+            1 => Self::ErrFoo,
+            2 => Self::ErrBar,
+            unknown_ordinal => Self::__SourceBreaking { unknown_ordinal },
+        }
+    }
+
+    #[inline]
+    pub fn unknown() -> Self {
+        Self::__SourceBreaking { unknown_ordinal: 0xffffffff }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> u32 {
+        match self {
+            Self::ErrFoo => 1,
+            Self::ErrBar => 2,
+            Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
+        }
+    }
+
+    #[inline]
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Self::__SourceBreaking { unknown_ordinal: _ } => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+    #[doc(hidden)]
+    __SourceBreaking { unknown_ordinal: u32 },
+}
+
+/// Pattern that matches an unknown `WithErrorSyntaxErrorAsEmptyFlexibleEnumError` member.
+#[macro_export]
+macro_rules! WithErrorSyntaxErrorAsEmptyFlexibleEnumErrorUnknown {
+    () => {
+        _
+    };
+}
+
+impl WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+    #[inline]
+    pub fn from_primitive(prim: u32) -> Option<Self> {
+        match prim {
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn from_primitive_allow_unknown(prim: u32) -> Self {
+        match prim {
+            unknown_ordinal => Self::__SourceBreaking { unknown_ordinal },
+        }
+    }
+
+    #[inline]
+    pub fn unknown() -> Self {
+        Self::__SourceBreaking { unknown_ordinal: 0xffffffff }
+    }
+
+    #[inline]
+    pub const fn into_primitive(self) -> u32 {
+        match self {
+            Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
+        }
+    }
+
+    #[inline]
+    pub fn is_unknown(&self) -> bool {
+        match self {
+            Self::__SourceBreaking { unknown_ordinal: _ } => true,
+        }
     }
 }
 
@@ -235,7 +400,11 @@ pub mod method_with_union_ordinals {
     pub const UNION_METHOD: u64 = 0x393e7f5b2b821218;
 }
 
+pub mod platform_client_ordinals {}
+
 pub mod platform_server__ordinals {}
+
+pub mod platform_server_and_external_client_ordinals {}
 
 pub mod with_and_without_request_response_ordinals {
     pub const NO_REQUEST_NO_RESPONSE: u64 = 0x4b212a6c8c5f7bab;
@@ -252,7 +421,12 @@ pub mod with_error_syntax_ordinals {
     pub const RESPONSE_AS_STRUCT: u64 = 0x3b902a6d8d24693;
     pub const ERROR_AS_PRIMITIVE: u64 = 0x602fd6bd920135e7;
     pub const ERROR_AS_ENUM: u64 = 0x4c371e1673212f43;
+    pub const ERROR_AS_FLEXIBLE_ENUM: u64 = 0x1668af84148e53f3;
+    pub const ERROR_AS_EMPTY_FLEXIBLE_ENUM: u64 = 0x3e805a0e145a83a8;
+    pub const ERROR_AS_GENERATED_NAME_ENUM: u64 = 0x37662f7991c83477;
     pub const HANDLE_IN_RESULT: u64 = 0x13092c5b835b0cbf;
+    pub const RESOURCE_TABLE_IN_RESULT: u64 = 0x72fa0d9fa32b06bf;
+    pub const RESOURCE_UNION_IN_RESULT: u64 = 0x3c18f55fcc7300a6;
 }
 
 pub mod with_protocol_ends_ordinals {
@@ -261,8 +435,81 @@ pub mod with_protocol_ends_ordinals {
     pub const STRUCT_CONTAINING_ENDS: u64 = 0x3893f0baad26f5d5;
 }
 
+pub mod with_selector_ordinals {
+    pub const FULL_SELECTOR: u64 = 0x7604c6d8abb59ac8;
+    pub const SHORT_SELECTOR: u64 = 0x42066c4c75686d78;
+}
+
 mod internal {
     use super::*;
+    unsafe impl fidl::encoding::TypeMarker for CustomErrorEnum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<u32>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<u32>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            false
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for CustomErrorEnum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for CustomErrorEnum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for CustomErrorEnum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::unknown()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u32>(offset);
+
+            *self = Self::from_primitive_allow_unknown(prim);
+            Ok(())
+        }
+    }
     unsafe impl fidl::encoding::TypeMarker for ErrorEnum {
         type Owned = Self;
 
@@ -326,6 +573,144 @@ mod internal {
             let prim = decoder.read_num::<u32>(offset);
 
             *self = Self::from_primitive(prim).ok_or(fidl::Error::InvalidEnumValue)?;
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for FlexibleErrorEnum {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<u32>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<u32>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            false
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for FlexibleErrorEnum {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for FlexibleErrorEnum
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D> for FlexibleErrorEnum {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::unknown()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u32>(offset);
+
+            *self = Self::from_primitive_allow_unknown(prim);
+            Ok(())
+        }
+    }
+    unsafe impl fidl::encoding::TypeMarker for WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+        type Owned = Self;
+
+        #[inline(always)]
+        fn inline_align(_context: fidl::encoding::Context) -> usize {
+            std::mem::align_of::<u32>()
+        }
+
+        #[inline(always)]
+        fn inline_size(_context: fidl::encoding::Context) -> usize {
+            std::mem::size_of::<u32>()
+        }
+
+        #[inline(always)]
+        fn encode_is_copy() -> bool {
+            false
+        }
+
+        #[inline(always)]
+        fn decode_is_copy() -> bool {
+            false
+        }
+    }
+
+    impl fidl::encoding::ValueTypeMarker for WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+        type Borrowed<'a> = Self;
+        #[inline(always)]
+        fn borrow(value: &<Self as fidl::encoding::TypeMarker>::Owned) -> Self::Borrowed<'_> {
+            *value
+        }
+    }
+
+    unsafe impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Encode<Self, D>
+        for WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    {
+        #[inline]
+        unsafe fn encode(
+            self,
+            encoder: &mut fidl::encoding::Encoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            encoder.debug_check_bounds::<Self>(offset);
+            encoder.write_num(self.into_primitive(), offset);
+            Ok(())
+        }
+    }
+
+    impl<D: fidl::encoding::ResourceDialect> fidl::encoding::Decode<Self, D>
+        for WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    {
+        #[inline(always)]
+        fn new_empty() -> Self {
+            Self::unknown()
+        }
+
+        #[inline]
+        unsafe fn decode(
+            &mut self,
+            decoder: &mut fidl::encoding::Decoder<'_, D>,
+            offset: usize,
+            _depth: fidl::encoding::Depth,
+        ) -> fidl::Result<()> {
+            decoder.debug_check_bounds::<Self>(offset);
+            let prim = decoder.read_num::<u32>(offset);
+
+            *self = Self::from_primitive_allow_unknown(prim);
             Ok(())
         }
     }

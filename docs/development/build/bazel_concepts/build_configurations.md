@@ -368,14 +368,17 @@ transitions:
       `//build/config:default_variant_executable_deps`.
 
 4. **Starlark Transitions**:
-   - When a specific binary or test must opt out of instrumentation or variant
-     toolchains (such as bootloaders, compatibility tests, or uninstrumented
-     companion binaries), target wrapper macros (`fx_cc_binary`)
-     apply Starlark transitions using `disable_instrumentation` or
-     `transitive_features` from `@fuchsia_rules_common//:transition_utils.bzl`.
-   - The transition modifies `--features` across the target and its dependency
-     subtree, producing an isolated configuration with consistent compilation
-     and linking flags.
+
+    - When a specific binary or test must opt out of instrumentation or variant
+      toolchains (such as bootloaders, compatibility tests, or uninstrumented
+      companion binaries), target wrapper macros (`fx_cc_binary`,
+      `rustc_binary`) apply Starlark transitions (via
+      `@fuchsia_rules_common//:transition_utils.bzl`) when
+      `exclude_toolchain_tags` or `disable_instrumentation` is set.
+    - The transition modifies `--features` and
+      `--@fuchsia_rules_common//build_flags:enabled_features` across the target
+      and its dependency subtree, producing an isolated configuration with
+      consistent compilation and linking flags.
 
 [bazel-example-project]: https://github.com/digit-google/bazel-experiments/tree/main/pic-vs-pie/transitions-5
 [bazel-fragments]: https://bazel.build/rules/lib/starlark-configuration-fragment

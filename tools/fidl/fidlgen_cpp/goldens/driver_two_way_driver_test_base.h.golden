@@ -22,6 +22,28 @@ class TestBase<::test_drivertwoway::TwoWay> : public ::fdf::Server<::test_driver
     NotImplemented_("Add", completer);
   }
 };
+
+template <>
+class TestBase<::test_drivertwoway::DiscoverableDriverProtocol> : public ::fdf::Server<::test_drivertwoway::DiscoverableDriverProtocol> {
+ public:
+  virtual ~TestBase<::test_drivertwoway::DiscoverableDriverProtocol>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+  virtual void Add(AddRequest& request,
+                   AddCompleter::Sync& completer) override {
+    NotImplemented_("Add", completer);
+  }
+};
+
+template <>
+class TestBase<::test_drivertwoway::DriverComposesChannel> : public ::fdf::Server<::test_drivertwoway::DriverComposesChannel> {
+ public:
+  virtual ~TestBase<::test_drivertwoway::DriverComposesChannel>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+  virtual void Echo(EchoRequest& request,
+                    EchoCompleter::Sync& completer) override {
+    NotImplemented_("Echo", completer);
+  }
+};
 #pragma clang diagnostic pop
 
 }  // namespace testing

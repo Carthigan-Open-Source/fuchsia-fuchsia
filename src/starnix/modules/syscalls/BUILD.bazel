@@ -23,6 +23,7 @@ rustc_library(
     srcs = [
         "lib.rs",
         "misc.rs",
+        "mm.rs",
         "reboot.rs",
     ],
     crate_name = "starnix_modules_syscalls",
@@ -35,6 +36,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
         "//sdk/rust/zx",
         "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-runtime",
         "//src/starnix/kernel/core",
         "//src/starnix/lib/linux_uapi",
         "//src/starnix/lib/starnix_crypto",
@@ -59,6 +61,9 @@ rustc_test(
         "hwasan",
     ],
     lint_config = "//src/starnix/build:kernel_library_config",
+    deps = [
+        "//src/lib/fuchsia",
+    ],
 )
 
 fx_packaged_binary(

@@ -72,6 +72,9 @@ class MockProcessHandle : public ProcessHandle {
   void set_on_suspend(fit::function<void(zx_koid_t)> cb) { *on_suspend_ = std::move(cb); }
   void set_on_resume(fit::function<void(zx_koid_t)> cb) { *on_resume_ = std::move(cb); }
   void set_on_kill(fit::function<void()> cb) { *on_kill_ = std::move(cb); }
+  void set_on_save_minidump(fit::function<void(const std::vector<DebuggedThread*>&)> cb) {
+    *on_save_minidump_ = std::move(cb);
+  }
   void set_suspend_fails(bool fails) { *suspend_fails_ = fails; }
   void set_supports_suspend_time_thread_discovery(bool supports) {
     *supports_suspend_time_thread_discovery_ = supports;
@@ -80,6 +83,7 @@ class MockProcessHandle : public ProcessHandle {
   // ProcessHandle implementation.
   const NativeProcessHandle& GetNativeHandle() const override { return null_handle_; }
   NativeProcessHandle& GetNativeHandle() override { return null_handle_; }
+  std::unique_ptr<ProcessHandle> Duplicate() const override;
   zx_koid_t GetKoid() const override { return process_koid_; }
   std::string GetName() const override { return name_; }
   std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const override;
@@ -136,6 +140,8 @@ class MockProcessHandle : public ProcessHandle {
   std::shared_ptr<fit::function<void(zx_koid_t)>> on_resume_ =
       std::make_shared<fit::function<void(zx_koid_t)>>();
   std::shared_ptr<fit::function<void()>> on_kill_ = std::make_shared<fit::function<void()>>();
+  std::shared_ptr<fit::function<void(const std::vector<DebuggedThread*>&)>> on_save_minidump_ =
+      std::make_shared<fit::function<void(const std::vector<DebuggedThread*>&)>>();
   std::shared_ptr<bool> suspend_fails_ = std::make_shared<bool>(false);
   std::shared_ptr<bool> supports_suspend_time_thread_discovery_ = std::make_shared<bool>(true);
 };

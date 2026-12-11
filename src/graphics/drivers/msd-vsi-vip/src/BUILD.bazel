@@ -66,7 +66,6 @@ fx_cc_library(
         "//src/graphics/magma/lib/magma_service/util:address_space",
         "//src/graphics/magma/lib/magma_service/util:mapped_batch",
         "//src/graphics/magma/lib/magma_service/util:registers",
-        "//src/graphics/magma/lib/magma_service/util:ringbuffer",
         "//zircon/system/ulib/fbl",
     ] + select({
         "@platforms//os:fuchsia": ["//src/graphics/magma/lib/magma/platform/zircon:device_dfv2"],
@@ -79,6 +78,7 @@ fx_cc_library(
         "//src/graphics/drivers/msd-vsi-vip/include",
         "//src/graphics/magma:msd",
         "//src/graphics/magma/lib/magma/util:short_macros",
+        "//src/graphics/magma/lib/magma_service/util:ringbuffer",
         "//zircon/system/ulib/hwreg",
     ],
     alwayslink = True,

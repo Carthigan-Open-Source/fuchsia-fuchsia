@@ -116,9 +116,12 @@ impl ListenerNotifier for UnconnectedSocketData {
             }
             AcceptQueueChange::ConnectionRemoved { is_empty } => {
                 if is_empty {
-                    zx_socket
-                        .signal_peer(ZXSIO_SIGNAL_INCOMING, zx::Signals::NONE)
-                        .expect("failed to signal for available connections");
+                    // NOTE: The peer may already be closed if the accept queue
+                    // is closed while the stack is being torn down.
+                    match zx_socket.signal_peer(ZXSIO_SIGNAL_INCOMING, zx::Signals::NONE) {
+                        Ok(()) | Err(zx::Status::PEER_CLOSED) => {}
+                        Err(e) => panic!("failed to signal for available connections: {e:?}"),
+                    }
                 }
             }
         }

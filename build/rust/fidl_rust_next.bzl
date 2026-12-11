@@ -30,6 +30,7 @@ fidl_rust_next_allowlist = [
     "//src/lib/fuchsia-component:__subpackages__",
     "//src/power:__subpackages__",
     "//src/tests/fidl/conformance_suite:__subpackages__",
+    "//src/tests/fidl/dynsuite:__subpackages__",
     "//src/ui/input:__subpackages__",
     "//src/ui/lib/input_pipeline:__subpackages__",
     "//src/ui/tools/print-input-report:__subpackages__",

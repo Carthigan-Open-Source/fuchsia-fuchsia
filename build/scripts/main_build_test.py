@@ -1965,6 +1965,23 @@ class BuildInvocationTest(MainBuildTestBase):
             "-XX:UseAVX=2",
         )
 
+    def test_configured_env_forwards_luci_auth_vars(self) -> None:
+        """Verifies LUCI auth vars are forwarded when present without CIPD_CACHE_DIR."""
+        vars_to_check = {
+            "LUCI_AUTH_CREDENTIAL_HELPER": "/usr/bin/sso-cred-helper",
+            "LUCI_CONTEXT": "/tmp/luci_context.json",
+        }
+        context_absent = self.create_context(env={})
+        for key in vars_to_check:
+            self.assertNotIn(key, context_absent.configured_env)
+
+        context_present = self.create_context(
+            env={**vars_to_check, "CIPD_CACHE_DIR": "/tmp/cipd_cache"}
+        )
+        for key, value in vars_to_check.items():
+            self.assertEqual(context_present.configured_env[key], value)
+        self.assertNotIn("CIPD_CACHE_DIR", context_present.configured_env)
+
     def test_ephemeral_env_ignores_empty_logdir(self) -> None:
         """Verifies that empty FX_BUILD_LOGDIR is ignored rather than resolving to CWD."""
         context = self.create_context()

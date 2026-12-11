@@ -21,7 +21,6 @@ rustc_binary(
     name = "bin",
     srcs = [
         "src/config.rs",
-        "src/health.rs",
         "src/inspect.rs",
         "src/main.rs",
     ],
@@ -32,9 +31,9 @@ rustc_binary(
     edition = "2024",
     deps = [
         "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_rust",
-        "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust",
         "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust",
         "//sdk/rust/zx",
+        "//src/devices/usb/lib/usb-diagnostics",
         "//src/devices/usb/lib/usb-peripheral-descriptors",
         "//src/lib/diagnostics/reader/rust:lib",
         "//src/lib/fidl/rust/fidl",
@@ -42,7 +41,6 @@ rustc_binary(
         "//src/lib/fuchsia-component",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
-        "//third_party/rust_crates/vendor:chrono",
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
     ],

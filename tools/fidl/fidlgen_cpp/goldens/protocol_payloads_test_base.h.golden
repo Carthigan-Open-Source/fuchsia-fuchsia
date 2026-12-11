@@ -41,6 +41,10 @@ class TestBase<::test_protocolpayloads::MainProtocol> : public ::fidl::Server<::
                                     TwoWayLocalWithErrorCompleter::Sync& completer) {
     NotImplemented_("TwoWayLocalWithError", completer);
   }
+  virtual void TwoWayAliasWithError(TwoWayAliasWithErrorRequest& request,
+                                    TwoWayAliasWithErrorCompleter::Sync& completer) {
+    NotImplemented_("TwoWayAliasWithError", completer);
+  }
   virtual void OneWayImport(OneWayImportRequest& request,
                             OneWayImportCompleter::Sync& completer) {
     NotImplemented_("OneWayImport", completer);

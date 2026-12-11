@@ -101,6 +101,10 @@ fuchsia_cc_driver("nand-driver") {
 fuchsia_driver_component("nand-component") {
   component_name = "nand"
   dml_label = ":nand-dml"
+  visibility = [
+    ":*",
+    "//src/devices/nand/drivers/ram-nand:*",
+  ]
   deps = [
     ":nand-bind",
     ":nand-driver",

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use bt_a2dp::media_task::MediaTaskError;
+use core::task::{Context, Poll};
 use fidl_fuchsia_media::PcmFormat2;
 use fuchsia_async as fasync;
 use fuchsia_audio_device::AudioStreamItem;
@@ -11,7 +12,6 @@ use fuchsia_inspect as inspect;
 use fuchsia_inspect_derive::Inspect;
 use futures::FutureExt;
 use futures::stream::FusedStream;
-use futures::task::{Context, Poll};
 use std::pin::Pin;
 use zx;
 

@@ -9,9 +9,12 @@
 #include <fidl/fuchsia.hardware.clockimpl/cpp/driver/fidl.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/resource-vote/cpp/node-start-tracker.h>
 #include <lib/driver/resource-vote/cpp/vote-set.h>
+#include <lib/fit/function.h>
 #include <lib/power/state_recorder/cpp/inspect_buffer.h>
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -21,6 +24,26 @@ using ByteBuffer = power_observability::internal::TimestampedBuffer<uint8_t>;
 using BitBuffer = power_observability::internal::TimestampedBuffer<bool>;
 
 class ClockDriver;
+
+// Per-clock-id vote state shared by all `ClockDevice`s with the same clock id.
+//
+// `BoolVoteSet` plans are invalidated by any intervening `Commit()` or `Abandon()`, so vote
+// operations that may trigger an asynchronous `ClockImpl.Enable`/`Disable` call are serialized
+// through this queue. Only accessed on the driver's synchronized dispatcher.
+struct ClockVoteState {
+  explicit ClockVoteState(std::string resource_name) : votes(std::move(resource_name)) {}
+
+  void Enqueue(fit::closure op);
+  void BeginTransition();
+  void EndTransition();
+  void Drain();
+
+  fdf_resource_vote::BoolVoteSet votes;
+  bool transition_in_flight = false;
+  bool draining = false;
+  bool shutting_down = false;
+  std::deque<fit::closure> pending_ops;
+};
 
 // Fronts one clock for one consumer node. Every connection gets its own server object owning a
 // vote in the clock's `BoolVoteSet` (shared by all `ClockDevice`s with the same clock id), and
@@ -35,7 +58,7 @@ class ClockDevice {
 
   explicit ClockDevice(const std::shared_ptr<ByteBuffer>& inspect_rate_buffer,
                        const std::shared_ptr<BitBuffer>& inspect_enable_buffer, ClockDriver* parent,
-                       fdf_resource_vote::BoolVoteSet& votes, uint32_t id, std::string_view name);
+                       ClockVoteState& vote_state, uint32_t id, std::string_view name);
 
   ~ClockDevice();
 
@@ -45,14 +68,13 @@ class ClockDevice {
                    const fidl::ClientEnd<fuchsia_driver_framework::Node>& parent,
                    bool report_initial_conditions);
 
-  bool pending_driver() const;
   std::string_view child_name() const;
+  void ReleaseLeftovers(zx::time_monotonic arm_time);
+
+  void Shutdown();
 
  private:
   class Connection;
-
-  void WaitForDriverCompleted(
-      fidl::WireUnownedResult<fuchsia_driver_framework::NodeController::WaitForDriver>& result);
 
   // Binds a new connection whose vote is attributed to `node_key`.
   void Bind(async_dispatcher_t* dispatcher,
@@ -60,8 +82,9 @@ class ClockDevice {
             fdf_resource_vote::CloseBehavior close_behavior);
   void OnConnectionClosed(Connection* connection);
 
-  // Turns the clock on or off in the clock impl. Called only on aggregate edges.
-  zx_status_t SetHardwareEnabled(bool enabled);
+  // Turns the clock on or off in the clock impl. Called only on aggregate edges while holding
+  // the per-clock transition slot in `vote_state_`.
+  void SetHardwareEnabled(bool enabled, fit::callback<void(zx_status_t)> callback);
 
   // fuchsia.hardware.clock/Clock protocol implementation, on behalf of a connection.
   void Enable(const fdf_resource_vote::Vote& vote, ClockServer::EnableCompleter::Sync& completer);
@@ -85,18 +108,20 @@ class ClockDevice {
   std::shared_ptr<BitBuffer> inspect_enable_buffer_;
   ClockDriver* parent_;
   // Owned by `parent_`, which outlives this device.
-  fdf_resource_vote::BoolVoteSet& votes_;
-  fdf::WireClient<fuchsia_hardware_clockimpl::ClockImpl> clock_impl_;
+  ClockVoteState& vote_state_;
   const uint32_t id_;
-  fidl::WireClient<fuchsia_driver_framework::NodeController> child_node_;
   std::string name_;
 
   std::string child_name_;
-  bool pending_driver_ = true;
 
   std::unordered_map<Connection*, std::unique_ptr<Connection>> connections_;
-  // Destroyed before `connections_`. Destroying a binding does not run its close handler, so
-  // votes are not orphaned (or released) when the driver is torn down.
+  // Destroyed before `connections_` so pending `.Then(...)` callbacks cannot touch torn-down
+  // connections, and after `bindings_` so server completers in dropped callbacks observe unbind.
+  fdf::WireClient<fuchsia_hardware_clockimpl::ClockImpl> clock_impl_;
+  // Unbound explicitly in `ClockDriver::Stop()` via `Shutdown()` (`RemoveAll()`) before
+  // pending vote operations are dropped, and destroyed before `clock_impl_` and `connections_`.
+  // Removing or destroying bindings suppresses their close handlers, so shutdown neither
+  // releases debug votes nor orphans live votes.
   fidl::ServerBindingGroup<fuchsia_hardware_clock::Clock> bindings_;
 };
 
@@ -114,7 +139,7 @@ class ClockDriver : public fdf::DriverBase2 {
 
   zx::result<> Start(fdf::DriverContext context) override;
 
-  void CheckIfReady();
+  void Stop(fdf::StopCompleter completer) override;
 
   fpromise::promise<inspect::Inspector> PowerObservabilityInspectCallback();
 
@@ -124,6 +149,17 @@ class ClockDriver : public fdf::DriverBase2 {
 
   // Returns the votes on `clock_id`, or nullptr if there are none. For tests.
   fdf_resource_vote::BoolVoteSet* GetVotesForTesting(uint32_t clock_id);
+
+  // Returns the number of queued vote operations on `clock_id`. For tests.
+  size_t PendingVoteOpsForTesting(uint32_t clock_id);
+
+  // Returns whether `clock_id` has an in-flight hardware transition or queued vote operations.
+  // For tests.
+  bool HasActiveVoteOpsForTesting(uint32_t clock_id);
+
+  const inspect::Inspector& inspector() const { return component_inspector_->inspector(); }
+
+  fdf_resource_vote::NodeStartTracker& start_tracker() { return *start_tracker_; }
 
  protected:
  private:
@@ -148,18 +184,19 @@ class ClockDriver : public fdf::DriverBase2 {
   const std::shared_ptr<BitBuffer>& GetOrCreateEnableBuffer(uint32_t clock_id);
 
   // Returns the votes on `clock_id`, creating them (and their inspect node) if needed.
-  fdf_resource_vote::BoolVoteSet& GetOrCreateVotes(uint32_t clock_id);
+  ClockVoteState& GetOrCreateVotes(uint32_t clock_id);
 
   std::unordered_map<uint32_t, std::shared_ptr<ByteBuffer>> inspect_rate_buffers_;
   std::unordered_map<uint32_t, std::shared_ptr<BitBuffer>> inspect_enable_buffers_;
   std::unordered_map<uint32_t, std::string> id_to_name_;
+  std::unordered_map<uint64_t, uint8_t> rate_to_index_table_;
 
   // Parent of the per-clock vote inspect nodes. Declared before `clock_votes_` so that it
   // outlives them.
   inspect::Node clock_votes_node_;
   // Votes per clock id, shared by all `ClockDevice`s for that clock id. Declared before
   // `clock_devices_` so that it outlives them.
-  std::map<uint32_t, std::unique_ptr<fdf_resource_vote::BoolVoteSet>> clock_votes_;
+  std::map<uint32_t, std::unique_ptr<ClockVoteState>> clock_votes_;
   // The number of `ClockImpl.Enable` calls that the boot hold of each clock id accounts for: the
   // net number of `Enable` init steps (which may be more than one), or 1 for a clock that was
   // claimed because the clock impl reported it enabled. Releasing a boot hold must send this many
@@ -168,8 +205,8 @@ class ClockDriver : public fdf::DriverBase2 {
 
   std::vector<std::unique_ptr<ClockDevice>> clock_devices_;
   std::optional<inspect::ComponentInspector> component_inspector_;
+  std::unique_ptr<fdf_resource_vote::NodeStartTracker> start_tracker_;
   fidl::ClientEnd<fuchsia_driver_framework::NodeController> clock_init_child_node_;
-  std::unordered_map<uint64_t, uint8_t> rate_to_index_table_;
 };
 
 #endif  // SRC_DEVICES_CLOCK_DRIVERS_CLOCK_CLOCK_H_

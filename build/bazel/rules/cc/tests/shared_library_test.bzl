@@ -156,6 +156,73 @@ cc_shared_library_transitive_features_test = analysistest.make(
           "forwards the transitioned File and runfiles directly and preserves providers.",
 )
 
+def _shared_library_gn_outputs_novariant_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    pkg_prefix = target.label.package + "/"
+
+    expected_dir = ctx.attr.expected_dir
+    base_dir = expected_dir.removesuffix(".novariant")
+    expected_mappings = {
+        expected_dir + "/" + rel: base_dir + "/" + rel
+        for rel in ctx.attr.expected_relative_outputs
+    }
+    actual_outputs = sorted([
+        f.short_path.removeprefix(pkg_prefix)
+        for f in target[DefaultInfo].files.to_list()
+    ])
+    asserts.equals(env, sorted(expected_mappings.keys()), actual_outputs)
+
+    # Every output must be a symlink to the corresponding file built in the
+    # transitioned (variant-stripped) configuration rather than the outer
+    # `asan` config.
+    symlink_actions = [
+        action
+        for action in analysistest.target_actions(env)
+        if action.mnemonic == "Symlink"
+    ]
+    asserts.equals(env, len(expected_mappings), len(symlink_actions))
+    actual_mappings = {}
+    for action in symlink_actions:
+        inputs = action.inputs.to_list()
+        outputs = action.outputs.to_list()
+        asserts.equals(env, 1, len(inputs))
+        asserts.equals(env, 1, len(outputs))
+        if inputs and outputs:
+            actual_mappings[outputs[0].short_path.removeprefix(pkg_prefix)] = (
+                inputs[0].short_path.removeprefix(pkg_prefix)
+            )
+            asserts.true(
+                env,
+                inputs[0].root.path != ctx.bin_dir.path,
+                "Expected transitioned input root distinct from {}, got {}.".format(
+                    ctx.bin_dir.path,
+                    inputs[0].root.path,
+                ),
+            )
+    asserts.equals(env, expected_mappings, actual_mappings)
+
+    return _end_or_fail_build(env)
+
+shared_library_gn_outputs_novariant_test = analysistest.make(
+    _shared_library_gn_outputs_novariant_test_impl,
+    doc = "Checks that `<name>.novariant` from `shared_library_gn_outputs()` strips active variant features and exposes all four GN outputs under `<name>.novariant/`.",
+    attrs = {
+        "expected_dir": attr.string(
+            doc = "Package-relative directory name of the `.novariant` target.",
+            mandatory = True,
+        ),
+        "expected_relative_outputs": attr.string_list(
+            doc = "Expected output paths relative to `expected_dir`.",
+            mandatory = True,
+        ),
+    },
+    config_settings = {
+        "//command_line_option:features": ["asan"],
+        str(Label("@fuchsia_rules_common//build_flags:enabled_features")): ["asan"],
+    },
+)
+
 def _verify_elf_dt_needed_impl(ctx):
     stamp = ctx.actions.declare_file(ctx.label.name + ".stamp")
     checks = [

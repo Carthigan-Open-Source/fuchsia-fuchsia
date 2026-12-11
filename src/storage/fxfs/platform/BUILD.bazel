@@ -151,7 +151,7 @@ rustc_library(
         "//src/storage/crypt/fxfs/common:lib",
         "//src/storage/fxfs/crypto/insecure",
         "//src/storage/lib/blob_pager_and_verifier",
-        "//src/storage/lib/block_server",
+        "//src/storage/lib/block_server:block_server_testing",
     ],
 )
 

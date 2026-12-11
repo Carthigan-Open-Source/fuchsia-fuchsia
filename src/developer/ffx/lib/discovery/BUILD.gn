@@ -60,7 +60,6 @@ if (is_host) {
       ":*",
       "//src/developer/ffx/*",
       "//src/developer/fuchsia-controller:*",
-      "//tools/funnel:*",
     ]
     deps = [
       "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_common",

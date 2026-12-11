@@ -9,10 +9,8 @@
 #include <fidl/fuchsia.hardware.tee/cpp/fidl.h>
 #include <fidl/fuchsia.tee.manager/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
-#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/mmio/cpp/mmio-pinned-buffer.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
-#include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/fit/function.h>
 #include <lib/zircon-internal/thread_annotations.h>
@@ -24,6 +22,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <set>
 #include <thread>
 
 #include <ddktl/device.h>
@@ -122,6 +121,9 @@ class OpteeController : public OpteeControllerBase,
                         public fidl::WireServer<fuchsia_hardware_tee::DeviceConnector>,
                         public fidl::WireServer<fuchsia_tee::DeviceInfo> {
  public:
+  static constexpr char kDeviceConnectorChildName[] = "device-connector";
+  static constexpr char kDriverConnectorChildName[] = "driver-connector";
+
   explicit OpteeController(zx_device_t* parent)
       : DeviceType(parent), loop_(&kAsyncLoopConfigNeverAttachToThread) {}
 
@@ -178,10 +180,14 @@ class OpteeController : public OpteeControllerBase,
   }
 
  private:
+  class DeviceConnectorDevice;
+  class DriverConnectorDevice;
+
   static constexpr fuchsia_tee::wire::Uuid kOpteeOsUuid = {
       0x486178E0, 0xE7F8, 0x11E3, {0xBC, 0x5E, 0x00, 0x02, 0xA5, 0xD5, 0xC5, 0x1B}};
 
-  zx_status_t InitThreadPools();
+  zx_status_t AddServiceChildren();
+  zx_status_t InitMetadataAndThreadPools();
   void ShutdownLoops() __TA_EXCLUDES(client_binding_lock_);
   zx_status_t SetProfileByRole(thrd_t& thr, const std::string& role);
   zx_status_t CreateThreadPool(async::Loop* loop, uint32_t thread_count, const std::string& role);
@@ -193,6 +199,10 @@ class OpteeController : public OpteeControllerBase,
   zx_status_t ExchangeCapabilities();
   zx_status_t InitializeSharedMemory();
   zx_status_t DiscoverSharedMemoryConfig(zx_paddr_t* out_start_addr, size_t* out_size);
+
+  void ConnectToDriverApplication(Uuid application_uuid,
+                                  fidl::ServerEnd<fuchsia_tee::Application> application_request)
+      __TA_EXCLUDES(client_binding_lock_);
 
   zx_status_t ConnectToApplicationInternal(
       Uuid application_uuid, fidl::ClientEnd<fuchsia_tee_manager::Provider> service_provider,
@@ -215,9 +225,9 @@ class OpteeController : public OpteeControllerBase,
   async::Loop loop_;
   std::list<async::Loop> custom_loops_;
   std::map<Uuid, std::list<async::Loop>::iterator> uuid_config_;
-
-  component::OutgoingDirectory outgoing_{fdf::Dispatcher::GetCurrent()->async_dispatcher()};
-  fidl::ServerBindingGroup<fuchsia_hardware_tee::DeviceConnector> bindings_;
+  // Populated once in InitMetadataAndThreadPools() during Bind() before services are exposed,
+  // and read-only thereafter.
+  std::set<Uuid> driver_allowed_trusted_apps_;
 };
 
 }  // namespace optee
