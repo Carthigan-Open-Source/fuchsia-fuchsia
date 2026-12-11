@@ -367,7 +367,7 @@ mod tests {
     use crate::fuchsia::node::FxNode;
     use crate::fuchsia::testing::TestFixture;
     use blob_writer::BlobWriter;
-    use block_server::DeviceBlockService;
+    use block_server_testing::DeviceBlockService;
     use delivery_blob::{CompressionMode, Type1Blob};
     use fidl_fuchsia_io::UnlinkOptions;
     use fuchsia_async as fasync;
