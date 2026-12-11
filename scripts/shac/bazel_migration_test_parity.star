@@ -4,8 +4,6 @@
 
 """SHAC check validating test-parity footers and gating test drops on Test-Drop-Verified."""
 
-load("./common.star", "get_fuchsia_dir")
-
 _PARITY_FOOTER_RE = r"(?im)^(Deleted-Tests|Skipped-Dual-Tests|Renamed-Tests)\s*:"
 _TAG_RE = r"(?i)^TAG\s*[:=]\s*(.+)$"
 _BUG_RE = r"(?i)^(?:Bug|Fixed)\s*:\s*(.+)$"
@@ -347,12 +345,6 @@ def _check_renamed_tests(ctx, commit, meta):
 
 def _bazel_migration_test_parity(ctx):
     """Validates Deleted-Tests/Skipped-Dual-Tests/Renamed-Tests footers and gates test drops."""
-    fuchsia_dir = get_fuchsia_dir(ctx)
-
-    # Exclude repositories other than `fuchsia.git` (such as `vendor/*`).
-    if ctx.scm.root != fuchsia_dir:
-        return
-
     for commit in ctx.scm.commits():
         if _is_submitted_commit(commit.message):
             continue

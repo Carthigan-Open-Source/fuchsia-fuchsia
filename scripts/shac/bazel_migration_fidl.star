@@ -7,7 +7,7 @@
 These checks are only needed until the migration from GN to Bazel is complete.
 """
 
-load("./common.star", "os_exec")
+load("./common.star", "get_subrepo_prefix", "os_exec")
 
 # FIDL library migration checks:
 # 1. All the attributes in BUILD.bazel should have a mapped attribute in BUILD.gn.
@@ -627,6 +627,12 @@ def _is_target_bazel_build_file(ctx, path, meta):
 
 def _fidl_gn2bazel_migration_check(ctx):
     """Main check for FIDL migration from GN to Bazel."""
+
+    # Skip sub-repositories so sub-repository sdk/fidl/ paths are not treated as
+    # //sdk/fidl/ and do not try to read //sdk/fidl/category_lists.bzl from the
+    # sub-repository root.
+    if get_subrepo_prefix(ctx):
+        return
 
     target_files = []
 

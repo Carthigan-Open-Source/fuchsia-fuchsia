@@ -13,7 +13,7 @@ _VARS = {"fuchsia_dir": "."}
 
 _TEST_DROP_VERIFIED = {"fail_if_missing_label": "Test-Drop-Verified"}
 
-def _run(*messages, vars = _VARS):
+def _run(*messages, vars = _VARS, subdir = ""):
     return testing.run(
         _check,
         commits = [
@@ -21,6 +21,7 @@ def _run(*messages, vars = _VARS):
             for i, msg in enumerate(messages)
         ],
         vars = vars,
+        subdir = subdir,
     )
 
 def _assert_single_finding(
@@ -50,13 +51,107 @@ Change-Id: I1234567890abcdef1234567890abcdef12345678
 """)
     asserts.eq(res.findings, ())
 
-def test_non_fuchsia_repo_ignored():
+def test_subrepo_deleted_tests_requires_test_drop_verified():
     res = _run(
         """\
-[bazel_migration] //vendor/foo
+[bazel_migration] //vendor/acme/foo
 
-Deleted-Tests: //vendor/foo:dead_test
+Bug: 42012345
+Deleted-Tests: //vendor/acme/foo:dead_test (obsolete test)
 """,
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+    )
+    _assert_single_finding(
+        res,
+        [
+            "ATTESTED ESCAPE-HATCH TEST DELETION (REQUIRES Test-Drop-Verified +1)",
+            "//vendor/acme/foo:dead_test",
+            "(Bug: 42012345)",
+        ],
+        level = "warning",
+        line = 4,
+        properties = _TEST_DROP_VERIFIED,
+    )
+
+def test_subrepo_deleted_tests_forbidden_on_planter_commits():
+    res = _run(
+        """\
+[bazel_migration] //vendor/acme/foo
+
+Bug: 42012345
+Deleted-Tests: //vendor/acme/foo:dead_test
+TAG: planter
+""",
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+    )
+    _assert_single_finding(
+        res,
+        ["FORBIDDEN AGENT Deleted-Tests: FOOTER"],
+        line = 4,
+    )
+
+def test_subrepo_skipped_dual_tests_requires_test_drop_verified():
+    res = _run(
+        """\
+[bazel_migration] //vendor/acme/foo
+
+Bug: 42012345
+Skipped-Dual-Tests: //vendor/acme/foo:foo_tests (expensive suite)
+""",
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+    )
+    _assert_single_finding(
+        res,
+        [
+            "DUAL-BUILD TEST SKIPPED (REQUIRES Test-Drop-Verified +1)",
+            "//vendor/acme/foo:foo_tests",
+        ],
+        level = "notice",
+        line = 4,
+        properties = _TEST_DROP_VERIFIED,
+    )
+
+def test_subrepo_renamed_tests():
+    res = _run(
+        """\
+[bazel_migration] //vendor/acme/foo
+
+Renamed-Tests: //vendor/acme/foo:old_test -> //vendor/acme/foo:new_test
+""",
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+    )
+    asserts.eq(res.findings, ())
+
+    res_bad = _run(
+        """\
+[bazel_migration] //vendor/acme/foo
+
+Renamed-Tests: //vendor/acme/foo:old_test -> //vendor/acme/foo:new_a
+Renamed-Tests: //vendor/acme/foo:old_test -> //vendor/acme/foo:new_b
+""",
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+    )
+    _assert_single_finding(
+        res_bad,
+        ["NON-BIJECTIVE Renamed-Tests: SPLIT"],
+        line = 3,
+    )
+
+def test_subrepo_submitted_commit_ignored():
+    res = _run(
+        """\
+[bazel_migration] //vendor/acme/foo
+
+Bug: 42012345
+Deleted-Tests: //vendor/acme/foo:dead_test
+Reviewed-on: https://example.googlesource.com/c/vendor/acme/+/1
+""",
+        subdir = "vendor/acme",
         vars = {"fuchsia_dir": "../.."},
     )
     asserts.eq(res.findings, ())
