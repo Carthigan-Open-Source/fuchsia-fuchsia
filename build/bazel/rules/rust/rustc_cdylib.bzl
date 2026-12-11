@@ -177,6 +177,18 @@ def _rustc_cdylib_impl(
         fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_shared_library_link_deps"),
     )
 
+    # Match GN's clang_toolchain `solink` behavior and `fx_cc_shared_library()`
+    # by emitting a default `-Wl,-soname=lib<crate_name>.so` before `rustc_flags`
+    # so dependent binaries record `lib<crate_name>.so` in `DT_NEEDED` rather
+    # than a build path. Note that `rules_rust` emits `build_flags` before
+    # target `rustc_flags`, so callers overriding `DT_SONAME` must pass
+    # `-Clink-arg=-Wl,-soname=...` via target `rustc_flags` rather than
+    # `build_flags`.
+    soname = "lib{}.so".format(kwargs.get("crate_name") or name)
+    library_kwargs["rustc_flags"] = [
+        "-Clink-arg=-Wl,-soname={}".format(soname),
+    ] + library_kwargs["rustc_flags"]
+
     if hdrs or is_transitioned:
         # Preserve `CARGO_PKG_NAME` as the public target `name` rather than
         # `<name>_rustc` / `<name>.actual`, while still allowing callers to override it.
