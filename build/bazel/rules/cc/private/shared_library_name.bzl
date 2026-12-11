@@ -4,9 +4,7 @@
 
 """Helper for computing shared library output names and DT_SONAME values."""
 
-# TODO(https://fxbug.dev/590592070): Change to `visibility("private")` after
-# moving the `fx_cc_binary()` implementation into `private/`.
-visibility(["//build/bazel/rules/cc"])
+visibility("private")
 
 def get_shared_library_name_and_soname(*, target_name, shared_lib_name, supports_shared_lib_name):
     """Compute the output shared library path and DT_SONAME for a target.

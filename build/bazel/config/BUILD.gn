@@ -67,7 +67,7 @@ generated_file("bazel_default_configs_json") {
   default_executable_configs += [ "//build/config/fuchsia:fdio_config" ]
   default_executable_configs -= [ "//build/config/fuchsia:fdio_config" ]
 
-  # LINT.ThenChange(//build/bazel/rules/cc/fx_cc_binary.bzl:fdio_config)
+  # LINT.ThenChange(//build/bazel/rules/cc/private/fx_cc_binary.bzl:fdio_config)
 
   _common_configs = filter_exclude(default_common_binary_configs,
                                    [
