@@ -35,13 +35,19 @@ and
 
 ### Discover and Filter Outdated Crates (`fx rust-3p-outdated`)
 
-1.  **Run `fx rust-3p-outdated`:**
+1.  **Sync and prune prior local branches:** Start each round with
+    `./.jiri_root/bin/jiri update`. Check the Gerrit status of any existing
+    local `update-*` branches: delete branches whose CLs are `MERGED` and
+    present in `JIRI_HEAD`, and identify any open CLs that are `Mergeable:
+    false` so they can be rebased (see Section 4).
+
+2.  **Run `fx rust-3p-outdated`:**
 
     ```posix-terminal
     ./scripts/fx rust-3p-outdated
     ```
 
-2.  **Cross-reference with `//third_party/rust_crates/Cargo.toml`:** Classify
+3.  **Cross-reference with `//third_party/rust_crates/Cargo.toml`:** Classify
     each outdated crate along two axes:
 
     - **Dependency type:**
@@ -65,11 +71,22 @@ and
         kept unmodified locally; see
         `//third_party/rust_crates/ask2patch/README.md`).
 
-3.  **Apply standard filtering rules:**
+4.  **Apply standard filtering rules:**
 
-    - **Skip recent releases (< 14 days old):** `Cargo.toml` enforces
+    - **Skip yanked and recent releases (< 14 days old):** `Cargo.toml` enforces
       `min_publish_age = 14` unless overridden for critical security fixes
-      (check RUSTSEC at https://rustsec.org/).
+      (check RUSTSEC at https://rustsec.org/). Although `fx rust-3p-outdated`
+      filters yanked candidate releases and checks the exact UTC
+      `min_publish_age` window, it caches crates.io responses locally for
+      `min_publish_age` (14 days by default), retains a yanked
+      currently-vendored version without flagging it, and prints only calendar
+      dates in its summary. Query the crates.io API directly
+      (`https://crates.io/api/v1/crates/<crate>/<version>`) to confirm current
+      `yanked` status and exact UTC `created_at` before filing bugs or editing
+      `Cargo.toml`. If a candidate (or the currently vendored version) is
+      yanked, inspect upstream `CHANGELOG.md` and RUSTSEC to decide whether to
+      wait 14 days for the fix release or override `min_publish_age` for a
+      critical security issue.
     - **Batch high-churn data crates (`psl`):** `psl` auto-publishes nearly
       daily on any Public Suffix List diff and is only a transitive dep
       (`valico` -> `addr`) for JSON schema validation. Only update it when more
@@ -132,7 +149,8 @@ Record the returned `<bug_id>` for the commit message `Fixed: <bug_id>` footer.
 
   1.  Update crate version requirements or add legacy package aliases in
       `third_party/rust_crates/Cargo.toml` under `[dependencies]` and/or
-      `[target.'...'.dependencies]`.
+      `[target.'...'.dependencies]` (normalizing shortened caret specs such as
+      `"1.2"` to `"1.2.0"` to match surrounding entries).
   2.  Check if `[gn.package.<crate>."<old_version>"]` exists in
       `third_party/rust_crates/Cargo.toml`:
 
@@ -151,9 +169,13 @@ Record the returned `<bug_id>` for the commit message `Fixed: <bug_id>` footer.
       (`//third_party/rust_crates/vendor/<crate>-<ver>`).
   4.  Check `tools/check-licenses/assets/configs/policy_exceptions/` (for
       example, `AllLicenseTextsMustBeRecognized/rust_crates.json` and
-      `readme_fuchsia_missing_fields_burndown/`) for any hardcoded path
-      referencing `third_party/rust_crates/vendor/<crate>-<old_version>/...` or
-      a removed fork, and update it so `check_licenses` passes in CQ.
+      `readme_fuchsia_missing_fields_burndown/`) and grep `//` and
+      `//vendor/google` (excluding `third_party/rust_crates/vendor/`) for any
+      hardcoded path referencing
+      `third_party/rust_crates/vendor/<crate>-<old_version>/...` or a removed
+      fork, and update manual references so `check_licenses` and sub-repo builds
+      pass. (`third_party/rust_crates/forks/*/BUILD.bazel` references to
+      `vendor/<crate>-<old_version>` are auto-regenerated in Step 5.)
 
 - **Lock the target version in `Cargo.lock` first:**
 
@@ -171,11 +193,15 @@ Record the returned `<bug_id>` for the commit message `Fixed: <bug_id>` footer.
     -p <crate>@<old_version> --precise <new_version>
   ```
 
-  Watch the `cargo update` output for any `Downgrading <other_crate> ...` lines
+  Watch the `cargo update` output and `git diff
+  third_party/rust_crates/Cargo.lock` to verify all coupled sibling crates
+  pinned as expected and check for any `Downgrading <other_crate> ...` lines
   (for example, an upstream point release that pins an older version of a
-  transitive dependency). If an update downgrades another crate that was already
-  updated in tree, abort the update, comment on the tracking bug, and reset the
-  working tree (`git reset --hard JIRI_HEAD`).
+  transitive dependency). Note that `cargo update` (and `cargo tree`) may
+  harmlessly remove an extra blank line before `[[patch.unused]]` in
+  `Cargo.lock`. If an update downgrades another crate that was already updated
+  in tree, abort the update, comment on the tracking bug, and reset the working
+  tree (`git reset --hard JIRI_HEAD`).
 
 - **If an `empty/` stub crate needs updating:**
 
@@ -212,107 +238,28 @@ Record the returned `<bug_id>` for the commit message `Fixed: <bug_id>` footer.
 
 You **must** audit and review every added or updated crate for supply-chain
 security implications **by default** on every update; do not wait for the user
-to ask.
+to ask. Perform this audit **right after `cargo update` (Step 3) and before
+running `fx update-rustc-third-party` (Step 5), `fx clippy`, or `fx build`**,
+because `cargo-gnaw`, procedural macros, and Bazel's `cargo_build_script`
+targets execute crate/build-script code on the host.
 
-Perform this audit **right after `cargo update` (Step 3) and before running `fx
-update-rustc-third-party` (Step 5), `fx clippy`, or `fx build`**:
+Read and follow [supply-chain audit reference](references/supply_chain_audit.md)
+to:
 
-- `fx update-rustc-third-party` builds and runs
-  `//tools/cargo-gnaw:cargo-gnaw-bin`, compiling any updated crates in
-  `cargo-gnaw`'s dependency closure (including procedural macros such as
-  `serde_derive` and `argh_derive`), and invokes `cargo check`
-  (`BuildScript::execute`) on host `build.rs` scripts whenever `[gn.package]` is
-  not yet populated.
-- Procedural macro crates (`proc-macro = true` / `rustc_macro`) execute
-  arbitrary code on the host during `fx clippy` and `fx build`.
-- Unlike GN (`cargo-gnaw`), Bazel's `crates_vendor` (`rules_rust`) generates
-  `cargo_build_script` targets and **executes upstream `build.rs` on the host by
-  default** during Bazel builds / `fx build` unless `gen_build_script = False`
-  is explicitly set in
-  `build/bazel/update-rustc-third-party/crate_annotation_overwrites.bzl`.
-
-First inspect `git diff third_party/rust_crates/Cargo.lock` to list every added
-or updated crate. Fetch the `.crate` archive(s) without compiling anything, diff
-against the in-tree `vendor/` directory, and run a programmatic check for
-invisible Unicode characters (which terminal `git diff` hides or visually
-reorders):
-
-```posix-terminal
-prebuilt/third_party/rust/linux-x64/bin/cargo fetch \
-  --manifest-path third_party/rust_crates/Cargo.toml
-
-(
-  CRATE="<crate>"
-  OLD_VER="<old_version>"
-  NEW_VER="<new_version>"
-  TMP_NEW=$(mktemp -d)
-  trap 'rm -rf "$TMP_NEW"' EXIT
-  CRATE_TAR=$(ls -t "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/"${CRATE}-${NEW_VER}.crate" | head -n 1)
-  tar -xzf "$CRATE_TAR" -C "$TMP_NEW"
-  OLD_DIR="third_party/rust_crates/vendor/${CRATE}-${OLD_VER/+/-}"
-  git diff --no-index "$OLD_DIR" "$TMP_NEW/${CRATE}-${NEW_VER}" || true
-  ./scripts/fuchsia-vendored-python -c '
-import pathlib, sys
-BAD = {0x200B, 0x200C, 0x200D, 0x200E, 0x200F, 0xFEFF, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
-hits = [f"{p}:{i}: U+{ord(c):04X}" for p in pathlib.Path(sys.argv[1]).rglob("*") if p.is_file()
-        for i, l in enumerate(p.read_bytes().decode("utf-8", "ignore").splitlines(), 1) for c in l if ord(c) in BAD]
-if hits: sys.exit("Suspicious Unicode:\n" + "\n".join(hits))
-' "$TMP_NEW/${CRATE}-${NEW_VER}"
-)
-```
-
-Edge cases when running the diff above:
-
-- **SemVer build metadata (`+`):** `update-rustc-third-party` replaces `+` with
-  `-` in `vendor/` directory names (for example,
-  `vendor/wasi-0.11.0-wasi-snapshot-preview1`), whereas `.crate` archives retain
-  `+`.
-- **Brand-new crates:** If no prior `vendor/<crate>-*` directory exists (a new
-  transitive crate or OSRB-approved addition), inspect all files under
-  `$TMP_NEW/${CRATE}-${NEW_VER}` directly instead of running `git diff`.
-- **Patched or unforked crates (`forks/` or `ask2patch/`):** Point `OLD_DIR` at
-  `third_party/rust_crates/forks/<dir>` or
-  `third_party/rust_crates/ask2patch/<crate>` when auditing updates or unforks.
-- **Auditing after `fx update-rustc-third-party` has already removed `<old>`:**
-  Extract `JIRI_HEAD:third_party/rust_crates/vendor/<crate>-<old_dir_ver>` with
-  `git archive` into a temporary directory and `git diff --no-index` against
-  `third_party/rust_crates/vendor/<crate>-<new_dir_ver>`.
-
-Audit **all** changed crates in the update against this checklist:
-
-1.  **Provenance & manifest metadata (`.cargo_vcs_info.json`, `Cargo.toml`):**
-    Verify `.cargo_vcs_info.json` contains a clean upstream commit `sha1` (flag
-    missing VCS info or `"dirty": true` tarballs). Inspect `Cargo.toml` for
-    unexpected changes to `authors`, `repository`, `links`, `proc-macro = true`,
-    custom target paths (`[lib] path`, `[[bin]] path`, `build = "..."`), default
-    features, `[dependencies]`, `[build-dependencies]`, or target-specific
-    dependencies.
-2.  **Host execution surface (`proc-macro` & `build.rs`):** Read 100% of changed
-    lines in procedural macro crates (`rustc_macro`) and in any added or
-    modified `build.rs`, `build/`, or custom `build = "..."` scripts before
-    running `fx update-rustc-third-party` or building. Even when
-    `gen_build_script = False` disables Bazel host execution, tampered build
-    scripts remain a primary indicator of a compromised crates.io release.
-3.  **Full crate source & red-flag scan (all `.rs` and build-script files):**
-    Review all production source changes across the entire crate (not only
-    `src/`, as crates may place entry points at the crate root or custom paths,
-    and never rely solely on `CHANGELOG.md` or `--stat`) for:
-    - **Trojan Source / hidden Unicode:** Bidirectional control characters
-      (`U+202A`..`U+202E`, `U+2066`..`U+2069`) or zero-width characters
-      (`U+200B`..`U+200F`, `U+FEFF`), verified via the Python scan above.
-    - **Unexplained capabilities or payloads:** Unexpected network, process,
-      environment, or filesystem calls (`std::net`, `std::process::Command`,
-      `std::env`, `std::fs`, dynamic library loading), obfuscated string/byte
-      literals, or binary blobs via `include_bytes!` / `include_str!`.
-    - **Memory-safety changes:** New or expanded `unsafe` blocks, inline
-      assembly (`asm!`, `global_asm!`), `mem::transmute`, or raw pointer
-      arithmetic, confirming safety invariants remain sound.
-4.  **Default reporting & stop-on-suspicion:** Always include a concise
-    per-crate supply-chain audit summary when reporting update results to the
-    user. If anything suspicious, obfuscated, or unexplainable appears, **stop
-    immediately** (do **not** run `fx update-rustc-third-party`, `fx clippy`,
-    `fx build`, or upload to Gerrit) and report the exact file and lines to the
-    user.
+1.  Fetch `.crate` archives with `cargo fetch` (without compiling), diff each
+    added or updated crate from `git diff third_party/rust_crates/Cargo.lock`
+    against `vendor/` (skipping generated/stripped files and `Cargo.lock`), and
+    scan for hidden Unicode (`Cf` format and `U+E0000`..`U+E007F` tag
+    characters).
+2.  Verify `.cargo_vcs_info.json` and `Cargo.toml` provenance (plus crates.io
+    `/owners` and `trustpub_data` if `repository` or the upstream org changed).
+3.  Review 100% of changed lines in `proc-macro` crates and `build.rs` scripts,
+    plus all production source changes (using `rustfmt`-normalized diffs for
+    reformatting commits) for unexplained capabilities/payloads or unsound
+    `unsafe` changes.
+4.  Include a concise per-crate audit summary in your final report, and **stop
+    immediately** before running `fx update-rustc-third-party`, building, or
+    uploading if anything suspicious appears.
 
 #### Step 5: Regenerate vendored crates and build files
 
@@ -375,6 +322,20 @@ Run `fx clippy --all` first (faster Rust type-checking and linting), then run
 ./scripts/fx clippy --all
 ./scripts/fx build
 ```
+
+Common build-tool caveats:
+
+- **Stale `rust_target_mapping.json` after `jiri update`:** Run `./scripts/fx
+  gen` or a targeted `./scripts/fx build //third_party/rust_crates:<crate>`
+  before the first `fx clippy --all` in a round to avoid `ninja: error: unknown
+  target '...clippy'` on moved or deleted targets.
+- **Ninja persistent-mode errors:** If `fx clippy` or `fx build` fails with
+  `Error contacting persistent mode server: ... Resource temporarily
+  unavailable`, prefix the command with `NINJA_PERSISTENT_MODE=0`.
+- **Unrelated `JIRI_HEAD` breakages:** If an unrelated target breaks unscoped
+  `fx build`, build all GN reverse dependencies and `.clippy` targets for the
+  updated crate (from `<build_dir>/project.json`) plus the targeted `fx bazel
+  build` checks below, and document the unrelated failure.
 
 Update affected in-tree targets for any API changes. If a schema/codegen crate
 (such as `schemars`) changes golden host outputs (for example,
@@ -477,6 +438,18 @@ to
     git push origin HEAD:refs/for/main%l=Commit-Queue+1
     ```
 
+    To inspect mergeability, submit requirements, and Checks UI / AI review
+    findings on large `[rust-3p]` CLs (where `fx gh pr checks` can hit the 33 MB
+    gRPC message-size limit and `fx gh pr view --comments` omits Checks UI
+    findings), use:
+
+    ```posix-terminal
+    /google/bin/releases/gemini-agents-gerrit/gerrit \
+      --host=https://fuchsia-review.googlesource.com checksubmit <cl_number>
+    ```
+
+    (along with `info <cl_number>` and `findings --all --change <cl_number>`).
+
 2.  **Rebasing and Avoiding Concurrent Auto-Submit Breakages:**
     - Every `[rust-3p]` CL modifies `Cargo.lock`, `BUILD.gn`, `crates.bzl`, and
       `vendor/<crate>-<ver>/BUILD.bazel`. When one `[rust-3p]` CL lands on
@@ -489,9 +462,12 @@ to
       newly landed crate, breaking `main`.
     - To rebase cleanly after another `[rust-3p]` CL lands: fetch `origin/main`,
       reset to `origin/main` (or `JIRI_HEAD`), re-apply `Cargo.toml` and caller
-      edits, re-run `cargo update`, re-audit any newly resolved crate versions
-      (Step 4), run `fx update-rustc-third-party`, verify with `fx build`, and
-      push a new patchset preserving the original `Change-Id`.
+      edits, re-run `cargo update` pinned to the **same** crate version (never
+      bump to a newer crate version when rebasing an already-approved
+      `Code-Review+2` CL, to preserve sticky approval and prior review/audit),
+      re-audit any newly resolved crate versions (Step 4), run `fx
+      update-rustc-third-party`, verify with `fx build`, and push a new patchset
+      preserving the original `Change-Id`.
 
 3.  **Restore the Local Checkout to `JIRI_HEAD` When Finished:** Always run `git
     checkout JIRI_HEAD` once all updates, uploads, or rebases are complete so
