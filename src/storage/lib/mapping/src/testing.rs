@@ -2,11 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::{DeliveryHandler, PageRequest};
+use crate::{DeliveryAlignment, DeliveryHandler, PageRequest};
 use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
 use fsverity_merkle::{FsVerityHasher, FsVerityHasherOptions};
 use fuchsia_sync::{Condvar, Mutex};
-use std::num::NonZero;
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 use storage_ptr_slice::MutPtrByteSlice;
@@ -203,7 +202,7 @@ impl PageRequest for TestVecBuffer {
     fn prepare(
         &mut self,
         read_range: Range<u64>,
-        _flush_alignment: Option<NonZero<usize>>,
+        _delivery_alignment: DeliveryAlignment,
     ) -> Result<(), ChunkedArchiveError> {
         let size = (read_range.end - read_range.start) as usize;
         if self.data.len() < size {

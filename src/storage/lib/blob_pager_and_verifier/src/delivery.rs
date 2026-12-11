@@ -330,6 +330,16 @@ pub trait DeliveryQueueProvider: Send + Sync + 'static {
     /// Handles a FailBlob command reporting that metadata loading for `key` failed with `status`.
     fn fail_blob(&self, key: u64, status: zx::Status) -> Result<(), Error>;
 
+    /// Handles a FailRange command reporting that reading `[target_offset .. target_offset +
+    /// length)` for `key` failed with `status`.
+    fn fail_range(
+        &self,
+        key: u64,
+        target_offset: u64,
+        length: u32,
+        status: zx::Status,
+    ) -> Result<(), Error>;
+
     /// Verifies a parent blob chunk (when `data.length > 0`), applies file-tail zeroing in-place
     /// in the delivery queue VMO, and supplies the resulting pages to the child VMO.
     fn deliver_child_pages(&self, _data: ChildData<'_>) -> Result<(), Error> {
@@ -406,6 +416,33 @@ impl DeliveryQueueProvider for TestVmoProvider {
         } else {
             bail!("Unknown or expired key {key} in fail_blob");
         }
+    }
+
+    fn fail_range(
+        &self,
+        key: u64,
+        target_offset: u64,
+        length: u32,
+        status: zx::Status,
+    ) -> Result<(), Error> {
+        let ps = page_size();
+        if !ps.is_aligned(target_offset) || !ps.is_aligned(length as u64) {
+            bail!("FailRange offset {target_offset} and length {length} must be page-aligned");
+        }
+        let vmos = self.vmos.lock();
+        let Some(target_vmo) = vmos.get(&key) else {
+            bail!("Unknown or expired key {key} in fail_range");
+        };
+        let size = target_vmo.get_size()?;
+        let bounded_len = std::cmp::min(length as u64, size.saturating_sub(target_offset));
+        if bounded_len > 0 {
+            self.pager.op_range(
+                zx::PagerOp::Fail(pager_fail_status(status)),
+                target_vmo,
+                target_offset..target_offset + bounded_len,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -516,6 +553,10 @@ impl DeliveryQueueProcessor {
             }
             DeliveryCommand::FailBlob { .. } => {
                 unreachable!("FailBlob is handled inside claim_with")
+            }
+            DeliveryCommand::FailRange { key, target_offset, length, status } => {
+                drop(raw_msg);
+                provider.fail_range(key, target_offset, length, status)
             }
             DeliveryCommand::ChildData {
                 parent_offset,
@@ -759,6 +800,91 @@ mod tests {
         );
 
         assert!(provider.fail_blob(999, zx::Status::IO).is_err());
+        provider.unregister_vmo(key);
+    }
+
+    #[fuchsia::test]
+    fn test_fail_range_delivery_command_and_test_vmo_provider() {
+        let pager =
+            Arc::new(zx::Pager::create(zx::PagerOptions::empty()).expect("Pager::create failed"));
+        let port = zx::Port::create();
+        let delivery_vmo = zx::Vmo::create(DELIVERY_VMO_SIZE).expect("create delivery_vmo failed");
+        let sender = SyncSender::<RawDeliveryCommand>::new(
+            delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery_vmo for sender failed"),
+            page_size().into(),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("SyncSender::new failed");
+        let receiver = vmo_fifo::Receiver::<RawDeliveryCommand>::new(
+            delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery_vmo for receiver failed"),
+            mapping::PENDING_DELIVERY_COMMANDS_CAPACITY,
+        )
+        .expect("Receiver::new failed");
+
+        let provider = Arc::new(TestVmoProvider::new(
+            pager.clone(),
+            delivery_vmo
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .expect("duplicate delivery_vmo for provider failed"),
+        ));
+        let _processor = DeliveryQueueProcessor::spawn(receiver, provider.clone(), delivery_vmo)
+            .expect("DeliveryQueueProcessor::spawn failed");
+
+        let page = page_size().get();
+        let key = 43u64;
+        let vmo = pager
+            .create_vmo(zx::VmoOptions::empty(), &port, key, page * 2)
+            .expect("create paged VMO failed");
+        provider.register_vmo(
+            key,
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate paged VMO failed"),
+        );
+
+        let reader0_vmo =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate reader0 VMO failed");
+        let reader0 = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            reader0_vmo.read(&mut buf, 0)
+        });
+        let packet0 = port.wait(zx::MonotonicInstant::INFINITE).expect("port wait 0 failed");
+        assert_eq!(packet0.key(), key);
+
+        // Failing only page 0 unblocks `reader0` with the mapped error.
+        sender
+            .push(
+                DeliveryCommand::FailRange {
+                    key,
+                    target_offset: 0,
+                    length: page as u32,
+                    status: zx::Status::FILE_BIG,
+                }
+                .into(),
+            )
+            .expect("push FailRange failed");
+        assert_eq!(
+            reader0.join().expect("reader0 thread panicked"),
+            Err(zx::Status::BUFFER_TOO_SMALL)
+        );
+
+        // Page 1 was not failed, so reading page 1 still generates a page fault.
+        let reader1_vmo =
+            vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate reader1 VMO failed");
+        let reader1 = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            reader1_vmo.read(&mut buf, page)
+        });
+        let packet1 = port.wait(zx::MonotonicInstant::INFINITE).expect("port wait 1 failed");
+        assert_eq!(packet1.key(), key);
+        provider.fail_range(key, page, page as u32, zx::Status::IO).expect("fail_range 1 failed");
+        assert_eq!(reader1.join().expect("reader1 thread panicked"), Err(zx::Status::IO));
+
+        assert!(provider.fail_range(999, 0, page as u32, zx::Status::IO).is_err());
+        assert!(provider.fail_range(key, 1, page as u32, zx::Status::IO).is_err());
+        assert!(provider.fail_range(key, 0, 1, zx::Status::IO).is_err());
         provider.unregister_vmo(key);
     }
 }

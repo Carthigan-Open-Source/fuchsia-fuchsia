@@ -13,11 +13,10 @@ use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::TryStreamExt as _;
 use mapping::reader::{BlockService, ChildBlockService, MAX_READ_BUFFER_SIZE};
 use mapping::{
-    DeliveryHandler, Files, PENDING_COMMANDS_CAPACITY, PagePrecommit, PageRequest,
-    RawMappingCommand, process_mapping_command,
+    DeliveryAlignment, DeliveryHandler, Files, PENDING_COMMANDS_CAPACITY, PagePrecommit,
+    PageRequest, RawMappingCommand, process_mapping_command,
 };
 use std::collections::HashMap;
-use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -281,7 +280,7 @@ impl DataBuffer for DirectPageRequest {
             ) {
                 log::error!(error:?; "DirectPageRequest::commit: supply_pages failed");
                 self.set_failure_status(error);
-                return Err(ChunkedArchiveError::IntegrityError);
+                return Err(ChunkedArchiveError::CommitError);
             }
         }
         self.committed_len += size;
@@ -293,7 +292,7 @@ impl PageRequest for DirectPageRequest {
     fn prepare(
         &mut self,
         read_range: Range<u64>,
-        _flush_alignment: Option<NonZero<usize>>,
+        _delivery_alignment: DeliveryAlignment,
     ) -> Result<(), ChunkedArchiveError> {
         assert!(self.transfer.is_none(), "prepare must only be called once");
         self.read_range = read_range;
@@ -771,7 +770,7 @@ mod tests {
         let (key, vmo) = direct_pager.create_vmo(8192, fblock::CreateVmoOptions::empty()).unwrap();
 
         let mut request = direct_pager.get_page_request(key, 0..8192);
-        request.prepare(0..8192, None).expect("prepare");
+        request.prepare(0..8192, DeliveryAlignment::None).expect("prepare");
 
         let page1 = vec![0xAAu8; 4096];
         request.mut_ptr_slice().subslice_mut(0..4096).copy_from_slice(&page1);
@@ -808,7 +807,7 @@ mod tests {
         assert_eq!(packet.key(), key);
 
         let mut request = direct_pager.get_page_request(key, 0..8192);
-        request.prepare(0..8192, None).expect("prepare");
+        request.prepare(0..8192, DeliveryAlignment::None).expect("prepare");
         drop(request);
 
         assert_eq!(reader_thread.join().unwrap(), Err(zx::Status::IO));
@@ -871,7 +870,7 @@ mod tests {
         assert_eq!(packet.key(), key);
 
         let mut request = direct_pager.get_page_request(key, 0..8192);
-        request.prepare(0..8192, None).expect("prepare");
+        request.prepare(0..8192, DeliveryAlignment::None).expect("prepare");
         drop(request);
 
         let buf = reader_thread.join().unwrap();
@@ -1983,7 +1982,7 @@ mod tests {
         assert_eq!(head_req.failure_status, zx::Status::IO_DATA_INTEGRITY);
         assert_eq!(tail_req.failure_status, zx::Status::IO_DATA_INTEGRITY);
 
-        head_req.prepare(0..4096, None).expect("prepare failed");
+        head_req.prepare(0..4096, DeliveryAlignment::None).expect("prepare failed");
         let precommit = head_req.precommit();
         assert!(!precommit.is_empty());
         precommit.run();
@@ -2025,21 +2024,23 @@ mod tests {
         // Oversized requests return an error rather than panicking `BufferAllocator`, and empty
         // preparations succeed without allocating from the pool.
         let mut oversized = direct_pager.get_page_request(key, 0..(pool_size + page_size) as u64);
-        assert!(oversized.prepare(0..(pool_size + page_size) as u64, None).is_err());
+        assert!(
+            oversized.prepare(0..(pool_size + page_size) as u64, DeliveryAlignment::None).is_err()
+        );
         let mut empty = direct_pager.get_page_request(key, 0..0);
-        empty.prepare(0..0, None).expect("empty prepare failed");
+        empty.prepare(0..0, DeliveryAlignment::None).expect("empty prepare failed");
         assert!(empty.precommit().is_empty());
 
         // Hold an initial single-page transfer buffer so the next two-page request is allocated at
         // a non-zero offset inside `transfer_vmo`.
         let mut held = direct_pager.get_page_request(key, 0..page_size as u64);
-        held.prepare(0..page_size as u64, None).expect("held prepare failed");
+        held.prepare(0..page_size as u64, DeliveryAlignment::None).expect("held prepare failed");
         held.mut_ptr_slice().fill(0xAB);
 
         let mut second =
             direct_pager.get_page_request(key, page_size as u64..(page_size * 3) as u64);
         second
-            .prepare(page_size as u64..(page_size * 3) as u64, None)
+            .prepare(page_size as u64..(page_size * 3) as u64, DeliveryAlignment::None)
             .expect("second prepare failed");
         assert_ne!(second.transfer.as_ref().unwrap().range().start, 0);
         second.mut_ptr_slice().subslice_mut(0..page_size).fill(0xCD);
@@ -2057,7 +2058,9 @@ mod tests {
         // and an unaligned `commit` zeroes any leftover bytes in the trailing page.
         drop(held);
         let mut reused = direct_pager.get_page_request(key, 0..page_size as u64);
-        reused.prepare(0..page_size as u64, None).expect("reused prepare failed");
+        reused
+            .prepare(0..page_size as u64, DeliveryAlignment::None)
+            .expect("reused prepare failed");
         assert_eq!(reused.transfer.as_ref().unwrap().range().start, 0);
         reused.mut_ptr_slice().subslice_mut(0..16).fill(0x55);
         reused.commit(16).expect("unaligned commit failed");

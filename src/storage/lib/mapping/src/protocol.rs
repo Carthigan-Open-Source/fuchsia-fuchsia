@@ -286,6 +286,7 @@ pub const DELIVERY_REGISTER_BLOB_COMMAND: u32 = 2;
 pub const DELIVERY_CHILD_DATA_COMMAND: u32 = 3;
 pub const DELIVERY_CHILD_INLINE_TAIL_COMMAND: u32 = 4;
 pub const DELIVERY_FAIL_BLOB_COMMAND: u32 = 5;
+pub const DELIVERY_FAIL_RANGE_COMMAND: u32 = 6;
 
 // The Delivery Queue ring buffer holds `RawDeliveryCommand` structures, which are 64 bytes each
 // (aligned to a 64-byte cache line). If we establish an 8MB (8,388,608 bytes) VMO with a capacity
@@ -319,7 +320,8 @@ pub struct RawDeliveryCommand {
     /// Used by child delivery commands to specify the target slice in the child VMO.
     pub child_target_offset: u64,
     pub child_length: u32,
-    /// For `DELIVERY_FAIL_BLOB_COMMAND`, the raw `zx_status_t` describing the failure.
+    /// For `DELIVERY_FAIL_BLOB_COMMAND` and `DELIVERY_FAIL_RANGE_COMMAND`, the raw `zx_status_t`
+    /// describing the failure.
     pub status: i32,
 
     /// Optional Fuchsia trace flow ID (`0` when unset) linking driver delivery to verification.
@@ -410,6 +412,21 @@ pub enum DeliveryCommand {
         /// Non-OK status describing the failure.
         status: zx::Status,
     },
+    /// Header-only command informing the verifier that reading or decompressing
+    /// `[target_offset .. target_offset + length)` for `key` failed with `status`.
+    ///
+    /// Unlike [`DeliveryCommand::FailBlob`], this scopes `ZX_PAGER_OP_FAIL` to the affected range
+    /// without transitioning a live cached blob to a permanent failed state.
+    FailRange {
+        /// Identifies the blob or child VMO.
+        key: u64,
+        /// Page-aligned logical byte offset of the failed range in the target VMO.
+        target_offset: u64,
+        /// Page-aligned byte length of the failed range.
+        length: u32,
+        /// Non-OK status describing the failure.
+        status: zx::Status,
+    },
 }
 
 impl From<DeliveryCommand> for RawDeliveryCommand {
@@ -471,6 +488,16 @@ impl From<DeliveryCommand> for RawDeliveryCommand {
                 status: status.into_raw(),
                 ..Default::default()
             },
+            DeliveryCommand::FailRange { key, target_offset, length, status } => {
+                RawDeliveryCommand {
+                    opcode: DELIVERY_FAIL_RANGE_COMMAND,
+                    key,
+                    target_offset,
+                    length,
+                    status: status.into_raw(),
+                    ..Default::default()
+                }
+            }
         }
     }
 }
@@ -509,6 +536,12 @@ impl TryFrom<RawDeliveryCommand> for DeliveryCommand {
             }),
             DELIVERY_FAIL_BLOB_COMMAND => Ok(DeliveryCommand::FailBlob {
                 key: cmd.key,
+                status: zx::Status::try_from_raw(cmd.status).unwrap_or(zx::Status::IO),
+            }),
+            DELIVERY_FAIL_RANGE_COMMAND => Ok(DeliveryCommand::FailRange {
+                key: cmd.key,
+                target_offset: cmd.target_offset,
+                length: cmd.length,
                 status: zx::Status::try_from_raw(cmd.status).unwrap_or(zx::Status::IO),
             }),
             _ => Err(anyhow!("Unknown opcode: {}", cmd.opcode)),
@@ -700,6 +733,41 @@ mod tests {
         assert_eq!(
             DeliveryCommand::try_from(zero_status).expect("decode zero-status FailBlob failed"),
             DeliveryCommand::FailBlob { key: 99, status: zx::Status::IO }
+        );
+    }
+
+    #[test]
+    fn test_fail_range_command_round_trip() {
+        let cmd = DeliveryCommand::FailRange {
+            key: 77,
+            target_offset: 8192,
+            length: 16384,
+            status: zx::Status::IO_DATA_INTEGRITY,
+        };
+        let raw = RawDeliveryCommand::from(cmd);
+        assert_eq!(raw.opcode, DELIVERY_FAIL_RANGE_COMMAND);
+        assert_eq!(raw.key, 77);
+        assert_eq!(raw.target_offset, 8192);
+        assert_eq!(raw.length, 16384);
+        assert_eq!(raw.status, zx::Status::IO_DATA_INTEGRITY.into_raw());
+        assert_eq!(DeliveryCommand::try_from(raw).expect("decode FailRange failed"), cmd);
+
+        let zero_status = RawDeliveryCommand {
+            opcode: DELIVERY_FAIL_RANGE_COMMAND,
+            key: 77,
+            target_offset: 8192,
+            length: 16384,
+            status: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            DeliveryCommand::try_from(zero_status).expect("decode zero-status FailRange failed"),
+            DeliveryCommand::FailRange {
+                key: 77,
+                target_offset: 8192,
+                length: 16384,
+                status: zx::Status::IO,
+            }
         );
     }
 }

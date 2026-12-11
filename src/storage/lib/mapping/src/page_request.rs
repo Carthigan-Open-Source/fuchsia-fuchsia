@@ -56,20 +56,33 @@ impl PagePrecommit {
     }
 }
 
+/// Controls verification-aligned chunk delivery for a prepared [`PageRequest`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DeliveryAlignment {
+    /// Do not split deliveries below the full prepared range.
+    #[default]
+    None,
+    /// Buffer until the full range is committed, but flush any complete committed
+    /// `alignment`-sized chunks if the request fails partway through.
+    OnFailureOnly(NonZero<usize>),
+    /// Flush complete `alignment`-sized chunks incrementally once the flush threshold is reached,
+    /// as well as any remaining complete chunks on failure.
+    Incremental(NonZero<usize>),
+}
+
 /// Trait for servicing a page request.
 pub trait PageRequest: DataBuffer + Sized {
     /// Prepares the target buffer for reading `read_range`.
     ///
-    /// `flush_alignment` specifies the alignment boundary at which intermediate chunks may be
-    /// flushed to the downstream verifier before `read_range` completes (`None` delays flushing
-    /// until the full `read_range` has been committed). Ignored by direct pager implementations
-    /// that supply pages without a verifier.
+    /// `delivery_alignment` specifies the verification chunk alignment and whether intermediate
+    /// chunks may be flushed to the downstream verifier before `read_range` completes. Ignored by
+    /// direct pager implementations that supply pages without a verifier.
     ///
     /// Must be called at most once prior to accessing the buffer slice or committing data.
     fn prepare(
         &mut self,
         read_range: Range<u64>,
-        flush_alignment: Option<NonZero<usize>>,
+        delivery_alignment: DeliveryAlignment,
     ) -> Result<(), ChunkedArchiveError>;
 
     /// Splits `self` at uncompressed byte offset `mid` (`self.range().start < mid <
@@ -108,7 +121,7 @@ pub trait PageRequest: DataBuffer + Sized {
     /// Sets the failure status reported to the kernel pager if this request is dropped before its
     /// requested range is fully committed.
     ///
-    /// Defaults to a no-op for non-direct-pager implementations.
+    /// Defaults to a no-op for implementations that do not report pager failures.
     fn set_failure_status(&mut self, _status: zx::Status) {}
 }
 
@@ -133,7 +146,7 @@ impl PageRequest for NullPageRequest {
     fn prepare(
         &mut self,
         _read_range: Range<u64>,
-        _flush_alignment: Option<NonZero<usize>>,
+        _delivery_alignment: DeliveryAlignment,
     ) -> Result<(), ChunkedArchiveError> {
         Ok(())
     }
@@ -166,7 +179,7 @@ mod tests {
     fn test_null_page_request() {
         let mut req = NullPageRequest;
         assert_eq!(req.range(), 0..0);
-        assert!(req.prepare(0..4096, None).is_ok());
+        assert!(req.prepare(0..4096, DeliveryAlignment::None).is_ok());
         assert!(req.precommit().is_empty());
         assert_eq!(req.mut_ptr_slice().len(), 0);
         assert!(req.commit(0).is_ok());
