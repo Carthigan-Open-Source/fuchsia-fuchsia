@@ -4,7 +4,11 @@
 
 """Tests for the check_fx_host_tools_registry check in //scripts/shac/fx_host_tools.star."""
 
-load("//scripts/shac/fx_host_tools.star", "check_fx_host_tools_registry")
+load(
+    "//scripts/shac/fx_host_tools.star",
+    "check_fx_host_tools_registry",
+    "check_legacy_fx_commands_migration",
+)
 
 _CORE_VARS = {"fuchsia_dir": "."}
 _VENDOR_VARS = {"fuchsia_dir": "../.."}
@@ -191,3 +195,273 @@ def test_vendor_repo_without_registry_skipped():
         },
     )
     asserts.eq(res.findings, ())
+
+_CORE_ALLOWLIST_REL = "tools/devshell/migration/legacy_commands_allowlist.json"
+_VENDOR_ALLOWLIST_REL = "scripts/devshell/migration/legacy_commands_allowlist.json"
+
+def test_legacy_migration_blocks_new_legacy_command():
+    """Adding a new legacy fx command not in the allowlist emits an error."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = '{\n    "tools/devshell/existing": {}\n}\n',
+            ),
+            "tools/devshell/existing": testing.file(affected = False),
+            "tools/devshell/new-cmd": testing.file(action = "A"),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].level, "error")
+    asserts.eq(res.findings[0].filepath, "tools/devshell/new-cmd")
+
+def test_legacy_migration_blocks_new_contrib_command():
+    """Adding a new legacy contrib command is blocked (contrib/ is reachable)."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = '{\n    "tools/devshell/contrib/existing": {}\n}\n',
+            ),
+            "tools/devshell/contrib/existing": testing.file(affected = False),
+            "tools/devshell/contrib/new-contrib": testing.file(action = "A"),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, "tools/devshell/contrib/new-contrib")
+
+def test_legacy_migration_allows_editing_allowlisted_script():
+    """Normal bugfixes to an existing allowlisted legacy script are allowed."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = '{\n    "tools/devshell/existing": {}\n}\n',
+            ),
+            "tools/devshell/existing": testing.file(action = "M"),
+        },
+    )
+    asserts.eq(res.findings, ())
+
+def test_legacy_migration_requires_allowlist_removal_on_delete():
+    """Deleting a legacy command without removing it from the allowlist fails."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = '{\n    "tools/devshell/old-cmd": {}\n}\n',
+            ),
+            "tools/devshell/old-cmd": testing.file(action = "D"),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, _CORE_ALLOWLIST_REL)
+    asserts.true("old-cmd" in res.findings[0].message)
+
+def test_legacy_migration_requires_allowlist_removal_on_rename():
+    """Moving a legacy command out via git mv (action 'R' at destination) catches stale allowlist."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = '{\n    "tools/devshell/moved-cmd": {}\n}\n',
+            ),
+            "tools/devshell/host_tools/moved_cmd/moved_cmd.sh": testing.file(
+                action = "R",
+            ),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, _CORE_ALLOWLIST_REL)
+    asserts.true("moved-cmd" in res.findings[0].message)
+
+def test_legacy_migration_blocks_removing_allowlist_entry_while_file_exists():
+    """Removing an allowlist entry while leaving its legacy script on disk fails."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                action = "M",
+                content = "{}\n",
+            ),
+            "tools/devshell/still-there": testing.file(affected = False),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, _CORE_ALLOWLIST_REL)
+    asserts.true("still-there" in res.findings[0].message)
+
+def test_legacy_migration_blocks_mapped_build_gn_edit():
+    """Editing a BUILD.gn mapped to a migrating legacy command fails."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = '{\n    "tools/devshell/foo.fx": {"gn_build_file": "tools/foo/BUILD.gn"}\n}\n',
+            ),
+            "tools/devshell/foo.fx": testing.file(affected = False),
+            "tools/foo/BUILD.gn": testing.file(action = "M"),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, "tools/foo/BUILD.gn")
+    asserts.true("Skip-Fx-Migration-Check:" in res.findings[0].message)
+
+def test_legacy_migration_validates_gn_build_file_format():
+    """Malformed gn_build_file (e.g. //-prefixed) emits an error on the allowlist."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                action = "M",
+                content = '{\n    "tools/devshell/foo.fx": {"gn_build_file": "//tools/foo/BUILD.gn"}\n}\n',
+            ),
+            "tools/devshell/foo.fx": testing.file(affected = False),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, _CORE_ALLOWLIST_REL)
+    asserts.true("Invalid `gn_build_file`" in res.findings[0].message)
+
+def test_legacy_migration_allows_mapped_build_gn_when_cmd_deleted():
+    """Editing a mapped BUILD.gn is allowed when deleting the legacy command in the same CL."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                action = "M",
+                content = "{}\n",
+            ),
+            "tools/devshell/foo.fx": testing.file(action = "D"),
+            "tools/foo/BUILD.gn": testing.file(action = "M"),
+        },
+    )
+    asserts.eq(res.findings, ())
+
+def test_legacy_migration_allows_mapped_build_gn_on_shac_all():
+    """Untouched mapped BUILD.gn (action == '') does not fail under `shac check --all`."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                action = "",
+                content = '{\n    "tools/devshell/foo.fx": {"gn_build_file": "tools/foo/BUILD.gn"}\n}\n',
+            ),
+            "tools/devshell/foo.fx": testing.file(action = ""),
+            "tools/foo/BUILD.gn": testing.file(action = ""),
+        },
+    )
+    asserts.eq(res.findings, ())
+
+def test_legacy_migration_skip_footer_bypasses_build_gn_guard_only():
+    """Column-0 Skip-Fx-Migration-Check: <reason> bypasses Guard 3, not Guard 1 or indented prose."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        commits = [
+            testing.commit(
+                hash = "0" * 40,
+                message = "Small urgent fix\n\nSkip-Fx-Migration-Check: emergency hotfix\n",
+            ),
+        ],
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = '{\n    "tools/devshell/foo.fx": {"gn_build_file": "tools/foo/BUILD.gn"}\n}\n',
+            ),
+            "tools/devshell/foo.fx": testing.file(affected = False),
+            "tools/foo/BUILD.gn": testing.file(action = "M"),
+        },
+    )
+    asserts.eq(res.findings, ())
+
+    # Indented Skip-Fx-Migration-Check: must NOT trigger the bypass.
+    res_indented = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        commits = [
+            testing.commit(
+                hash = "0" * 40,
+                message = "Revert CL\n\n    Skip-Fx-Migration-Check: quoted\n",
+            ),
+        ],
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = '{\n    "tools/devshell/foo.fx": {"gn_build_file": "tools/foo/BUILD.gn"}\n}\n',
+            ),
+            "tools/devshell/foo.fx": testing.file(affected = False),
+            "tools/foo/BUILD.gn": testing.file(action = "M"),
+        },
+    )
+    asserts.eq(len(res_indented.findings), 1)
+    asserts.eq(res_indented.findings[0].filepath, "tools/foo/BUILD.gn")
+
+    # Guard 1 (new legacy command) is NOT bypassed by Skip-Fx-Migration-Check.
+    res_guard1 = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        commits = [
+            testing.commit(
+                hash = "0" * 40,
+                message = "Add cmd\n\nSkip-Fx-Migration-Check: trying to bypass\n",
+            ),
+        ],
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = "{}\n",
+            ),
+            "tools/devshell/new-cmd": testing.file(action = "A"),
+        },
+    )
+    asserts.eq(len(res_guard1.findings), 1)
+    asserts.eq(res_guard1.findings[0].filepath, "tools/devshell/new-cmd")
+
+def test_legacy_migration_blocks_new_cmd_even_if_added_to_allowlist():
+    """Adding a new legacy fx command AND adding it to the allowlist still fails."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _CORE_VARS,
+        files = {
+            _CORE_ALLOWLIST_REL: testing.file(
+                action = "M",
+                content = '{\n    "tools/devshell/new-cmd": {}\n}\n',
+            ),
+            "tools/devshell/new-cmd": testing.file(action = "A"),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, "tools/devshell/new-cmd")
+
+def test_legacy_migration_enforced_in_vendor_repo():
+    """Vendor repository enforces the same ratchet via scripts/devshell/migration/."""
+    res = testing.run(
+        check_legacy_fx_commands_migration,
+        vars = _VENDOR_VARS,
+        files = {
+            _VENDOR_ALLOWLIST_REL: testing.file(
+                affected = False,
+                content = "{}\n",
+            ),
+            "scripts/devshell/new-vendor-cmd": testing.file(action = "A"),
+        },
+    )
+    asserts.eq(len(res.findings), 1)
+    asserts.eq(res.findings[0].filepath, "scripts/devshell/new-vendor-cmd")
