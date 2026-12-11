@@ -162,6 +162,8 @@ pub struct Transformer {
     panic_prefix: LitStr,
     interest: Interest,
     add_test_attr: bool,
+    tracing: bool,
+    tracing_wait_for_init: bool,
 }
 
 struct Args {
@@ -176,6 +178,8 @@ struct Args {
     add_test_attr: bool,
     instrumentation: bool,
     allow_interrupts: bool,
+    tracing: Option<bool>,
+    tracing_wait_for_init: bool,
 }
 
 #[derive(Default)]
@@ -266,6 +270,8 @@ impl Args {
             add_test_attr: true,
             instrumentation: false,
             allow_interrupts: false,
+            tracing: None,
+            tracing_wait_for_init: false,
         };
 
         let arg_parser = syn::meta::parser(|meta| {
@@ -295,6 +301,14 @@ impl Args {
                 "add_test_attr" => args.add_test_attr = get_bool_arg(&meta.input, true)?,
                 "instrumentation" => args.instrumentation = get_bool_arg(&meta.input, true)?,
                 "allow_interrupts" => args.allow_interrupts = get_bool_arg(&meta.input, true)?,
+                "tracing" => args.tracing = Some(get_bool_arg(&meta.input, true)?),
+                "tracing_wait_for_init" => {
+                    let wait = get_bool_arg(&meta.input, true)?;
+                    args.tracing_wait_for_init = wait;
+                    if wait && args.tracing.is_none() {
+                        args.tracing = Some(true);
+                    }
+                }
                 _ => return Err(meta.error("unrecognized argument")),
             }
 
@@ -337,6 +351,16 @@ impl Transformer {
         let allow_interrupts = args.allow_interrupts;
         if !is_async && allow_interrupts {
             return err("allow_interrupts only applies to async tests");
+        }
+        if args.tracing == Some(false) && args.tracing_wait_for_init {
+            return err("tracing_wait_for_init cannot be used with tracing = false");
+        }
+        let tracing = args.tracing.unwrap_or(false);
+        if matches!(function_type, FunctionType::Test) && tracing {
+            return err("tracing only applies to components");
+        }
+        if !is_async && tracing {
+            return err("must be async to use tracing");
         }
 
         let executor =
@@ -398,6 +422,8 @@ impl Transformer {
             panic_prefix,
             interest: args.interest,
             add_test_attr: args.add_test_attr,
+            tracing,
+            tracing_wait_for_init: args.tracing_wait_for_init,
         })
     }
 }
@@ -535,6 +561,41 @@ impl Finish for Transformer {
                 (quote!(#tts), quote!(#ret_type))
             };
 
+        let init_tracing = if self.tracing {
+            let create_provider = if self.tracing_wait_for_init {
+                quote! {
+                    ::fuchsia_trace_provider::TraceProvider::new_with_fdio_wait_for_init(
+                        &__scope_dispatcher,
+                        None,
+                    )
+                    .await
+                }
+            } else {
+                quote! {
+                    ::fuchsia_trace_provider::TraceProvider::new_with_fdio(
+                        &__scope_dispatcher,
+                        None,
+                    )
+                }
+            };
+            quote! {
+                #[cfg(target_os = "fuchsia")]
+                let #func_to_run_ident = move || {
+                    let __fut = #func_to_run_ident();
+                    async move {
+                        let __scope_dispatcher = ::fuchsia::ScopeDispatcher::new();
+                        let __trace_provider = #create_provider;
+                        let __result = __fut.await;
+                        drop(__trace_provider);
+                        __scope_dispatcher.shutdown().await;
+                        __result
+                    }
+                };
+            }
+        } else {
+            quote! {}
+        };
+
         // Finally build output.
         let output = quote_spanned! {span =>
             #(#attrs)* #(#func_attrs)*
@@ -549,6 +610,7 @@ impl Finish for Transformer {
                 #logging_scope
                 let #func_to_run_ident = #adapt_main;
                 let #func_to_run_ident = #init_logging;
+                #init_tracing
                 #run_executor
             }
         };
