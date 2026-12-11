@@ -34,10 +34,12 @@ rustc_library(
 rustc_test(
     name = "power_broker_client_lib_test",
     crate = ":client",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
+        "//src/power/broker/testing",
     ],
 )
 
