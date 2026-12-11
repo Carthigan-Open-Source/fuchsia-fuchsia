@@ -9,8 +9,5 @@ group("logs") {
 
 group("tests") {
   testonly = true
-  deps = [
-    "ddk:tests",
-    "encoding:tests",
-  ]
+  deps = [ "ddk:tests" ]
 }
