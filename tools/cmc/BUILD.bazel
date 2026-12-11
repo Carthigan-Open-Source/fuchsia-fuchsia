@@ -87,6 +87,7 @@ fx_host_tool(
     name = "fx_cmc",
     binary = ":cmc",
     tool_name = "cmc",
+    verify_args = ["print-cml-reference"],
     visibility = ["//visibility:private"],
 )
 

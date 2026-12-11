@@ -8,6 +8,7 @@ load("@fuchsia_rules_common//:local_actions.bzl", "LOCAL_ONLY_ACTION_KWARGS")
 load("@rules_python//python:defs.bzl", "py_binary")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules:cipd_prebuilt.bzl", "CipdPrebuiltInfo")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load(
     "//build/bazel/rules/python:py_toolchain.bzl",
     "PY_TOOLCHAIN_ATTRS",
@@ -437,36 +438,65 @@ fx_host_tool_bundle = rule(
     } | PY_TOOLCHAIN_ATTRS,
 )
 
-def fx_host_tool(
+def _define_fx_host_tool_verify_test(
         *,
         name,
+        tool_name,
+        verify_args,
+        verify_data,
+        verify_env,
+        verify_expected_exit_code,
+        expect_runtime_tools):
+    if type(verify_args) != "list":
+        fail("`verify_args` must be a list of strings, got: %r" % (verify_args,))
+    for arg in verify_args:
+        if arg in ("-h", "--help"):
+            fail(
+                "`verify_args` must not contain %r because --help is " % arg +
+                "already verified automatically; pass [] (default), " +
+                "[\"--dry-run\"], or a minimal non-help invocation.",
+            )
+
+    pkg = native.package_name()
+    resolved_tool_name = tool_name or name
+    if resolved_tool_name != name:
+        rel_suffix = "%s/%s" % (name, resolved_tool_name)
+    else:
+        rel_suffix = name
+    launcher_relpath = "%s/%s" % (pkg, rel_suffix) if pkg else rel_suffix
+
+    test_args = [
+        "--launcher-relpath=%s" % launcher_relpath,
+        "--expected-exit-code=%d" % verify_expected_exit_code,
+    ]
+    if expect_runtime_tools:
+        test_args.append("--expect-runtime-tools")
+    for arg in verify_args:
+        test_args.append("--verify-arg=%s" % arg)
+    for k in sorted(verify_env.keys()):
+        test_args.append("--verify-env=%s=%s" % (k, verify_env[k]))
+
+    host_test(
+        name = name + "_verify_test",
+        binary = "//build/bazel/scripts:verify_fx_host_tool",
+        data = [":" + name] + verify_data,
+        test_args = test_args,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        visibility = ["//visibility:private"],
+    )
+
+def _fx_host_tool_impl(
+        name,
+        visibility,
         binary,
-        data = [],
-        runtime_tools = [],
-        tool_name = "",
-        visibility = None,
-        testonly = False):
-    """Packages a compiled binary or CIPD prebuilt into a self-contained fx host tool bundle.
-
-    Produces:
-      - `<tool_name>` (executable launcher script)
-      - `<tool_name>.runtime_dir/` (TreeArtifact with staged runtime, runfiles,
-        and `sources.manifest` for fast staleness checks)
-
-    For Python (`.py`) or shell (`.sh`) scripts that require Bazel `deps`,
-    `data`, or `runtime_tools`, use `fx_script_host_tool` instead.
-
-    Args:
-      name: Target name.
-      binary: Label of an executable target (`cc_binary`, `rust_binary`,
-        `go_binary`, `py_binary`, `sh_binary`, or `cipd_prebuilt_file`).
-      data: Additional runtime data files/targets.
-      runtime_tools: Other host tool executable targets required at runtime
-        (staged into `<tool_name>.runtime_dir/.bin/` and prepended to `PATH`).
-      tool_name: Override output launcher name (defaults to `name`).
-      visibility: Standard Bazel visibility.
-      testonly: Standard Bazel testonly flag.
-    """
+        data,
+        runtime_tools,
+        tool_name,
+        verify_args,
+        verify_data,
+        verify_env,
+        verify_expected_exit_code,
+        testonly):
     fx_host_tool_bundle(
         name = name,
         binary = binary,
@@ -478,48 +508,102 @@ def fx_host_tool(
         visibility = visibility,
         testonly = testonly,
     )
+    _define_fx_host_tool_verify_test(
+        name = name,
+        tool_name = tool_name,
+        verify_args = verify_args,
+        verify_data = verify_data,
+        verify_env = verify_env,
+        verify_expected_exit_code = verify_expected_exit_code,
+        expect_runtime_tools = bool(runtime_tools),
+    )
 
-def fx_script_host_tool(
-        *,
+fx_host_tool = macro(
+    implementation = _fx_host_tool_impl,
+    doc = """Packages a compiled binary or CIPD prebuilt into a self-contained fx host tool bundle.
+
+    Produces:
+      - `<tool_name>` (executable launcher script)
+      - `<tool_name>.runtime_dir/` (TreeArtifact with staged runtime, runfiles,
+        and `sources.manifest` for fast staleness checks)
+      - `<name>_verify_test` (auto-generated hermetic `host_test` verifying
+        `--help` and `verify_args` under a scrubbed PATH)
+
+    For Python (`.py`) or shell (`.sh`) scripts that require Bazel `deps`,
+    `data`, or `runtime_tools`, use `fx_script_host_tool` instead.
+    """,
+    attrs = {
+        "binary": attr.label(
+            mandatory = True,
+            allow_files = True,
+            doc = "Label of an executable target (`cc_binary`, `rust_binary`, `go_binary`, `py_binary`, `sh_binary`, or `cipd_prebuilt_file`).",
+        ),
+        "data": attr.label_list(
+            default = [],
+            allow_files = True,
+            doc = "Additional runtime data files/targets.",
+        ),
+        "runtime_tools": attr.label_list(
+            default = [],
+            allow_files = True,
+            configurable = False,
+            doc = "Other host tool executable targets required at runtime (staged into `<tool_name>.runtime_dir/.bin/` and prepended to `PATH`).",
+        ),
+        "tool_name": attr.string(
+            default = "",
+            configurable = False,
+            doc = "Override output launcher name (defaults to `name`).",
+        ),
+        "verify_args": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Arguments passed by `<name>_verify_test` (default `[]`). Pass `[\"--dry-run\"]` for mutating commands or a minimal non-help invocation for pass-through wrappers. `-h`/`--help` are rejected because `--help` is always tested automatically.",
+        ),
+        "verify_data": attr.label_list(
+            default = [],
+            allow_files = True,
+            doc = "Optional extra data targets for `<name>_verify_test`.",
+        ),
+        "verify_env": attr.string_dict(
+            default = {},
+            configurable = False,
+            doc = "Optional dict of extra environment variables for `<name>_verify_test`.",
+        ),
+        "verify_expected_exit_code": attr.int(
+            default = 0,
+            configurable = False,
+            doc = "Expected exit code for `verify_args` (default `0`).",
+        ),
+        "testonly": attr.bool(
+            default = False,
+            configurable = False,
+            doc = "Standard Bazel testonly flag.",
+        ),
+    },
+)
+
+def _fx_script_host_tool_impl(
         name,
+        visibility,
         script,
-        srcs = [],
-        deps = [],
-        data = [],
-        runtime_tools = [],
-        tool_name = "",
-        visibility = None,
-        testonly = False):
-    """Packages a `.py` or `.sh` script with Bazel dependencies into an fx host tool bundle.
-
-    Note on `fx_script_host_tool` vs `"script"` in `fx_host_tools.json`:
-      - Use `"script"` in `fx_host_tools.json` for standalone scripts in the
-        checkout that can be executed directly without Bazel build steps,
-        library `deps`, `data` runfiles, or staged `runtime_tools`.
-      - Use `fx_script_host_tool` when a Python or shell script needs Bazel
-        `deps` (e.g., `py_library`), `data` runfiles, or `runtime_tools`
-        (such as CIPD prebuilts or other `fx_host_tool` targets) staged into a
-        hermetic `<tool_name>.runtime_dir/` bundle.
-
-    Args:
-      name: Target name.
-      script: Direct `.py` or `.sh` source file for the entry script.
-      srcs: Additional source files when `script` is a `.py` or `.sh` file.
-      deps: Library dependencies when `script` is a `.py` or `.sh` file.
-      data: Additional runtime data files/targets.
-      runtime_tools: Other host tool executable targets required at runtime
-        (staged into `<tool_name>.runtime_dir/.bin/` and prepended to `PATH`).
-      tool_name: Override output launcher name (defaults to `name`).
-      visibility: Standard Bazel visibility.
-      testonly: Standard Bazel testonly flag.
-    """
-    if not (script.endswith(".py") or script.endswith(".sh")):
-        fail("fx_script_host_tool `script` must be a .py or .sh file (got %r); use fx_host_tool with `binary` for compiled targets." % script)
+        srcs,
+        deps,
+        data,
+        runtime_tools,
+        tool_name,
+        verify_args,
+        verify_data,
+        verify_env,
+        verify_expected_exit_code,
+        testonly):
+    script_name = script.name
+    if not (script_name.endswith(".py") or script_name.endswith(".sh")):
+        fail("fx_script_host_tool `script` must be a .py or .sh file (got %r); use fx_host_tool with `binary` for compiled targets." % str(script))
 
     wrapped_binary = script
-    extra_data = list(data) if type(data) == "list" else data
+    extra_data = list(data)
 
-    if script.endswith(".py"):
+    if script_name.endswith(".py"):
         bin_target_name = name + "_fx_py_bin"
         py_binary(
             name = bin_target_name,
@@ -533,12 +617,11 @@ def fx_script_host_tool(
             visibility = ["//visibility:private"],
         )
         wrapped_binary = ":" + bin_target_name
-    elif script.endswith(".sh"):
+    elif script_name.endswith(".sh"):
         sh_extra = []
         for item in srcs + deps:
-            if item != script and item not in sh_extra:
-                if type(extra_data) != "list" or item not in extra_data:
-                    sh_extra.append(item)
+            if item != script and item not in sh_extra and item not in extra_data:
+                sh_extra.append(item)
         if sh_extra:
             extra_data = extra_data + sh_extra
 
@@ -553,3 +636,88 @@ def fx_script_host_tool(
         visibility = visibility,
         testonly = testonly,
     )
+    _define_fx_host_tool_verify_test(
+        name = name,
+        tool_name = tool_name,
+        verify_args = verify_args,
+        verify_data = verify_data,
+        verify_env = verify_env,
+        verify_expected_exit_code = verify_expected_exit_code,
+        expect_runtime_tools = bool(runtime_tools),
+    )
+
+fx_script_host_tool = macro(
+    implementation = _fx_script_host_tool_impl,
+    doc = """Packages a `.py` or `.sh` script with Bazel dependencies into an fx host tool bundle.
+
+    Note on `fx_script_host_tool` vs `"script"` in `fx_host_tools.json`:
+      - Use `"script"` in `fx_host_tools.json` for standalone scripts in the
+        checkout that can be executed directly without Bazel build steps,
+        library `deps`, `data` runfiles, or staged `runtime_tools`.
+      - Use `fx_script_host_tool` when a Python or shell script needs Bazel
+        `deps` (e.g., `py_library`), `data` runfiles, or `runtime_tools`
+        (such as CIPD prebuilts or other `fx_host_tool` targets) staged into a
+        hermetic `<tool_name>.runtime_dir/` bundle.
+    """,
+    attrs = {
+        "script": attr.label(
+            mandatory = True,
+            allow_single_file = True,
+            configurable = False,
+            doc = "Direct `.py` or `.sh` source file for the entry script.",
+        ),
+        "srcs": attr.label_list(
+            default = [],
+            allow_files = True,
+            configurable = False,
+            doc = "Additional source files when `script` is a `.py` or `.sh` file.",
+        ),
+        "deps": attr.label_list(
+            default = [],
+            configurable = False,
+            doc = "Library dependencies when `script` is a `.py` or `.sh` file.",
+        ),
+        "data": attr.label_list(
+            default = [],
+            allow_files = True,
+            configurable = False,
+            doc = "Additional runtime data files/targets.",
+        ),
+        "runtime_tools": attr.label_list(
+            default = [],
+            allow_files = True,
+            configurable = False,
+            doc = "Other host tool executable targets required at runtime (staged into `<tool_name>.runtime_dir/.bin/` and prepended to `PATH`).",
+        ),
+        "tool_name": attr.string(
+            default = "",
+            configurable = False,
+            doc = "Override output launcher name (defaults to `name`).",
+        ),
+        "verify_args": attr.string_list(
+            default = [],
+            configurable = False,
+            doc = "Arguments passed by `<name>_verify_test` (default `[]`). Pass `[\"--dry-run\"]` for mutating commands or a minimal non-help invocation for pass-through wrappers. `-h`/`--help` are rejected because `--help` is always tested automatically.",
+        ),
+        "verify_data": attr.label_list(
+            default = [],
+            allow_files = True,
+            doc = "Optional extra data targets for `<name>_verify_test`.",
+        ),
+        "verify_env": attr.string_dict(
+            default = {},
+            configurable = False,
+            doc = "Optional dict of extra environment variables for `<name>_verify_test`.",
+        ),
+        "verify_expected_exit_code": attr.int(
+            default = 0,
+            configurable = False,
+            doc = "Expected exit code for `verify_args` (default `0`).",
+        ),
+        "testonly": attr.bool(
+            default = False,
+            configurable = False,
+            doc = "Standard Bazel testonly flag.",
+        ),
+    },
+)
