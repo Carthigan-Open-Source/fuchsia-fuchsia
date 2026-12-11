@@ -9,8 +9,8 @@
 //! [`ValidPlayerInfoDelta`] provide flat Inspect recording helpers matching `mediasession`'s
 //! selectors.
 
-use fidl_fuchsia_media::{AudioRenderUsage, AudioRenderUsage2, Metadata, TimelineFunction};
-use fidl_fuchsia_media_sessions2::{
+use fidl_fuchsia_media_common::{AudioRenderUsage, AudioRenderUsage2, Metadata, TimelineFunction};
+use fidl_fuchsia_media_sessions2_common::{
     ContentType, Error, ImageSizeVariant, InterruptionBehavior, MediaImage, MediaImageType,
     PlayerCapabilities, PlayerCapabilityFlags, PlayerInfoDelta, PlayerRegistration, PlayerState,
     PlayerStatus, RepeatMode,
@@ -252,7 +252,7 @@ mod tests {
     use super::*;
     use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
-    use fidl_fuchsia_media::Property;
+    use fidl_fuchsia_media_common::Property;
     use inspect::Inspector;
 
     #[fuchsia::test]
