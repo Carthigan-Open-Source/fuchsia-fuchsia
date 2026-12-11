@@ -2,7 +2,19 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_python//python:py_library.bzl", "py_library")
+
 package(default_applicable_licenses = ["//:license"])
+
+py_library(
+    name = "framework",
+    srcs = [
+        "allowlist.py",
+        "framework.py",
+    ],
+    imports = ["."],
+    visibility = ["//scripts/shac/bazel_lint/checks:__pkg__"],
+)
 
 # host_shac_test() runs `shac test` in a minimal checkout containing only the
 # test's declared data, so tests that execute bazel_lint for real (in

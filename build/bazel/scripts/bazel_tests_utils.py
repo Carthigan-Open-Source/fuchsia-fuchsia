@@ -77,6 +77,7 @@ class _RuleKind(enum.StrEnum):
     #     //build/bazel/rules/testing/fx_bootfs_test_impl.bzl:fx_bootfs_test_rule_kind,
     #     //build/bazel/rules/testing/fx_test.bzl:fx_test_rule_kind,
     #     //build/bazel/rules/host_tests/host_test_impl.bzl:host_test_rule_kind,
+    #     //scripts/shac/bazel_lint/checks/test_rules_utils.py:leaf_test_rules,
     # )
     TEST_SUITE = "test_suite"
 

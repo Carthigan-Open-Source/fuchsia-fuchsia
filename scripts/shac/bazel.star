@@ -92,10 +92,37 @@ _VALID_ENFORCEMENT_MODES = (
     _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
 )
 
-def _run_bazel_lint_check(ctx, check_name, *, applies_to_globs, enforcement = _ENFORCEMENT_ALL):
+def _run_bazel_lint_check(
+        ctx,
+        check_name,
+        *,
+        applies_to_globs,
+        descendant_trigger_globs = None,
+        enforcement = _ENFORCEMENT_ALL):
     """Runs a Python AST Bazel lint rule on affected files in `ctx`."""
     affected = ctx.scm.affected_files(glob = applies_to_globs + _EXCLUDED_GLOBS)
     files = list(affected.keys())
+    if descendant_trigger_globs:
+        trigger_affected = ctx.scm.affected_files(
+            glob = descendant_trigger_globs + _EXCLUDED_GLOBS,
+            include_deleted = True,
+        )
+        trigger_dirs = sorted(set([
+            f.rsplit("/", 1)[0]
+            for f, meta in trigger_affected.items()
+            if "/" in f and meta.action
+        ]))
+        if trigger_dirs:
+            descendant_globs = []
+            for d in trigger_dirs:
+                for g in applies_to_globs:
+                    descendant_globs.append("/%s/%s" % (d, g))
+                    descendant_globs.append("/%s/**/%s" % (d, g))
+            seen_files = set(files)
+            for f in ctx.scm.all_files(glob = descendant_globs + _EXCLUDED_GLOBS):
+                if f not in seen_files:
+                    files.append(f)
+                    seen_files.add(f)
     if not files:
         return
 
@@ -177,7 +204,12 @@ def _run_bazel_lint_check(ctx, check_name, *, applies_to_globs, enforcement = _E
         # including files modified only by deletions), and are downgraded
         # to "warning" on untouched files.
         if enforcement == _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY and level == "error":
-            if line:
+            if filepath not in affected:
+                # Untouched descendant files added by `descendant_trigger_globs`
+                # stay warnings during rollout so races with pre-existing
+                # descendant violations do not fail unrelated ancestor edits.
+                touches_changed_line = False
+            elif line:
                 if filepath not in changed_lines_by_file:
                     changed_lines_by_file[filepath] = set([
                         num
@@ -214,12 +246,22 @@ def _run_bazel_lint_check(ctx, check_name, *, applies_to_globs, enforcement = _E
             **kwargs
         )
 
-def _make_bazel_lint_check(check_name, *, applies_to_globs, enforcement = _ENFORCEMENT_ALL):
+def _make_bazel_lint_check(
+        check_name,
+        *,
+        applies_to_globs,
+        descendant_trigger_globs = None,
+        enforcement = _ENFORCEMENT_ALL):
     """Creates a shac check that runs a Python AST Bazel lint rule.
 
     Args:
       check_name: Name of the shac check.
       applies_to_globs: List of file globs to which this check applies.
+      descendant_trigger_globs: Optional list of file globs (e.g. `["BUILD.gn"]`)
+        whose modified or deleted non-root files trigger checking all existing
+        files matching `applies_to_globs` in the same directory or below. This
+        should almost never be used; prefer normal affected-file checks unless
+        editing an ancestor file can invalidate untouched descendants.
       enforcement: Controls how findings on unchanged lines and untouched files
         are handled:
         - "all" (default): Enforces the check across whole affected files,
@@ -251,6 +293,7 @@ def _make_bazel_lint_check(check_name, *, applies_to_globs, enforcement = _ENFOR
             ctx,
             check_name,
             applies_to_globs = applies_to_globs,
+            descendant_trigger_globs = descendant_trigger_globs,
             enforcement = enforcement,
         )
 
@@ -529,6 +572,16 @@ _bazel_no_test_suite_rollups = _make_bazel_lint_check(
     applies_to_globs = _BUILD_FILES,
 )
 
+# Reports an error when a non-manual Bazel test target in BUILD.bazel is not
+# covered by any ancestor GN `bazel_test_suite()`.
+# TODO(https://fxbug.dev/595783778): Switch to "all" once rolled out.
+_bazel_no_undiscovered_test_targets = _make_bazel_lint_check(
+    "bazel_no_undiscovered_test_targets",
+    applies_to_globs = ["BUILD.bazel"],
+    descendant_trigger_globs = ["BUILD.gn"],
+    enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
+)
+
 # Reports an error when default_visibility in package() uses broad visibility
 # and a warning when it uses narrower visibility.
 _bazel_package_default_visibility = _make_bazel_lint_check(
@@ -692,6 +745,7 @@ def register_bazel_checks():
     shac.register_check(_bazel_load_visibility)
     shac.register_check(_bazel_migration_bazel2gn_overwrites)
     shac.register_check(_bazel_no_test_suite_rollups)
+    shac.register_check(_bazel_no_undiscovered_test_targets)
     shac.register_check(_bazel_package_default_visibility)
     shac.register_check(_bazel_repository_paths)
     shac.register_check(_bazel_target_visibility)
