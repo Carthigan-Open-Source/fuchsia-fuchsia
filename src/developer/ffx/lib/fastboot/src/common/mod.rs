@@ -1607,12 +1607,17 @@ where
     Ok(set_active_performed)
 }
 
+/// Returns whether the target reports `is-userspace=yes`.
+///
+/// Propagates non-`GetVariableError` failures so a transport error is not treated as "not
+/// userspace fastboot".
 pub async fn is_userspace_fastboot(
     fastboot_interface: &mut impl FastbootInterface,
 ) -> Result<bool> {
     match fastboot_interface.get_var(IS_USERSPACE_VAR).await {
         Ok(rev) => Ok(rev == "yes"),
-        _ => Ok(false),
+        Err(FastbootError::GetVariableError { .. }) => Ok(false),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -4051,5 +4056,20 @@ mod test {
         let state = state.lock().unwrap();
         assert_eq!(state.fastboot_reboots, 1);
         Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_is_userspace_fastboot_returns_transport_errors() {
+        let (state, mut mock) = setup();
+        assert!(!is_userspace_fastboot(&mut mock).await.expect("unset is-userspace"));
+
+        state.lock().unwrap().set_var(IS_USERSPACE_VAR.to_string(), "yes".to_string());
+        assert!(is_userspace_fastboot(&mut mock).await.expect("is-userspace=yes"));
+
+        state.lock().unwrap().fail_get_var(IS_USERSPACE_VAR, "transport error");
+        assert!(matches!(
+            is_userspace_fastboot(&mut mock).await,
+            Err(FfxFastbootError::Interface(FastbootError::UnexpectedReply { .. }))
+        ));
     }
 }

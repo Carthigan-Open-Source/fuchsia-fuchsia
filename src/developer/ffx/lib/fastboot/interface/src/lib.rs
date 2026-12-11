@@ -36,6 +36,8 @@ pub mod test {
         pub oem_timeouts: Vec<(String, Duration)>,
         /// OEM commands configured to return `FastbootError::OemCommandFailed`.
         failing_oem_commands: HashMap<String, String>,
+        /// Variables configured to return `FastbootError::UnexpectedReply` from `get_var`.
+        failing_get_vars: HashMap<String, String>,
         pub bootloader_reboots: usize,
         pub fastboot_reboots: usize,
         pub boots: usize,
@@ -76,6 +78,12 @@ pub mod test {
         /// Configures `oem <command>` to return `Err(FastbootError::OemCommandFailed)`.
         pub fn fail_oem(&mut self, command: impl Into<String>, message: impl Into<String>) {
             self.failing_oem_commands.insert(command.into(), message.into());
+        }
+
+        /// Configures `getvar:<name>` to return `Err(FastbootError::UnexpectedReply)`, simulating
+        /// a non-`GetVariableError` transport or protocol failure.
+        pub fn fail_get_var(&mut self, name: impl Into<String>, reply: impl Into<String>) {
+            self.failing_get_vars.insert(name.into(), reply.into());
         }
     }
 
@@ -123,6 +131,12 @@ pub mod test {
         ) -> BoxFuture<'a, Result<String, FastbootError>> {
             Box::pin(async move {
                 let mut state = self.state.lock().unwrap();
+                if let Some(reply) = state.failing_get_vars.get(name).cloned() {
+                    return Err(FastbootError::UnexpectedReply {
+                        method: format!("getvar:{name}"),
+                        reply,
+                    });
+                }
                 match state.variables.get_mut(name) {
                     Some((Some(val), count)) => {
                         *count += 1;
