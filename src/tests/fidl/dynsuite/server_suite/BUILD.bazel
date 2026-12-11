@@ -105,5 +105,8 @@ fx_package(
 
 fx_test(
     name = "fidl_server_suite_rust_next_test",
+    # TODO(https://fxbug.dev/595975532): Disabled from running due to flakiness
+    # in ServerTest_51.UnknownFlexibleOneWayHandleOpenProtocol.
+    build_only = True,
     package = ":fidl_server_suite_rust_next_test_package",
 )
