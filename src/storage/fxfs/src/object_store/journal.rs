@@ -2390,6 +2390,11 @@ impl Journal {
         self.inner.lock().terminate(/*reason*/ None);
         self.reclaim_event.notify(usize::MAX);
     }
+
+    /// Returns true if the journal has been terminated.
+    pub fn is_terminated(&self) -> bool {
+        self.inner.lock().terminate
+    }
 }
 
 /// Wrapper to allow records to be written to the journal.

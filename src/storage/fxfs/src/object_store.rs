@@ -581,6 +581,14 @@ impl LastObjectId {
         }
     }
 
+    fn unreserve_batch(&mut self, ids: impl IntoIterator<Item = u64>) {
+        if matches!(self, LastObjectId::Low32Bit { .. }) {
+            for id in ids {
+                self.unreserve(id);
+            }
+        }
+    }
+
     /// Removes `Unreserved` IDs from the `reserved` map.
     fn drain_unreserved(&mut self) {
         match self {
@@ -615,6 +623,59 @@ impl<'a> ReservedId<'a> {
 impl Drop for ReservedId<'_> {
     fn drop(&mut self) {
         self.0.last_object_id.lock().unreserve(self.1.get());
+    }
+}
+
+/// An RAII batch of reserved object IDs allocated by [`ObjectStore::allocate_object_ids`].
+///
+/// Dropping the batch unreserves all IDs in a single `last_object_id` lock acquisition unless
+/// [`Self::release`] is called to transfer ownership (e.g. into a remote volume lease table or
+/// `Operation::Insert` transaction mutations).
+pub struct ReservedIds<'a> {
+    store: &'a ObjectStore,
+    ids: Vec<u64>,
+}
+
+impl fmt::Debug for ReservedIds<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReservedIds")
+            .field("store_object_id", &self.store.store_object_id)
+            .field("ids", &self.ids)
+            .finish()
+    }
+}
+
+impl<'a> ReservedIds<'a> {
+    fn new(store: &'a ObjectStore, capacity: usize) -> Self {
+        Self { store, ids: Vec::with_capacity(capacity) }
+    }
+
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Consumes the batch without unreserving its IDs; the caller takes responsibility for
+    /// either inserting each ID into a transaction via `Operation::Insert` or unreserving
+    /// unused IDs via [`ObjectStore::unreserve_object_ids`].
+    #[must_use]
+    pub fn release(mut self) -> Vec<u64> {
+        std::mem::take(&mut self.ids)
+    }
+}
+
+impl Drop for ReservedIds<'_> {
+    fn drop(&mut self) {
+        if !self.ids.is_empty() {
+            self.store.last_object_id.lock().unreserve_batch(self.ids.drain(..));
+        }
     }
 }
 
@@ -2779,6 +2840,95 @@ impl ObjectStore {
         Err(anyhow!(FxfsError::NoSpace).context("Unable to allocate a free 32-bit object ID"))
     }
 
+    /// Rolls the encrypted object-ID cipher to the next 32-bit epoch and writes the updated
+    /// `StoreInfo` in a transaction on `parent_store`.
+    async fn roll_object_id_cipher(
+        &self,
+        parent_transaction: Option<&Transaction<'_>>,
+    ) -> Result<ReservedId<'_>, Error> {
+        let parent_store = self.parent_store().ok_or(FxfsError::Inconsistent)?;
+        let lock_keys =
+            lock_keys![LockKey::object(parent_store.store_object_id, self.store_object_id)];
+
+        // Create a transaction (which has a lock) and then check again.
+        //
+        // NOTE: Since this may be a nested transaction, we must take care to avoid deadlocks; no
+        // more locks should be taken whilst we hold this lock.
+        let mut transaction = parent_store
+            .new_transaction(lock_keys, Options { parent_transaction, ..Default::default() })
+            .await?;
+
+        let next_id_hi = {
+            let mut last_object_id = self.last_object_id.lock();
+            if let Some(id) = last_object_id.try_get_next() {
+                // Something else raced and created/rolled the cipher.
+                return Ok(ReservedId::new(self, id));
+            }
+
+            match &*last_object_id {
+                LastObjectId::Pending => bail!(FxfsError::Unavailable),
+                LastObjectId::Unencrypted { .. } => bail!(FxfsError::Inconsistent),
+                LastObjectId::Encrypted { id, .. } => {
+                    // It shouldn't be possible for last_object_id to wrap within our lifetime,
+                    // so if this happens, it's most likely due to corruption.
+                    info!(store_id = self.store_object_id; "Rolling object ID key");
+
+                    id.checked_add(1 << 32).ok_or(FxfsError::Inconsistent)? & OBJECT_ID_HI_MASK
+                }
+                LastObjectId::Low32Bit { .. } => unreachable!(),
+            }
+        };
+
+        let crypt = self.crypt().ok_or(FxfsError::Unavailable)?;
+        // Create a key.
+        let (object_id_wrapped, object_id_unwrapped) =
+            crypt.create_key(self.store_object_id, KeyPurpose::Metadata).await?;
+
+        // Normally we would use a mutation to note the updated key, but that would complicate
+        // replay.  During replay, we need to keep track of the highest used object ID and this
+        // is done by watching mutations to see when we create objects, and then decrypting
+        // the object ID.  This relies on the unwrapped key being available, so as soon as
+        // we detect the key has changed, we would need to immediately unwrap the key via the
+        // crypt service.  Currently, this isn't easy to do during replay.  An option we could
+        // consider would be to include the unencrypted object ID when we create objects, which
+        // would avoid us having to decrypt the object ID during replay.
+        //
+        // For now and for historical reasons, the approach we take is to just write a new
+        // version of StoreInfo here.  We must take care that we only update the key and not any
+        // other information contained within StoreInfo because other information should only be
+        // updated when we flush.  We are holding the lock on the StoreInfo file, so this will
+        // prevent potential races with flushing.  To make sure we only change the key, we read
+        // StoreInfo from storage rather than using our in-memory copy.  This won't be
+        // performant, but rolling the object ID key will be extremely rare.
+        let new_store_info = StoreInfo {
+            last_object_id: LastObjectIdInfo::Encrypted {
+                id: next_id_hi,
+                key: object_id_wrapped.clone(),
+            },
+            ..self.load_store_info().await?
+        };
+
+        self.write_store_info(&mut transaction, &new_store_info).await?;
+
+        transaction
+            .commit_with_callback(move |_| {
+                self.store_info.lock().as_mut().unwrap().last_object_id =
+                    new_store_info.last_object_id;
+                match &mut *self.last_object_id.lock() {
+                    LastObjectId::Encrypted { id, cipher } => {
+                        **cipher = Ff1::new(&object_id_unwrapped);
+                        *id = next_id_hi;
+                        ReservedId::new(
+                            self,
+                            NonZero::new(next_id_hi | cipher.encrypt(0) as u64).unwrap(),
+                        )
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .await
+    }
+
     /// Returns a new object ID that can be used.  This will create an object ID cipher if needed.
     ///
     /// If the object ID key needs to be rolled, a new transaction will be created and committed.
@@ -2815,87 +2965,102 @@ impl ObjectStore {
             self.last_object_id.lock().reserve(next_id.get());
             return Ok(ReservedId::new(self, next_id));
         } else {
-            // Create a transaction (which has a lock) and then check again.
-            //
-            // NOTE: Since this is a nested transaction, we must take care to avoid deadlocks; no
-            // more locks should be taken whilst we hold this lock.
-            let mut transaction = parent_store
-                .new_transaction(
-                    lock_keys,
-                    Options { parent_transaction: Some(parent_transaction), ..Default::default() },
-                )
-                .await?;
-
-            let next_id_hi = {
-                let mut last_object_id = self.last_object_id.lock();
-                if let Some(id) = last_object_id.try_get_next() {
-                    // Something else raced and created/rolled the cipher.
-                    return Ok(ReservedId::new(self, id));
-                }
-
-                match &*last_object_id {
-                    LastObjectId::Encrypted { id, .. } => {
-                        // It shouldn't be possible for last_object_id to wrap within our lifetime,
-                        // so if this happens, it's most likely due to corruption.
-                        info!(store_id = self.store_object_id; "Rolling object ID key");
-
-                        id.checked_add(1 << 32).ok_or(FxfsError::Inconsistent)? & OBJECT_ID_HI_MASK
-                    }
-                    _ => unreachable!(),
-                }
-            };
-
-            // Create a key.
-            let (object_id_wrapped, object_id_unwrapped) = self
-                .crypt()
-                .unwrap()
-                .create_key(self.store_object_id, KeyPurpose::Metadata)
-                .await?;
-
-            // Normally we would use a mutation to note the updated key, but that would complicate
-            // replay.  During replay, we need to keep track of the highest used object ID and this
-            // is done by watching mutations to see when we create objects, and then decrypting
-            // the object ID.  This relies on the unwrapped key being available, so as soon as
-            // we detect the key has changed, we would need to immediately unwrap the key via the
-            // crypt service.  Currently, this isn't easy to do during replay.  An option we could
-            // consider would be to include the unencrypted object ID when we create objects, which
-            // would avoid us having to decrypt the object ID during replay.
-            //
-            // For now and for historical reasons, the approach we take is to just write a new
-            // version of StoreInfo here.  We must take care that we only update the key and not any
-            // other information contained within StoreInfo because other information should only be
-            // updated when we flush.  We are holding the lock on the StoreInfo file, so this will
-            // prevent potential races with flushing.  To make sure we only change the key, we read
-            // StoreInfo from storage rather than using our in-memory copy.  This won't be
-            // performant, but rolling the object ID key will be extremely rare.
-            let new_store_info = StoreInfo {
-                last_object_id: LastObjectIdInfo::Encrypted {
-                    id: next_id_hi,
-                    key: object_id_wrapped.clone(),
-                },
-                ..self.load_store_info().await?
-            };
-
-            self.write_store_info(&mut transaction, &new_store_info).await?;
-
-            transaction
-                .commit_with_callback(move |_| {
-                    self.store_info.lock().as_mut().unwrap().last_object_id =
-                        new_store_info.last_object_id;
-                    match &mut *self.last_object_id.lock() {
-                        LastObjectId::Encrypted { id, cipher } => {
-                            **cipher = Ff1::new(&object_id_unwrapped);
-                            *id = next_id_hi;
-                            ReservedId::new(
-                                self,
-                                NonZero::new(next_id_hi | cipher.encrypt(0) as u64).unwrap(),
-                            )
-                        }
-                        _ => unreachable!(),
-                    }
-                })
-                .await
+            self.roll_object_id_cipher(Some(parent_transaction)).await
         }
+    }
+
+    /// Allocates up to `count` unused object IDs for an external consumer (e.g. a remote volume).
+    ///
+    /// Returns a [`ReservedIds`] batch containing between `1` and `count` IDs when `count > 0`,
+    /// stopping early only if a partial batch has already been allocated and allocating further IDs
+    /// hits a capacity/epoch error. Dropping the batch unreserves all IDs; callers that retain the
+    /// IDs must call [`ReservedIds::release`] and subsequently either consume each ID in an
+    /// `Operation::Insert` transaction mutation or release unused IDs via
+    /// [`Self::unreserve_object_ids`].
+    pub async fn allocate_object_ids(&self, count: usize) -> Result<ReservedIds<'_>, Error> {
+        let mut batch = ReservedIds::new(self, count);
+        if count == 0 {
+            return Ok(batch);
+        }
+        while batch.len() < count {
+            let low_32_bit = {
+                let mut last_object_id = self.last_object_id.lock();
+                while batch.len() < count {
+                    if let Some(id) = last_object_id.try_get_next() {
+                        batch.ids.push(id.get());
+                    } else {
+                        break;
+                    }
+                }
+                if batch.len() == count {
+                    return Ok(batch);
+                }
+                match &*last_object_id {
+                    LastObjectId::Pending => bail!(FxfsError::Unavailable),
+                    LastObjectId::Unencrypted { .. } => {
+                        if !batch.is_empty() {
+                            return Ok(batch);
+                        }
+                        bail!(FxfsError::Inconsistent);
+                    }
+                    LastObjectId::Low32Bit { .. } => true,
+                    LastObjectId::Encrypted { .. } => false,
+                }
+            };
+
+            if low_32_bit {
+                let parent_store = self.parent_store().ok_or(FxfsError::Inconsistent)?;
+                let fs = self.filesystem();
+                let _guard = fs
+                    .lock_manager()
+                    .txn_lock(lock_keys![LockKey::object(
+                        parent_store.store_object_id,
+                        self.store_object_id
+                    )])
+                    .await;
+
+                // To avoid races, this must be before we capture the layer set.
+                {
+                    let mut last_object_id = self.last_object_id.lock();
+                    if !matches!(&*last_object_id, LastObjectId::Low32Bit { .. }) {
+                        bail!(FxfsError::Unavailable);
+                    }
+                    last_object_id.drain_unreserved();
+                }
+
+                let layer_set = self.tree.layer_set();
+                while batch.len() < count {
+                    match self.pick_free_low_32_bit_object_id(&layer_set).await {
+                        Ok(next_id) => {
+                            self.last_object_id.lock().reserve(next_id.get());
+                            batch.ids.push(next_id.get());
+                        }
+                        Err(e) if FxfsError::NoSpace.matches(&e) && !batch.is_empty() => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+                return Ok(batch);
+            } else {
+                match self.roll_object_id_cipher(None).await {
+                    Ok(reserved) => batch.ids.push(reserved.release().get()),
+                    Err(e) => {
+                        if !batch.is_empty() {
+                            return Ok(batch);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(batch)
+    }
+
+    /// Unreserves object IDs previously allocated via [`Self::allocate_object_ids`] and released
+    /// via [`ReservedIds::release`] that will not be inserted into a transaction.
+    ///
+    /// Unreserving is idempotent; any IDs that are not currently reserved are ignored.
+    pub fn unreserve_object_ids(&self, ids: impl IntoIterator<Item = u64>) {
+        self.last_object_id.lock().unreserve_batch(ids);
     }
 
     /// Query the next object ID that will be used. Intended for use when checking filesystem
@@ -2958,10 +3123,11 @@ impl ObjectStore {
             LastObjectId::Encrypted { id, cipher } => {
                 // For encrypted stores, object_id will be encrypted here, so we must decrypt first.
 
-                // If the object ID cipher has been rolled, then it's possible we might see object
-                // IDs that were generated using a different cipher so the decrypt here will return
-                // the wrong value, but that won't matter because the hi part of the object ID
-                // should still discriminate.
+                // If the object ID cipher has been rolled (or an out-of-epoch ID is encountered),
+                // ignore IDs whose upper 32 bits don't match the active cipher's epoch.
+                if object_id & OBJECT_ID_HI_MASK != *id & OBJECT_ID_HI_MASK {
+                    return;
+                }
                 let object_id =
                     object_id & OBJECT_ID_HI_MASK | cipher.decrypt(object_id as u32) as u64;
                 if object_id > *id {
@@ -4064,8 +4230,8 @@ mod tests {
         AttributeId, DirectWriter, EncryptedMutations, FsverityMetadata, HandleOptions,
         LastObjectId, LastObjectIdInfo, LockKey, LockState, MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS,
         MAX_FAST_LOW_32_BIT_ID_ATTEMPTS, MAX_STORE_INFO_SERIALIZED_SIZE, Mutation,
-        NewChildStoreOptions, OBJECT_ID_HI_MASK, ObjectEncryptionOptions, ObjectStore, RootDigest,
-        StoreInfo, StoreOptions,
+        NewChildStoreOptions, OBJECT_ID_HI_MASK, ObjectEncryptionOptions, ObjectStore, ProjectId,
+        RootDigest, StoreInfo, StoreOptions, VOLUME_DATA_KEY_ID,
     };
     use crate::drop_event::DropEvent;
     use crate::errors::FxfsError;
@@ -4088,7 +4254,6 @@ mod tests {
         AttributeKey, BytesAndNodes, ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKind,
         ObjectValue, Timestamp,
     };
-    use crate::object_store::project_id::ProjectId;
     use crate::object_store::store_object_handle::{
         MAX_INLINE_XATTR_SIZE, SetExtendedAttributeMode,
     };
@@ -8001,7 +8166,6 @@ mod tests {
 
         fs.close().await.expect("close failed");
     }
-
     /// Test wrapper around an existing `Layer` that forces `key_exists` to return a fixed
     /// `Existence` (e.g. simulating a near-saturated bloom filter or exhausted 32-bit ID space)
     /// while delegating `seek` to the underlying layer.
@@ -8203,5 +8367,254 @@ mod tests {
 
         store.tree().set_layers(vec![persistent_layer]);
         fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_allocate_object_ids() {
+        let commit_file = async |store: &Arc<ObjectStore>, raw_oid: u64| {
+            let root_dir = Directory::open(store, store.root_directory_object_id()).await.unwrap();
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let oid = std::num::NonZero::new(raw_oid).unwrap();
+            let enc_options = if let Some(crypt) = store.crypt() {
+                let (fxfs_key, unwrapped_key) =
+                    crypt.create_key(oid.get(), KeyPurpose::Data).await.unwrap();
+                Some(ObjectEncryptionOptions {
+                    key_id: VOLUME_DATA_KEY_ID,
+                    key: EncryptionKey::Fxfs(fxfs_key),
+                    unwrapped_key: Some(unwrapped_key),
+                })
+            } else {
+                None
+            };
+            let handle = ObjectStore::create_object_with_id(
+                store,
+                &mut txn,
+                super::ReservedId::new(store, oid),
+                HandleOptions::default(),
+                enc_options,
+            )
+            .unwrap();
+            root_dir.add_child_file(&mut txn, &format!("f_{}", oid.get()), &handle).await.unwrap();
+            txn.commit().await.unwrap();
+        };
+
+        let fs = test_filesystem().await;
+        assert!(!fs.journal().is_terminated());
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+
+        // 1. Unencrypted store: count == 0, sequential batch allocation, and out-of-order commits.
+        let unenc_store =
+            root_vol.new_volume("unenc", NewChildStoreOptions::default()).await.unwrap();
+        assert!(unenc_store.allocate_object_ids(0).await.unwrap().is_empty());
+        let base_id = unenc_store.last_object_id();
+        let batch = unenc_store.allocate_object_ids(3).await.unwrap();
+        let raw = batch.release();
+        assert_eq!(raw, vec![base_id + 1, base_id + 2, base_id + 3]);
+        assert_eq!(unenc_store.last_object_id(), base_id + 3);
+        for &oid in raw.iter().rev() {
+            commit_file(&unenc_store, oid).await;
+        }
+        for oid in &raw {
+            assert!(unenc_store.tree().find(&ObjectKey::object(*oid)).await.unwrap().is_some());
+        }
+
+        // 2. Encrypted store: batch allocation spanning cipher roll (including partial batch if
+        // rolling fails with NoSpace) + out-of-order replay + fsck, and `FxfsError::Unavailable`
+        // when locked (`LastObjectId::Pending`).
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let enc_store = root_vol
+            .new_volume(
+                "enc",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()) },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let enc_store_id = enc_store.store_object_id();
+        assert!(enc_store.allocate_object_ids(0).await.unwrap().is_empty());
+
+        // Force `try_get_next` to allocate one last ID in epoch 0 (`0xffffffff`) before needing a
+        // cipher roll.
+        {
+            let mut last_object_id = enc_store.last_object_id.lock();
+            match &mut *last_object_id {
+                LastObjectId::Encrypted { id, .. } => {
+                    assert_eq!(*id & OBJECT_ID_HI_MASK, 0);
+                    *id |= 0xffff_fffe;
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // If rolling fails with `NoSpace` mid-batch, the already-allocated epoch-0 ID is returned;
+        // a subsequent call when 0 IDs can be allocated fails with `NoSpace`.
+        let mut enc_ids = Vec::new();
+        let partial = {
+            let _hold = fs.allocator().reserve_with(None, |limit| limit);
+            let partial = enc_store.allocate_object_ids(5).await.unwrap();
+            assert_eq!(partial.len(), 1);
+            assert_eq!(partial.ids()[0] & OBJECT_ID_HI_MASK, 0);
+            enc_ids.push(partial.ids()[0]);
+            let err = enc_store.allocate_object_ids(4).await.unwrap_err();
+            assert!(FxfsError::NoSpace.matches(&err), "expected NoSpace, got {err:?}");
+            partial.release()
+        };
+        commit_file(&enc_store, partial[0]).await;
+
+        let batch_e1 = enc_store.allocate_object_ids(4).await.unwrap().release();
+        assert_eq!(batch_e1.len(), 4);
+        for &oid in &batch_e1 {
+            assert_eq!(oid & OBJECT_ID_HI_MASK, 1u64 << 32);
+            enc_ids.push(oid);
+        }
+        assert_eq!(enc_store.last_object_id(), (1u64 << 32) | 3);
+
+        // Second encrypted store: a single `allocate_object_ids(5)` call spans epoch 0 -> epoch 1,
+        // and we commit epoch-1 IDs before the epoch-0 ID so replay exercises out-of-order epochs.
+        let enc_span_store = root_vol
+            .new_volume(
+                "enc_span",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()) },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let enc_span_store_id = enc_span_store.store_object_id();
+        {
+            let mut last_object_id = enc_span_store.last_object_id.lock();
+            match &mut *last_object_id {
+                LastObjectId::Encrypted { id, .. } => {
+                    assert_eq!(*id & OBJECT_ID_HI_MASK, 0);
+                    *id |= 0xffff_fffe;
+                }
+                _ => unreachable!(),
+            }
+        }
+        let span_batch = enc_span_store.allocate_object_ids(5).await.unwrap();
+        assert_eq!(span_batch.len(), 5);
+        assert_eq!(span_batch.ids()[0] & OBJECT_ID_HI_MASK, 0);
+        for &oid in &span_batch.ids()[1..] {
+            assert_eq!(oid & OBJECT_ID_HI_MASK, 1u64 << 32);
+        }
+        let span_ids = span_batch.release();
+        for &oid in span_ids.iter().rev() {
+            commit_file(&enc_span_store, oid).await;
+        }
+        for oid in batch_e1 {
+            commit_file(&enc_store, oid).await;
+        }
+
+        // 3. Low32Bit store: batch reservation, dropping `ReservedIds` unreserves in bulk,
+        // `unreserve_object_ids`, commit unreserve, abort unreserve, `drain_unreserved`, and
+        // `NoSpace` behavior.
+        let low32_store = root_vol
+            .new_volume(
+                "low32",
+                NewChildStoreOptions { low_32_bit_object_ids: true, ..Default::default() },
+            )
+            .await
+            .unwrap();
+        let dropped_batch = low32_store.allocate_object_ids(3).await.unwrap();
+        let dropped_raw = dropped_batch.ids().to_vec();
+        assert_eq!(dropped_raw.len(), 3);
+        for &oid in &dropped_raw {
+            assert!(low32_store.last_object_id.lock().is_reserved(oid));
+        }
+        drop(dropped_batch);
+
+        let batch = low32_store.allocate_object_ids(5).await.unwrap();
+        assert_eq!(batch.len(), 5);
+        let raw_low32 = batch.release();
+        let unique_low32: std::collections::HashSet<u64> = raw_low32.iter().copied().collect();
+        assert_eq!(unique_low32.len(), 5);
+        for &oid in &raw_low32 {
+            assert_ne!(oid, INVALID_OBJECT_ID);
+            assert!(oid <= u32::MAX as u64);
+            assert!(low32_store.last_object_id.lock().is_reserved(oid));
+        }
+
+        // Committing unreserves via `apply_mutation`; aborting unreserves via `drop_mutation`;
+        // remaining unused IDs are returned via `unreserve_object_ids`.
+        commit_file(&low32_store, raw_low32[0]).await;
+        {
+            let aborted_raw = raw_low32[1];
+            let mut txn = low32_store
+                .new_transaction(
+                    lock_keys![LockKey::object(low32_store.store_object_id(), aborted_raw)],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            txn.add(
+                low32_store.store_object_id(),
+                Mutation::insert_object(
+                    ObjectKey::object(aborted_raw),
+                    ObjectValue::Object {
+                        kind: ObjectKind::File { refs: 1 },
+                        attributes: ObjectAttributes::default(),
+                    },
+                ),
+            );
+            drop(txn);
+        }
+        low32_store.unreserve_object_ids(raw_low32[2..].iter().copied());
+
+        // `drain_unreserved` clears all unreserved IDs from the reserved map.
+        low32_store.last_object_id.lock().drain_unreserved();
+        for &oid in raw_low32.iter().chain(&dropped_raw) {
+            assert!(!low32_store.last_object_id.lock().is_reserved(oid));
+        }
+
+        // Exhaustion (`NoSpace`) on `Low32Bit`: fails with `NoSpace` when 0 IDs are allocated.
+        low32_store.flush().await.unwrap();
+        let orig_layers: Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>> =
+            low32_store.tree().immutable_layer_set().layers.iter().map(|l| (**l).clone()).collect();
+        let wrapped = Arc::new(FixedExistenceLayer::new(orig_layers[0].clone(), Existence::Exists));
+        low32_store.tree().set_layers(vec![wrapped as Arc<dyn Layer<ObjectKey, ObjectValue>>]);
+        let err = low32_store.allocate_object_ids(2).await.unwrap_err();
+        assert!(FxfsError::NoSpace.matches(&err), "expected NoSpace, got {err:?}");
+        low32_store.tree().set_layers(orig_layers);
+
+        // Lock `enc` store and verify `allocate_object_ids` fails with `Unavailable`, then reopen
+        // the filesystem to exercise journal replay of out-of-order epochs + `fsck`.
+        enc_store.lock().await.unwrap();
+        assert!(
+            FxfsError::Unavailable.matches(&enc_store.allocate_object_ids(1).await.unwrap_err())
+        );
+
+        drop((unenc_store, low32_store, enc_store, enc_span_store, root_vol));
+        fs.close().await.unwrap();
+        assert!(fs.journal().is_terminated());
+
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.unwrap();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        for (name, store_id, expected_ids) in
+            [("enc", enc_store_id, enc_ids), ("enc_span", enc_span_store_id, span_ids)]
+        {
+            let reopened = root_vol
+                .volume(name, StoreOptions { crypt: Some(crypt.clone()), ..Default::default() })
+                .await
+                .unwrap();
+            assert_eq!(reopened.last_object_id(), (1u64 << 32) | 3);
+            for oid in expected_ids {
+                assert!(reopened.tree().find(&ObjectKey::object(oid)).await.unwrap().is_some());
+            }
+            fsck_volume(&fs, store_id, None).await.expect("fsck_volume failed");
+        }
+        fsck(fs.clone()).await.expect("fsck failed");
+        drop(root_vol);
+        fs.close().await.unwrap();
     }
 }
