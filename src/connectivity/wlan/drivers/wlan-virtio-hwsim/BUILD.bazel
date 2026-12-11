@@ -34,7 +34,11 @@ driver_bind_bytecode(
 
 rust_driver(
     name = "wlan-virtio-hwsim-driver",
-    srcs = ["src/lib.rs"],
+    srcs = [
+        "src/lib.rs",
+        "src/netlink.rs",
+        "src/netlink/nlas.rs",
+    ],
     edition = "2024",
     output_name = "wlan-virtio-hwsim",
     deps = [
@@ -43,11 +47,15 @@ rust_driver(
         "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_rust_next",
         "//sdk/lib/driver/component/rust",
         "//sdk/rust/zx",
+        "//src/connectivity/wlan/lib/ieee80211",
         "//src/connectivity/wlan/lib/trace:wlan-trace",
         "//src/lib/fidl/rust_next/fidl_next",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
         "//src/lib/trace/rust:trace",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_core",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_generic",
+        "//src/starnix/lib/third_party/rust_netlink/netlink_packet_utils",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
