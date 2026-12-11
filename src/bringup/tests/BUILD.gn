@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/test.gni")
 
 group("emulator_tests") {
@@ -13,16 +14,24 @@ group("emulator_tests") {
   ]
 }
 
+# Exports the migrated Bazel `fx_bootfs_test()`s to `tests.json`, only in
+# builds whose product includes the bringup BootFS test files package, which is
+# where the tests are installed (see `_BOOTFS_TESTS` in BUILD.bazel).
+# `//src/bringup:bazel_tests` excludes them for that reason.
+bazel_test_suite("bazel_bootfs_tests") {
+  tests = [ "//src/bringup/tests/bootfs_test:running-on-bootfs-test" ]
+}
+
 group("bootfs-tests") {
   testonly = true
 
   deps = [
+    ":bazel_bootfs_tests",
     "//sdk/lib/c:bootfs-tests",
     "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
     "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
     "//src/bringup/bin/critical-services/crashsvc:crashsvc-test-bootfs-test",
     "//src/bringup/bin/sysinfo:sysinfo-bootfs-test",
-    "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
     "//src/devices/board/lib/smbios:smbios-bootfs-test",
     "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
     "//src/devices/usb/tests/usb:usb-bootfs-test",  # HW-required.

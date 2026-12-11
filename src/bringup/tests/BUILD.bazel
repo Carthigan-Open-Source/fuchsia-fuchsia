@@ -8,7 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 # The `fx_bootfs_test()` targets migrated from GN's `:bootfs-tests` group.
 # TODO(https://fxbug.dev/590684026): Migrate the remaining `bootfs_test()`s.
-_BOOTFS_TESTS = []
+_BOOTFS_TESTS = [
+    "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
+]
 
 # The BootFS files of the migrated tests. Merged with the GN-built
 # `//products/bringup:bootfs_test_files_package` into the ZBI of the bringup
