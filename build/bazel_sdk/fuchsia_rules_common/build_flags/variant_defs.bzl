@@ -71,6 +71,7 @@ INSTRUMENTED_TAG_FEATURES = (
 # statically under "ubsan".
 #
 # Note on "hwasan": GN's `_hwasan_variant` does NOT carry the "asan" tag.
+# LINT.IfChange(feature_to_implied_gn_tags)
 FEATURE_TO_IMPLIED_GN_TAGS = {
     "asan": ("asan", "instrumented", "instrumentation-runtime", "needs-compiler-abi", "needs-writable-globals", "lsan", "replaces-allocator", "uses-shadow", "kernel-excluded"),
     "hwasan": ("hwasan", "instrumented", "instrumentation-runtime", "needs-compiler-abi", "needs-writable-globals", "lsan", "replaces-allocator", "uses-shadow", "kernel-excluded", "fuchsia-only"),
@@ -93,6 +94,7 @@ FEATURE_TO_IMPLIED_GN_TAGS = {
     "thinlto": ("lto",),
     "instrumented": ("instrumented",),
 }
+# LINT.ThenChange(//build/bazel/rules/cc/shared_library.bzl:novariant_exclude_toolchain_tags)
 
 # Auxiliary variant-coupled Bazel features injected by bazel_args.gni alongside
 # active variants (e.g. `no_coverage_clang` when `coverage` is enabled without C files).
