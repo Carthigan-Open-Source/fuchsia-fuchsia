@@ -521,17 +521,6 @@ foreach(test_def, syscall_tests_flaky) {
   }
 }
 
-generated_expectations_file("syscalls_cpp_test_expectations") {
-  includes = [
-    "expectations/syscalls_cpp_test.json5",
-    "expectations/syscalls_cpp_test_${current_cpu}.json5",
-  ]
-}
-
-generated_expectations_file("linux_cpp_test_expectations") {
-  includes = [ "expectations/linux_syscalls_cpp_test.json5" ]
-}
-
 starnix_linux_test_component("crash_test") {
   test_label = ":crash"
   test_binary = "crash"
@@ -733,6 +722,7 @@ source_set("test_utils") {
   visibility = [
     ":*",
     "//src/starnix/tests/selinux/userspace:*",
+    "//src/starnix/tests/syscalls/cpp/*",
     "//src/starnix/tests/syscalls/cpp/test_programs:*",
     "//vendor/google/*",
   ]
@@ -856,6 +846,33 @@ fuchsia_component("null_renderer_config") {
   cm_label = ":null_renderer_config_manifest"
   visibility = [
     ":*",
+    "//src/starnix/tests/syscalls/cpp/*",
     "//vendor/google/*",
+  ]
+}
+
+generated_expectations_file("syscalls_cpp_test_expectations") {
+  testonly = true
+  includes = []
+  includes += [ "expectations/syscalls_cpp_test.json5" ]
+  if (current_cpu == "x64") {
+    includes += [ "expectations/syscalls_cpp_test_x64.json5" ]
+  } else if (current_cpu == "arm64") {
+    includes += [ "expectations/syscalls_cpp_test_arm64.json5" ]
+  } else if (current_cpu == "riscv64") {
+    includes += [ "expectations/syscalls_cpp_test_riscv64.json5" ]
+  }
+  visibility = [
+    ":*",
+    "//src/starnix/tests/syscalls/cpp/*",
+  ]
+}
+
+generated_expectations_file("linux_cpp_test_expectations") {
+  testonly = true
+  includes = [ "expectations/linux_syscalls_cpp_test.json5" ]
+  visibility = [
+    ":*",
+    "//src/starnix/tests/syscalls/cpp/*",
   ]
 }

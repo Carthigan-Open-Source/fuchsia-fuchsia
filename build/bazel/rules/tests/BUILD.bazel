@@ -150,10 +150,12 @@ filegroup(
             # linux_starnix_{x64,arm64}.
             "//build/bazel/toolchains/tests:build_only_tests",
             "//src/starnix/containers/tests",
-            # Tests `starnix_linux_test_component()` and `rust_syscall_test()`.
+            # Tests `starnix_linux_test_component()`, `rust_syscall_test()`, and `syscall_test()`.
             "//src/starnix/tests/build/tests",
             "//src/starnix/tests/build/tests:build_only_tests",
             "//src/starnix/tests/build/tests:quick_build_only_tests",
+            "//src/starnix/tests/syscalls/cpp/tests",
+            "//src/starnix/tests/syscalls/cpp/tests:build_only_tests",
             "//src/starnix/tests/syscalls/rust/tests",
             "//src/starnix/tests/syscalls/rust/tests:build_only_tests",
         ],
