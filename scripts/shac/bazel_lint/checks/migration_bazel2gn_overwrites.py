@@ -129,6 +129,7 @@ def _is_known_unresolved_path_overwrite(line: str) -> bool:
     if bz_lbl in ("@com_google_googletest//:gtest", ":gmock") and gn_val in (
         "//third_party/googletest:gmock",
         "//third_party/googletest:gtest",
+        "//third_party/googletest:gtest_no_testonly",
     ):
         return True
 
