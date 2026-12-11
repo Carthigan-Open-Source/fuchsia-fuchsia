@@ -44,6 +44,7 @@ import sys
 import tempfile
 import termios
 import time
+import typing
 import zipimport
 from typing import Any, TypeAlias
 
@@ -860,7 +861,7 @@ def _validate_fifo_path(fifo_path: pathlib.Path) -> None:
 def format_makeflags(existing: str, fifo_path: pathlib.Path) -> str:
     """Preserves existing MAKEFLAGS while setting --jobserver-auth=fifo:path."""
     _validate_fifo_path(fifo_path)
-    tokens = existing.split() if existing else []
+    tokens = existing.split()
     auth_flag = f"--jobserver-auth=fifo:{fifo_path}"
     if "--" in tokens:
         sep_idx = tokens.index("--")
@@ -2817,7 +2818,8 @@ def main() -> int:
     """CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args()
-    return args.func(args)
+    # argparse attributes are untyped; every subcommand handler returns int.
+    return typing.cast(int, args.func(args))
 
 
 if __name__ == "__main__":

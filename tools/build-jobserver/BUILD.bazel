@@ -6,8 +6,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove
-# no-pyrefly.
 host_py_test(
     name = "build_jobserver_tests",
     srcs = [
@@ -15,6 +13,5 @@ host_py_test(
         "jobserver_test.py",
     ],
     main = "jobserver_test.py",
-    tags = ["no-pyrefly"],
     target_compatible_with = ["@platforms//os:linux"],
 )
