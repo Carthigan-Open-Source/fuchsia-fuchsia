@@ -1,0 +1,26 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "unittests",
+    srcs = ["allocator_unittest.cc"],
+    gn_output_name = "allocation_unittests",
+    visibility = ["//src/ui/scenic:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/allocation",
+        "//src/ui/scenic/lib/utils",
+        "//src/ui/scenic/tests:promise",
+        "@com_google_googletest//:gtest",
+    ],
+)

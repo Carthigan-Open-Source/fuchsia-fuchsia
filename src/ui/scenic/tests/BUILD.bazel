@@ -20,6 +20,7 @@ fx_cc_library(
     srcs = ["utils/promise.cc"],
     hdrs = ["utils/promise.h"],
     target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/scenic/lib:__subpackages__"],
     deps = [
         "//sdk/lib/async",
         "//sdk/lib/async:async-cpp",
