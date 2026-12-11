@@ -356,9 +356,18 @@ mod test_hooks {
 // We are only 64 bit today, but make it easy to find this assumption if we go to a smaller arch.
 static_assertions::const_assert!(std::mem::size_of::<usize>() == 8);
 
-// Use the high bit to indicate the ring is enabled. This makes the default, 0,
-// which is disabled, an easy value to reason about. And the ref count is the lower 63 bits.
+// Bit 63: Set when the ring is enabled for writes (`enable()` sets, `disable()` clears).
 const RING_ENABLED_BIT: usize = 1 << 63;
+// Bit 62: Set when the backing VMO is sized to capacity and initialized for `read()`.
+// Remains set after `disable()` when unread records exist so `read()` can drain them,
+// and is cleared when `disable()` or a post-drain `read()` shrinks an empty disabled ring.
+const RING_READABLE_BIT: usize = 1 << 62;
+// Bit 61: Set while the single active `read()` call (serialized by `reader_active`) is
+// accessing the ring and backing VMO. Kept separate from `ACTIVE_RESERVATIONS_MASK` so
+// concurrent `read()` calls never delay `disable()`'s active-writer drain.
+const RING_READER_REF_BIT: usize = 1 << 61;
+// Bits 0..61: Count of in-flight writer `Reservation`s (`reserve()` through `commit()`/drop).
+const ACTIVE_RESERVATIONS_MASK: usize = (1 << 61) - 1;
 
 /// Owns the root VMAR mapping backing a [`LocklessRingBuffer`] and unmaps it on drop.
 struct VmarMapping(SharedBuffer);
@@ -406,8 +415,10 @@ pub struct LocklessRingBuffer {
     // A page used by the reader of the ring.
     reader_page: AtomicUsize,
 
-    // Tracks the global number of active readers and writers of the ring in the lower 63 bits.
-    // The highest bit (RING_ENABLED_BIT) is set when the ring is enabled.
+    // Bit 63 (`RING_ENABLED_BIT`): set when open for new writer reservations.
+    // Bit 62 (`RING_READABLE_BIT`): set when backing VMO is sized to capacity for `read()`.
+    // Bit 61 (`RING_READER_REF_BIT`): set while the single active `read()` accesses the VMO.
+    // Bits 0..61 (`ACTIVE_RESERVATIONS_MASK`): count of active writer reservations.
     ref_count: AtomicUsize,
     // True indicates drop old pages to write new data when the ring is full. If false, writes fail until
     // the data is read, effectively dropping new data and keeping the old data.
@@ -423,8 +434,10 @@ pub struct LocklessRingBuffer {
     // on a single ring buffer are not supported and do not happen. This can be removed if we
     // are convinced it is not necessary.
     reader_active: std::sync::atomic::AtomicBool,
-    // Mutex to serialize enable() and disable() calls to prevent racing. This should
-    // never be accessed by other methods to avoid locking during reading and writing.
+    // Mutex to serialize `enable()`, `disable()`, and shrinking an empty disabled VMO in `read()`.
+    // Writers never acquire this lock, and `read()` only acquires it after observing a disabled,
+    // writer-free, empty ring (`ref_count == RING_READABLE_BIT && is_empty_without_writers()`), so
+    // `read()` never blocks behind active writers during `disable()` or locks on non-final pages.
     // It holds the start time of the current session.
     state_mutex: LockDepMutex<zx::BootInstant, PerfRingBufferStateLock>,
 }
@@ -534,7 +547,7 @@ impl LocklessRingBuffer {
             tail_page: AtomicTailVal::new(TailVal::INITIAL),
             reader_page: AtomicUsize::new(pages - 1),
 
-            ref_count: AtomicUsize::new(RING_ENABLED_BIT),
+            ref_count: AtomicUsize::new(RING_ENABLED_BIT | RING_READABLE_BIT),
             overwrite,
             dropped_pages: std::sync::atomic::AtomicU64::new(0),
             prev_timestamp: std::sync::atomic::AtomicU64::new(now.into_nanos() as u64),
@@ -1013,6 +1026,7 @@ impl LocklessRingBuffer {
             if val & RING_ENABLED_BIT == 0 {
                 return error!(ENOMEM);
             }
+            debug_assert!((val & ACTIVE_RESERVATIONS_MASK) < ACTIVE_RESERVATIONS_MASK);
             // Acquire on success:
             // - Acquire: Synchronizes with the Release store in `enable()`. This guarantees that if the writer
             //   observes that the ring is enabled, it will also observe all prior state initialization and memory
@@ -1183,8 +1197,8 @@ impl LocklessRingBuffer {
         //   1. Writer W claims space in `write_offset`, writes its record, and calls `commit()`,
         //      which decrements `active_writers` when its `ActiveWriter` drops and then
         //      decrements `ref_count` with Release ordering.
-        //   2. `read()` increments `ref_count` with Acquire ordering, synchronizing-with step 1
-        //      through the release sequence of `ref_count` read-modify-writes since `enable()`, so
+        //   2. `read()` sets `RING_READER_REF_BIT` in `ref_count` with Acquire ordering,
+        //      synchronizing-with step 1 through the release sequence of `ref_count` read-modify-writes since `enable()`, so
         //      step 1's claim and `active_writers` decrement happen-before both loads and are
         //      visible by coherence.
         // So a writer that finished before `read()` entered never makes this read report Nothing
@@ -1440,18 +1454,20 @@ impl LocklessRingBuffer {
             reader_active.store(false, Ordering::Release);
         });
 
-        // Increment ref_count if enabled to prevent disable() from shrinking the VMO
-        // while we are reading from it. We use a compare_exchange loop instead of
-        // fetch_add to avoid modifying the counter if the ring is already disabled,
-        // which prevents live-locking disable().
+        // Set `RING_READER_REF_BIT` if `RING_READABLE_BIT` is set to prevent `disable()` (or a
+        // post-drain shrink) from shrinking the VMO while we are reading from it. Using a dedicated
+        // bit (safe because `reader_active` above guarantees at most one active reader) ensures
+        // `read()` never blocks `disable()`'s writer drain, and `enable()` never resets a readable
+        // ring.
         let mut val = self.ref_count.load(Ordering::Acquire);
         loop {
-            if val & RING_ENABLED_BIT == 0 {
+            if val & RING_READABLE_BIT == 0 {
                 return error!(EAGAIN);
             }
+            debug_assert_eq!(val & RING_READER_REF_BIT, 0);
             match self.ref_count.compare_exchange_weak(
                 val,
-                val + 1,
+                val | RING_READER_REF_BIT,
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
@@ -1460,42 +1476,60 @@ impl LocklessRingBuffer {
             }
         }
 
-        let _guard = scopeguard::guard(&self.ref_count, |ref_count| {
-            ref_count.fetch_sub(1, Ordering::Release);
-        });
+        let read_result = {
+            let _guard = scopeguard::guard(&self.ref_count, |ref_count| {
+                ref_count.fetch_and(!RING_READER_REF_BIT, Ordering::Release);
+            });
 
-        if buf.available() < (*PAGE_SIZE) as usize {
-            starnix_logging::log_error!(
-                "Buffer is too small: {} bytes (needs {} bytes)",
-                buf.available(),
-                (*PAGE_SIZE) as usize
-            );
-            return error!(EINVAL);
+            if buf.available() < (*PAGE_SIZE) as usize {
+                starnix_logging::log_error!(
+                    "Buffer is too small: {} bytes (needs {} bytes)",
+                    buf.available(),
+                    (*PAGE_SIZE) as usize
+                );
+                error!(EINVAL)
+            } else if let Some(idx) = self.swap_reader_page() {
+                // TODO(https://fxbug.dev/505532201): Consider handling buffers larger than a page.
+                // this currently only works for a single page.
+                let node = &self.nodes[idx];
+                let mut offset = 0;
+                let page_size = (*PAGE_SIZE) as usize;
+                buf.write_each(&mut move |segment| {
+                    let available = page_size - offset;
+                    if available == 0 {
+                        return Ok(0);
+                    }
+                    let size = std::cmp::min(segment.len(), available);
+                    // SAFETY: We are writing to this segment, so it's safe to treat it as initialized after we write.
+                    // We cast it to `&mut [u8]` to pass to `read_at`.
+                    let segment_mut_u8 = unsafe {
+                        std::slice::from_raw_parts_mut(segment.as_mut_ptr() as *mut u8, size)
+                    };
+                    node.page_data.read_at(offset, segment_mut_u8);
+                    offset += size;
+                    Ok(size)
+                })
+            } else {
+                error!(EAGAIN)
+            }
+        };
+
+        // `_guard` has released `RING_READER_REF_BIT`, while `_lock_guard` still holds `reader_active`
+        // so no other reader can run concurrently. Only take `state_mutex` when the ring is
+        // already disabled with no active writers (`ref_count == RING_READABLE_BIT`) and empty: this
+        // prevents `read()` from blocking on `state_mutex` while `disable()` waits for an active
+        // writer (Guarantee 13) and avoids locking `state_mutex` on non-final page drains of a
+        // disabled ring. If an active writer is still in flight, `disable()` drains it and either
+        // shrinks the ring (if empty) or leaves the committed record for a subsequent `read()` to
+        // drain and shrink.
+        if self.ref_count.load(Ordering::Acquire) == RING_READABLE_BIT
+            && self.is_empty_without_writers()
+        {
+            let _state_lock = self.state_mutex.lock();
+            let _ = self.try_shrink_empty_disabled_locked();
         }
-        // TODO(https://fxbug.dev/505532201): Consider handling buffers larger than a page.
-        // this currently only works for a single page.
-        if let Some(idx) = self.swap_reader_page() {
-            let node = &self.nodes[idx];
-            let mut offset = 0;
-            let page_size = (*PAGE_SIZE) as usize;
-            let bytes_written = buf.write_each(&mut move |segment| {
-                let available = page_size - offset;
-                if available == 0 {
-                    return Ok(0);
-                }
-                let size = std::cmp::min(segment.len(), available);
-                // SAFETY: We are writing to this segment, so it's safe to treat it as initialized after we write.
-                // We cast it to `&mut [u8]` to pass to `read_at`.
-                let segment_mut_u8 = unsafe {
-                    std::slice::from_raw_parts_mut(segment.as_mut_ptr() as *mut u8, size)
-                };
-                node.page_data.read_at(offset, segment_mut_u8);
-                offset += size;
-                Ok(size)
-            })?;
-            return Ok(bytes_written);
-        }
-        error!(EAGAIN)
+
+        read_result
     }
 
     pub fn size_bytes(&self) -> usize {
@@ -1505,13 +1539,60 @@ impl LocklessRingBuffer {
     pub fn is_enabled(&self) -> bool {
         self.ref_count.load(Ordering::Acquire) & RING_ENABLED_BIT != 0
     }
+    /// Returns true if no unread bytes remain in the ring.
+    ///
+    /// Called from:
+    /// - `try_shrink_empty_disabled_locked()`, while holding `state_mutex` after checking
+    ///   `ref_count == RING_READABLE_BIT` so no writers or active reader exist at entry; a
+    ///   concurrent `read()` starting afterward causes `compare_exchange(RING_READABLE_BIT, 0, ...)`
+    ///   to abort the shrink.
+    /// - `read()`, as an unlocked pre-check while holding `reader_active = true` (preventing
+    ///   concurrent readers) after observing `ref_count == RING_READABLE_BIT`; any concurrent
+    ///   `enable()` and subsequent writes are benign because `try_shrink_empty_disabled_locked()`
+    ///   re-checks both conditions under `state_mutex`.
+    fn is_empty_without_writers(&self) -> bool {
+        // Load `head_page` before `tail_page`. With no writers, only `read()` moves either:
+        // `tail_page` moves only in `try_close_and_advance_tail()` once `head_page` has already
+        // caught up to `tail_page`, and `head_page` advances onto the empty successor page only
+        // while `read()` holds `RING_READER_REF_BIT`.
+        let head_idx = Node::get_index(self.head_page.load(Ordering::Acquire));
+        let tail_idx = self.tail_page.load(Ordering::Acquire).index() as usize;
+        head_idx == tail_idx
+            && Node::unsealed(self.nodes[tail_idx].write_offset.load(Ordering::Acquire))
+                == Self::PAGE_HEADER_SIZE
+    }
+
+    /// Clears `RING_READABLE_BIT` and resizes the backing VMO to 0 when the ring is disabled,
+    /// empty, and has no active writers or reader. Caller must hold `state_mutex`.
+    fn try_shrink_empty_disabled_locked(&self) -> Result<(), Errno> {
+        // Checking `== RING_READABLE_BIT` before `is_empty_without_writers()` ensures no writers
+        // or active reader (`RING_READER_REF_BIT`) are present at entry, avoiding reading
+        // `head_page`/`tail_page`/`write_offset` while `swap_reader_page()` may be updating them
+        // when the subsequent `compare_exchange(RING_READABLE_BIT, 0, ...)` is already guaranteed
+        // to fail.
+        if self.ref_count.load(Ordering::Acquire) == RING_READABLE_BIT
+            && self.is_empty_without_writers()
+            && self
+                .ref_count
+                .compare_exchange(RING_READABLE_BIT, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            if let Err(e) = self.vmo.set_size(0) {
+                starnix_logging::log_error!("LocklessRingBuffer failed to set_size(0): {:?}", e);
+                return Err(from_status_like_fdio!(e));
+            }
+        }
+        Ok(())
+    }
+
     pub fn disable(&self) -> Result<u64, Errno> {
         let _lock = self.state_mutex.lock();
-        // Clear the enabled bit.
+        // Clear `RING_ENABLED_BIT` to stop new reservations while keeping `RING_READABLE_BIT`
+        // unchanged so unread committed events remain drainable via `read()`.
         self.ref_count.fetch_and(!RING_ENABLED_BIT, Ordering::AcqRel);
         let mut yield_count: u64 = 0;
         loop {
-            let active_writers = self.ref_count.load(Ordering::Acquire);
+            let active_writers = self.ref_count.load(Ordering::Acquire) & ACTIVE_RESERVATIONS_MASK;
             if active_writers == 0 {
                 break;
             }
@@ -1530,22 +1611,24 @@ impl LocklessRingBuffer {
         if yield_count > 500_000 {
             log_warn!("LocklessRingBuffer disable took {} yields", yield_count);
         }
-        if let Err(e) = self.vmo.set_size(0) {
-            starnix_logging::log_error!(
-                "LocklessRingBuffer disable failed to set_size(0): {:?}",
-                e
-            );
-            return Err(from_status_like_fdio!(e));
-        }
+
+        // If the ring has no unread data and no reader is mid-copy, clear `RING_READABLE_BIT` and
+        // shrink the VMO to 0 so idle/empty rings hold zero backing memory. If a reader is
+        // currently copying the final page (`RING_READER_REF_BIT` set), the CAS fails and `read()`
+        // shrinks the VMO once it releases `RING_READER_REF_BIT`.
+        self.try_shrink_empty_disabled_locked()?;
         let dropped = self.dropped_pages.load(Ordering::Relaxed);
         Ok(dropped)
     }
 
-    /// If the ring is disabled, resets it to empty, enables it, and returns the time of the reset.
+    /// Enables the ring buffer and returns the epoch timestamp.
     ///
-    /// If the ring is already enabled, does nothing, so in-flight writers and readers, and the
-    /// `tail_page` generation, are unaffected. In that case it returns the time of the last reset,
-    /// by `new()` or by an earlier `enable()`.
+    /// If the ring is already enabled, does nothing and returns the last reset timestamp.
+    /// If the ring is disabled while still readable (`RING_READABLE_BIT` set, because unread pages
+    /// remain or an in-flight `read()` holds `RING_READER_REF_BIT`), resumes writing in place
+    /// without resetting or waiting on `read()`. If the disabled ring was already emptied and
+    /// shrunk, reallocates the backing VMO, resets the ring to empty, enables it, and returns the
+    /// new reset timestamp.
     pub fn enable(&self) -> Result<zx::BootInstant, Errno> {
         let mut last_reset_guard = self.state_mutex.lock();
         // Only `enable()` and `disable()` change `RING_ENABLED_BIT` once the ring is shared, and
@@ -1554,40 +1637,42 @@ impl LocklessRingBuffer {
         if self.is_enabled() {
             return Ok(*last_reset_guard);
         }
-        // The ring is disabled, so no reader or writer holds a reference, and none can take one
-        // until the Release store of `ref_count` at the end of this function:
-        // 1. `disable()` clears `RING_ENABLED_BIT` and drains `ref_count` to 0, holding
-        //    `state_mutex`.
-        // 2. `reserve()` and `read()` take a reference only with a CAS that fails while
-        //    `RING_ENABLED_BIT` is clear, and decrement only a reference they took.
-        // So the resets below, including the non-atomic page writes, race with nothing. A thread
-        // that takes a reference afterwards synchronizes with that Release store and sees them.
-        // Relaxed: `state_mutex` orders this load after the drain in `disable()`.
-        debug_assert_eq!(self.ref_count.load(Ordering::Relaxed), 0);
+        // Only `try_shrink_empty_disabled_locked()` (which also holds `state_mutex`) clears
+        // `RING_READABLE_BIT`. While holding `state_mutex`, `RING_READABLE_BIT` cannot be cleared
+        // concurrently: either unread pages remain, an in-flight `read()` holds
+        // `RING_READER_REF_BIT`, or a `read()` that just drained the last page and released
+        // `RING_READER_REF_BIT` is waiting on `state_mutex` before calling
+        // `try_shrink_empty_disabled_locked()` (which will then observe `RING_ENABLED_BIT` set and
+        // leave the VMO allocated). Thus the VMO is guaranteed to remain allocated at full capacity.
+        // Resume writing in place without resetting unread records or waiting on `read()`, matching
+        // Linux `ftrace` (`tracing_on` `0 -> 1`).
+        if self.ref_count.load(Ordering::Acquire) & RING_READABLE_BIT != 0 {
+            self.ref_count.fetch_or(RING_ENABLED_BIT, Ordering::AcqRel);
+            return Ok(*last_reset_guard);
+        }
+        // `disable()` already drained `ACTIVE_RESERVATIONS_MASK` to 0 under `state_mutex`, and
+        // `try_shrink_empty_disabled_locked()` only cleared `RING_READABLE_BIT` via
+        // `CAS(RING_READABLE_BIT -> 0)` when `RING_READER_REF_BIT == 0`. No reader or writer holds
+        // a reference and none can take one until the Release store of `ref_count` below.
+        debug_assert_eq!(self.ref_count.load(Ordering::Acquire), 0);
+
         let initial_pages = self.nodes.len() - 1;
         let capacity = self.nodes.len() * (*PAGE_SIZE) as usize;
         if let Err(e) = self.vmo.set_size(capacity as u64) {
             starnix_logging::log_error!("LocklessRingBuffer enable failed to set_size: {:?}", e);
             return Err(from_status_like_fdio!(e));
         }
+        let _ = self.vmo.op_range(zx::VmoOp::ZERO, 0, *PAGE_SIZE);
         let now = zx::BootInstant::get();
         // Reset state.
         self.head_page.store(0, Ordering::Release);
-        // Move the tail to node 0 in the next generation rather than back to generation 0. Today
-        // no `tail_page` sample survives into the new ring: every thread that loads `tail_page`
-        // holds a `ref_count` reference, and `disable()` drained them. The bump keeps a stale
-        // sample from matching the new tail if a later change loads `tail_page` without a
-        // reference.
-        // Relaxed load: `new()` and earlier `enable()` calls happen before this call, by
-        // construction and through `state_mutex`. Every other `tail_page` write was made by a
-        // thread that held a reference and released it with a Release decrement. The only plain
-        // store to `ref_count` is in `enable()`, before any reference of its epoch is taken, so
-        // every later write to it is a read-modify-write. The Acquire load in `disable()` that
-        // saw 0 therefore reads from the release sequence of each decrement of that epoch, and
-        // `state_mutex` orders `disable()` before this call, so the load returns the latest
-        // value.
-        // Relaxed store: the Release store of `ref_count` at the end of this function publishes
-        // it.
+        // Move the tail to node 0 in the next generation rather than back to generation 0. Every
+        // thread (`reserve()` or `read()`) that updates `tail_page` holds a `ref_count` reference
+        // and releases it with a Release read-modify-write, and the only plain store to
+        // `ref_count` is at the end of `enable()`. `state_mutex` synchronizes with the AcqRel CAS
+        // inside `try_shrink_empty_disabled_locked()` that observed 0 readers and writers, so it
+        // reads from the release sequence of every decrement of the prior epoch, and the Relaxed
+        // load below returns the latest `tail_page` value.
         self.tail_page.store(self.tail_page.load(Ordering::Relaxed).next(0), Ordering::Relaxed);
 
         self.reader_page.store(initial_pages, Ordering::Release);
@@ -1611,17 +1696,15 @@ impl LocklessRingBuffer {
         }
         self.nodes[initial_pages - 1].next.store(Node::make_val(0, FLAG_HEADER), Ordering::Relaxed);
 
-        // Initialize reader page size to 0
+        // Initialize reader page size to 0 and first page timestamp.
         self.nodes[initial_pages]
             .page_data
             .write_at(LocklessRingBuffer::DATA_SIZE_OFFSET, &0u64.to_le_bytes());
-        // Initialize first page.
-        let _ = self.vmo.op_range(zx::VmoOp::ZERO, 0, *PAGE_SIZE);
         let nanos = now.into_nanos() as u64;
         self.nodes[0].page_data.write_at(0, &nanos.to_le_bytes());
 
-        // Set enabled bit LAST to ensure state is fully reset before writes start.
-        self.ref_count.store(RING_ENABLED_BIT, Ordering::Release);
+        // Set enabled + readable bits LAST to ensure state is fully reset before accesses start.
+        self.ref_count.store(RING_ENABLED_BIT | RING_READABLE_BIT, Ordering::Release);
         Ok(now)
     }
 }
@@ -2925,13 +3008,16 @@ mod tests {
         let buffer =
             LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
                 .unwrap();
-        // 1. Reserve space. ref_count becomes 1 (plus enabled bit).
+        // 1. Reserve space. ref_count becomes 1 (plus enabled + readable bits).
         let res = buffer.reserve(100).unwrap();
-        assert_eq!(buffer.ref_count.load(Ordering::Relaxed), RING_ENABLED_BIT | 1);
+        assert_eq!(
+            buffer.ref_count.load(Ordering::Relaxed),
+            RING_ENABLED_BIT | RING_READABLE_BIT | 1
+        );
         // 2. Drop the reservation without commit.
         std::mem::drop(res.0);
-        // 3. Verify ref_count becomes 0 (plus enabled bit).
-        assert_eq!(buffer.ref_count.load(Ordering::Relaxed), RING_ENABLED_BIT);
+        // 3. Verify ref_count becomes 0 (plus enabled + readable bits).
+        assert_eq!(buffer.ref_count.load(Ordering::Relaxed), RING_ENABLED_BIT | RING_READABLE_BIT);
         // 4. Verify that a new reservation can be committed (proving the dropped one didn't block).
         let res2 = buffer.reserve(100).unwrap();
         buffer.commit(res2.0);
@@ -3572,7 +3658,7 @@ mod tests {
 
         // Committing the in-flight reservation must not underflow active_writers or ref_count.
         buffer.commit(res);
-        assert_eq!(buffer.ref_count.load(Ordering::Acquire), RING_ENABLED_BIT);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), RING_ENABLED_BIT | RING_READABLE_BIT);
         assert_eq!(buffer.nodes[0].active_writers.load(Ordering::Acquire) & ACTIVE_WRITERS_MASK, 0);
     }
 
@@ -3597,10 +3683,16 @@ mod tests {
                 Ok(0)
             }
             fn available(&self) -> usize {
-                // The reader holds one reference. The no-op enable() must keep it.
-                assert_eq!(self.buffer.ref_count.load(Ordering::Acquire), RING_ENABLED_BIT | 1);
+                // The reader holds RING_READER_REF_BIT. The no-op enable() must keep it.
+                assert_eq!(
+                    self.buffer.ref_count.load(Ordering::Acquire),
+                    RING_ENABLED_BIT | RING_READABLE_BIT | RING_READER_REF_BIT
+                );
                 assert_eq!(self.buffer.enable(), Ok(self.enabled_at));
-                assert_eq!(self.buffer.ref_count.load(Ordering::Acquire), RING_ENABLED_BIT | 1);
+                assert_eq!(
+                    self.buffer.ref_count.load(Ordering::Acquire),
+                    RING_ENABLED_BIT | RING_READABLE_BIT | RING_READER_REF_BIT
+                );
                 (*PAGE_SIZE) as usize
             }
         }
@@ -3616,7 +3708,7 @@ mod tests {
         assert_eq!(buffer.read(&mut dest), error!(EAGAIN));
 
         // Dropping the reader's reference must not underflow ref_count.
-        assert_eq!(buffer.ref_count.load(Ordering::Acquire), RING_ENABLED_BIT);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), RING_ENABLED_BIT | RING_READABLE_BIT);
     }
 
     #[test]
@@ -3624,22 +3716,23 @@ mod tests {
         let buffer =
             LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
                 .unwrap();
-        let max_payload = (*PAGE_SIZE) as usize - LocklessRingBuffer::PAGE_HEADER_SIZE;
+        let page_size = (*PAGE_SIZE) as usize;
 
-        // Move the tail to node 1, so that the reset below is observable.
+        // Write one record on node 0, then drain it so read() closes node 0 and advances head and
+        // tail to node 1, leaving the ring empty with `tail_before.index() == 1`.
         let (res, _, _) = buffer.reserve(100).unwrap();
         assert_eq!(res.node_idx, 0);
         buffer.commit(res);
-        let (res, _, _) = buffer.reserve(max_payload).unwrap();
-        assert_eq!(res.node_idx, 1);
-        buffer.commit(res);
+        let mut destination_buffer = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut destination_buffer).unwrap(), page_size);
         let tail_before = buffer.tail_page.load(Ordering::Acquire);
         assert_eq!(tail_before.index(), 1);
 
-        // Disabling and re-enabling resets the ring to node 0 in the next generation, and later
-        // no-op enables return the new time. Two clock reads can be equal, so the tail and offset
-        // checks, not the time, show that the ring was reset.
+        // Disabling the empty ring shrinks the VMO, so re-enabling resets the ring to node 0 in the
+        // next generation, and later no-op enables return the new time. Two clock reads can be
+        // equal, so the tail and offset checks, not the time, show that the ring was reset.
         buffer.disable().unwrap();
+        assert_eq!(buffer.vmo.get_size().unwrap(), 0);
         let reenabled_at = buffer.enable().unwrap();
         assert_eq!(buffer.tail_page.load(Ordering::Acquire), tail_before.next(0));
         assert_eq!(
@@ -4330,5 +4423,443 @@ mod tests {
         assert_eq!(records, vec![DecodedRecord { timestamp: t0 + 2, payload: b"fresh".to_vec() }]);
         dest.reset();
         assert_eq!(buffer.read(&mut dest), error!(EAGAIN));
+    }
+
+    #[test]
+    fn test_read_drains_unread_pages_after_disable() {
+        let buffer =
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let page_size = (*PAGE_SIZE) as usize;
+        let max_payload = page_size - LocklessRingBuffer::PAGE_HEADER_SIZE;
+        let t0 = injected_start(&buffer);
+
+        let full_0 = vec![b'0'; max_payload - 8];
+        let full_1 = vec![b'1'; max_payload - 8];
+        let trailing_lmk = b"N|1|lowmemorykiller|lmk,1234,1001,900,900,42";
+
+        assert_eq!(write_record_at(&buffer, t0, &full_0).0, 0);
+        assert_eq!(write_record_at(&buffer, t0 + 10, &full_1).0, 1);
+        assert_eq!(write_record_at(&buffer, t0 + 20, trailing_lmk).0, 2);
+
+        // Disable stops new writes while keeping committed full and partial pages readable.
+        buffer.disable().unwrap();
+        assert!(!buffer.is_enabled());
+        assert_eq!(buffer.reserve(64).unwrap_err(), errno!(ENOMEM));
+        assert_eq!(buffer.vmo.get_size().unwrap(), (4 * page_size) as u64);
+
+        // An undersized read on a non-empty disabled ring must fail with EINVAL while leaving the
+        // VMO allocated and preserving all unread pages for subsequent full-page reads.
+        let mut undersized_destination = VecOutputBuffer::new(page_size - 1);
+        assert_eq!(buffer.read(&mut undersized_destination), error!(EINVAL));
+        assert_eq!(buffer.vmo.get_size().unwrap(), (4 * page_size) as u64);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), RING_READABLE_BIT);
+
+        let pages = read_ftrace_pages(&buffer);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].0, vec![DecodedRecord { timestamp: t0, payload: full_0 }]);
+        assert_eq!(pages[1].0, vec![DecodedRecord { timestamp: t0 + 10, payload: full_1 }]);
+        assert_eq!(
+            pages[2].0,
+            vec![DecodedRecord { timestamp: t0 + 20, payload: trailing_lmk.to_vec() }]
+        );
+        // Draining the last unread page on a disabled ring immediately shrinks the VMO and clears
+        // `RING_READABLE_BIT`.
+        assert_eq!(buffer.vmo.get_size().unwrap(), 0);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), 0);
+
+        let mut dest = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut dest), error!(EAGAIN));
+
+        // Calling disable() again on the already-shrunk ring is an idempotent no-op.
+        buffer.disable().unwrap();
+        assert_eq!(buffer.vmo.get_size().unwrap(), 0);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), 0);
+
+        // Also verify draining a partial page while enabled and then calling disable() shrinks VMO.
+        buffer.enable().unwrap();
+        let t1 = injected_start(&buffer);
+        assert_eq!(write_record_at(&buffer, t1, b"drained-while-enabled").0, 0);
+        let drained = read_ftrace_pages(&buffer);
+        assert_eq!(drained.len(), 1);
+        buffer.disable().unwrap();
+        assert_eq!(buffer.vmo.get_size().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_reenable_after_undrained_disable_preserves_unread_records() {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let page_size = (*PAGE_SIZE) as usize;
+        let t0 = injected_start(&buffer);
+        assert_eq!(write_record_at(&buffer, t0, b"before-pause").0, 0);
+
+        // Disable without draining, then re-enable (0 -> 1): unread records and backing VMO stay
+        // intact, matching Linux ftrace tracing_on semantics.
+        buffer.disable().unwrap();
+        assert_eq!(buffer.vmo.get_size().unwrap(), (3 * page_size) as u64);
+        buffer.enable().unwrap();
+        assert_eq!(buffer.vmo.get_size().unwrap(), (3 * page_size) as u64);
+
+        assert_eq!(write_record_at(&buffer, t0 + 5, b"after-resume").0, 0);
+        let pages = read_ftrace_pages(&buffer);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].0,
+            vec![
+                DecodedRecord { timestamp: t0, payload: b"before-pause".to_vec() },
+                DecodedRecord { timestamp: t0 + 5, payload: b"after-resume".to_vec() },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_enable_when_already_enabled_preserves_unread_records() {
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let t0 = injected_start(&buffer);
+        assert_eq!(write_record_at(&buffer, t0, b"before-noop-enable").0, 0);
+
+        // Calling enable() when already enabled (1 -> 1) is a no-op and preserves live data.
+        buffer.enable().unwrap();
+        assert_eq!(write_record_at(&buffer, t0 + 5, b"after-noop-enable").0, 0);
+
+        buffer.disable().unwrap();
+        let pages = read_ftrace_pages(&buffer);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].0,
+            vec![
+                DecodedRecord { timestamp: t0, payload: b"before-noop-enable".to_vec() },
+                DecodedRecord { timestamp: t0 + 5, payload: b"after-noop-enable".to_vec() },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_disable_mid_commit_preserves_in_flight_record_for_post_disable_read() {
+        let buffer = Arc::new(
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap(),
+        );
+        let t0 = injected_start(&buffer);
+        let payload = b"in-flight-lmk-event";
+        let (res, _, _) =
+            reserve_at(&buffer, 8 + payload.len(), zx::BootInstant::from_nanos(t0 as i64)).unwrap();
+
+        let disabler = {
+            let buffer = Arc::clone(&buffer);
+            std::thread::spawn(move || {
+                buffer.disable().unwrap();
+            })
+        };
+
+        while buffer.is_enabled() {
+            std::hint::spin_loop();
+        }
+        write_ftrace_record(&res, payload);
+        buffer.commit(res);
+        disabler.join().unwrap();
+
+        let pages = read_ftrace_pages(&buffer);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].0, vec![DecodedRecord { timestamp: t0, payload: payload.to_vec() }]);
+        // Draining the final unread page on a disabled ring must reclaim its backing VMO.
+        assert_eq!(buffer.vmo.get_size().unwrap(), 0);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_concurrent_post_disable_read_and_reenable() {
+        let buffer = Arc::new(
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap(),
+        );
+        let page_size = (*PAGE_SIZE) as usize;
+
+        for round in 0..100u64 {
+            let t0 = injected_start(&buffer);
+            let payload = format!("round-{round}").into_bytes();
+            write_record_at(&buffer, t0, &payload);
+            buffer.disable().unwrap();
+
+            let barrier = Arc::new(Barrier::new(2));
+            let reader = {
+                let buffer = Arc::clone(&buffer);
+                let barrier = Arc::clone(&barrier);
+                let expected_payload = payload.clone();
+                std::thread::spawn(move || {
+                    let mut dest = VecOutputBuffer::new(page_size);
+                    barrier.wait();
+                    assert_eq!(buffer.read(&mut dest).unwrap(), page_size);
+                    let (records, _) = decode_ftrace_page(dest.data());
+                    assert_eq!(records.len(), 1);
+                    assert_eq!(records[0].payload, expected_payload);
+                })
+            };
+
+            barrier.wait();
+            buffer.enable().unwrap();
+            reader.join().unwrap();
+            assert_eq!(
+                buffer.ref_count.load(Ordering::Acquire),
+                RING_ENABLED_BIT | RING_READABLE_BIT
+            );
+        }
+    }
+
+    /// `OutputBuffer` test helper that synchronizes on barriers inside `write_each` so tests can
+    /// interleave concurrent `enable()` or `disable()` calls while `read()` holds
+    /// `RING_READER_REF_BIT`.
+    struct BlockingOutputBuffer {
+        entered_copy_barrier: Arc<Barrier>,
+        release_copy_barrier: Arc<Barrier>,
+        destination_buffer: VecOutputBuffer,
+    }
+
+    impl std::fmt::Debug for BlockingOutputBuffer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("BlockingOutputBuffer").finish_non_exhaustive()
+        }
+    }
+
+    impl OutputBuffer for BlockingOutputBuffer {
+        fn available(&self) -> usize {
+            self.destination_buffer.available()
+        }
+
+        fn write_each(&mut self, callback: &mut OutputBufferCallback<'_>) -> Result<usize, Errno> {
+            self.entered_copy_barrier.wait();
+            self.release_copy_barrier.wait();
+            self.destination_buffer.write_each(callback)
+        }
+    }
+
+    #[test]
+    fn test_enable_while_post_disable_read_in_flight_preserves_reader_and_vmo() {
+        let buffer = Arc::new(
+            LocklessRingBuffer::new(4 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap(),
+        );
+        let page_size = (*PAGE_SIZE) as usize;
+        let t0 = injected_start(&buffer);
+        assert_eq!(write_record_at(&buffer, t0, b"pre-disable").0, 0);
+        buffer.disable().unwrap();
+
+        let entered_copy_barrier = Arc::new(Barrier::new(2));
+        let release_copy_barrier = Arc::new(Barrier::new(2));
+        let reader = {
+            let buffer = Arc::clone(&buffer);
+            let entered_copy_barrier = Arc::clone(&entered_copy_barrier);
+            let release_copy_barrier = Arc::clone(&release_copy_barrier);
+            std::thread::spawn(move || {
+                let mut blocking_buffer = BlockingOutputBuffer {
+                    entered_copy_barrier,
+                    release_copy_barrier,
+                    destination_buffer: VecOutputBuffer::new(page_size),
+                };
+                let bytes_read = buffer.read(&mut blocking_buffer).unwrap();
+                assert_eq!(bytes_read, page_size);
+                blocking_buffer.destination_buffer
+            })
+        };
+
+        // Pause the post-disable reader mid-copy while it holds `RING_READER_REF_BIT`.
+        entered_copy_barrier.wait();
+        assert_eq!(
+            buffer.ref_count.load(Ordering::Acquire),
+            RING_READABLE_BIT | RING_READER_REF_BIT
+        );
+
+        // `enable()` must resume in place immediately without waiting on `release_copy_barrier`,
+        // preserving `RING_READER_REF_BIT` and allowing concurrent writes.
+        buffer.enable().unwrap();
+        assert_eq!(
+            buffer.ref_count.load(Ordering::Acquire),
+            RING_ENABLED_BIT | RING_READABLE_BIT | RING_READER_REF_BIT
+        );
+        assert_eq!(write_record_at(&buffer, t0 + 10, b"post-resume").0, 1);
+
+        // Release the reader and verify it received the intact pre-disable record without shrinking
+        // the re-enabled VMO or dropping `RING_READABLE_BIT`.
+        release_copy_barrier.wait();
+        let destination_buffer = reader.join().unwrap();
+        let (records, _) = decode_ftrace_page(destination_buffer.data());
+        assert_eq!(
+            records,
+            vec![DecodedRecord { timestamp: t0, payload: b"pre-disable".to_vec() }]
+        );
+        assert_eq!(buffer.vmo.get_size().unwrap(), (4 * page_size) as u64);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), RING_ENABLED_BIT | RING_READABLE_BIT);
+
+        let pages = read_ftrace_pages(&buffer);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].0,
+            vec![DecodedRecord { timestamp: t0 + 10, payload: b"post-resume".to_vec() }]
+        );
+    }
+
+    #[test]
+    fn test_undersized_read_still_shrinks_empty_disabled_ring() {
+        struct DisablingUndersizedBuffer<'a> {
+            buffer: &'a LocklessRingBuffer,
+        }
+        impl std::fmt::Debug for DisablingUndersizedBuffer<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("DisablingUndersizedBuffer").finish_non_exhaustive()
+            }
+        }
+        impl OutputBuffer for DisablingUndersizedBuffer<'_> {
+            fn write_each(
+                &mut self,
+                _callback: &mut OutputBufferCallback<'_>,
+            ) -> Result<usize, Errno> {
+                Ok(0)
+            }
+            fn available(&self) -> usize {
+                // Disabling while the reader holds RING_READER_REF_BIT leaves the empty ring
+                // unshrunk until read() releases its guard and runs try_shrink_empty_disabled_locked.
+                self.buffer.disable().unwrap();
+                assert_ne!(self.buffer.vmo.get_size().unwrap(), 0);
+                0
+            }
+        }
+
+        let buffer =
+            LocklessRingBuffer::new(3 * (*PAGE_SIZE) as usize, true, fuchsia_trace::Id::new())
+                .unwrap();
+        let mut dest = DisablingUndersizedBuffer { buffer: &buffer };
+        assert_eq!(buffer.read(&mut dest), error!(EINVAL));
+        assert_eq!(buffer.vmo.get_size().unwrap(), 0);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_read_drains_page_while_disable_waits_for_in_flight_reservation() {
+        let page_size = (*PAGE_SIZE) as usize;
+        let buffer = Arc::new(
+            LocklessRingBuffer::new(4 * page_size, true, fuchsia_trace::Id::new()).unwrap(),
+        );
+        let initial_timestamp = injected_start(&buffer);
+
+        // Fill page 0 completely so the next reservation advances `tail_page` onto page 1.
+        let page_zero_payload = vec![0xABu8; page_size - LocklessRingBuffer::PAGE_HEADER_SIZE - 8];
+        let (first_node_index, _) = write_record_at(&buffer, initial_timestamp, &page_zero_payload);
+        assert_eq!(first_node_index, 0);
+
+        // Hold an uncommitted reservation on page 1 so `disable()` blocks inside `state_mutex`
+        // waiting for the active reservation count to drain.
+        let in_flight_payload = b"in-flight-after-page-zero";
+        let (in_flight_reservation, _, _) = reserve_at(
+            &buffer,
+            8 + in_flight_payload.len(),
+            zx::BootInstant::from_nanos((initial_timestamp + 5) as i64),
+        )
+        .unwrap();
+        assert_eq!(in_flight_reservation.node_idx, 1);
+
+        let disabler_thread = {
+            let buffer = Arc::clone(&buffer);
+            std::thread::spawn(move || {
+                buffer.disable().unwrap();
+            })
+        };
+
+        // Wait until `disable()` holds `state_mutex` and has cleared `RING_ENABLED_BIT`.
+        while buffer.is_enabled() {
+            std::hint::spin_loop();
+        }
+
+        // Guarantee 13: `read()` must drain page 0 without attempting to acquire `state_mutex`
+        // while `disable()` is waiting on the held reservation.
+        let mut destination = VecOutputBuffer::new(page_size);
+        assert_eq!(buffer.read(&mut destination).unwrap(), page_size);
+        let (decoded_records, _) = decode_ftrace_page(destination.data());
+        assert_eq!(
+            decoded_records,
+            vec![DecodedRecord { timestamp: initial_timestamp, payload: page_zero_payload }]
+        );
+        assert_eq!(buffer.vmo.get_size().unwrap(), (4 * page_size) as u64);
+
+        // Complete the held reservation so `disable()` can finish; page 1 remains unread.
+        write_ftrace_record(&in_flight_reservation, in_flight_payload);
+        buffer.commit(in_flight_reservation);
+        disabler_thread.join().unwrap();
+        assert_eq!(buffer.vmo.get_size().unwrap(), (4 * page_size) as u64);
+
+        // Draining page 1 delivers the in-flight record and reclaims the empty disabled VMO.
+        let remaining_pages = read_ftrace_pages(&buffer);
+        assert_eq!(remaining_pages.len(), 1);
+        assert_eq!(
+            remaining_pages[0].0,
+            vec![DecodedRecord {
+                timestamp: initial_timestamp + 5,
+                payload: in_flight_payload.to_vec(),
+            }]
+        );
+        assert_eq!(buffer.vmo.get_size().unwrap(), 0);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_disable_while_read_in_flight_defers_shrink_until_read_exits() {
+        let page_size = (*PAGE_SIZE) as usize;
+        let capacity_bytes = 4 * page_size;
+        let buffer = Arc::new(
+            LocklessRingBuffer::new(capacity_bytes, true, fuchsia_trace::Id::new()).unwrap(),
+        );
+        let initial_timestamp = injected_start(&buffer);
+        let record_payload = b"record-being-copied";
+        assert_eq!(write_record_at(&buffer, initial_timestamp, record_payload).0, 0);
+
+        let entered_copy_barrier = Arc::new(Barrier::new(2));
+        let release_copy_barrier = Arc::new(Barrier::new(2));
+        let reader_thread = {
+            let buffer = Arc::clone(&buffer);
+            let entered_copy_barrier = Arc::clone(&entered_copy_barrier);
+            let release_copy_barrier = Arc::clone(&release_copy_barrier);
+            std::thread::spawn(move || {
+                let mut blocking_buffer = BlockingOutputBuffer {
+                    entered_copy_barrier,
+                    release_copy_barrier,
+                    destination_buffer: VecOutputBuffer::new(page_size),
+                };
+                let bytes_read = buffer.read(&mut blocking_buffer).unwrap();
+                assert_eq!(bytes_read, page_size);
+                blocking_buffer.destination_buffer
+            })
+        };
+
+        // Wait until `swap_reader_page()` has drained page 0 (leaving the ring empty) and the
+        // reader is paused inside `write_each()` while holding `RING_READER_REF_BIT`.
+        entered_copy_barrier.wait();
+        assert_eq!(
+            buffer.ref_count.load(Ordering::Acquire),
+            RING_ENABLED_BIT | RING_READABLE_BIT | RING_READER_REF_BIT
+        );
+
+        // Disabling now must return without waiting for the reader, and must defer VMO shrinking
+        // because `RING_READER_REF_BIT` is still held.
+        buffer.disable().unwrap();
+        assert_eq!(buffer.vmo.get_size().unwrap(), capacity_bytes as u64);
+        assert_eq!(
+            buffer.ref_count.load(Ordering::Acquire),
+            RING_READABLE_BIT | RING_READER_REF_BIT
+        );
+
+        // Once the paused reader completes its copy and drops `RING_READER_REF_BIT`, `read()`
+        // performs the deferred VMO shrink and clears `RING_READABLE_BIT`.
+        release_copy_barrier.wait();
+        let destination_buffer = reader_thread.join().unwrap();
+        let (decoded_records, _) = decode_ftrace_page(destination_buffer.data());
+        assert_eq!(
+            decoded_records,
+            vec![DecodedRecord { timestamp: initial_timestamp, payload: record_payload.to_vec() }]
+        );
+        assert_eq!(buffer.vmo.get_size().unwrap(), 0);
+        assert_eq!(buffer.ref_count.load(Ordering::Acquire), 0);
     }
 }

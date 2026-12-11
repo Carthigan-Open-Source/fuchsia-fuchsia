@@ -42,8 +42,11 @@ records (overwrite on).
 Any number of writers append records at once, and one reader at a time takes
 finished pages. A controller creates the buffer with a capacity and an
 overflow policy, and enables and disables it. Its calls are rare and take a
-lock that writers and the reader never touch. Disabling drops the contents
-and frees the memory; enabling starts again from empty.
+lock that writers never touch, and that the reader takes only to shrink an
+empty disabled buffer. Disabling stops new writes while keeping unread pages
+readable until drained, freeing the memory once the disabled buffer is empty;
+enabling resumes writing in place if unread pages (or an in-flight read) remain,
+or reallocates and resets from empty if memory was freed.
 
 A writer reserves space for a record of a given size, writes the record into
 that space, and commits it. Between reserve and commit, the space belongs only
@@ -59,10 +62,11 @@ an answer that none is ready.
 |           | overwrite off); Dropped (overwrite on, but the record can't be   |
 |           | placed without waiting); Disabled; Invalid size.                 |
 | commit    | Always succeeds.                                                 |
-| read      | A page; Nothing ready; Disabled; Busy (another read is running); |
-|           | Buffer too small.                                                |
-| enable    | Enabled (no change if already enabled); Out of memory, leaving   |
-|           | the buffer disabled.                                             |
+| read      | A page; Nothing ready (including when disabled and empty); Busy   |
+|           | (another read is running); Buffer too small.                     |
+| enable    | Enabled (no change if already enabled; resumes in place if       |
+|           | disabled while still readable; resets from empty if memory was   |
+|           | freed); Out of memory, leaving the buffer disabled.              |
 | disable   | Disabled, with the counts of lost records and lost pages.        |
 
 A record must fit in one page's record area. A writer must commit every
@@ -134,9 +138,9 @@ state in its own metadata memory, outside the page data:
 | (per page)       | the low bits of the last claimed record's time.  |
 | writer state     | An open bit, a closing bit, and the number of    |
 | (per page)       | active writers on the page.                      |
-| ring word        | An enabled bit and the number of reservations    |
-|                  | and reads in progress. A reservation is in       |
-|                  | progress until it is committed.                  |
+| ring word        | An enabled bit, a readable bit, an active-reader |
+|                  | bit, and the number of active reservations. A    |
+|                  | reservation is in progress until it is committed.|
 | last time        | The latest record time handed out.               |
 | lost flag        | Set when records or pages were lost since the    |
 |                  | last read.                                       |
@@ -166,9 +170,9 @@ Integrity:
 Delivery and loss:
 
 5. Pages reach the reader in the order they were finished, each at most once.
-6. Every committed record is delivered, dropped on a counted lost page, still
-   in the buffer, or dropped by disable. A record that was never placed is
-   counted or reported to its writer.
+6. Every committed record is delivered, dropped on a counted lost page, or still
+   in the buffer. A record that was never placed is counted or reported to its
+   writer.
 7. With overwrite off, no unread page is dropped. With overwrite on, a writer
    never fails with Full.
 8. A delivered page that follows lost data has its lost-records bit set.
@@ -182,17 +186,21 @@ Time:
 
 Lifecycle:
 
-11. Once disable starts, no reserve or read succeeds until the next enable
-    finishes. Disable frees memory only after every earlier reservation and read
-    has finished.
+11. Once disable starts, no new reserve succeeds until the next enable finishes,
+    and all in-flight reservations finish before disable returns. Unread
+    committed pages remain readable while disabled. Backing memory is freed only
+    once disabled, empty, and every earlier reservation and read has finished.
 12. Enabling an enabled buffer changes nothing.
 
 Progress:
 
-13. No writer or reader waits for another thread to be scheduled. A writer that
-    can't place its record without waiting drops it and counts it. A reader
-    that finds the head busy reports Nothing ready.
-14. Writing and reading never allocate or free memory.
+13. No writer waits for another thread to be scheduled, and the reader waits
+    for no writer or other reader (acquiring the controller lock only when
+    shrinking an empty disabled buffer). A writer that can't place its record
+    without waiting drops it and counts it. A reader that finds the head busy
+    reports Nothing ready.
+14. Writing never allocates or frees memory, and reading frees backing memory
+    only once a disabled buffer is empty and has no active writers or reader.
 
 ## Concurrency
 
@@ -360,21 +368,30 @@ empty page.
 
 ### Enabling and disabling
 
-Disabling stops new reservations and reads, waits for the ones in progress to
-finish, and then frees the memory, so no reader or writer is still using it.
-Every reserve and read enters the buffer with an acquire CAS on the ring word
-that fails when the enabled bit is clear, and leaves with a release decrement.
-A reservation stays inside until it is committed. Disable clears the enabled
-bit and frees the memory only after an acquire read of the ring word shows no
-reservations or reads in progress, so every access happens before the free.
-Enable resets every page, puts the head and tail on the same page, and sets the
-enabled bit with a release store, so every later call sees the reset.
+Disabling stops new reservations while keeping already-committed pages readable
+until drained, and frees the backing memory once the disabled buffer is empty
+and no reader is using it. Every reserve enters with an acquire CAS on the ring
+word that succeeds only when the enabled bit is set, and leaves with a release
+decrement; every read enters with an acquire CAS that succeeds only when the
+readable bit is set, setting the active-reader bit and clearing it with a
+release AND on exit. Disable clears the enabled bit, waits for active
+reservations to drain to zero, and then, only if the buffer is empty and no
+reader holds the active-reader bit, atomically clears the readable bit and frees
+the memory. Otherwise, the reader frees the memory on exit once the disabled
+buffer is empty and it has released the active-reader bit (whether it drained
+the last unread page or exited with Buffer too small or Nothing ready after a
+concurrent disable). Enable leaves an enabled buffer unchanged; if disabled
+while the readable bit is still set, it sets the enabled bit in place without
+resetting unread pages or waiting on any in-flight read; otherwise it
+reallocates the backing memory, resets every page, puts the head and tail on the
+same page, and sets the enabled and readable bits with a release store.
 
 ### Never waiting on another thread
 
-Guarantee 13 says no writer or reader waits for another thread to be scheduled,
-because that thread may be paused for any length of time. Every step that
-several threads may want to take is one of two kinds.
+Guarantee 13 says no writer waits for another thread to be scheduled and the
+reader never waits on writers (taking the controller lock only to shrink an empty
+disabled buffer), because that thread may be paused for any length of time. Every
+step that several threads may want to take is one of two kinds.
 
 Some steps any thread can finish for the others. Moving the tail onto a free
 page is one: every writer that finds the tail page closed CASes the tail word
@@ -406,8 +423,7 @@ The reader closes the tail page only when the head has caught up to it and the
 reader finds no writer active on it. While closed pages wait ahead of the tail,
 or while it sees writers active on the tail page, the reader leaves the tail
 alone. Once writers go quiet, a read delivers the trailing records on a partly
-filled page instead of leaving them unread until a later write fills the page
-or disable drops them.
+filled page instead of leaving them unread until a later write fills the page.
 
 The closer is picked by a separate closing bit in the writer state, not by the
 OR on the claim word's closed bit. Every closer, writer or reader, has joined

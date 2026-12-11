@@ -11,6 +11,7 @@
 
 #include <cerrno>
 #include <charconv>
+#include <initializer_list>
 #include <optional>
 #include <set>
 #include <string>
@@ -435,6 +436,41 @@ class TracefsTest : public ::testing::Test {
     return value;
   }
 
+  void WriteTraceMarker(std::string_view marker) const {
+    fbl::unique_fd fd = OpenForWrite(Path("trace_marker"));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(write(fd.get(), marker.data(), marker.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(marker.size())));
+  }
+
+  void DrainTracePipeRawForMarkers(std::initializer_list<std::string_view> markers,
+                                   std::vector<bool>* found_markers) const {
+    found_markers->assign(markers.size(), false);
+    std::vector<std::string> cpus;
+    ASSERT_TRUE(files::ReadDirContents(Path("per_cpu"), &cpus));
+    std::vector<char> page(static_cast<size_t>(sysconf(_SC_PAGESIZE)));
+    for (const std::string& cpu : cpus) {
+      if (cpu == "." || cpu == "..") {
+        continue;
+      }
+      std::string path = Path("per_cpu/" + cpu + "/trace_pipe_raw");
+      fbl::unique_fd fd(open(path.c_str(), O_RDONLY | O_NONBLOCK));
+      ASSERT_TRUE(fd.is_valid()) << path << ": " << strerror(errno);
+      ssize_t bytes_read;
+      while ((bytes_read = read(fd.get(), page.data(), page.size())) > 0) {
+        std::string_view page_view(page.data(), bytes_read);
+        size_t marker_index = 0;
+        for (std::string_view marker : markers) {
+          if (page_view.find(marker) != std::string_view::npos) {
+            (*found_markers)[marker_index] = true;
+          }
+          ++marker_index;
+        }
+      }
+      EXPECT_THAT(bytes_read, SyscallFailsWithErrno(EAGAIN)) << path;
+    }
+  }
+
  private:
   test_helper::ScopedTempDir temp_dir_;
   test_helper::ScopedMount mount_;
@@ -508,32 +544,13 @@ TEST_F(TracefsTest, TracePipeRawReadsPartialPage) {
 
   // One small event leaves the page it lands on far from full.
   constexpr std::string_view kMarker = "trace_pipe_raw_partial_page_marker";
-  {
-    fbl::unique_fd fd = OpenForWrite(Path("trace_marker"));
-    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
-    ASSERT_THAT(write(fd.get(), kMarker.data(), kMarker.size()),
-                SyscallSucceedsWithValue(static_cast<ssize_t>(kMarker.size())));
-  }
+  ASSERT_NO_FATAL_FAILURE(WriteTraceMarker(kMarker));
 
-  // The event can be on any CPU's buffer. Drain every buffer until it is empty.
-  std::vector<std::string> cpus;
-  ASSERT_TRUE(files::ReadDirContents(Path("per_cpu"), &cpus));
-  std::vector<char> page(static_cast<size_t>(sysconf(_SC_PAGESIZE)));
-  bool found = false;
-  for (const std::string& cpu : cpus) {
-    if (cpu == "." || cpu == "..") {
-      continue;
-    }
-    std::string path = Path("per_cpu/" + cpu + "/trace_pipe_raw");
-    fbl::unique_fd fd(open(path.c_str(), O_RDONLY | O_NONBLOCK));
-    ASSERT_TRUE(fd.is_valid()) << path << ": " << strerror(errno);
-    ssize_t bytes_read;
-    while ((bytes_read = read(fd.get(), page.data(), page.size())) > 0) {
-      found |= std::string_view(page.data(), bytes_read).find(kMarker) != std::string_view::npos;
-    }
-    EXPECT_THAT(bytes_read, SyscallFailsWithErrno(EAGAIN)) << path;
-  }
-  EXPECT_TRUE(found) << "no trace_pipe_raw read returned the partial page with the marker";
+  std::vector<bool> found_markers;
+  ASSERT_NO_FATAL_FAILURE(DrainTracePipeRawForMarkers({kMarker}, &found_markers));
+  ASSERT_EQ(found_markers.size(), 1u);
+  EXPECT_TRUE(found_markers[0])
+      << "no trace_pipe_raw read returned the partial page with the marker";
 }
 
 TEST_F(TracefsTest, StubTracepointEventIds) {
@@ -572,4 +589,53 @@ TEST_F(TracefsTest, StubTracepointEventIds) {
     EXPECT_TRUE(seen_tracepoint_ids.insert(content).second)
         << "Duplicate tracepoint ID at " << test_case.relative_path << ": " << content;
   }
+}
+
+TEST_F(TracefsTest, TracePipeRawDrainsAfterTracingOff) {
+  constexpr std::string_view kBeforeDisableMarker = "trace_pipe_raw_before_disable_marker";
+  constexpr std::string_view kWhileDisabledMarker = "trace_pipe_raw_while_disabled_marker";
+
+  ASSERT_TRUE(WriteString(Path("tracing_on"), "1\n"));
+  auto stop_tracing = fit::defer([this] { WriteString(Path("tracing_on"), "0\n"); });
+  ASSERT_NO_FATAL_FAILURE(WriteTraceMarker(kBeforeDisableMarker));
+
+  // Disable tracing before draining trace_pipe_raw: previously committed events remain readable,
+  // while writes after tracing_on=0 do not record new events.
+  ASSERT_TRUE(WriteString(Path("tracing_on"), "0\n"));
+  {
+    fbl::unique_fd fd = OpenForWrite(Path("trace_marker"));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    // Ignore the write() return value here because this test focuses on trace_pipe_raw draining;
+    // the assertion below verifies kWhileDisabledMarker is not recorded.
+    (void)write(fd.get(), kWhileDisabledMarker.data(), kWhileDisabledMarker.size());
+  }
+
+  std::vector<bool> found_markers;
+  ASSERT_NO_FATAL_FAILURE(
+      DrainTracePipeRawForMarkers({kBeforeDisableMarker, kWhileDisabledMarker}, &found_markers));
+  ASSERT_EQ(found_markers.size(), 2u);
+  EXPECT_TRUE(found_markers[0]) << "event written before tracing_on=0 should still drain";
+  EXPECT_FALSE(found_markers[1]) << "event written after tracing_on=0 should not be recorded";
+}
+
+TEST_F(TracefsTest, TracingOnTogglePreservesUnreadEvents) {
+  constexpr std::string_view kBeforePauseMarker = "tracing_on_toggle_before_pause_marker";
+  constexpr std::string_view kAfterResumeMarker = "tracing_on_toggle_after_resume_marker";
+
+  ASSERT_TRUE(WriteString(Path("tracing_on"), "1\n"));
+  auto stop_tracing = fit::defer([this] { WriteString(Path("tracing_on"), "0\n"); });
+  ASSERT_NO_FATAL_FAILURE(WriteTraceMarker(kBeforePauseMarker));
+
+  // Toggling tracing_on 0 -> 1 without draining must preserve unread events across the pause.
+  ASSERT_TRUE(WriteString(Path("tracing_on"), "0\n"));
+  ASSERT_TRUE(WriteString(Path("tracing_on"), "1\n"));
+  ASSERT_NO_FATAL_FAILURE(WriteTraceMarker(kAfterResumeMarker));
+  ASSERT_TRUE(WriteString(Path("tracing_on"), "0\n"));
+
+  std::vector<bool> found_markers;
+  ASSERT_NO_FATAL_FAILURE(
+      DrainTracePipeRawForMarkers({kBeforePauseMarker, kAfterResumeMarker}, &found_markers));
+  ASSERT_EQ(found_markers.size(), 2u);
+  EXPECT_TRUE(found_markers[0]) << "event written before pause should survive tracing_on 0 -> 1";
+  EXPECT_TRUE(found_markers[1]) << "event written after resume should also be present";
 }

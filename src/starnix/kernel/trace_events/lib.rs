@@ -201,7 +201,9 @@ impl<'a> TraceEventQueue {
         self.ring_buffer.read().enable()
     }
 
-    /// Disables the event queue and resets it to empty.
+    /// Disables new writes to the event queue while keeping already-committed unread events
+    /// readable via [`Self::read`] until drained (and preserved in place if re-enabled before
+    /// draining).
     /// The number of dropped pages are recorded for reading via tracefs.
     fn disable(&self) -> Result<u64, Errno> {
         self.ring_buffer.read().disable()
@@ -376,10 +378,10 @@ impl TraceEventQueueList {
         Ok(actual_size_kb)
     }
 
-    /// Enables every queue. A queue that is already enabled is left alone, as Linux
-    /// `rb_simple_write()` does when `tracing_on` is set to its current state. Unlike Linux, which
-    /// keeps the buffer readable after `tracing_on` is cleared, `disable()` discards each queue's
-    /// contents, so enabling a disabled queue starts from empty.
+    /// Enables every queue. A queue that is already enabled is left alone, and a disabled queue
+    /// with unread events resumes in place (preserving unread events), matching Linux
+    /// `rb_simple_write()` for `tracing_on` `0 -> 1`. Only empty disabled queues whose backing
+    /// memory was shrunk reallocate and reset before accepting writes.
     pub fn enable(&self) -> Result<(), Errno> {
         let lock = self.state_mutex.lock();
         let mut first_error = None;
@@ -399,7 +401,7 @@ impl TraceEventQueueList {
 
     pub fn disable(&self) -> Result<(), Errno> {
         let lock = self.state_mutex.lock();
-        // Set disabled to stop new access to the queue, then clean up each one.
+        // Mark tracing disabled to stop new writes while leaving unread events drainable.
         self.tracing_enabled.write(&lock).store(false, Ordering::Release);
         let mut first_error = None;
         let mut total_dropped = 0;
@@ -489,9 +491,10 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(result.as_ref().unwrap().into_nanos(), 0);
 
-        // Disable tracing and check that the queue's state has been reset.
+        // Disable tracing and verify the queue rejects new writes.
         assert!(queue.disable().is_ok());
         assert!(!queue.ring_buffer.read().is_enabled());
+        assert_eq!(queue.push_event(TraceEvent::new(1234, data.len()), data), error!(ENOMEM));
     }
 
     #[fuchsia::test]
@@ -781,5 +784,41 @@ mod tests {
                 assert_eq!(queue.ring_buffer.read().is_enabled(), enabled);
             }
         }
+    }
+
+    #[fuchsia::test]
+    fn post_disable_read_drains_trailing_lmk_atrace_event() {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let list = TraceEventQueueList::new_for_testing(1, inspector.root());
+        list.enable().expect("enable tracing");
+
+        let pid = 1;
+        let payload = b"N|1|lowmemorykiller|lmk,1234,1001,900,900,42";
+        let event = TraceEvent::new(pid, payload.len());
+        let expected_size = event.size();
+        assert_eq!(expected_size, 69);
+        list.queues[0].push_event(event, payload).expect("push lmk event");
+
+        // Stop tracing (tracing_on = 0) before reading trace_pipe_raw, matching Perfetto/atrace.
+        list.disable().expect("disable tracing");
+        assert!(!list.is_enabled());
+        assert_eq!(
+            list.queues[0].push_event(TraceEvent::new(pid, payload.len()), payload),
+            error!(ENOMEM)
+        );
+
+        let mut buffer = VecOutputBuffer::new(*PAGE_SIZE as usize);
+        assert_eq!(list.queues[0].read(&mut buffer), Ok(*PAGE_SIZE as usize));
+        let records = page_records(buffer.data());
+        assert_eq!(records.len(), 1);
+
+        let mut expected_body = PrintEvent::new(pid).as_bytes().to_vec();
+        expected_body.extend_from_slice(payload);
+        expected_body.push(b'\n');
+        assert_eq!(records[0].length as usize, expected_size - 4);
+        assert_eq!(records[0].body, expected_body);
+
+        let mut empty_buffer = VecOutputBuffer::new(*PAGE_SIZE as usize);
+        assert_eq!(list.queues[0].read(&mut empty_buffer), error!(EAGAIN));
     }
 }
