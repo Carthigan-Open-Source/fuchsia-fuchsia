@@ -45,8 +45,12 @@ rustc_library("logger") {
     "//src/sys/component_manager:*",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
     "//sdk/rust/zx",
+    "//src/lib/diagnostics/log/rust",
     "//src/lib/fdio/rust:fdio",
+    "//src/lib/fidl/rust/fidl",
+    "//src/lib/fuchsia-sync",
     "//third_party/rust_crates:log",
   ]
 }
@@ -58,12 +62,18 @@ rustc_test("cm_logger_lib_test") {
   ]
   edition = "2024"
   deps = [
+           "//sdk/fidl/fuchsia.logger:fuchsia.logger_rust",
            "//sdk/rust/zx",
+           "//src/lib/diagnostics/log/rust",
            "//src/lib/fdio/rust:fdio",
+           "//src/lib/fidl/rust/fidl",
+           "//src/lib/fuchsia-sync",
            "//third_party/rust_crates:log",
          ] +
          [
            "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
+           "//src/lib/diagnostics/fake-log-sink/rust",
+           "//src/lib/fuchsia",
            "//src/lib/fuchsia-component",
            "//third_party/rust_crates:anyhow",
            "//third_party/rust_crates:rand",

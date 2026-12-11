@@ -40,6 +40,7 @@ rustc_library("rust") {
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   visibility = [
     ":*",
+    "//src/sys/component_manager/lib/logger:*",
     "//src/sys/lib/elf_runner:*",
   ]
   deps = [

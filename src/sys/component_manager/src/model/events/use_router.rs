@@ -7,13 +7,14 @@ use crate::model::events::hook_observer::HookObserver;
 use crate::model::events::{forward_capability_requested_events, names_from_filter};
 use async_trait::async_trait;
 use capability_source::CapabilitySource;
+use cm_logger::klog;
 use cm_rust::FidlIntoNative;
-use cm_types::Name;
-use fidl::endpoints::{DiscoverableProtocolMarker, RequestStream};
+use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, RequestStream};
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_internal as finternal;
 use fidl_fuchsia_component_runtime::RouteRequest;
 use fidl_fuchsia_inspect::InspectSinkMarker;
+use fidl_fuchsia_logger::LogSinkMarker;
 use fuchsia_inspect::Inspector;
 use futures::channel::mpsc;
 use futures::future::FutureExt;
@@ -213,6 +214,14 @@ impl EventStreamUseReceiver {
                     &route_metadata.scope_moniker,
                     filter,
                 );
+                if let Some(log_sink) = Self::maybe_send_component_manager_log_sink_event(
+                    &mpsc_sender,
+                    target_component.context.runtime_config().log_destination,
+                    &route_metadata.scope_moniker,
+                    filter,
+                ) {
+                    target_component.execution_scope.spawn(klog::use_log_sink(log_sink));
+                }
                 target_component.execution_scope.spawn(forward_capability_requested_events(
                     mpsc_sender.clone(),
                     capability_requested_receiver_lock,
@@ -320,18 +329,12 @@ impl EventStreamUseReceiver {
         event_stream_scope_moniker: &Option<String>,
         filter: &EventStreamFilter,
     ) {
-        if event_stream_scope_moniker.is_some() {
-            // We're not in scope, so let's not send an event
+        if !Self::receives_component_manager_event(
+            event_stream_scope_moniker,
+            filter,
+            InspectSinkMarker::PROTOCOL_NAME,
+        ) {
             return;
-        }
-        match names_from_filter(filter) {
-            Some(names)
-                if names.contains(&Name::new(InspectSinkMarker::PROTOCOL_NAME).unwrap()) =>
-            {
-                ()
-            }
-            // The inspect sink is not in this filter, so let's not send an event
-            _ => return,
         }
         let (client, server) = fidl::endpoints::create_endpoints();
         let Some(server_task) =
@@ -342,7 +345,57 @@ impl EventStreamUseReceiver {
         };
         scope.spawn(server_task);
 
-        let event = fcomponent::Event {
+        let event =
+            Self::component_manager_event(InspectSinkMarker::PROTOCOL_NAME, server.into_channel());
+        let _ = sender.unbounded_send(event);
+    }
+
+    /// When component manager writes its own logs to the debuglog and a component is connecting
+    /// to a capability requested event stream that has the log sink within its filter, we want
+    /// that component to receive those logs instead. This function will check to see if these
+    /// conditions apply, and then generate that event if so. It returns component manager's end
+    /// of the log sink connection.
+    fn maybe_send_component_manager_log_sink_event(
+        sender: &mpsc::UnboundedSender<fcomponent::Event>,
+        log_destination: finternal::LogDestination,
+        event_stream_scope_moniker: &Option<String>,
+        filter: &EventStreamFilter,
+    ) -> Option<ClientEnd<LogSinkMarker>> {
+        // With any other destination the logs already go to a log sink, the one in component
+        // manager's namespace.
+        if log_destination != finternal::LogDestination::Klog
+            || !Self::receives_component_manager_event(
+                event_stream_scope_moniker,
+                filter,
+                LogSinkMarker::PROTOCOL_NAME,
+            )
+        {
+            return None;
+        }
+        let (client, server) = fidl::endpoints::create_endpoints();
+        let event =
+            Self::component_manager_event(LogSinkMarker::PROTOCOL_NAME, server.into_channel());
+        let _ = sender.unbounded_send(event);
+        Some(client)
+    }
+
+    /// Returns whether a capability requested event stream is given the event for component
+    /// manager's own connection to `protocol`: it has to be scoped to the root and have
+    /// `protocol` within its filter.
+    fn receives_component_manager_event(
+        event_stream_scope_moniker: &Option<String>,
+        filter: &EventStreamFilter,
+        protocol: &str,
+    ) -> bool {
+        event_stream_scope_moniker.is_none()
+            && names_from_filter(filter)
+                .is_some_and(|names| names.iter().any(|name| name.as_str() == protocol))
+    }
+
+    /// Returns the capability requested event for component manager's own connection to
+    /// `protocol`, of which `capability` is the server end.
+    fn component_manager_event(protocol: &str, capability: zx::Channel) -> fcomponent::Event {
+        fcomponent::Event {
             header: Some(fcomponent::EventHeader {
                 event_type: Some(EventType::CapabilityRequested.into()),
                 moniker: Some(ExtendedMoniker::ComponentManager.to_string()),
@@ -352,13 +405,78 @@ impl EventStreamUseReceiver {
             }),
             payload: Some(fcomponent::EventPayload::CapabilityRequested(
                 fcomponent::CapabilityRequestedPayload {
-                    name: Some(InspectSinkMarker::PROTOCOL_NAME.to_string()),
-                    capability: Some(server.into_channel()),
+                    name: Some(protocol.to_string()),
+                    capability: Some(capability),
                     ..Default::default()
                 },
             )),
             ..Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_matches::assert_matches;
+    use cm_rust::DictionaryValue;
+    use std::collections::BTreeMap;
+    use test_case::test_case;
+
+    // Returns whether the event was sent. If it was, checks what it says.
+    #[test_case(
+        finternal::LogDestination::Klog, None, LogSinkMarker::PROTOCOL_NAME => true;
+        "debuglog and root stream"
+    )]
+    #[test_case(
+        finternal::LogDestination::Syslog, None, LogSinkMarker::PROTOCOL_NAME => false;
+        "component manager has a log sink"
+    )]
+    #[test_case(
+        finternal::LogDestination::Klog, Some("core"), LogSinkMarker::PROTOCOL_NAME => false;
+        "stream is scoped below the root"
+    )]
+    #[test_case(
+        finternal::LogDestination::Klog, None, InspectSinkMarker::PROTOCOL_NAME => false;
+        "log sink is not in the filter"
+    )]
+    #[fuchsia::test(add_test_attr = false)]
+    fn component_manager_log_sink_event(
+        log_destination: finternal::LogDestination,
+        scope_moniker: Option<&str>,
+        protocol_in_filter: &str,
+    ) -> bool {
+        let (sender, mut receiver) = mpsc::unbounded();
+        let filter = Some(BTreeMap::from([(
+            "name".to_string(),
+            DictionaryValue::Str(protocol_in_filter.to_string()),
+        )]));
+
+        let log_sink = EventStreamUseReceiver::maybe_send_component_manager_log_sink_event(
+            &sender,
+            log_destination,
+            &scope_moniker.map(String::from),
+            &filter,
+        );
+
+        let Some(log_sink) = log_sink else {
+            assert_matches!(receiver.next().now_or_never(), None);
+            return false;
         };
-        let _ = sender.unbounded_send(event);
+        let event = receiver.next().now_or_never().flatten().expect("event was sent");
+        assert_eq!(event.header.unwrap().moniker.unwrap(), "<component_manager>");
+        assert_matches!(
+            event.payload,
+            Some(fcomponent::EventPayload::CapabilityRequested(
+                fcomponent::CapabilityRequestedPayload {
+                    name: Some(name),
+                    capability: Some(capability),
+                    ..
+                }
+            )) if name == LogSinkMarker::PROTOCOL_NAME
+                && capability.basic_info().unwrap().koid
+                    == log_sink.channel().basic_info().unwrap().related_koid
+        );
+        true
     }
 }

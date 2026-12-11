@@ -33,6 +33,7 @@ use ::routing::resolving::{
 use async_trait::async_trait;
 use capability_source::{CapabilitySource, RemotedAtSource};
 use cm_graph::DependencyNode;
+use cm_logger::klog;
 use cm_rust::{CapabilityTypeName, ChildDecl, CollectionDecl, ComponentDecl, NativeIntoFidl};
 use cm_types::{Name, Url};
 use component_id_index::InstanceId;
@@ -653,6 +654,9 @@ impl ComponentInstance {
                 );
                 if !shut_down && !cleanly_stopped && self.on_terminate == fdecl::OnTerminate::Reboot
                 {
+                    // Go back to the debuglog first: the system is about to reboot, and the
+                    // message below has always been written there.
+                    klog::use_debuglog_until_exit();
                     // This log message is load-bearing server-side as it's used to extract the
                     // critical component responsible for the reboot.
                     // Please notify //src/developer/forensics/OWNERS upon changing.
