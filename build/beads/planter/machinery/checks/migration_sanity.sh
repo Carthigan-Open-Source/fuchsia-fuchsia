@@ -3433,21 +3433,45 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
     clean_gn = re.sub(r"#[^\n]*", "", gn_txt)
     if re.search(r"\b(?:sdk_[a-z0-9_]+\s*\(|sdk_category\s*=)", clean_gn):
         return False
-    parent_dir = os.path.dirname(pkg_dir)
-    leaf_name = os.path.basename(pkg_dir)
-    if parent_dir and leaf_name:
-        parent_gn = os.path.join(workdir, parent_dir, "BUILD.gn")
-        if os.path.isfile(parent_gn):
-            try:
-                with open(parent_gn, encoding="utf-8") as pf:
-                    parent_clean = re.sub(r"#[^\n]*", "", pf.read())
-                if re.search(
-                    r'["/:]' + re.escape(leaf_name) + r'(?:["/:(\s]|$)',
-                    parent_clean,
-                ):
-                    return False
-            except OSError:
-                pass
+    def _has_ancestor_gn_ref(pkg_d, check_base):
+        parts = [p for p in pkg_d.split("/") if p]
+        for idx in range(len(parts) - 1, -1, -1):
+            anc_dir = "/".join(parts[:idx])
+            rel_sub = "/".join(parts[idx:])
+            anc_rel = f"{anc_dir}/BUILD.gn" if anc_dir else "BUILD.gn"
+            rel_pat = re.compile(
+                r'"(?:\./)?' + re.escape(rel_sub) + r'(?:[:(]|")'
+            )
+            abs_pat = re.compile(
+                r'"//' + re.escape(pkg_d) + r'(?:[:(]|")'
+            )
+            candidates = []
+            anc_abs = os.path.join(workdir, anc_rel)
+            if os.path.isfile(anc_abs):
+                try:
+                    with open(anc_abs, encoding="utf-8") as pf:
+                        candidates.append(pf.read())
+                except OSError:
+                    pass
+            if check_base and change_base:
+                try:
+                    base_anc = subprocess.check_output(
+                        ["git", "-C", workdir, "show", f"{change_base}:{anc_rel}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                    if base_anc:
+                        candidates.append(base_anc)
+                except Exception:
+                    pass
+            for raw_anc in candidates:
+                anc_clean = re.sub(r"#[^\n]*", "", raw_anc)
+                if rel_pat.search(anc_clean) or abs_pat.search(anc_clean):
+                    return True
+        return False
+
+    if _has_ancestor_gn_ref(pkg_dir, check_base=ignore_changed):
+        return False
     pkg_abs = os.path.join(workdir, pkg_dir)
     try:
         for root, subdirs, files in os.walk(pkg_abs):
@@ -3458,10 +3482,97 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
                 return False
     except OSError:
         return False
+    if ignore_changed and change_base:
+        for base_f in git_lines(
+            ["ls-tree", "-r", "--name-only", change_base, "--", f"{pkg_dir}/"]
+        ):
+            rel_inside = (
+                base_f[len(pkg_dir) + 1 :]
+                if base_f.startswith(pkg_dir + "/")
+                else ""
+            )
+            if "/" in rel_inside and os.path.basename(base_f) in (
+                "BUILD.gn",
+                "BUILD.bazel",
+                "BUILD",
+            ):
+                return False
     try:
         import rdeps_lib as _rl
 
-        orig_vis = _rl.get_orig_gn_visibility_scopes(workdir, pkg_dir)
+        orig_vis = _rl.get_orig_gn_visibility_scopes(
+            workdir,
+            pkg_dir,
+            change_base=change_base if ignore_changed else None,
+        )
+        file_cache = None
+        om_sources = {}
+        if ignore_changed and change_base:
+            matched = _rl.discover_referencing_build_files(
+                workdir,
+                [pkg_dir],
+                candidate_files=changed,
+                change_base=change_base,
+                origin_main_sources=om_sources,
+            )
+            for ch_p in changed:
+                if ch_p.endswith(("BUILD.gn", "BUILD.bazel", ".gni", ".bzl")):
+                    matched.add(os.path.join(workdir, ch_p))
+            p_parts = [seg for seg in pkg_dir.split("/") if seg]
+            base_terms = [f"//{pkg_dir}:", f'//{pkg_dir}"', f"//{pkg_dir}("]
+            for i in range(1, len(p_parts)):
+                rel_p = "../" + "/".join(p_parts[i:])
+                base_terms.extend([f"{rel_p}:", f'{rel_p}"', f"{rel_p}("])
+            grep_cmd = (
+                ["git", "-C", workdir, "grep", "-l", "--fixed-strings"]
+                + [arg for term in base_terms for arg in ("-e", term)]
+                + [change_base, "--", "*BUILD.gn", "*BUILD.bazel", "*.gni", "*.bzl"]
+            )
+            try:
+                g_out = subprocess.run(
+                    grep_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                for gl in g_out.stdout.splitlines():
+                    if ":" in gl:
+                        _, rel_hit = gl.split(":", 1)
+                        if rel_hit:
+                            matched.add(os.path.join(workdir, rel_hit))
+            except OSError:
+                pass
+            file_cache = _rl.build_file_cache(matched, om_sources)
+            base_prefix = workdir.rstrip("/") + "/"
+            for fpath in sorted(matched):
+                if not fpath.startswith(base_prefix):
+                    continue
+                rel_p = fpath[len(base_prefix) :]
+                if rel_p not in changed and fpath in file_cache:
+                    continue
+                try:
+                    base_raw = subprocess.check_output(
+                        ["git", "-C", workdir, "show", f"{change_base}:{rel_p}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except Exception:
+                    base_raw = ""
+                if not base_raw:
+                    continue
+                no_c = re.sub(r"#[^\n]*", "", base_raw)
+                stripped_b = _rl.strip_non_dep_lists(
+                    no_c, fpath.endswith((".gn", ".gni"))
+                )
+                if fpath in file_cache:
+                    prev_nc, prev_st = file_cache[fpath]
+                    file_cache[fpath] = (
+                        prev_nc + "\n" + no_c,
+                        prev_st + "\n" + stripped_b,
+                    )
+                else:
+                    file_cache[fpath] = (no_c, stripped_b)
+
         excl_gn_refs = set()
         (
             true_rdeps,
@@ -3480,6 +3591,8 @@ def _is_disconnected_dead_gn_pkg(pkg_dir, gn_abs, gn_txt=None, ignore_changed=Fa
             orig_gn_vis_map=orig_vis,
             test_rule_targets=set(),
             idk_targets=set(),
+            file_cache=file_cache,
+            origin_main_sources=om_sources,
             target_dir=pkg_dir,
             excluded_gn_only_out=excl_gn_refs,
         )

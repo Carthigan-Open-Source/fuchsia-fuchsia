@@ -1809,5 +1809,102 @@ class MigrationSanitySameFileGroupWrapperTest(unittest.TestCase):
             )
 
 
+class MigrationSanityDisconnectedPkgTest(unittest.TestCase):
+    def test_grandparent_relative_caller_not_flagged_disconnected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                    "src/graphics/BUILD.gn": HEADER
+                    + 'group("tests") {\n  testonly = true\n  deps = [ "bin/agis:agis-test" ]\n}\n',
+                    "src/graphics/bin/agis/BUILD.gn": HEADER
+                    + 'executable("agis") {\n  sources = [ "main.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/graphics/bin/agis/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_binary")\n'
+                + 'cc_binary(name = "agis", srcs = ["main.cc"])\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/graphics/bin/agis",
+                ["src/graphics/bin/agis/BUILD.bazel"],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
+    def test_caller_removed_in_cl_still_counts_as_connected_at_base(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                    "src/caller/BUILD.gn": HEADER
+                    + 'group("caller") {\n  deps = [ "//src/live:live" ]\n}\n',
+                    "src/live/BUILD.gn": HEADER
+                    + 'source_set("live") {\n  sources = [ "live.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/caller/BUILD.gn",
+                HEADER + 'group("caller") {\n  deps = []\n}\n',
+            )
+            _write_file(
+                tmpdir,
+                "src/live/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                + 'cc_library(name = "live", srcs = ["live.cc"])\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir,
+                base,
+                "src/live",
+                ["src/caller/BUILD.gn", "src/live/BUILD.bazel"],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
+    def test_truly_disconnected_pkg_still_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                    "src/dead/BUILD.gn": HEADER
+                    + 'source_set("dead") {\n  sources = [ "dead.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                tmpdir,
+                "src/dead/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                + 'cc_library(name = "dead", srcs = ["dead.cc"])\n',
+            )
+            findings = _run_migration_sanity(
+                tmpdir, base, "src/dead", ["src/dead/BUILD.bazel"]
+            )
+            cats = [f["category"] for f in findings]
+            self.assertIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
