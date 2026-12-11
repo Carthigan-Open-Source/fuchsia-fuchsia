@@ -2,9 +2,121 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["meta/sampler.core_shard.cml"],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+# Library containing core logic for sampler,
+# library launched by generic diagnostics Launcher
+# to bundle multiple products together and save space.
+rustc_library(
+    name = "lib",
+    srcs = [
+        "src/config.rs",
+        "src/error.rs",
+        "src/lib.rs",
+        "src/project.rs",
+    ],
+    compile_data = [
+        "//src/diagnostics/sampler/testing/realm-factory:configs/reboot_required_config.json",
+        "//src/diagnostics/sampler/testing/realm-factory:configs/test_config.json",
+        "//src/diagnostics/sampler/testing/realm-factory:configs/test_config_2.json",
+    ],
+    crate_name = "sampler",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    visibility = [
+        "//src/diagnostics/launcher:__subpackages__",
+        "//src/diagnostics/sampler:__subpackages__",
+    ],
+    deps = [
+        ":sampler-component-config",
+        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
+        "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_rust",
+        "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
+        "//sdk/rust/zx",
+        "//src/diagnostics/lib/sampler-config",
+        "//src/lib/diagnostics/data/rust",
+        "//src/lib/diagnostics/hierarchy/rust:diagnostics-hierarchy",
+        "//src/lib/diagnostics/inspect/contrib/rust",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/diagnostics/reader/rust",
+        "//src/lib/diagnostics/selectors",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-component/client",
+        "//src/memory/lib/scudo:rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:itertools",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Preserves the GN test binary name from `rustc_library(name = "sampler", with_unit_tests = true)`.
+    crate_name = "sampler_lib_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)
+
+# Test package for the unit test from the
+# sampler library.
+fx_unittest_package(
+    name = "sampler-tests",
+    unit_tests = [":lib_test"],
+)
+
+# Rules defining the Sampler component.
+fx_component_manifest(
+    name = "sampler-manifest",
+    component_name = "sampler",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/sampler.cml",
+)
+
+fx_component(
+    name = "sampler-component",
+    compiled_manifest = ":sampler-manifest",
+    visibility = ["//src/diagnostics/sampler/testing/realm-factory:__pkg__"],
+    deps = [
+        "//src/diagnostics/launcher:bin_packaged",  # @bazel2gn:path_overwrite://src/diagnostics/launcher:bin
+    ],
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "sampler-component-config",
+    cm_label = ":sampler-manifest",
 )

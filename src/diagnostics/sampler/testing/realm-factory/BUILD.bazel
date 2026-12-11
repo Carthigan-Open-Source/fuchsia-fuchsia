@@ -12,6 +12,15 @@ load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "configs/reboot_required_config.json",
+        "configs/test_config.json",
+        "configs/test_config_2.json",
+    ],
+    visibility = ["//src/diagnostics/sampler:__pkg__"],
+)
+
 rustc_binary(
     name = "bin",
     testonly = True,
