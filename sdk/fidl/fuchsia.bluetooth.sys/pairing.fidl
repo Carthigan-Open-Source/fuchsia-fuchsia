@@ -56,7 +56,7 @@ closed protocol Pairing {
 /// Input Capabilities for pairing exchanges.
 /// These should be set based on the ability of the local system to enter
 /// responses to pairing requests.
-/// See Volume 3, Part C, Table 5.3 for more information.
+/// See Core Spec v7.0, Vol 3, Part C, Section 5.2.2.4 (Table 5.3) for more information.
 @strict_audit(bug="https://fxbug.dev/467127725", state="PENDING_REVIEW")
 type InputCapability = strict enum {
     /// There is no user input method available for responding 'yes' or 'no' to
@@ -74,7 +74,7 @@ type InputCapability = strict enum {
 /// Output Capabilities for pairing excanges.
 /// These should be set based on the ability of the local system to display
 /// information to the user initiating or accepting a Bluetooth pairing.
-/// See Volume 3, Part C, Table 5.4 for more information.
+/// See Core Spec v7.0, Vol 3, Part C, Section 5.2.2.4 (Table 5.4) for more information.
 @strict_audit(bug="https://fxbug.dev/467127725", state="PENDING_REVIEW")
 type OutputCapability = strict enum {
     /// There is no display available for pairing.

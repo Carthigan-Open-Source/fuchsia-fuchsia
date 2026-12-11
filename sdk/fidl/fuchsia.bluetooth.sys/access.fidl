@@ -37,7 +37,7 @@ type Error = strict enum {
 closed protocol ProcedureToken {};
 
 /// Protocol that abstracts the operational modes and procedures defined in the Bluetooth Generic
-/// Access Profile (see Core Specification v5.1, Vol 3, Part C).
+/// Access Profile (see Core Spec v5.1, Vol 3, Part C).
 ///
 /// The procedures under this protocol apply to the system as a whole. The Bluetooth controller that
 /// plays an active role in these procedures can be managed using the HostWatcher protocol.

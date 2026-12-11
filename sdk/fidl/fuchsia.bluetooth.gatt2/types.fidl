@@ -7,7 +7,7 @@ using fuchsia.bluetooth as bt;
 
 /// Errors that are returned by bluetooth.gatt2.* methods.
 ///
-/// The values correspond with those in Bluetooth 5.2 Vol. 3 Part G Table 3.4,
+/// The values correspond with those in Core Spec v5.2, Vol 3, Part G, Table 3.4,
 /// and Supplement to the Bluetooth Core Specification v9 Part B Table 1.1,
 /// but this is for ease of reference only.  Clients should *not* rely on these
 /// values remaining constant.  Omitted values from the spec are handled
@@ -161,7 +161,7 @@ type ServiceHandle = struct {
     value uint64;
 };
 
-/// The kind ("type") of a GATT Service as outlined in Bluetooth Core Spec v5.3 Vol. 1 Part A 6.5.1.
+/// The kind ("type") of a GATT Service as outlined in Core Spec v5.3, Vol 1, Part A, Section 6.5.1.
 @strict_audit(bug="https://fxbug.dev/467127725", state="PENDING_REVIEW")
 type ServiceKind = strict enum {
     /// A "service that provides functionality of a device that can be used on its own" (Ibid)
