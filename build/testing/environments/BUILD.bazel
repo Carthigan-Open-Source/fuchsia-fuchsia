@@ -260,6 +260,16 @@ fx_test_environment(
     dimensions = {
         "access_points": "1",
         "device_type": device_types.iris,
+        "pool": "fuchsia.tests.connectivity",
+    },
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+fx_test_environment(
+    name = "wlan_iris_ap_dev_env",
+    dimensions = {
+        "access_points": "1",
+        "device_type": device_types.iris,
         "pool": "fuchsia.dev.tests.connectivity.openwrt",
     },
     visibility = ["//vendor/google:__subpackages__"],

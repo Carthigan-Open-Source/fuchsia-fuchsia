@@ -243,6 +243,14 @@ wlan_iris_ap_env = {
   dimensions = {
     access_points = "1"
     device_type = device_types.iris
+    pool = "fuchsia.tests.connectivity"
+  }
+}
+
+wlan_iris_ap_dev_env = {
+  dimensions = {
+    access_points = "1"
+    device_type = device_types.iris
     pool = "fuchsia.dev.tests.connectivity.openwrt"
   }
 }
