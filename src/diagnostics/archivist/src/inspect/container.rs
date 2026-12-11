@@ -5,7 +5,7 @@
 use crate::diagnostics::{GlobalConnectionStats, TRACE_CATEGORY};
 use crate::identity::ComponentIdentity;
 use crate::inspect::collector::{self as collector, InspectData};
-use crate::pipeline::ComponentAllowlist;
+use crate::pipeline::{ComponentAllowlist, PrivacyExplicitOption};
 use diagnostics_data::{self as schema, InspectHandleName};
 use diagnostics_hierarchy::HierarchyMatcher;
 use fidl::endpoints::Proxy;
@@ -15,6 +15,7 @@ use flyweights::FlyStr;
 use fuchsia_async as fasync;
 use fuchsia_inspect::UintProperty;
 use fuchsia_inspect::reader::snapshot::{Snapshot, SnapshotTree};
+use fuchsia_inspect::reader::{BlobFilter, BlobMatcher};
 use fuchsia_trace as ftrace;
 use futures::Stream;
 use futures::channel::oneshot;
@@ -264,7 +265,7 @@ impl SnapshotData {
         name: Option<InspectHandleName>,
         data: InspectData,
         lazy_child_timeout: Duration,
-        identity: &ComponentIdentity,
+        unpopulated: &UnpopulatedInspectDataContainer,
         parent_trace_id: ftrace::Id,
         timeout_counter: &UintProperty,
     ) -> SnapshotData {
@@ -277,7 +278,7 @@ impl SnapshotData {
             // so we include the nonce as metadata to manually determine relationship.
             "parent_trace_id" => u64::from(parent_trace_id),
             "trace_id" => u64::from(trace_id),
-            "moniker" => identity.to_string().as_ref(),
+            "moniker" => unpopulated.identity.to_string().as_ref(),
             "filename" => name
                     .as_ref()
                     .and_then(InspectHandleName::as_filename)
@@ -289,10 +290,35 @@ impl SnapshotData {
         );
         match data {
             InspectData::Tree(tree) => {
-                match SnapshotTree::try_from_with_timeout(
+                let handle_name =
+                    name.as_ref().map(|name| name.as_ref()).unwrap_or(finspect::DEFAULT_TREE_NAME);
+                let both_matchers;
+                let single_matcher;
+                let blob_filter = match (
+                    unpopulated.component_allowlist.matcher(handle_name),
+                    unpopulated.dynamic_matcher.as_deref(),
+                ) {
+                    // TODO(https://fxbug.dev/596007086): Skip statically `NotFound` handles in
+                    // `InspectArtifactsContainer::create_unpopulated` alongside dynamic name
+                    // filtering so we avoid snapshotting the root VMO and lazy subtrees before
+                    // `reader::filter_single_components_snapshot` discards them.
+                    (PrivacyExplicitOption::NotFound, _) => BlobFilter::DenyAll,
+                    (PrivacyExplicitOption::FilteringDisabled, None) => BlobFilter::AllowAll,
+                    (PrivacyExplicitOption::Found(static_m), Some(dynamic_m)) => {
+                        both_matchers = [BlobMatcher(static_m), BlobMatcher(dynamic_m)];
+                        BlobFilter::IntersectAllowLists(&both_matchers)
+                    }
+                    (PrivacyExplicitOption::Found(matcher), None)
+                    | (PrivacyExplicitOption::FilteringDisabled, Some(matcher)) => {
+                        single_matcher = [BlobMatcher(matcher)];
+                        BlobFilter::IntersectAllowLists(&single_matcher)
+                    }
+                };
+                match SnapshotTree::try_from_with_timeout_and_blob_filter(
                     &tree,
                     lazy_child_timeout,
                     timeout_counter,
+                    blob_filter,
                 )
                 .await
                 {
@@ -425,7 +451,7 @@ impl State {
                             name,
                             data,
                             timeout,
-                            &self.unpopulated.identity,
+                            &self.unpopulated,
                             self.trace_id,
                             self.global_stats.timeout_counter(),
                         )
