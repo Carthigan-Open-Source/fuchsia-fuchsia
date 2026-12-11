@@ -28,7 +28,6 @@ group("tests") {
     "isolateddevmgr:tests",
     "multibind-composite-test:tests",
     "nonbindable:tests",
-    "runtime-composite-test:tests",
     "v2:tests",
   ]
 }

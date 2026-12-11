@@ -85,6 +85,10 @@ fuchsia_cc_driver("root-driver") {
 fuchsia_driver_component("root") {
   component_name = "root-driver"
   dml_label = ":root-driver-dml"
+  visibility = [
+    ":*",
+    "//src/devices/tests/runtime-composite-test:*",
+  ]
   deps = [
     ":root-driver",
     ":root-driver-bind",
@@ -127,6 +131,10 @@ fuchsia_cc_driver("leaf-driver") {
 fuchsia_driver_component("leaf") {
   component_name = "leaf-driver"
   dml_label = ":leaf-driver-dml"
+  visibility = [
+    ":*",
+    "//src/devices/tests/runtime-composite-test:*",
+  ]
   deps = [
     ":leaf-driver",
     ":leaf-driver-bind",
@@ -168,6 +176,10 @@ fuchsia_cc_driver("composite-driver") {
 
 fuchsia_driver_component("composite") {
   dml_label = ":composite-driver-dml"
+  visibility = [
+    ":*",
+    "//src/devices/tests/runtime-composite-test:*",
+  ]
   deps = [
     ":composite-bind",
     ":composite-driver",

@@ -25,6 +25,7 @@ expect_includes(
     visibility = [
         "//src/devices/tests/autobind:__pkg__",
         "//src/devices/tests/devfs:__pkg__",
+        "//src/devices/tests/runtime-composite-test:__pkg__",
     ],
 )
 
@@ -69,6 +70,7 @@ fx_component(
     visibility = [
         "//src/devices/tests/autobind:__pkg__",
         "//src/devices/tests/devfs:__pkg__",
+        "//src/devices/tests/runtime-composite-test:__pkg__",
     ],
     deps = [":simple_driver_test_realm_packaged_bin"],
 )

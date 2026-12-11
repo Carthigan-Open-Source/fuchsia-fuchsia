@@ -357,5 +357,6 @@ expect_includes("client_includes") {
     ":*",
     "//src/devices/tests/autobind:*",
     "//src/devices/tests/devfs:*",
+    "//src/devices/tests/runtime-composite-test:*",
   ]
 }

@@ -70,6 +70,7 @@ expect_includes("client_includes") {
     ":*",
     "//src/devices/tests/autobind:*",
     "//src/devices/tests/devfs:*",
+    "//src/devices/tests/runtime-composite-test:*",
   ]
 }
 
@@ -100,6 +101,7 @@ fuchsia_component("simple_component") {
     ":*",
     "//src/devices/tests/autobind:*",
     "//src/devices/tests/devfs:*",
+    "//src/devices/tests/runtime-composite-test:*",
   ]
   deps = [ ":bin" ]
 }

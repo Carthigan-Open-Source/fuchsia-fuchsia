@@ -1,0 +1,62 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "runtime-composite-test-bin",
+    srcs = ["test.cc"],
+    aspect_hints = [
+        "//sdk/lib/driver_test_realm:client_includes",
+        "//sdk/lib/driver_test_realm/simple:client_includes",
+    ],
+    tags = ["manual"],
+    # Uses Fuchsia-only device-watcher and Zircon headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/device-watcher/cpp",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_component(
+    name = "runtime-composite-test-component",
+    binary = ":runtime-composite-test-bin",
+    component_name = "runtime-composite-test",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "runtime-composite-test.package",
+    package_name = "runtime-composite-test",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//sdk/lib/driver_test_realm/simple:simple_component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/devices/tests/runtime-composite-test/drivers:composite",
+        "//src/devices/tests/runtime-composite-test/drivers:leaf",
+        "//src/devices/tests/runtime-composite-test/drivers:root",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    tags = ["manual"],
+    test_components = [":runtime-composite-test-component"],
+)
+
+fx_test(
+    name = "runtime-composite-test",
+    package = ":runtime-composite-test.package",
+)
