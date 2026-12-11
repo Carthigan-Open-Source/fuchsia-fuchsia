@@ -35,11 +35,9 @@ async fn create_pressure_observer() -> Result<PressureObserver, anyhow::Error> {
     PressureObserver::new(&job).context("Failed to initialize PressureObserver")
 }
 
-#[fuchsia::main]
+#[fuchsia::main(tracing = true)]
 async fn main() -> Result<(), anyhow::Error> {
     debug!("memory_pressure_signaler: starting");
-
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
 
     let send_critical_pressure_crash_reports =
         Path::new(SEND_CRITICAL_PRESSURE_CRASH_REPORTS_PATH).exists();

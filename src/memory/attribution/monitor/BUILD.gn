@@ -130,6 +130,7 @@ rustc_library("traces") {
   deps = [
     ":stalls",
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
+    "//sdk/lib/async/rust/scope_dispatcher",
     "//src/lib/fuchsia-async",
     "//src/lib/trace/rust:trace",
     "//src/lib/trace/rust:trace-observer",
