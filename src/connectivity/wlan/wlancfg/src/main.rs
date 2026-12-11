@@ -30,7 +30,6 @@ use fuchsia_async as fasync;
 use fuchsia_async::DurationExt;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_inspect::component;
-use fuchsia_trace_provider as ftrace_provider;
 use futures::channel::{mpsc, oneshot};
 use futures::lock::Mutex;
 use futures::prelude::*;
@@ -530,14 +529,13 @@ async fn run_all_futures() -> Result<(), Error> {
     }
 }
 
-#[fuchsia::main(logging = false)]
+#[fuchsia::main(logging = false, tracing = true)]
 async fn main() -> Result<(), Error> {
     let options =
         PublishOptions::default().tags(&["wlan"]).enable_metatag(diagnostics_log::Metatag::Target);
     // Crash instead of proceeded without logging
     #[expect(clippy::expect_used)]
     diagnostics_log::initialize(options).expect("Failed to initialize diagnostics log");
-    ftrace_provider::trace_provider_create_with_fdio();
     wtrace::instant_wlancfg_start();
 
     // When `run_all_futures` exits due to an unexpected error (rather than a graceful
