@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fidl_fuchsia_driver_metadata as fdr;
+use fidl_fuchsia_driver_metadata_common as fdr;
 use strict_parser_test_generated::{
     EmptyMarker, ItemSpec, Mode, RequiredBox, ResetConfig, StrictConfig,
 };

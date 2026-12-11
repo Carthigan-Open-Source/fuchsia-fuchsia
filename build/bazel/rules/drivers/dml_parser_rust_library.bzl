@@ -18,7 +18,7 @@ def _dml_parser_rust_library_impl(name, visibility, dml, deps, **kwargs):
         srcs = [dml.same_package_label(dml.name + ".parser_rs")],
         edition = "2024",
         deps = [
-            "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+            "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
             "//src/lib/fidl/rust/fidl",
         ] + (deps if deps != None else []),
         **kwargs

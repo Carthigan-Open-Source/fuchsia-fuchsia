@@ -177,7 +177,7 @@ template("fuchsia_driver_dml_rust_parser") {
     sources = _rs_sources
 
     deps = [
-      "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+      "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
       "//src/lib/fidl/rust/fidl",
       invoker.dml_label,
     ]
