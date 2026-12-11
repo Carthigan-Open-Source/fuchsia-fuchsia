@@ -1550,7 +1550,9 @@ class DriverLab:
         allowlist = sorted(
             {
                 AllowRule(
-                    resource=description.resource_named(req.resource).id,  # type: ignore[union-attr]
+                    # Every request's resource was resolved by lookup() above.
+                    # pyrefly: ignore[missing-attribute]
+                    resource=description.resource_named(req.resource).id,
                     offset=req.offset,
                     width=req.width,
                     access=req.access,

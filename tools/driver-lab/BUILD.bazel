@@ -13,8 +13,6 @@ package(default_applicable_licenses = ["//:license"])
 # models, operator read grants, and plan canonicalization. The
 # fuchsia-controller transport adapter over //src/devices/driver-lab/fidl
 # layers on top of this library.
-# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove
-# no-pyrefly.
 py_library(
     name = "driver_lab",
     srcs = [
@@ -34,7 +32,6 @@ py_library(
         "driver_lab/transport.py",
     ],
     imports = ["."],
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_python",
@@ -50,14 +47,11 @@ py_library(
 # Preserve GN output_name = "driver-lab.pyz" for //tools/driver-lab:host so
 # host_x64/obj/tools/driver-lab/driver-lab.pyz remains unchanged for in-tree
 # docs and skills.
-# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
-# driver_lab/cli.py and remove no-pyrefly.
 # @bazel2gn:raw_attribute:output_name = "driver-lab.pyz"
 py_binary(
     name = "driver_lab_cli",
     srcs = ["driver_lab/cli.py"],
     main = "driver_lab/cli.py",
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":driver_lab"],
 )
@@ -83,13 +77,10 @@ host_py_test(
     deps = [":driver_lab"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove
-# no-pyrefly.
 host_py_test(
     name = "driver_lab_api_test",
     srcs = ["tests/api_test.py"],
     main = "tests/api_test.py",
-    tags = ["no-pyrefly"],
     deps = [":driver_lab"],
 )
 
@@ -128,32 +119,23 @@ host_py_test(
     deps = [":driver_lab"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove
-# no-pyrefly.
 host_py_test(
     name = "driver_lab_recovery_test",
     srcs = ["tests/recovery_test.py"],
     main = "tests/recovery_test.py",
-    tags = ["no-pyrefly"],
     deps = [":driver_lab"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove
-# no-pyrefly.
 host_py_test(
     name = "driver_lab_session_test",
     srcs = ["tests/session_test.py"],
     main = "tests/session_test.py",
-    tags = ["no-pyrefly"],
     deps = [":driver_lab"],
 )
 
-# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove
-# no-pyrefly.
 host_py_test(
     name = "driver_lab_in_situ_conformance_test",
     srcs = ["tests/in_situ_conformance_test.py"],
     main = "tests/in_situ_conformance_test.py",
-    tags = ["no-pyrefly"],
     deps = [":driver_lab"],
 )

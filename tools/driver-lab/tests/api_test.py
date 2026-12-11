@@ -316,7 +316,7 @@ class RunPlanTest(unittest.IsolatedAsyncioTestCase):
             target_scope=TARGET_SCOPE,
             node_id=NODE_ID,
         )
-        plan = {
+        plan: dict[str, object] = {
             "schema_version": 1,
             "run_id": "direct-run-1",
             "case_id": "direct-status-case",
@@ -676,7 +676,7 @@ class RunPlanTest(unittest.IsolatedAsyncioTestCase):
                 self.warnings: list[str] = []
 
             async def request_consent(
-                self, req: Any, warning: str
+                self, request: Any, warning: str
             ) -> ConsentDecision:
                 self.warnings.append(warning)
                 return ConsentDecision.ALLOW_ONCE
@@ -722,7 +722,7 @@ class RunPlanTest(unittest.IsolatedAsyncioTestCase):
     async def test_write32_precondition_success_and_failure(self) -> None:
         class Prompt:
             async def request_consent(
-                self, req: Any, warning: str
+                self, request: Any, warning: str
             ) -> ConsentDecision:
                 return ConsentDecision.ALLOW_ONCE
 
@@ -778,7 +778,7 @@ class RunPlanTest(unittest.IsolatedAsyncioTestCase):
     async def test_poll32_execution_success_and_timeout(self) -> None:
         class Prompt:
             async def request_consent(
-                self, req: Any, warning: str
+                self, request: Any, warning: str
             ) -> ConsentDecision:
                 return ConsentDecision.ALLOW_ONCE
 
@@ -831,7 +831,7 @@ class RunPlanTest(unittest.IsolatedAsyncioTestCase):
     async def test_sequence_execution(self) -> None:
         class Prompt:
             async def request_consent(
-                self, req: Any, warning: str
+                self, request: Any, warning: str
             ) -> ConsentDecision:
                 return ConsentDecision.ALLOW_ONCE
 
@@ -888,7 +888,7 @@ class RunPlanTest(unittest.IsolatedAsyncioTestCase):
     async def test_mutation_lease_contention_rejected(self) -> None:
         class Prompt:
             async def request_consent(
-                self, req: Any, warning: str
+                self, request: Any, warning: str
             ) -> ConsentDecision:
                 return ConsentDecision.ALLOW_ONCE
 
@@ -940,7 +940,7 @@ class RunPlanTest(unittest.IsolatedAsyncioTestCase):
     async def test_interactive_write_always_allow_rejected(self) -> None:
         class Prompt:
             async def request_consent(
-                self, req: Any, warning: str
+                self, request: Any, warning: str
             ) -> ConsentDecision:
                 return ConsentDecision.ALWAYS_ALLOW
 

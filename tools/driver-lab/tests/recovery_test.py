@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from driver_lab.api import (
     EXIT_ACTIVATION,
@@ -102,7 +102,7 @@ class DisconnectingProxyTarget(FakeProxyTarget):
                     raise TransportError("channel disconnected")
                 return await inner.read32(resource, offset)
 
-        return WrapperSession()
+        return cast(ProxySession, WrapperSession())
 
 
 def make_grant(**overrides: object) -> ReadGrant:

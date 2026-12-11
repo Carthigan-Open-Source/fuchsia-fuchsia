@@ -18,6 +18,7 @@ import os
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from driver_lab.models import AccessClass, AccessRequest, Decision, ReadGrant
 
@@ -80,7 +81,7 @@ _FIELD_ORDER = (
 )
 
 
-def _grant_from_entry(entry: dict[str, object], index: int) -> ReadGrant:
+def _grant_from_entry(entry: dict[str, Any], index: int) -> ReadGrant:
     if not isinstance(entry, dict):
         raise GrantStoreError(f"read_grants[{index}] is not a table")
     unknown = set(entry) - set(_FIELD_ORDER)
@@ -95,8 +96,8 @@ def _grant_from_entry(entry: dict[str, object], index: int) -> ReadGrant:
             node_id=str(entry["node_id"]),
             resource_digest=str(entry["resource_digest"]),
             resource=str(entry["resource"]),
-            offset=int(entry["offset"]),  # type: ignore[call-overload]
-            width=int(entry["width"]),  # type: ignore[call-overload]
+            offset=int(entry["offset"]),
+            width=int(entry["width"]),
             access=AccessClass(entry["access"]),
             decision=Decision(entry["decision"]),
             approved_at=str(entry["approved_at"]),
@@ -107,12 +108,10 @@ def _grant_from_entry(entry: dict[str, object], index: int) -> ReadGrant:
             ),
             reason=str(entry["reason"]) if "reason" in entry else None,
             max_poll_hz=(
-                float(entry["max_poll_hz"])  # type: ignore[arg-type]
-                if "max_poll_hz" in entry
-                else None
+                float(entry["max_poll_hz"]) if "max_poll_hz" in entry else None
             ),
             max_poll_timeout_s=(
-                float(entry["max_poll_timeout_s"])  # type: ignore[arg-type]
+                float(entry["max_poll_timeout_s"])
                 if "max_poll_timeout_s" in entry
                 else None
             ),

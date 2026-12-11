@@ -16,7 +16,7 @@ import dataclasses
 import datetime
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -57,11 +57,12 @@ EXIT_ERROR = 2
 
 
 def _grant_row(grant: ReadGrant) -> dict[str, object]:
-    row = dataclasses.asdict(grant)
-    row["access"] = grant.access.value
-    row["decision"] = grant.decision.value
-    row["grant_id"] = grant.grant_id
-    return row
+    return {
+        **dataclasses.asdict(grant),
+        "access": grant.access.value,
+        "decision": grant.decision.value,
+        "grant_id": grant.grant_id,
+    }
 
 
 def _emit(payload: dict[str, object]) -> None:
@@ -482,7 +483,7 @@ def _inspect(args: argparse.Namespace) -> int:
             return EXIT_ERROR
 
         driver_url: str | None = None
-        node_payload: dict[str, object] | None = None
+        node_payload: Mapping[str, object] | None = None
         if discovery is not None:
             lookup_id = getattr(args, "node", None) or args.moniker
             node = await discovery.describe_node(lookup_id)
