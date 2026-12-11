@@ -141,6 +141,7 @@ fx_cc_test_binary(
         ":optee_lib",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/driver/fake-bti/cpp",
         "//sdk/lib/driver/fake-platform-device/cpp",
