@@ -321,6 +321,7 @@ pub(crate) mod tests {
     use super::*;
     use assert_matches::assert_matches;
     use bt_channel_test_support::{Transport, create_test_channels};
+    use core::task::Poll;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth as fidl_bt;
     use fidl_fuchsia_bluetooth_bredr::{
@@ -330,7 +331,6 @@ pub(crate) mod tests {
     use fuchsia_bluetooth::profile::{Attribute, DataElement, ProtocolDescriptor};
     use fuchsia_bluetooth::types::Uuid;
     use futures::stream::StreamExt;
-    use futures::task::Poll;
     use test_case::test_case;
 
     /// Defines a Protocol requesting RFCOMM with the provided server `channel`.

@@ -465,10 +465,10 @@ mod tests {
 
     use async_utils::PollExt;
     use bt_channel_test_support::{Transport, create_test_channels};
+    use core::task::Poll;
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_a2dp as a2dp;
-    use futures::task::Poll;
     use std::pin::pin;
     use test_case::test_case;
     use test_profile_server::{ConnectChannel, TestProfileServer};

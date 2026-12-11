@@ -410,6 +410,7 @@ mod tests {
     use async_utils::PollExt;
     use bt_channel_test_support::{Transport, create_test_channels};
     use bt_metrics::respond_to_metrics_req_for_test;
+    use core::task::Poll;
     use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_media::{
@@ -423,7 +424,6 @@ mod tests {
     use fuchsia_sync::{Mutex, RwLock};
     use futures::SinkExt;
     use futures::channel::mpsc;
-    use futures::task::Poll;
     use std::pin::pin;
     use std::sync::Arc;
     use test_case::test_case;

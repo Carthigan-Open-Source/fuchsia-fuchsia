@@ -206,7 +206,7 @@ mod tests {
 
         // The handler should end when the client is closed.
         drop(bc_proxy);
-        assert_matches!(exec.run_until_stalled(&mut run_fut), futures::task::Poll::Ready(Ok(())));
+        assert_matches!(exec.run_until_stalled(&mut run_fut), core::task::Poll::Ready(Ok(())));
     }
 
     /// Tests that the client stream handler will spawn a controller when a controller request
@@ -233,6 +233,6 @@ mod tests {
 
         // The handler should end when the client is closed.
         drop(bc_proxy);
-        assert_matches!(exec.run_until_stalled(&mut run_fut), futures::task::Poll::Ready(Ok(())));
+        assert_matches!(exec.run_until_stalled(&mut run_fut), core::task::Poll::Ready(Ok(())));
     }
 }

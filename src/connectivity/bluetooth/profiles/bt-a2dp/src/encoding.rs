@@ -12,11 +12,11 @@ use fuchsia_audio_device::AudioStreamItem;
 use fuchsia_trace as trace;
 use futures::io::AsyncWrite;
 use futures::stream::BoxStream;
-use futures::task::{Context, Poll};
 use futures::{FutureExt, Stream, StreamExt};
 use log::info;
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 pub struct EncodedStream {
     /// The input media stream

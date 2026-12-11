@@ -6,11 +6,11 @@ use async_utils::PollExt;
 use bt_rfcomm::frame::mux_commands::MuxCommandMarker;
 use bt_rfcomm::frame::{Frame, FrameData, UIHData, UserData};
 use bt_rfcomm::{DLCI, Role};
+use core::task::Poll;
 use fuchsia_async as fasync;
 use fuchsia_bluetooth::types::Channel;
 use futures::channel::mpsc;
 use futures::stream::Stream;
-use futures::task::Poll;
 use futures::{SinkExt, StreamExt, pin_mut};
 use packet_encoding::Encodable;
 

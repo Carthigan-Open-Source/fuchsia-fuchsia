@@ -444,13 +444,13 @@ mod tests {
     use assert_matches::assert_matches;
     use async_test_helpers::run_while;
     use async_utils::PollExt;
+    use core::task::Poll;
     use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fidl::endpoints::RequestStream;
     use fidl_fuchsia_power_battery as fpower;
     use fuchsia_async::DurationExt;
     use fuchsia_inspect_derive::WithInspect;
     use futures::Future;
-    use futures::task::Poll;
     use std::pin::{Pin, pin};
     use test_battery_manager::TestBatteryManager;
 
