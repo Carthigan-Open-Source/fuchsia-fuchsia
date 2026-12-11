@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -28,4 +29,14 @@ fx_cc_library(
         "//src/ui/scenic/lib/display:types",
     ],
     alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "death_unittests",
+    gn_output_name = "display_death_unittests",
+    visibility = ["//src/ui/scenic:__pkg__"],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/ui/scenic/lib/display/coordinator_proxy/tests:death_unittests",
+    ],
 )

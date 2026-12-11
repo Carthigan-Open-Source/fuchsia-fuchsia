@@ -13,18 +13,8 @@ group("tests") {
   ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/display/coordinator_proxy/tests:death_unittests migrate
-cc_test_executable("death_unittests") {
-  output_name = "display_death_unittests"
-  testonly = true
-  deps = [
-    "//src/lib/fxl/test:gtest_main",
-    "//src/ui/scenic/lib/display/coordinator_proxy/tests:death_unittests",
-  ]
-}
-
 # fx test //src/ui/scenic:display_unittests
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/display/coordinator_proxy/tests:unittests, //src/ui/scenic/lib/display:display, //src/ui/scenic/lib/display:singleton_display_service migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/ui/scenic/lib/display:display, //src/ui/scenic/lib/display:singleton_display_service migrate
 cc_test_executable("unittests") {
   output_name = "display_unittests"
   testonly = true
@@ -104,4 +94,18 @@ source_set("mocks") {
     "//src/lib/fsl",
     "//src/ui/scenic/lib/display:types",
   ]
+}
+
+cc_test_executable("death_unittests") {
+  output_name = "display_death_unittests"
+  visibility = [
+    ":*",
+    "//src/ui/scenic:*",
+  ]
+  deps = [
+    "//src/lib/fxl/test:gtest_main",
+    "//src/ui/scenic/lib/display/coordinator_proxy/tests:death_unittests",
+  ]
+  testonly = true
+  emit_tool_path = false
 }

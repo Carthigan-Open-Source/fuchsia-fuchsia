@@ -1,0 +1,56 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Linked into `display_unittests` and `display_death_unittests`
+# (//src/ui/scenic/lib/display/tests).
+fx_cc_library(
+    name = "unittests",
+    testonly = True,
+    srcs = [
+        "check_config_cache_unittest.cc",
+        "coordinator_proxy_unittest.cc",
+        "display_equivalence_unittest.cc",
+    ],
+    # TODO(https://fxbug.dev/379153784): In GN, -Wno-unused-variable is
+    # inherited from //src/ui/lib/escher:vk_mem_alloc public_configs.
+    # @bazel2gn:skip
+    copts = ["-Wno-unused-variable"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/display/coordinator_proxy",
+        "//src/ui/scenic/lib/display/tests:mocks",
+        "//src/ui/scenic/lib/types",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/ui/scenic/lib/display/tests:__pkg__"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "death_unittests",
+    testonly = True,
+    srcs = ["coordinator_proxy_death_unittest.cc"],
+    implementation_deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/display/coordinator_proxy",
+        "//src/ui/scenic/lib/display/tests:mocks",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/ui/scenic/lib/display/tests:__pkg__"],
+    alwayslink = True,
+)
