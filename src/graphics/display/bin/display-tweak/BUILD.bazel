@@ -2,6 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -17,6 +27,10 @@ rustc_binary(
         "src/utils.rs",
     ],
     binary_name = "display-tweak",
+    # Both binary_name and crate_name map to GN output_name in bazel2gn;
+    # skip crate_name so BUILD.gn does not get duplicate output_name.
+    # @bazel2gn:skip
+    crate_name = "display_tweak",
     edition = "2024",
     deps = [
         "//sdk/fidl/fuchsia.hardware.backlight:fuchsia.hardware.backlight_rust",
@@ -34,6 +48,32 @@ rustc_binary(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "display-tweak",
+)
+
+fx_component_manifest(
+    name = "display_tweak_manifest",
+    component_name = "display_tweak",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/display-tweak.cml",
+)
+
+fx_component(
+    name = "display_tweak_component",
+    compiled_manifest = ":display_tweak_manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "display-tweak",
+    components = [":display_tweak_component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(
