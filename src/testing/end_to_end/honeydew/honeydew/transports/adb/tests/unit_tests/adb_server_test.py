@@ -596,6 +596,86 @@ class AdbServerTests(unittest.TestCase):
             mock_log_error.assert_not_called()
         mock_kill.assert_not_called()
 
+    @mock.patch("os.kill", autospec=True)
+    @mock.patch("subprocess.run", autospec=True)
+    def test_check_for_conflicting_adb_servers_ignores_unscoped_for_tcp_serial(
+        self, mock_run: mock.Mock, mock_kill: mock.Mock
+    ) -> None:
+        """Test _check_for_conflicting_adb_servers does not kill unscoped servers for TCP serials."""
+        tcp_server = adb_server.AdbServer(
+            adb_binary_path=_ADB_BINARY,
+            serial_id="127.0.0.1:29951",
+            output_dir=self.output_dir,
+        )
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
+            returncode=0,
+            stdout=(
+                "1001 /usr/bin/adb -L tcp:5037 fork-server server --reply-fd 4\n"
+                "1002 /custom/adb -P 5037 server nodaemon\n"
+                f"3001 /custom/adb -P 51001 --one-device {_OTHER_SERIAL_ID} server nodaemon\n"
+            ),
+            stderr="",
+        )
+
+        with (
+            mock.patch.object(adb_server._LOGGER, "error") as mock_log_error,
+            self.assertLogs(adb_server._LOGGER, level="INFO") as cm,
+        ):
+            tcp_server._check_for_conflicting_adb_servers()
+            mock_log_error.assert_not_called()
+
+        mock_kill.assert_not_called()
+        self.assertTrue(
+            any(
+                "[UNSCOPED - IGNORED FOR TCP]" in msg and "PID: 1001" in msg
+                for msg in cm.output
+            )
+        )
+        self.assertTrue(
+            any(
+                "[UNSCOPED - IGNORED FOR TCP]" in msg and "PID: 1002" in msg
+                for msg in cm.output
+            )
+        )
+
+    @mock.patch("os.kill", autospec=True)
+    @mock.patch("subprocess.run", autospec=True)
+    def test_check_for_conflicting_adb_servers_kills_matching_tcp_serial_only(
+        self, mock_run: mock.Mock, mock_kill: mock.Mock
+    ) -> None:
+        """Test _check_for_conflicting_adb_servers still kills --one-device servers matching a TCP serial."""
+        tcp_serial = "[::1]:5555"
+        tcp_server = adb_server.AdbServer(
+            adb_binary_path=_ADB_BINARY,
+            serial_id=tcp_serial,
+            output_dir=self.output_dir,
+        )
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
+            returncode=0,
+            stdout=(
+                "1001 /usr/bin/adb -L tcp:5037 fork-server server --reply-fd 4\n"
+                f"2001 /custom/adb -P 51000 --one-device {tcp_serial} server nodaemon\n"
+            ),
+            stderr="",
+        )
+        mock_kill.side_effect = [None, ProcessLookupError]
+
+        with self.assertLogs(adb_server._LOGGER, level="ERROR") as cm:
+            tcp_server._check_for_conflicting_adb_servers()
+
+        self.assertEqual(len(cm.output), 1)
+        self.assertIn("[ACTIVE DUT]", cm.output[0])
+        self.assertIn("PID: 2001", cm.output[0])
+        self.assertEqual(
+            mock_kill.call_args_list,
+            [
+                mock.call(2001, signal.SIGKILL),
+                mock.call(2001, 0),
+            ],
+        )
+
     @mock.patch("subprocess.run", autospec=True)
     def test_check_for_conflicting_adb_servers_pgrep_no_matches(
         self, mock_run: mock.Mock

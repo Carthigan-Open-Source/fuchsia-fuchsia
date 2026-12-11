@@ -28,6 +28,32 @@ if sys.platform == "linux":
     _LIBC = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 
 
+def is_tcp_serial(serial_number: str | None) -> bool:
+    """Returns True if the given serial number is a TCP host:port address.
+
+    Args:
+        serial_number: The ADB device serial number or TCP address.
+
+    Returns:
+        True if the given serial number is a TCP host:port address, False
+        otherwise.
+    """
+    if not serial_number:
+        return False
+    host, sep, port_str = serial_number.rpartition(":")
+    if not (
+        sep
+        and host
+        and port_str.isascii()
+        and port_str.isdigit()
+        and 1 <= int(port_str) <= 65535
+    ):
+        return False
+    if host.startswith("[") or host.endswith("]"):
+        return host.startswith("[") and host.endswith("]") and ":" in host[1:-1]
+    return ":" not in host
+
+
 def _set_pdeathsig() -> None:
     """Sets the parent-death signal of the calling process to SIGKILL on Linux.
 
@@ -340,9 +366,12 @@ class AdbServer:
         If a conflicting adb server is found, logs an error and kills the
         conflicting process so it releases any exclusive USB interface claim.
         A conflicting server is defined as one that:
-        1. Does not specify --one-device
+        1. Does not specify --one-device (USB targets only; unscoped host
+           servers such as port 5037 do not hold exclusive Linux USB interface
+           claims for TCP serials)
         2. Specifies --one-device with our target serial ID
         """
+        is_tcp = is_tcp_serial(self._serial_id)
         uid = os.getuid()
         try:
             # pgrep -u <uid> -af adb lists all processes owned by the current
@@ -412,7 +441,15 @@ class AdbServer:
 
             conflict_tag: str | None = None
             if "--one-device" not in cmd_args:
-                conflict_tag = "[UNSCOPED]"
+                if is_tcp:
+                    attr = self._get_process_attribution(pid)
+                    attr_suffix = f", {attr}" if attr else ""
+                    _LOGGER.info(
+                        "[UNSCOPED - IGNORED FOR TCP] ADB server process "
+                        f"(PID: {pid}{attr_suffix}): {cmd}"
+                    )
+                else:
+                    conflict_tag = "[UNSCOPED]"
             else:
                 idx = cmd_args.index("--one-device")
                 if idx + 1 < len(cmd_args):

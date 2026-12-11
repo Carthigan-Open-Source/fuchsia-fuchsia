@@ -224,6 +224,97 @@ NOTE: Passing `--ap-ip` always generates an `OpenWrtAP` controller. To use the
 legacy `AccessPoint` controller, provide a manual Mobly config YAML via
 `--config-yaml-path` (see [Local Manual Mobly Config](#local-manual-mobly-config)).
 
+#### Running tests over Cadmium
+
+Lacewing supports running local E2E tests against physical targets bridged by
+Cadmium (or other USB-VSOCK / TCP ADB remoting tools) without requiring a manual
+Mobly config YAML.
+
+1. **On the remote host** (where your Fuchsia checkout and `fx test` run):
+   start the Cadmium daemon (which prints the Cadmium Web UI URL) and configure
+   `ffx` to use Cadmium's `fdomain.sock` (for example via `cadmium setup-ffx`).
+
+2. **On the local workstation/laptop** (where the physical Fuchsia device is
+   connected over USB): plug in the device, open the Cadmium Web UI URL from
+   step 1 in a Chromium-based browser (no local daemon install is required on
+   the workstation), and bind the device via WebUSB.
+
+3. **Back on the remote host**: verify that `ffx` is configured with
+   `connectivity.usb_socket_path` and discovers the target with a `usb:cid:<N>`
+   address:
+
+   ```sh
+   $ ffx config get connectivity.usb_socket_path
+   "/run/user/<uid>/cadmium/fdomain.sock"
+
+   $ ffx target list
+   NAME                SERIAL            TYPE               STATE      ADDRS/IP       MANUAL    RCS
+   fuchsia-xxxx-xxxx   1234567890ABCDEF  <product>.<board>  Product    [usb:cid:3]    N         Y
+   ```
+
+4. **On the remote host**: run your Lacewing test with `fx test`.
+
+   For tests that only use FFX and Fuchsia Controller:
+
+   ```sh
+   $ fx test //src/testing/end_to_end/examples/fidl_hello_world_test --e2e --output
+   ```
+
+   For `AndroidDevice` / ADB tests over a TCP ADB bridge (such as Cadmium,
+   Pontis, or `fx lease-infra-device adb`), check the target's bridged
+   `127.0.0.1:<port>` address (for example via `adb devices` or
+   `cadmium ctl --json status`) and pass Honeydew's generic runtime ADB
+   environment overrides so Honeydew connects to that endpoint on the host's
+   shared ADB server instead of spawning a competing isolated server:
+
+   ```sh
+   $ HONEYDEW_ADB_SERIAL=127.0.0.1:<port> HONEYDEW_ADB_USE_SHARED_SERVER=1 \
+       fx test //src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/functional_tests:adb_test \
+       --e2e --output
+   ```
+
+   You can also pass these variables via `fx test -e HONEYDEW_ADB_SERIAL=... -e HONEYDEW_ADB_USE_SHARED_SERVER=1`.
+
+How USB-VSOCK and ADB overrides work under `fx test`:
+
+* `fx test` reads `connectivity.usb_socket_path` from your `ffx` config (or
+  accepts `--ffx-usb-socket-path <path>`) and exports
+  `FUCHSIA_TEST_FFX_USB_SOCKET_PATH`.
+* `mobly_driver` propagates `FUCHSIA_TEST_FFX_USB_SOCKET_PATH` into
+  `honeydew_config.transports.ffx.usb_socket_path`, which FFX and Fuchsia
+  Controller use to communicate with the `usb:cid:<N>` target directly.
+  * Note: `mobly_driver`'s `LocalDriver` currently constructs its own
+    `FfxClient` without `usb_socket_path`, so `fx test --ffx-usb-socket-path`
+    still fails target discovery unless `connectivity.usb_socket_path` is
+    already set in `ffx` config.
+* For `AndroidDevice`, `HONEYDEW_ADB_SERIAL` overrides ADB serial discovery (and
+  `transports.adb.serial`), and `HONEYDEW_ADB_USE_SHARED_SERVER` (`1`/`true`/`yes`/`on`
+  or `0`/`false`/`no`/`off`) overrides `transports.adb.run_isolated_server` at
+  runtime without modifying build-time `honeydew_config`.
+
+Notes on config overrides and standalone invocation:
+
+* Prefer `HONEYDEW_ADB_SERIAL` and `HONEYDEW_ADB_USE_SHARED_SERVER` over config
+  files for local runs: under `mobly_driver` / `fx test`,
+  `LocalDriver.generate_test_config()` overwrites any `honeydew_config` set in a
+  manual Mobly config YAML (`--config-yaml-path`), and passing
+  `-- --honeydew-config-json-path` replaces the target's entire build-time
+  `honeydew_config` rather than merging with it.
+* For build-time or programmatic Honeydew configuration (such as in a
+  `python_mobly_test()` target's `honeydew_config`), `transports.adb.serial` and
+  `transports.adb.run_isolated_server` are also supported. On images without an
+  ADB bridge, disable ADB with `{"transports": {"adb": {"enabled": false}}}`.
+* If invoking `mobly_driver` directly outside `fx test`, export
+  `FUCHSIA_TEST_FFX_USB_SOCKET_PATH=/path/to/cadmium/fdomain.sock` (while
+  keeping `connectivity.usb_socket_path` configured in `ffx`) along with
+  `HONEYDEW_ADB_SERIAL` and `HONEYDEW_ADB_USE_SHARED_SERVER=1` as needed.
+
+Transport support over Cadmium:
+
+* **Supported**: FFX, Fuchsia Controller, and ADB (over TCP via
+  `HONEYDEW_ADB_SERIAL` and `HONEYDEW_ADB_USE_SHARED_SERVER=1`).
+* **Not yet supported**: Fastboot and Serial transports.
+
 ### Infra test execution
 
 To run a Lacewing test in infra, refer to
