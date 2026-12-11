@@ -286,7 +286,10 @@ theorem emit_op_del_safe
     { hw_ranges := hw_ranges.erase old_range
     , used := fun a => InRangeList hw_ranges a ∧ ¬ InRange old_range a }
   have hstep1 : HwOpStep req max_rc is_mod st0 (HwOp.DelProtectedRange old_range) st1 := by
-    refine ⟨hmem, Or.inl hdisj, rfl, rfl⟩
+    refine ⟨hmem, Or.inl ⟨hdisj, ?_⟩, rfl, rfl⟩
+    intro a ha ⟨r, hr_mem, hr_in⟩
+    rw [hw_mem_erase_iff hnodup] at hr_mem
+    exact hw_sortedDisjoint_disjoint_of_ne hsd hmem hr_mem.1 hr_mem.2.symm a ha hr_in
   have hstep2 : HwOpStep req max_rc is_mod st1 (HwOp.UnUseRange old_range) st2 := by
     refine ⟨hold_v, ?_, rfl, fun a => Iff.rfl⟩
     intro a ha
@@ -438,12 +441,21 @@ theorem emit_op_shorten_safe
     , used := fun a => InRangeList hw_ranges a ∧ ¬ InRange rem a }
   -- Tail steps 3 & 4: DelProtectedRange rem, UnUseRange rem
   have hstep3 : HwOpStep req max_rc is_mod st2 (HwOp.DelProtectedRange rem) st3 := by
-    refine ⟨by simp [st2], Or.inl ?_, ?_, rfl⟩
+    have her3 : (new_range :: rem :: hw_ranges.erase old_range).erase rem = st3.hw_ranges := by
+      rw [hw_erase_cons_ne hnew_ne_rem, hw_erase_cons_self]
+    refine ⟨by simp [st2], Or.inl ⟨?_, ?_⟩, her3.symm, rfl⟩
     · intro a ha
       have ⟨h1, h2⟩ := (hrem_iff a).mp ha
       exact hno_req a h1 h2
-    · show st3.hw_ranges = (new_range :: rem :: hw_ranges.erase old_range).erase rem
-      rw [hw_erase_cons_ne hnew_ne_rem, hw_erase_cons_self]
+    · intro a ha
+      rw [show st2.hw_ranges.erase rem = st3.hw_ranges from her3]
+      rintro ⟨r, hr_mem, hr_in⟩
+      simp only [st3, List.mem_cons] at hr_mem
+      rcases hr_mem with rfl | hr_er
+      · exact hrem_disj_new a ha hr_in
+      · rw [hw_mem_erase_iff hnodup] at hr_er
+        exact hw_sortedDisjoint_disjoint_of_ne hsd hmem hr_er.1 hr_er.2.symm a
+          ((hrem_iff a).mp ha).1 hr_in
   have hstep4 : HwOpStep req max_rc is_mod st3 (HwOp.UnUseRange rem) st4 := by
     refine ⟨hrem_v, ?_, rfl, fun a => Iff.rfl⟩
     intro a ha
@@ -504,7 +516,12 @@ theorem emit_op_shorten_safe
     refine ⟨ops3, hops3, st4, ?_, htail_post⟩
     rw [hops_list]
     have hstep2 : HwOpStep req max_rc true st1 (HwOp.ModProtectedRange old_range new_range) st2 := by
-      refine ⟨rfl, by simp [st1, hmem], hnew, hone_end, ?_, Or.inr ?_, ?_, rfl⟩
+      refine ⟨rfl, by simp [st1, hmem], hnew, ?_, hone_end, ?_, Or.inr ?_, ?_, rfl⟩
+      · show new_range ∉ (rem :: hw_ranges).erase old_range
+        rw [hw_erase_cons_ne hrem_ne_old, List.mem_cons]
+        rintro (h | h)
+        · exact hnew_ne_rem h
+        · rw [hw_mem_erase_iff hnodup] at h; exact hnew_not_mem h.1
       · intro a ha; exact ⟨old_range, hmem, hnew_in_old a ha⟩
       · intro a ha hnot_new
         have hrem_er : rem ∈ (rem :: hw_ranges).erase old_range := by
@@ -789,9 +806,10 @@ theorem emit_op_merge_safe
     rw [hops_list]
     let st1b : HwState := { hw_ranges := merged :: hw_ranges.erase first_range, used := used1 }
     have hstep2 : HwOpStep req max_rc true st1 (HwOp.ModProtectedRange first_range merged) st1b := by
-      refine ⟨rfl, hfirst_mem, hmerged_v, Or.inl rfl, hmerged_used, Or.inr ?_, rfl, rfl⟩
-      intro a ha hnot_m
-      exact absurd ((hmerged_iff a).mpr (Or.inl ha)) hnot_m
+      refine ⟨rfl, hfirst_mem, hmerged_v, ?_, Or.inl rfl, hmerged_used, Or.inr ?_, rfl, rfl⟩
+      · intro hm; rw [hw_mem_erase_iff hnodup] at hm; exact hmerged_not_mem hm.1
+      · intro a ha hnot_m
+        exact absurd ((hmerged_iff a).mpr (Or.inl ha)) hnot_m
     have hstep3 : HwOpStep req max_rc true st1b (HwOp.DelProtectedRange second_range) st2 := by
       refine ⟨by simp [st1b, hw_mem_erase_iff hnodup, hsecond_mem, hfirst_ne_second.symm],
         Or.inr ?_, ?_, rfl⟩
@@ -970,10 +988,6 @@ theorem emit_op_split_safe
     refine ⟨hgap, by simp [st1, hgap_ne_left, hgap_not_mem], ?_, ?_, rfl, rfl⟩
     · cases is_mod <;> simp at hslots <;> simp [st1] <;> omega
     · intro a ha; exact ⟨range_to_split, hmem, hgap_in_orig a ha⟩
-  have hstep4 : HwOpStep req max_rc is_mod st3 (HwOp.DelProtectedRange gap) st4 := by
-    refine ⟨by simp [st3], Or.inl hno_req, ?_, rfl⟩
-    show st4.hw_ranges = (right_r :: gap :: left_r :: hw_ranges.erase range_to_split).erase gap
-    rw [hw_erase_cons_ne hright_ne_gap, hw_erase_cons_self]
   have hgap_disj_st4 : ∀ a, InRange gap a → ¬ InRangeList st4.hw_ranges a := by
     intro a hga ⟨r, hr_mem, hr_in⟩
     simp only [st4, List.mem_cons, hw_mem_erase_iff hnodup] at hr_mem
@@ -982,6 +996,13 @@ theorem emit_op_split_safe
     · unfold InRange RangeEnd at hga hr_in; dsimp only [left_r] at hr_in; omega
     · exact hw_sortedDisjoint_disjoint_of_ne hsd hmem hr_hw hr_ne.symm a
         (hgap_in_orig a hga) hr_in
+  have hstep4 : HwOpStep req max_rc is_mod st3 (HwOp.DelProtectedRange gap) st4 := by
+    have her4 : (right_r :: gap :: left_r :: hw_ranges.erase range_to_split).erase gap = st4.hw_ranges := by
+      rw [hw_erase_cons_ne hright_ne_gap, hw_erase_cons_self]
+    refine ⟨by simp [st3], Or.inl ⟨hno_req, ?_⟩, her4.symm, rfl⟩
+    intro a hga
+    rw [show st3.hw_ranges.erase gap = st4.hw_ranges from her4]
+    exact hgap_disj_st4 a hga
   have hstep5 : HwOpStep req max_rc is_mod st4 (HwOp.UnUseRange gap) st5 := by
     refine ⟨hgap, ?_, rfl, fun _ => Iff.rfl⟩
     intro a hga
@@ -1034,7 +1055,14 @@ theorem emit_op_split_safe
     rw [hops_list]
     have hstep3 : HwOpStep req max_rc true st2
         (HwOp.ModProtectedRange range_to_split right_r) st3 := by
-      refine ⟨rfl, by simp [st2, hmem], hright_v, Or.inr hright_end_eq, ?_, Or.inr ?_, ?_, rfl⟩
+      refine ⟨rfl, by simp [st2, hmem], hright_v, ?_, Or.inr hright_end_eq, ?_, Or.inr ?_, ?_, rfl⟩
+      · show right_r ∉ (gap :: left_r :: hw_ranges).erase range_to_split
+        rw [hw_erase_cons_ne hgap_ne_orig, hw_erase_cons_ne hleft_ne_orig,
+            List.mem_cons, List.mem_cons]
+        rintro (h | h | h)
+        · exact hright_ne_gap h
+        · exact hright_ne_left h
+        · rw [hw_mem_erase_iff hnodup] at h; exact hright_not_mem h.1
       · intro a ha; exact ⟨range_to_split, hmem, hright_in_orig a ha⟩
       · intro a ha hnot_r
         have her : (gap :: left_r :: hw_ranges).erase range_to_split =
@@ -1340,9 +1368,10 @@ theorem emit_op_coalesce_safe
     refine ⟨ops1, hops1, st_fin, ?_, hpost_ranges, hpost_used⟩
     rw [hops_list]
     have hstep1 : HwOpStep req max_rc true st0 (HwOp.ModProtectedRange first_block merged) st_mid := by
-      refine ⟨rfl, hfirst, hmerged_v, Or.inl rfl, hmerged_used, Or.inr ?_, rfl, rfl⟩
-      intro a ha hnot_m
-      exact absurd ((hmerged_iff a).mpr (Or.inl ha)) hnot_m
+      refine ⟨rfl, hfirst, hmerged_v, ?_, Or.inl rfl, hmerged_used, Or.inr ?_, rfl, rfl⟩
+      · intro hm; rw [hw_mem_erase_iff hnodup] at hm; exact hmerged_not_mem hm.1
+      · intro a ha hnot_m
+        exact absurd ((hmerged_iff a).mpr (Or.inl ha)) hnot_m
     exact ValidHwTrace.cons st0 st_mid st_fin _ _ hstep1
       (ValidHwTrace.cons st_mid st_fin st_fin _ _ hdel_second (ValidHwTrace.nil st_fin))
   | false =>

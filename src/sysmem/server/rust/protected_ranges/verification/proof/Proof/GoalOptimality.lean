@@ -215,35 +215,38 @@ private theorem reqGaps_nodup {req : List Range} (hreq : SortedCoalesced req) :
   unfold RangeEnd at hlt; omega
 
 private theorem build_goal_ranges_loop0_spec
-    (req : Slice Range) (hreq : SortedCoalesced req.val)
-    (hcap : req.val.length + 1 ≤ Usize.max) (_hne : 0 < req.val.length) :
-    ∀ (fuel : Nat) (gaps_desc : alloc.vec.Vec Range) (i : Std.Usize),
+    (req : Slice Range) (max_gaps : Std.Usize) (hreq : SortedCoalesced req.val)
+    (hcap : req.val.length + 1 ≤ Usize.max) (hmg_cap : max_gaps.val < Usize.max)
+    (_hne : 0 < req.val.length) :
+    ∀ (fuel : Nat) (gaps_desc : alloc.vec.Vec Range) (i : Std.Usize) (full : List Range),
       i.val + 1 ≤ req.val.length →
       req.val.length - (i.val + 1) = fuel →
-      gaps_desc.val.Pairwise geDesc →
-      List.Perm gaps_desc.val (reqGaps (req.val.take (i.val + 1))) →
-      ∃ res, build_goal_ranges_loop0 req gaps_desc i = ok res ∧
-        res.val.Pairwise geDesc ∧
-        List.Perm res.val (reqGaps req.val) := by
+      full.Pairwise geDesc →
+      List.Perm full (reqGaps (req.val.take (i.val + 1))) →
+      gaps_desc.val = full.take max_gaps.val →
+      ∃ res full_out, build_goal_ranges_loop0 req max_gaps gaps_desc i = ok res ∧
+        full_out.Pairwise geDesc ∧
+        List.Perm full_out (reqGaps req.val) ∧
+        res.val = full_out.take max_gaps.val := by
   intro fuel
   induction fuel with
   | zero =>
-    intro gaps_desc i hi_le hfuel hp hperm
+    intro gaps_desc i full hi_le hfuel hp hperm htake_gd
     obtain ⟨i1, hi1, hi1_val⟩ := usize_add_ok i 1#usize (by simp; omega)
     have hnotlt : ¬ (i1 < Slice.len req) := by
       have := slice_len_val req; simp at hi1_val; scalar_tac
-    have hbody : build_goal_ranges_loop0.body req gaps_desc i = ok (.done gaps_desc) := by
+    have hbody : build_goal_ranges_loop0.body req max_gaps gaps_desc i = ok (.done gaps_desc) := by
       unfold build_goal_ranges_loop0.body
       simp only [hi1, bind_ok, hnotlt, ↓reduceIte]
     have htake : req.val.take (i.val + 1) = req.val := by
       have : i.val + 1 = req.val.length := by omega
       rw [this, List.take_length]
     rw [htake] at hperm
-    refine ⟨gaps_desc, ?_, hp, hperm⟩
+    refine ⟨gaps_desc, full, ?_, hp, hperm, htake_gd⟩
     unfold build_goal_ranges_loop0
     exact loop_done _ (gaps_desc, i) _ hbody
   | succ fuel ih =>
-    intro gaps_desc i hi_le hfuel hp hperm
+    intro gaps_desc i full hi_le hfuel hp hperm htake_gd
     obtain ⟨i1, hi1, hi1_val⟩ := usize_add_ok i 1#usize (by simp; omega)
     have hi1_eq : i1.val = i.val + 1 := by simp at hi1_val; exact hi1_val
     have hi1_lt : i1.val < req.val.length := by omega
@@ -264,29 +267,27 @@ private theorem build_goal_ranges_loop0_spec
     obtain ⟨glen, hglen, hglen_val⟩ := u64_sub_ok right.begin left_end (by omega)
     have hgap_eq : ({ begin := left_end, length := glen } : Range) = mkGap left right :=
       mkGap_eq_of_vals (by unfold RangeEnd; exact hleft_end_val) (by unfold RangeEnd; omega) hv_left.2
-    have hlen_gd : gaps_desc.val.length < Usize.max := by
-      rw [hperm.length_eq, reqGaps_length, List.length_take_of_le (by omega)]
-      omega
-    obtain ⟨gd1, hgd1, hgd1_perm, hgd1_pair⟩ :=
-      insert_gap_by_length_desc_spec gaps_desc { begin := left_end, length := glen } hlen_gd hp
-    have hbody : build_goal_ranges_loop0.body req gaps_desc i = ok (.cont (gd1, i1)) := by
+    obtain ⟨gd1, full1, hgd1, hfull1_perm, hfull1_pair, hgd1_take⟩ :=
+      insert_gap_by_length_desc_spec gaps_desc { begin := left_end, length := glen } max_gaps full
+        hmg_cap hp htake_gd
+    have hbody : build_goal_ranges_loop0.body req max_gaps gaps_desc i = ok (.cont (gd1, i1)) := by
       unfold build_goal_ranges_loop0.body
       simp only [hi1, bind_ok, hi1_lt_u, ↓reduceIte, hidx0, hidx1, hleft_end, hlt_u, hglen, hgd1]
-    have hperm' : List.Perm gd1.val (reqGaps (req.val.take (i1.val + 1))) := by
+    have hperm' : List.Perm full1 (reqGaps (req.val.take (i1.val + 1))) := by
       rw [hi1_eq, reqGaps_take_succ req.val i.val (by omega)]
       have hmk : mkGap (req.val[i.val]'hi_lt) (req.val[i.val + 1]'(by omega)) = mkGap left right := by
         simp [left, right, hi1_eq]
       rw [hmk, ← hgap_eq]
-      have h1 := hgd1_perm.trans (List.Perm.cons _ hperm)
+      have h1 := hfull1_perm.trans (List.Perm.cons _ hperm)
       exact h1.trans (by
         have hc : List.Perm ({ begin := left_end, length := glen } :: reqGaps (req.val.take (i.val + 1)))
             (reqGaps (req.val.take (i.val + 1)) ++ [{ begin := left_end, length := glen }]) := by
           simpa using (List.perm_append_comm (l₁ := [{ begin := left_end, length := glen }])
             (l₂ := reqGaps (req.val.take (i.val + 1))))
         exact hc)
-    obtain ⟨res, hres, hres_pair, hres_perm⟩ :=
-      ih gd1 i1 (by omega) (by omega) hgd1_pair hperm'
-    refine ⟨res, ?_, hres_pair, hres_perm⟩
+    obtain ⟨res, full_out, hres, hres_pair, hres_perm, hres_take⟩ :=
+      ih gd1 i1 full1 (by omega) (by omega) hfull1_pair hperm' hgd1_take
+    refine ⟨res, full_out, ?_, hres_pair, hres_perm, hres_take⟩
     unfold build_goal_ranges_loop0 at hres ⊢
     rw [loop_cont _ (gaps_desc, i) (gd1, i1) hbody]
     exact hres
@@ -876,30 +877,37 @@ theorem build_goal_ranges_optimal
     · simp only [hleK, ↓reduceIte]
       have hgtK : K.val < coalesced_required.val.length := by
         have := slice_len_val coalesced_required; scalar_tac
-      have hperm0 : List.Perm (alloc.vec.Vec.new Range).val
-          (reqGaps (coalesced_required.val.take 1)) := by
-        rw [vec_new_val]
-        cases hlist : coalesced_required.val with
-        | nil => rw [hlist] at hne; simp at hne
-        | cons r₁ rest => simp [reqGaps]
-      obtain ⟨gaps_desc, hgd, hgd_pair, hgd_perm⟩ :=
-        build_goal_ranges_loop0_spec coalesced_required hreq hcap hne
-          (coalesced_required.val.length - 1) (alloc.vec.Vec.new Range) 0#usize
-          (by simp; omega) (by simp) (by rw [vec_new_val]; exact List.Pairwise.nil)
-          (by simpa using hperm0)
-      rw [hgd, bind_ok]
       obtain ⟨max_gaps, hmg, hmg_val⟩ := usize_sub_ok K 1#usize (by simp; omega)
       rw [hmg, bind_ok]
       have hmg_eq : max_gaps.val = K.val - 1 := by simp at hmg_val; exact hmg_val
-      have hgd_len : gaps_desc.val.length = coalesced_required.val.length - 1 := by
-        rw [hgd_perm.length_eq, reqGaps_length]
-      have hmg_lt_gd : max_gaps < alloc.vec.Vec.len gaps_desc := by
+      have hperm0 : List.Perm ([] : List Range)
+          (reqGaps (coalesced_required.val.take 1)) := by
+        cases hlist : coalesced_required.val with
+        | nil => rw [hlist] at hne; simp at hne
+        | cons r₁ rest => simp [reqGaps]
+      obtain ⟨gaps_desc, full_gaps, hgd, hfull_pair, hfull_perm, hgd_take⟩ :=
+        build_goal_ranges_loop0_spec coalesced_required max_gaps hreq hcap (by omega) hne
+          (coalesced_required.val.length - 1) (alloc.vec.Vec.new Range) 0#usize []
+          (by simp; omega) (by simp) List.Pairwise.nil hperm0
+          (by rw [vec_new_val]; simp)
+      rw [hgd, bind_ok]
+      have hfull_len : full_gaps.length = coalesced_required.val.length - 1 := by
+        rw [hfull_perm.length_eq, reqGaps_length]
+      have hgd_len : gaps_desc.val.length = max_gaps.val := by
+        rw [hgd_take, List.length_take_of_le (by omega)]
+      have hnot_mg_lt_gd : ¬ (max_gaps < alloc.vec.Vec.len gaps_desc) := by
         have := vec_len_val gaps_desc; scalar_tac
-      simp only [hmg_lt_gd, ↓reduceIte, bind_ok]
-      obtain ⟨chosen, hch, hch_pair, hch_perm⟩ :=
+      simp only [hnot_mg_lt_gd, ↓reduceIte, bind_ok]
+      have htc_eq : alloc.vec.Vec.len gaps_desc = max_gaps := by
+        apply UScalar.eq_of_val_eq
+        have := vec_len_val gaps_desc; omega
+      rw [htc_eq]
+      obtain ⟨chosen, hch, hch_pair, hch_perm_gd⟩ :=
         build_goal_ranges_loop1_spec gaps_desc max_gaps (by omega) (by omega)
           max_gaps.val (alloc.vec.Vec.new Range) 0#usize (by simp) (by simp)
           (by rw [vec_new_val]; exact List.Pairwise.nil) (by rw [vec_new_val]; simp)
+      have hch_perm : List.Perm chosen.val (full_gaps.take max_gaps.val) := by
+        simpa [hgd_take, List.take_take, Nat.min_self] using hch_perm_gd
       rw [hch, bind_ok]
       set r0 := coalesced_required.val[0]'hne
       have hr0_idx : Slice.index_usize coalesced_required 0#usize = ok r0 := by
@@ -1127,7 +1135,7 @@ theorem build_goal_ranges_optimal
             (by intro t ht; have := htrim_bounds t ht; rw [← hlast_end_eq]; exact this)
             htrim_gaps_disj (fun _ _ _ _ _ _ _ _ => Nat.zero_le _)
         simp only [List.drop_zero] at hsub
-        obtain ⟨sub2, hsub2_perm, hsub2_sub⟩ := perm_sublist_exists hsub hgd_perm.symm
+        obtain ⟨sub2, hsub2_perm, hsub2_sub⟩ := perm_sublist_exists hsub hfull_perm.symm
         have hsub2_len : sub2.length ≤ max_gaps.val := by
           rw [← hsub2_perm.length_eq, hsub_len]
           have := nonEmptyGaps_length_le trimmed
@@ -1136,8 +1144,8 @@ theorem build_goal_ranges_optimal
           calc sumLengths (nonEmptyGaps trimmed)
               ≤ sumLengths sub := hsub_sum
             _ = sumLengths sub2 := sumLengths_perm hsub2_perm
-            _ ≤ sumLengths (gaps_desc.val.take max_gaps.val) :=
-                sumLengths_sublist_le_take_desc hgd_pair hsub2_sub hsub2_len
+            _ ≤ sumLengths (full_gaps.take max_gaps.val) :=
+                sumLengths_sublist_le_take_desc hfull_pair hsub2_sub hsub2_len
             _ = sumLengths chosen.val := (sumLengths_perm hch_perm).symm
         omega
       rw [vec_is_empty_ok, bind_ok]
@@ -1187,11 +1195,11 @@ theorem build_goal_ranges_optimal
           intro g hg
           have h1 := hch_perm.subset hg
           have h2 := List.mem_of_mem_take h1
-          exact hgd_perm.subset h2
+          exact hfull_perm.subset h2
         have hch_nodup : chosen.val.Nodup := by
           have hnd1 : (reqGaps coalesced_required.val).Nodup := reqGaps_nodup hreq
-          have hnd2 : gaps_desc.val.Nodup := (hgd_perm.nodup_iff).mpr hnd1
-          have hnd3 : (gaps_desc.val.take max_gaps.val).Nodup := hnd2.sublist (List.take_sublist _ _)
+          have hnd2 : full_gaps.Nodup := (hfull_perm.nodup_iff).mpr hnd1
+          have hnd3 : (full_gaps.take max_gaps.val).Nodup := hnd2.sublist (List.take_sublist _ _)
           exact (hch_perm.nodup_iff).mpr hnd3
         have hch_strict : chosen.val.Pairwise (fun a b => RangeEnd a < b.begin.val) := by
           rw [List.pairwise_iff_getElem]

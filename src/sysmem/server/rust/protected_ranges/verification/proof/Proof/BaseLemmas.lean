@@ -385,6 +385,11 @@ theorem check_round_up_u64_spec (val multiple : Std.U64) :
 theorem is_overlap_spec (a b : Range) (ha : RangeValid a) (hb : RangeValid b) :
     ∃ res, Range.is_overlap a b = ok res ∧ (res = true ↔ RangesOverlap a b) := by
   unfold Range.is_overlap
+  have ha_ne : a.length ≠ 0#u64 := fun h => by
+    have := congrArg UScalar.val h; simp at this; unfold RangeValid at ha; omega
+  have hb_ne : b.length ≠ 0#u64 := fun h => by
+    have := congrArg UScalar.val h; simp at this; unfold RangeValid at hb; omega
+  simp only [ha_ne, hb_ne, ↓reduceIte]
   obtain ⟨oa, hoa, hoa_spec⟩ := checked_add_u64_spec a.begin a.length
   rw [hoa, bind_ok]
   cases oa with
@@ -3340,112 +3345,294 @@ theorem pairwise_insert_at {α : Type _} {R : α → α → Prop}
     exact List.pairwise_iff_getElem.mp hp i (idx + j) (by simp at hi; omega)
       (by simp at hj; omega) (by simp at hi; omega)
 
-theorem insert_gap_by_length_desc_loop_spec
-    (v : alloc.vec.Vec Range) (gap : Range) :
+def gtDesc (a b : Range) : Prop :=
+  a.length.val > b.length.val ∨ (a.length.val = b.length.val ∧ a.begin.val > b.begin.val)
+
+instance : DecidableRel gtDesc := fun a b => by
+  unfold gtDesc; infer_instance
+
+theorem gap_gt_desc_spec (a b : Range) :
+    ∃ res, gap_gt_desc a b = ok res ∧ (res = true ↔ gtDesc a b) := by
+  unfold gap_gt_desc
+  by_cases hgt : a.length > b.length
+  · simp only [hgt, ↓reduceIte]
+    have hgt_nat : a.length.val > b.length.val := by scalar_tac
+    exact ⟨true, rfl, by simp [gtDesc, hgt_nat]⟩
+  · simp only [hgt, ↓reduceIte]
+    have hle_nat : a.length.val ≤ b.length.val := by scalar_tac
+    by_cases heq : a.length = b.length
+    · simp only [heq, ↓reduceIte]
+      have heq_nat : a.length.val = b.length.val := congrArg UScalar.val heq
+      by_cases hbg : a.begin > b.begin
+      · have hbg_nat : a.begin.val > b.begin.val := by scalar_tac
+        exact ⟨true, by simp [hbg], by simp [gtDesc, heq_nat, hbg_nat]⟩
+      · have hbg_nat : a.begin.val ≤ b.begin.val := by scalar_tac
+        refine ⟨false, by simp [hbg], ?_⟩
+        simp only [Bool.false_eq_true, false_iff, gtDesc]; omega
+    · simp only [heq, ↓reduceIte]
+      have hne_nat : a.length.val ≠ b.length.val := fun h => heq (UScalar.eq_of_val_eq h)
+      refine ⟨false, rfl, ?_⟩
+      simp only [Bool.false_eq_true, false_iff, gtDesc]; omega
+
+def insertDesc (l : List Range) (gap : Range) : List Range :=
+  match l with
+  | [] => [gap]
+  | x :: xs => if gtDesc gap x then gap :: x :: xs else x :: insertDesc xs gap
+
+theorem insertDesc_perm (l : List Range) (gap : Range) :
+    List.Perm (insertDesc l gap) (gap :: l) := by
+  induction l with
+  | nil => exact List.Perm.refl _
+  | cons x xs ih =>
+    simp only [insertDesc]
+    split_ifs
+    · exact List.Perm.refl _
+    · exact (List.Perm.cons x ih).trans (List.Perm.swap gap x xs)
+
+theorem insertDesc_pairwise {l : List Range} (hp : l.Pairwise geDesc) (gap : Range) :
+    (insertDesc l gap).Pairwise geDesc := by
+  induction l with
+  | nil => simp [insertDesc]
+  | cons x xs ih =>
+    simp only [insertDesc]
+    have ⟨hhead, htail⟩ := List.pairwise_cons.mp hp
+    split_ifs with hgt
+    · refine List.pairwise_cons.mpr ⟨?_, hp⟩
+      intro y hy
+      have hgx : geDesc gap x := by
+        rcases hgt with h | ⟨h1, h2⟩
+        · exact Or.inl h
+        · exact Or.inr ⟨h1, Nat.le_of_lt h2⟩
+      simp only [List.mem_cons] at hy
+      rcases hy with rfl | hy
+      · exact hgx
+      · exact geDesc_trans hgx (hhead y hy)
+    · refine List.pairwise_cons.mpr ⟨?_, ih htail⟩
+      intro y hy
+      have hy' := (insertDesc_perm xs gap).subset hy
+      simp only [List.mem_cons] at hy'
+      rcases hy' with rfl | hy'
+      · unfold geDesc; unfold gtDesc at hgt; omega
+      · exact hhead y hy'
+
+theorem insertDesc_take_eq (l : List Range) (gap : Range) (k : Nat) :
+    (insertDesc (l.take k) gap).take k = (insertDesc l gap).take k := by
+  induction k generalizing l with
+  | zero => simp
+  | succ k ih =>
+    cases l with
+    | nil => simp
+    | cons x xs =>
+      simp only [List.take_succ_cons, insertDesc]
+      split_ifs
+      · simp only [List.take_succ_cons]
+        cases k with
+        | zero => simp
+        | succ m =>
+          simp only [List.take_succ_cons, List.take_take]
+          rw [Nat.min_eq_left (Nat.le_succ m)]
+      · simp only [List.take_succ_cons, ih xs]
+
+theorem insertDesc_eq_insert_at (l : List Range) (gap : Range) (pos : Nat)
+    (hpos : pos ≤ l.length)
+    (hbefore : ∀ k (hk : k < l.length), k < pos → ¬ gtDesc gap (l[k]'hk))
+    (hafter : ∀ hlt : pos < l.length, gtDesc gap (l[pos]'hlt)) :
+    l.take pos ++ gap :: l.drop pos = insertDesc l gap := by
+  induction l generalizing pos with
+  | nil =>
+    have : pos = 0 := by simp at hpos; omega
+    subst this; simp [insertDesc]
+  | cons x xs ih =>
+    cases pos with
+    | zero =>
+      have hgt : gtDesc gap x := hafter (by simp)
+      simp [insertDesc, hgt]
+    | succ p =>
+      have hnot : ¬ gtDesc gap x := hbefore 0 (by simp) (by omega)
+      simp only [List.take_succ_cons, List.drop_succ_cons, List.cons_append, insertDesc, hnot, ↓reduceIte]
+      congr 1
+      apply ih p (by simp at hpos; omega)
+      · intro k hk hkp
+        exact hbefore (k + 1) (by simp; omega) (by omega)
+      · intro hlt
+        exact hafter (by simp; omega)
+
+theorem insertDesc_take_of_not_gt (l : List Range) (gap : Range) (k : Nat)
+    (hp : l.Pairwise geDesc) (hk_pos : 0 < k) (hk_le : k ≤ l.length)
+    (hnot : ¬ gtDesc gap (l[k - 1]'(by omega))) :
+    (insertDesc l gap).take k = l.take k := by
+  induction k generalizing l with
+  | zero => omega
+  | succ m ih =>
+    cases l with
+    | nil => simp at hk_le
+    | cons x xs =>
+      have ⟨hhead, htail⟩ := List.pairwise_cons.mp hp
+      have hnot_x : ¬ gtDesc gap x := by
+        cases m with
+        | zero => exact hnot
+        | succ m' =>
+          simp only [Nat.add_sub_cancel] at hnot
+          have hmem : (x :: xs)[m' + 1]'(by simp at hk_le ⊢; omega) ∈ xs := by
+            simp only [List.getElem_cons_succ]
+            exact List.getElem_mem (by simp at hk_le; omega)
+          have hge := hhead _ hmem
+          unfold geDesc at hge; unfold gtDesc at hnot ⊢; omega
+      simp only [insertDesc, hnot_x, ↓reduceIte, List.take_succ_cons]
+      congr 1
+      cases m with
+      | zero => simp
+      | succ m' =>
+        apply ih xs htail (by omega) (by simp at hk_le; omega)
+        simpa using hnot
+
+theorem find_gap_insert_idx_loop_spec
+    (v : Slice Range) (gap : Range) :
     ∀ (fuel : Nat) (idx : Std.Usize),
       idx.val ≤ v.val.length →
       v.val.length - idx.val = fuel →
-      (∀ k (hk : k < v.val.length), k < idx.val → geDesc (v.val[k]'hk) gap) →
+      (∀ k (hk : k < v.val.length), k < idx.val → ¬ gtDesc gap (v.val[k]'hk)) →
       ∃ pos : Std.Usize,
-        insert_gap_by_length_desc_loop v gap idx = ok (gap, pos) ∧
+        find_gap_insert_idx_loop v gap idx = ok pos ∧
         pos.val ≤ v.val.length ∧
-        (∀ k (hk : k < v.val.length), k < pos.val → geDesc (v.val[k]'hk) gap) ∧
-        (∀ hpos : pos.val < v.val.length, geDesc gap (v.val[pos.val]'hpos)) := by
+        (∀ k (hk : k < v.val.length), k < pos.val → ¬ gtDesc gap (v.val[k]'hk)) ∧
+        (∀ hpos : pos.val < v.val.length, gtDesc gap (v.val[pos.val]'hpos)) := by
   intro fuel
   induction fuel with
   | zero =>
     intro idx hidx hfuel hbefore
-    have hnotlt : ¬ (idx < alloc.vec.Vec.len v) := by
-      have := vec_len_val v; scalar_tac
-    have hbody : insert_gap_by_length_desc_loop.body v gap idx = ok (.done (gap, idx)) := by
-      unfold insert_gap_by_length_desc_loop.body; simp [hnotlt]
+    have hnotlt : ¬ (idx < Slice.len v) := by
+      have := slice_len_val v; scalar_tac
+    have hbody : find_gap_insert_idx_loop.body v gap idx = ok (.done idx) := by
+      unfold find_gap_insert_idx_loop.body; simp [hnotlt]
     refine ⟨idx, ?_, hidx, hbefore, fun hpos => by omega⟩
-    unfold insert_gap_by_length_desc_loop; exact loop_done _ idx _ hbody
+    unfold find_gap_insert_idx_loop; exact loop_done _ idx _ hbody
   | succ fuel ih =>
     intro idx hidx hfuel hbefore
     have hlt : idx.val < v.val.length := by omega
-    have hlt_u : idx < alloc.vec.Vec.len v := by
-      have := vec_len_val v; scalar_tac
-    have hget := vec_index_ok v idx hlt
+    have hlt_u : idx < Slice.len v := by
+      have := slice_len_val v; scalar_tac
+    have hget := slice_index_ok v idx hlt
     set cur := v.val[idx.val]'hlt
-    have hmax := vec_length_le_max v
+    obtain ⟨b, hb, hb_iff⟩ := gap_gt_desc_spec gap cur
+    have hmax := slice_length_le_max v
     obtain ⟨idx1, hidx1, hidx1_val⟩ := usize_add_ok idx 1#usize (by simp; omega)
-    by_cases hgt : gap.length > cur.length
-    · have hbody : insert_gap_by_length_desc_loop.body v gap idx = ok (.done (gap, idx)) := by
-        unfold insert_gap_by_length_desc_loop.body
-        simp only [hlt_u, ↓reduceIte, hget, bind_ok, hgt]
-      have hgt_nat : cur.length.val < gap.length.val := by scalar_tac
-      refine ⟨idx, ?_, hidx, hbefore, fun _ => Or.inl hgt_nat⟩
-      unfold insert_gap_by_length_desc_loop; exact loop_done _ idx _ hbody
-    · have hle_nat : gap.length.val ≤ cur.length.val := by scalar_tac
-      by_cases heq : gap.length = cur.length
-      · have heq_nat : gap.length.val = cur.length.val := congrArg UScalar.val heq
-        by_cases hbg : gap.begin > cur.begin
-        · have hbody : insert_gap_by_length_desc_loop.body v gap idx = ok (.done (gap, idx)) := by
-            unfold insert_gap_by_length_desc_loop.body
-            simp only [hlt_u, ↓reduceIte, hget, bind_ok, hgt]
-            simp only [heq, ↓reduceIte, hbg]
-          have hbg_nat : cur.begin.val < gap.begin.val := by scalar_tac
-          refine ⟨idx, ?_, hidx, hbefore, fun _ => ?_⟩
-          · unfold insert_gap_by_length_desc_loop; exact loop_done _ idx _ hbody
-          · change geDesc gap cur
-            exact Or.inr ⟨heq_nat, by omega⟩
-        · have hbg_nat : gap.begin.val ≤ cur.begin.val := by scalar_tac
-          have hbody : insert_gap_by_length_desc_loop.body v gap idx = ok (.cont idx1) := by
-            unfold insert_gap_by_length_desc_loop.body
-            simp only [hlt_u, ↓reduceIte, hget, bind_ok, hgt]
-            simp only [heq, ↓reduceIte, hbg, hidx1, bind_ok]
-          have hbefore' : ∀ k (hk : k < v.val.length), k < idx1.val → geDesc (v.val[k]'hk) gap := by
-            intro k hk hklt
-            by_cases hki : k = idx.val
-            · subst hki; change geDesc cur gap; exact Or.inr ⟨heq_nat.symm, hbg_nat⟩
-            · exact hbefore k hk (by simp at hidx1_val; omega)
-          obtain ⟨pos, hpos, hrest⟩ :=
-            ih idx1 (by simp at hidx1_val; omega) (by simp at hidx1_val; omega) hbefore'
-          refine ⟨pos, ?_, hrest⟩
-          unfold insert_gap_by_length_desc_loop at hpos ⊢
-          rw [loop_cont _ idx idx1 hbody]; exact hpos
-      · have hlt_len : gap.length.val < cur.length.val := by
-          have hne : gap.length.val ≠ cur.length.val := fun h => heq (UScalar.eq_of_val_eq h)
-          omega
-        have hbody : insert_gap_by_length_desc_loop.body v gap idx = ok (.cont idx1) := by
-          unfold insert_gap_by_length_desc_loop.body
-          simp only [hlt_u, ↓reduceIte, hget, bind_ok, hgt, heq, hidx1]
-        have hbefore' : ∀ k (hk : k < v.val.length), k < idx1.val → geDesc (v.val[k]'hk) gap := by
-          intro k hk hklt
-          by_cases hki : k = idx.val
-          · subst hki; exact Or.inl hlt_len
-          · exact hbefore k hk (by simp at hidx1_val; omega)
-        obtain ⟨pos, hpos, hrest⟩ :=
-          ih idx1 (by simp at hidx1_val; omega) (by simp at hidx1_val; omega) hbefore'
-        refine ⟨pos, ?_, hrest⟩
-        unfold insert_gap_by_length_desc_loop at hpos ⊢
-        rw [loop_cont _ idx idx1 hbody]; exact hpos
+    cases b with
+    | true =>
+      have hbody : find_gap_insert_idx_loop.body v gap idx = ok (.done idx) := by
+        unfold find_gap_insert_idx_loop.body
+        simp only [hlt_u, ↓reduceIte, hget, bind_ok, hb]
+      refine ⟨idx, ?_, hidx, hbefore, fun _ => hb_iff.mp rfl⟩
+      unfold find_gap_insert_idx_loop; exact loop_done _ idx _ hbody
+    | false =>
+      have hnot_gt : ¬ gtDesc gap cur := by
+        intro h; exact Bool.false_ne_true (hb_iff.mpr h)
+      have hbody : find_gap_insert_idx_loop.body v gap idx = ok (.cont idx1) := by
+        unfold find_gap_insert_idx_loop.body
+        simp only [hlt_u, ↓reduceIte, hget, bind_ok, hb, Bool.false_eq_true, hidx1]
+      have hbefore' : ∀ k (hk : k < v.val.length), k < idx1.val → ¬ gtDesc gap (v.val[k]'hk) := by
+        intro k hk hklt
+        by_cases hki : k = idx.val
+        · subst hki; exact hnot_gt
+        · exact hbefore k hk (by simp at hidx1_val; omega)
+      obtain ⟨pos, hpos, hrest⟩ :=
+        ih idx1 (by simp at hidx1_val; omega) (by simp at hidx1_val; omega) hbefore'
+      refine ⟨pos, ?_, hrest⟩
+      unfold find_gap_insert_idx_loop at hpos ⊢
+      rw [loop_cont _ idx idx1 hbody]; exact hpos
 
 theorem insert_gap_by_length_desc_spec
-    (v : alloc.vec.Vec Range) (gap : Range)
-    (hcap : v.val.length < Usize.max)
-    (hp : v.val.Pairwise geDesc) :
-    ∃ v', insert_gap_by_length_desc v gap = ok v' ∧
-      List.Perm v'.val (gap :: v.val) ∧
-      v'.val.Pairwise geDesc := by
+    (v : alloc.vec.Vec Range) (gap : Range) (max_gaps : Std.Usize) (full : List Range)
+    (hcap : max_gaps.val < Usize.max)
+    (hfull_pair : full.Pairwise geDesc)
+    (hv_eq : v.val = full.take max_gaps.val) :
+    ∃ v' full', insert_gap_by_length_desc v gap max_gaps = ok v' ∧
+      List.Perm full' (gap :: full) ∧
+      full'.Pairwise geDesc ∧
+      v'.val = full'.take max_gaps.val := by
   unfold insert_gap_by_length_desc
-  obtain ⟨pos, hpos, hpos_le, hbefore, hafter0⟩ :=
-    insert_gap_by_length_desc_loop_spec v gap v.val.length 0#usize (by simp) (by simp)
-      (fun _ _ h => by simp at h)
-  rw [hpos, bind_ok]
-  change ∃ v', vec_insert_at v pos gap = ok v' ∧ List.Perm v'.val (gap :: v.val) ∧ v'.val.Pairwise geDesc
-  obtain ⟨v', hv', hv'_val⟩ := vec_insert_at_spec v pos gap hcap hpos_le
-  refine ⟨v', hv', ?_, ?_⟩
-  · rw [hv'_val]; exact perm_insert_at v.val gap pos.val
-  · rw [hv'_val]
-    refine pairwise_insert_at hp hbefore ?_
-    intro k hk hkge
-    have hpos_lt : pos.val < v.val.length := by omega
-    have h0 := hafter0 hpos_lt
-    rcases Nat.eq_or_lt_of_le hkge with rfl | hlt
-    · exact h0
-    · exact geDesc_trans h0 (List.pairwise_iff_getElem.mp hp pos.val k hpos_lt hk hlt)
+  set full' := insertDesc full gap
+  have hperm' : List.Perm full' (gap :: full) := insertDesc_perm full gap
+  have hpair' : full'.Pairwise geDesc := insertDesc_pairwise hfull_pair gap
+  by_cases hmg0 : max_gaps = 0#usize
+  · simp only [hmg0, ↓reduceIte]
+    refine ⟨v, full', rfl, hperm', hpair', ?_⟩
+    rw [hv_eq, hmg0]; simp
+  · simp only [hmg0, ↓reduceIte]
+    have hmg_pos : 0 < max_gaps.val := by
+      have : max_gaps.val ≠ 0 := fun h => hmg0 (UScalar.eq_of_val_eq (by simpa using h))
+      omega
+    have hv_le_mg : v.val.length ≤ max_gaps.val := by
+      rw [hv_eq, List.length_take]; exact Nat.min_le_left _ _
+    have hinsert_helper :
+        ∃ v', (do
+          let s := alloc.vec.Vec.deref v
+          let idx ← find_gap_insert_idx s gap
+          let v1 ← vec_insert_at v idx gap
+          let i2 := alloc.vec.Vec.len v1
+          if i2 > max_gaps
+          then alloc.vec.Vec.resize Range.Insts.CoreCloneClone v1 max_gaps gap
+          else ok v1) = ok v' ∧ v'.val = full'.take max_gaps.val := by
+      set s := alloc.vec.Vec.deref v
+      have hs_val : s.val = v.val := vec_deref_val v
+      obtain ⟨pos, hpos, hpos_le, hbefore, hafter⟩ :=
+        find_gap_insert_idx_loop_spec s gap s.val.length 0#usize (by simp) (by simp)
+          (fun _ _ h => by simp at h)
+      have hfind : find_gap_insert_idx s gap = ok pos := hpos
+      dsimp only
+      rw [hfind, bind_ok]
+      obtain ⟨v1, hv1, hv1_val⟩ := vec_insert_at_spec v pos gap (by omega) (by rw [← hs_val]; exact hpos_le)
+      rw [hv1, bind_ok]
+      have hv1_eq : v1.val = insertDesc v.val gap := by
+        rw [hv1_val, List.append_assoc, List.singleton_append]
+        exact insertDesc_eq_insert_at v.val gap pos.val (by rw [← hs_val]; exact hpos_le)
+          (by simpa [hs_val] using hbefore) (by simpa [hs_val] using hafter)
+      by_cases hgt : alloc.vec.Vec.len v1 > max_gaps
+      · simp only [hgt, ↓reduceIte]
+        have hgt_nat : max_gaps.val < v1.val.length := by
+          have := vec_len_val v1; scalar_tac
+        obtain ⟨v2, hv2, hv2_val⟩ := vec_resize_truncate_ok v1 max_gaps gap (by omega)
+        refine ⟨v2, hv2, ?_⟩
+        rw [hv2_val, hv1_eq, hv_eq, insertDesc_take_eq]
+      · simp only [hgt, ↓reduceIte]
+        have hle_nat : v1.val.length ≤ max_gaps.val := by
+          have := vec_len_val v1; scalar_tac
+        refine ⟨v1, rfl, ?_⟩
+        have htake_self : v1.val = v1.val.take max_gaps.val := (List.take_of_length_le hle_nat).symm
+        rw [htake_self, hv1_eq, hv_eq, insertDesc_take_eq]
+    by_cases hge : alloc.vec.Vec.len v >= max_gaps
+    · simp only [hge, ↓reduceIte]
+      have hv_eq_mg : v.val.length = max_gaps.val := by
+        have := vec_len_val v; scalar_tac
+      have hfull_ge_mg : max_gaps.val ≤ full.length := by
+        rw [hv_eq, List.length_take] at hv_eq_mg; omega
+      obtain ⟨i1, hi1, hi1_val⟩ := usize_sub_ok max_gaps 1#usize (by simp; omega)
+      rw [hi1, bind_ok]
+      have hi1_eq : i1.val = max_gaps.val - 1 := by simp at hi1_val; omega
+      have hi1_lt : i1.val < v.val.length := by omega
+      have hget := vec_index_ok v i1 hi1_lt
+      rw [hget, bind_ok]
+      obtain ⟨b, hb, hb_iff⟩ := gap_gt_desc_spec gap (v.val[i1.val]'hi1_lt)
+      rw [hb, bind_ok]
+      cases b with
+      | true =>
+        simp only [↓reduceIte]
+        obtain ⟨v', hv', hv'_val⟩ := hinsert_helper
+        exact ⟨v', full', hv', hperm', hpair', hv'_val⟩
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        have hnot_gt : ¬ gtDesc gap (full[max_gaps.val - 1]'(by omega)) := by
+          intro h
+          have heq_elem : v.val[i1.val]'hi1_lt = full[max_gaps.val - 1]'(by omega) := by
+            simp only [hv_eq, List.getElem_take, hi1_eq]
+          rw [← heq_elem] at h
+          exact Bool.false_ne_true (hb_iff.mpr h)
+        refine ⟨v, full', rfl, hperm', hpair', ?_⟩
+        rw [hv_eq]
+        exact (insertDesc_take_of_not_gt full gap max_gaps.val hfull_pair hmg_pos hfull_ge_mg hnot_gt).symm
+    · simp only [hge, ↓reduceIte]
+      obtain ⟨v', hv', hv'_val⟩ := hinsert_helper
+      exact ⟨v', full', hv', hperm', hpair', hv'_val⟩
 
 theorem insert_by_begin_asc_loop_spec
     (v : alloc.vec.Vec Range) (gap : Range) :

@@ -62,6 +62,11 @@ pub const fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
 
 impl Region {
     /// Returns the exclusive end offset `base + size`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on `u64` overflow in overflow-checked builds; callers with untrusted inputs should
+    /// use [`Self::checked_end`].
     pub const fn end(&self) -> u64 {
         self.base + self.size
     }
@@ -129,8 +134,11 @@ fn has_overlap(v: &[Region], base: u64, end: u64) -> bool {
     let mut i = 0;
     while i < v.len() {
         let r = v[i];
+        if r.base >= end {
+            return false;
+        }
         let r_end = r.base + r.size;
-        if r.base < end && base < r_end {
+        if base < r_end {
             return true;
         }
         i += 1;
@@ -285,8 +293,11 @@ impl RegionBookkeeper {
         let mut i = 0;
         while i < self.available.len() {
             let r = self.available[i];
+            if r.base > region.base {
+                break;
+            }
             let r_end = r.base + r.size;
-            if r.base <= region.base && end <= r_end {
+            if end <= r_end {
                 found = Some(i);
                 break;
             }
@@ -297,23 +308,23 @@ impl RegionBookkeeper {
             None => return Err(BookkeeperError::InvalidArgs),
         };
 
-        let avail = vec_remove_at(&mut self.available, idx);
+        let avail = self.available[idx];
         let avail_end = avail.base + avail.size;
-        let mut insert_idx = idx;
-        if region.base > avail.base {
+        let has_left = region.base > avail.base;
+        let has_right = end < avail_end;
+        if has_left && has_right {
+            self.available[idx] = Region { base: avail.base, size: region.base - avail.base };
             vec_insert_at(
                 &mut self.available,
-                insert_idx,
-                Region { base: avail.base, size: region.base - avail.base },
-            );
-            insert_idx += 1;
-        }
-        if end < avail_end {
-            vec_insert_at(
-                &mut self.available,
-                insert_idx,
+                idx + 1,
                 Region { base: end, size: avail_end - end },
             );
+        } else if has_left {
+            self.available[idx] = Region { base: avail.base, size: region.base - avail.base };
+        } else if has_right {
+            self.available[idx] = Region { base: end, size: avail_end - end };
+        } else {
+            let _ = vec_remove_at(&mut self.available, idx);
         }
         self.allocated_bytes = new_alloc_bytes;
         Ok(())
@@ -337,24 +348,26 @@ impl RegionBookkeeper {
             None => return Err(BookkeeperError::NotFound),
         };
 
-        let avail = vec_remove_at(&mut self.available, best_idx);
+        let avail = self.available[best_idx];
         let avail_end = avail.base + avail.size;
         let alloc_end = best_aligned_base + size;
-        let mut insert_idx = best_idx;
-        if best_aligned_base > avail.base {
+        let has_left = best_aligned_base > avail.base;
+        let has_right = alloc_end < avail_end;
+        if has_left && has_right {
+            self.available[best_idx] =
+                Region { base: avail.base, size: best_aligned_base - avail.base };
             vec_insert_at(
                 &mut self.available,
-                insert_idx,
-                Region { base: avail.base, size: best_aligned_base - avail.base },
-            );
-            insert_idx += 1;
-        }
-        if alloc_end < avail_end {
-            vec_insert_at(
-                &mut self.available,
-                insert_idx,
+                best_idx + 1,
                 Region { base: alloc_end, size: avail_end - alloc_end },
             );
+        } else if has_left {
+            self.available[best_idx] =
+                Region { base: avail.base, size: best_aligned_base - avail.base };
+        } else if has_right {
+            self.available[best_idx] = Region { base: alloc_end, size: avail_end - alloc_end };
+        } else {
+            let _ = vec_remove_at(&mut self.available, best_idx);
         }
 
         let alloc_region = Region { base: best_aligned_base, size };
@@ -372,6 +385,9 @@ impl RegionBookkeeper {
         let mut i = 0;
         while i < self.allocated.len() {
             let r = self.allocated[i];
+            if r.base > region.base {
+                break;
+            }
             if r.base == region.base && r.size == region.size {
                 found = Some(i);
                 break;
@@ -395,29 +411,25 @@ impl RegionBookkeeper {
     /// Inserts `[base, end)` (disjoint from all existing available regions, `base < end`) into
     /// `self.available` and coalesces with immediately adjacent predecessor and/or successor.
     fn insert_and_coalesce_available(&mut self, base: u64, end: u64) {
-        let mut idx = lower_bound_base(&self.available, base);
-        let mut new_base = base;
-        let mut new_end = end;
+        let idx = lower_bound_base(&self.available, base);
+        let merge_prev =
+            idx > 0 && self.available[idx - 1].base + self.available[idx - 1].size == base;
+        let merge_next = idx < self.available.len() && self.available[idx].base == end;
 
-        if idx > 0 {
-            let prev = self.available[idx - 1];
-            if prev.base + prev.size == new_base {
-                let _ = vec_remove_at(&mut self.available, idx - 1);
-                idx -= 1;
-                new_base = prev.base;
-            }
-        }
-        if idx < self.available.len() {
+        if merge_prev && merge_next {
+            let prev_base = self.available[idx - 1].base;
+            let next = vec_remove_at(&mut self.available, idx);
+            let next_end = next.base + next.size;
+            self.available[idx - 1] = Region { base: prev_base, size: next_end - prev_base };
+        } else if merge_prev {
+            let prev_base = self.available[idx - 1].base;
+            self.available[idx - 1] = Region { base: prev_base, size: end - prev_base };
+        } else if merge_next {
             let next = self.available[idx];
-            if next.base == new_end {
-                let _ = vec_remove_at(&mut self.available, idx);
-                new_end = next.base + next.size;
-            }
+            let next_end = next.base + next.size;
+            self.available[idx] = Region { base, size: next_end - base };
+        } else {
+            vec_insert_at(&mut self.available, idx, Region { base, size: end - base });
         }
-        vec_insert_at(
-            &mut self.available,
-            idx,
-            Region { base: new_base, size: new_end - new_base },
-        );
     }
 }

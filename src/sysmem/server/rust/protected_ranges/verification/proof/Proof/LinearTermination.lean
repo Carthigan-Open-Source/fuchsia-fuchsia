@@ -592,6 +592,11 @@ private theorem checked_add_u64_spec (a b : Std.U64) :
 private theorem is_overlap_spec (a b : Range) (ha : RangeValid a) (hb : RangeValid b) :
     ∃ res, Range.is_overlap a b = ok res ∧ (res = true ↔ RangesOverlap a b) := by
   unfold Range.is_overlap
+  have ha_ne : a.length ≠ 0#u64 := fun h => by
+    have := congrArg UScalar.val h; simp at this; unfold RangeValid at ha; omega
+  have hb_ne : b.length ≠ 0#u64 := fun h => by
+    have := congrArg UScalar.val h; simp at this; unfold RangeValid at hb; omega
+  simp only [ha_ne, hb_ne, ↓reduceIte]
   obtain ⟨oa, hoa, hoa_spec⟩ := checked_add_u64_spec a.begin a.length
   rw [hoa, bind_ok]
   cases oa with

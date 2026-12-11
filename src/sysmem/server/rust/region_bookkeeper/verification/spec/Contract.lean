@@ -145,10 +145,11 @@ theorem get_region_spec
 /--
 **Informal**: `RegionBookkeeper.return_region` never panics on any valid
 bookkeeper with capacity headroom (`CanGrow bk`) and any input `region`. It
-always preserves `ValidBookkeeper`. On `Err`, the bookkeeper is unchanged; on
-`Ok`, `region` was previously in `allocated` and is removed from `allocated`,
-`allocated_bytes` decreases by `region.size`, and `region`'s bytes move from
-`allocated` back to `available`.
+always preserves `ValidBookkeeper`. On `Err`, the bookkeeper is unchanged and
+`region` was not in `allocated` (so returning any currently allocated region
+always succeeds with `Ok ()`); on `Ok`, `region` was previously in `allocated`
+and is removed from `allocated`, `allocated_bytes` decreases by `region.size`,
+and `region`'s bytes move from `allocated` back to `available`.
 -/
 theorem return_region_spec
     (bk : RegionBookkeeper) (region : Region)
@@ -156,7 +157,7 @@ theorem return_region_spec
     ∃ res bk', RegionBookkeeper.return_region bk region = .ok (res, bk') ∧
       ValidBookkeeper bk' ∧
       match res with
-      | .Err _ => bk' = bk
+      | .Err _ => bk' = bk ∧ region ∉ bk.allocated.val
       | .Ok () =>
           region ∈ bk.allocated.val ∧
           region ∉ bk'.allocated.val ∧

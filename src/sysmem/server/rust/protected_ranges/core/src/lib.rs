@@ -66,6 +66,11 @@ impl Range {
     }
 
     /// Returns the exclusive end offset (`begin + length`).
+    ///
+    /// # Panics
+    ///
+    /// Panics on `u64` overflow in overflow-checked builds; callers with untrusted inputs should
+    /// use [`Self::checked_end`].
     pub const fn end(&self) -> u64 {
         self.begin + self.length
     }
@@ -87,6 +92,9 @@ impl Range {
 
     /// Returns `true` iff non-overflowing ranges `a` and `b` share at least one offset.
     pub const fn is_overlap(a: Range, b: Range) -> bool {
+        if a.length == 0 || b.length == 0 {
+            return false;
+        }
         let a_end = match checked_add_u64(a.begin, a.length) {
             Some(e) => e,
             None => return false,
@@ -502,18 +510,37 @@ fn slices_eq(a: &[Range], b: &[Range]) -> bool {
     true
 }
 
-/// Finds the first index `i` in `v` where `v[i]` should be ordered after `r` by `(length, begin)`
-/// descending, so `v` remains sorted largest-first (breaking ties by larger `begin`).
-fn insert_gap_by_length_desc(v: &mut Vec<Range>, gap: Range) {
+/// Returns `true` iff `a` is strictly ordered before `b` by `(length, begin)` descending.
+const fn gap_gt_desc(a: Range, b: Range) -> bool {
+    a.length > b.length || (a.length == b.length && a.begin > b.begin)
+}
+
+/// Finds the insertion index for `gap` in `v` (sorted descending by `(length, begin)`).
+fn find_gap_insert_idx(v: &[Range], gap: Range) -> usize {
     let mut idx = 0;
     while idx < v.len() {
-        let cur = v[idx];
-        if gap.length > cur.length || (gap.length == cur.length && gap.begin > cur.begin) {
+        if gap_gt_desc(gap, v[idx]) {
             break;
         }
         idx += 1;
     }
+    idx
+}
+
+/// Inserts `gap` into `v` keeping `v` sorted by `(length, begin)` descending (largest-first,
+/// breaking ties by larger `begin`), capped at at most `max_gaps` entries.
+fn insert_gap_by_length_desc(v: &mut Vec<Range>, gap: Range, max_gaps: usize) {
+    if max_gaps == 0 {
+        return;
+    }
+    if v.len() >= max_gaps && !gap_gt_desc(gap, v[max_gaps - 1]) {
+        return;
+    }
+    let idx = find_gap_insert_idx(v, gap);
     vec_insert_at(v, idx, gap);
+    if v.len() > max_gaps {
+        v.resize(max_gaps, gap);
+    }
 }
 
 /// Inserts `gap` into `v` keeping `v` sorted by ascending `begin`.
@@ -545,7 +572,10 @@ pub fn build_goal_ranges(
         return clone_slice(coalesced_required);
     }
 
-    // Collect all interior gaps sorted largest-first (ties broken by larger begin).
+    // Collect the top `max_logical_range_count - 1` interior gaps sorted largest-first
+    // (ties broken by larger begin), capping `gaps_desc` at `max_gaps` for O(R * K) time and O(K)
+    // space.
+    let max_gaps = max_logical_range_count - 1;
     let mut gaps_desc: Vec<Range> = Vec::new();
     let mut i = 0;
     while i + 1 < coalesced_required.len() {
@@ -556,13 +586,13 @@ pub fn build_goal_ranges(
             insert_gap_by_length_desc(
                 &mut gaps_desc,
                 Range { begin: left_end, length: right.begin - left_end },
+                max_gaps,
             );
         }
         i += 1;
     }
 
-    // Take the top `max_logical_range_count - 1` gaps and sort them by ascending `begin`.
-    let max_gaps = max_logical_range_count - 1;
+    // Sort the chosen gaps by ascending `begin`.
     let take_count = if max_gaps < gaps_desc.len() { max_gaps } else { gaps_desc.len() };
     let mut chosen_gaps: Vec<Range> = Vec::new();
     let mut j = 0;
@@ -600,6 +630,8 @@ pub fn build_goal_ranges(
 }
 
 /// Incremental optimization action planned by [`plan_next_step`].
+// `Debug` is intentionally omitted: deriving `Debug` on tuple-variant enums causes Charon/Aeneas
+// to emit opaque `core::fmt` axioms in `Extracted.lean`, which fails the axiom-free audit.
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum StepAction {
     /// Active ranges already equal `goal_ranges`.
@@ -669,18 +701,29 @@ pub fn plan_next_step(
     if slices_eq(ranges, goal_ranges) {
         return Some(StepAction::Done);
     }
+    // Priority:
+    // * clean delete
+    // * clean shorten
+    // * if `ranges.len() < max_logical_range_count`: split (pick max size gap)
+    // * else: merge (pick min size gap) then split (pick max size gap)
     if let Some(r) = find_range_to_delete(ranges, goal_ranges) {
         return Some(StepAction::Delete(r));
     }
     if let Some((old_r, new_r)) = find_range_to_shorten(ranges, goal_ranges) {
         return Some(StepAction::Shorten(old_r, new_r));
     }
+    // Once we're done with splits, we're also done with merges (the count of implied splits is
+    // always >= the count of implied merges).
     if let Some((range_to_split, gap)) = find_best_split(ranges, goal_ranges) {
         if ranges.len() < max_logical_range_count {
             return Some(StepAction::Split(range_to_split, gap));
         }
+        // Merge first if we need to reclaim a range slot, since merge can fail (`use_range`)
+        // and is easier to unwind before splitting.
         if let Some((first, second)) = find_best_merge(ranges, goal_ranges) {
             let merged = apply_merge_vec(ranges, first, second);
+            // Re-find the best split because the merge may have merged `range_to_split`
+            // with an adjacent range. Since we only merged, at least that gap still exists.
             if let Some((updated_split, updated_gap)) = find_best_split(&merged, goal_ranges) {
                 return Some(StepAction::MergeThenSplit(first, second, updated_split, updated_gap));
             }
@@ -721,6 +764,8 @@ pub fn apply_step(ranges: &[Range], action: StepAction) -> Vec<Range> {
 }
 
 /// Low-level hardware / VMO control operation emitted by `emit_op_*` functions.
+// `Debug` is intentionally omitted: deriving `Debug` on tuple-variant enums causes Charon/Aeneas
+// to emit opaque `core::fmt` axioms in `Extracted.lean`, which fails the axiom-free audit.
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum HwOp {
     /// Commit / reclaim pages before covering them with a HW protection range.
@@ -886,6 +931,9 @@ pub fn coalesce_sorted_ranges(required: &[Range]) -> Vec<Range> {
 }
 
 /// Plan produced by [`plan_fixup_add`] for covering `new_required_range` during `add_range`.
+// `Debug`, `Eq`, and `PartialEq` are intentionally omitted: deriving them on this enum (with
+// tuple/Option payloads) causes Charon/Aeneas to emit opaque `core::fmt` / `core::cmp` axioms in
+// `Extracted.lean`, which fails the axiom-free audit.
 #[derive(Copy, Clone)]
 pub enum FixupAddPlan {
     /// `new_required_range` is already wholly covered by an existing active range.

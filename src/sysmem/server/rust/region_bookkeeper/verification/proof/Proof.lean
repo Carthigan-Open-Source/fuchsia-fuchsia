@@ -879,8 +879,38 @@ private theorem lower_bound_base_spec (v : Slice Region) (base : U64) :
       · intro h; scalar_tac
   · exact ⟨Nat.zero_le _, by intro j hj; simp at hj⟩
 
+private theorem sortedCoalesced_to_sortedDisjoint {l : List Region} (hs : SortedCoalesced l) :
+    SortedDisjoint l := by
+  rw [sortedDisjoint_iff_idx]
+  rw [sortedCoalesced_iff_idx] at hs
+  exact ⟨hs.1, fun i hi => Nat.le_of_lt (hs.2 i hi)⟩
+
+private theorem list_set_eq_erase_insert {α : Type} (l : List α) (idx : Nat) (x : α)
+    (hidx : idx < l.length) :
+    l.set idx x =
+      (l.take idx ++ l.drop (idx + 1)).take idx ++ x :: (l.take idx ++ l.drop (idx + 1)).drop idx := by
+  have htake : (l.take idx).length = idx := List.length_take_of_le (Nat.le_of_lt hidx)
+  rw [List.take_append_of_le_length (by omega), List.take_take, Nat.min_self,
+      List.drop_append_of_le_length (by omega), List.drop_eq_nil_of_le (by omega), List.nil_append]
+  apply List.ext_getElem
+  · simp; omega
+  · intro n hn1 hn2
+    by_cases hlt : n < idx
+    · rw [List.getElem_set_ne (by omega), List.getElem_append_left (by omega), List.getElem_take]
+    · by_cases heq : n = idx
+      · subst heq
+        simp [htake]
+      · rw [List.getElem_set_ne (by omega), List.getElem_append_right (by omega)]
+        simp only [htake]
+        have hn_lt : n < l.length := by simpa using hn1
+        have h1 : (x :: l.drop (idx + 1))[n - idx]'(by simp only [List.length_cons, List.length_drop]; omega) =
+            (x :: l.drop (idx + 1))[(n - idx - 1) + 1]'(by simp only [List.length_cons, List.length_drop]; omega) := by
+          congr 1; omega
+        rw [h1, List.getElem_cons_succ, List.getElem_drop]
+        congr 1; omega
+
 private theorem has_overlap_spec (v : Slice Region) (base end_ : U64)
-    (hvalid : ∀ r ∈ v.val, RegionValid r) :
+    (hsorted : SortedDisjoint v.val) :
     has_overlap v base end_ ⦃ b =>
       b = true ↔ ∃ r ∈ v.val, r.base.val < end_.val ∧ base.val < RegionEnd r ⦄ := by
   unfold has_overlap has_overlap_loop
@@ -898,14 +928,26 @@ private theorem has_overlap_spec (v : Slice Region) (base end_ : U64)
       have hilt' : i.val < v.length := by simpa [Slice.length] using hilt
       step as ⟨r, hr⟩
       have hrv : RegionValid r := by
-        rw [hr]; exact hvalid _ (List.getElem_mem hilt)
-      have hsum : r.base.val + r.size.val ≤ U64.max := hrv.2
-      step as ⟨r_end, hr_end⟩
+        rw [hr]; exact sortedDisjoint_mem_valid hsorted (List.getElem_mem hilt)
       have hvmax : v.val.length ≤ Usize.max := v.property
       split
-      · rename_i h1
+      · rename_i hge
+        simp only [WP.spec_ok]
+        constructor
+        · intro h; cases h
+        · rintro ⟨r', hr', hlt_e, hlt_b⟩
+          obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hr'
+          by_cases hji : j < i.val
+          · exact False.elim (hno j hji ⟨hlt_e, hlt_b⟩)
+          · by_cases hjeq : j = i.val
+            · subst hjeq; rw [← hr] at hlt_e; exfalso; scalar_tac
+            · have hblt := sortedDisjoint_base_lt_of_lt hsorted hilt hj (by omega)
+              rw [← hr] at hblt; exfalso; scalar_tac
+      · rename_i hlt_e
+        have hsum : r.base.val + r.size.val ≤ U64.max := hrv.2
+        step as ⟨r_end, hr_end⟩
         split
-        · rename_i h2
+        · rename_i hlt_b
           simp only [WP.spec_ok]
           constructor
           · intro _
@@ -913,7 +955,7 @@ private theorem has_overlap_spec (v : Slice Region) (base end_ : U64)
             · scalar_tac
             · simp only [RegionEnd]; scalar_tac
           · intro _; trivial
-        · rename_i h2
+        · rename_i hge_b
           step as ⟨i2, hi2⟩
           refine ⟨⟨by omega, ?_⟩, by omega⟩
           intro j hj
@@ -924,16 +966,6 @@ private theorem has_overlap_spec (v : Slice Region) (base end_ : U64)
             simp only [RegionEnd] at hb
             scalar_tac
           · exact hno j (by omega)
-      · rename_i h1
-        step as ⟨i2, hi2⟩
-        refine ⟨⟨by omega, ?_⟩, by omega⟩
-        intro j hj
-        by_cases hjeq : j = i.val
-        · subst hjeq
-          rw [← hr]
-          rintro ⟨ha, _⟩
-          scalar_tac
-        · exact hno j (by omega)
     · rename_i hcmp
       simp only [WP.spec_ok]
       have hieq : i.val = v.val.length := by scalar_tac
@@ -1197,216 +1229,314 @@ private theorem insert_and_coalesce_available_spec
     have hno := hno_ov _ (List.getElem_mem hj)
     simp only [RegionValid, RegionEnd] at *
     omega
-  -- Step 1: optional coalesce with predecessor
-  have hstep1 :
-      (if idx > 0#usize then do
-        let i ← idx - 1#usize
-        let prev ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Region) bk.available i
-        let i1 ← prev.base + prev.size
-        if i1 = base then
-          let (_, v1) ← vec_remove_at bk.available i
-          ok (v1, i, prev.base)
-        else
-          ok (bk.available, idx, base)
-      else ok (bk.available, idx, base))
-      ⦃ v idx1 new_base =>
-        SortedCoalesced v.val ∧
-        v.val.length ≤ bk.available.val.length ∧
-        ∃ (hidx1_le : idx1.val ≤ v.val.length),
-          new_base.val ≤ base.val ∧
-          (∀ h : 0 < idx1.val, RegionEnd (v.val[idx1.val - 1]'(by omega)) < new_base.val) ∧
-          (∀ h : idx1.val < v.val.length, end_.val ≤ v.val[idx1.val].base.val) ∧
-          (∀ addr, (InRegionList v.val addr ∨ (new_base.val ≤ addr ∧ addr < end_.val)) ↔
-            (InRegionList bk.available.val addr ∨ (base.val ≤ addr ∧ addr < end_.val))) ⦄ := by
-    split
+  -- Step 1: check `merge_prev`
+  apply WP.spec_bind
+    (Pₘ := fun mp : Bool => mp = true ↔ ∃ (hpos : 0 < idx.val),
+      RegionEnd (bk.available.val[idx.val - 1]'(by omega)) = base.val)
+  · split
     · rename_i hpos
       have hidx_pos : 0 < idx.val := by scalar_tac
       step as ⟨i, hi⟩
       have hi_lt : i.val < bk.available.length := by simp [alloc.vec.Vec.length]; omega
-      step as ⟨prev, hprev⟩
-      have hprev_v : RegionValid prev :=
-        sortedCoalesced_mem_valid hsorted (by rw [hprev]; exact List.getElem_mem (by omega))
-      have hprev_sum : prev.base.val + prev.size.val ≤ U64.max := hprev_v.2
-      step as ⟨i1, hi1⟩
-      split
-      · rename_i htouch
-        apply WP.spec_bind (vec_remove_at_spec bk.available i (by omega))
-        rintro ⟨removed, v1⟩ ⟨_, hv1⟩
-        apply (WP.spec_ok _).mpr
-        dsimp only [WP.uncurry']
-        have hprev_end_eq : RegionEnd prev = base.val := by
-          simp only [RegionEnd]; scalar_tac
-        have hlen_er := length_erase_split bk.available.val i.val (by omega)
-        have hv1_len : v1.val.length = bk.available.val.length - 1 := by
-          rw [hv1]; exact hlen_er
-        refine ⟨by rw [hv1]; exact sortedCoalesced_erase_split hsorted i.val (by omega),
-                by omega, by omega, ?_, ?_, ?_, ?_⟩
-        · simp only [RegionValid, RegionEnd] at hprev_v hprev_end_eq; omega
-        · intro hpos1
-          have hget : v1.val[i.val - 1]'(by omega) = bk.available.val[i.val - 1]'(by omega) := by
-            simp only [hv1]
-            rw [getElem_erase_split bk.available.val i.val (by omega) (i.val - 1) (by omega)]
-            simp [show i.val - 1 < i.val by omega]
-          rw [hget]
-          have hlt2 := sortedCoalesced_lt_of_lt hsorted (by omega) (by omega) (show i.val - 1 < i.val by omega)
-          simpa [hprev] using hlt2
-        · intro hlt1
-          have hget : v1.val[i.val]'(by omega) = bk.available.val[i.val + 1]'(by omega) := by
-            simp only [hv1]
-            rw [getElem_erase_split bk.available.val i.val (by omega) i.val (by omega)]
-            simp
-          rw [hget]
-          exact hnext_base_ge (i.val + 1) (by omega) (by omega)
-        · intro addr
-          rw [hv1, inRegionList_erase_split_disjoint i.val (by omega)
-              (fun j hj hne => sortedCoalesced_disjoint_idx hsorted (by omega) hj hne.symm)]
-          have hp_eq : bk.available.val[i.val]'(by omega) = prev := hprev.symm
-          rw [hp_eq]
-          simp only [InRegion]
-          constructor
-          · rintro (⟨hmem, _⟩ | ⟨hb1, hb2⟩)
-            · exact Or.inl hmem
-            · by_cases hltb : addr < base.val
-              · left; refine ⟨prev, by rw [hprev]; exact List.getElem_mem (by omega), ?_⟩
-                simp only [InRegion]; omega
+      step as ⟨r, hr⟩
+      step as ⟨r1, hr1⟩
+      have hr_eq : r1 = r := by rw [hr1, hr]
+      have hrv : RegionValid r :=
+        sortedCoalesced_mem_valid hsorted (by rw [hr]; exact List.getElem_mem (by omega))
+      have hsum : r.base.val + r.size.val ≤ U64.max := hrv.2
+      rw [hr_eq]
+      step as ⟨i2, hi2⟩
+      simp only [decide_eq_true_eq]
+      constructor
+      · intro heq
+        refine ⟨hidx_pos, ?_⟩
+        have : bk.available.val[idx.val - 1]'(by omega) = r := by simpa [hi] using hr.symm
+        rw [this]; simp only [RegionEnd]; scalar_tac
+      · rintro ⟨_, heq⟩
+        have : bk.available.val[idx.val - 1]'(by omega) = r := by simpa [hi] using hr.symm
+        rw [this] at heq; simp only [RegionEnd] at heq
+        apply UScalar.eq_of_val_eq; omega
+    · rename_i hnpos
+      simp only [WP.spec_ok]
+      constructor
+      · intro h; cases h
+      · rintro ⟨hpos, _⟩; scalar_tac
+  intro merge_prev hmp
+  -- Step 2: check `merge_next`
+  apply WP.spec_bind
+    (Pₘ := fun mn : Bool => mn = true ↔ ∃ (hlt_idx : idx.val < bk.available.val.length),
+      bk.available.val[idx.val].base.val = end_.val)
+  · split
+    · rename_i hlt_c
+      have hidx_lt' : idx.val < bk.available.val.length := by scalar_tac
+      have hidx_lt'' : idx.val < bk.available.length := by simpa [alloc.vec.Vec.length] using hidx_lt'
+      step as ⟨r, hr⟩
+      simp only [decide_eq_true_eq]
+      constructor
+      · intro heq
+        refine ⟨hidx_lt', ?_⟩
+        rw [← hr]; exact congrArg UScalar.val heq
+      · rintro ⟨_, heq⟩
+        rw [← hr] at heq; exact UScalar.eq_of_val_eq heq
+    · rename_i hnlt
+      simp only [WP.spec_ok]
+      constructor
+      · intro h; cases h
+      · rintro ⟨hlt_idx, _⟩; scalar_tac
+  intro merge_next hmn
+  -- Step 3: 4-way dispatch
+  split
+  · rename_i hmp_t
+    obtain ⟨hidx_pos, hprev_touch⟩ := hmp.mp hmp_t
+    have hprev_lt : idx.val - 1 < bk.available.val.length := by omega
+    have hprev_v : RegionValid (bk.available.val[idx.val - 1]'hprev_lt) :=
+      sortedCoalesced_mem_valid hsorted (List.getElem_mem hprev_lt)
+    split
+    · rename_i hmn_t
+      obtain ⟨hidx_lt', hnext_touch⟩ := hmn.mp hmn_t
+      have hnext_v : RegionValid (bk.available.val[idx.val]'hidx_lt') :=
+        sortedCoalesced_mem_valid hsorted (List.getElem_mem hidx_lt')
+      step as ⟨i, hi⟩
+      have hi_lt : i.val < bk.available.length := by simp [alloc.vec.Vec.length]; omega
+      step as ⟨r, hr⟩
+      apply WP.spec_bind (vec_remove_at_spec bk.available idx hidx_lt')
+      rintro ⟨next, v1⟩ ⟨hnext_eq, hv1_eq⟩
+      have hnext_sum : next.base.val + next.size.val ≤ U64.max := by
+        rw [hnext_eq]; exact hnext_v.2
+      step as ⟨next_end, hnext_end⟩
+      have hr_eq_prev : r = bk.available.val[idx.val - 1]'hprev_lt := by simpa [hi] using hr
+      have hr_base_le : r.base.val ≤ next_end.val := by
+        have hnb : next.base.val = end_.val := by rw [hnext_eq]; exact hnext_touch
+        have := hprev_v.1; have := hnext_v.1
+        rw [hr_eq_prev]; simp only [RegionEnd] at hprev_touch; omega
+      step as ⟨sz, hsz⟩
+      rw [hr_eq_prev] at hsz
+      have hlen_er0 := length_erase_split bk.available.val idx.val hidx_lt'
+      have hv1_len : v1.val.length = bk.available.val.length - 1 := by rw [hv1_eq]; exact hlen_er0
+      have hi_lt_v1 : i.val < v1.length := by simp [alloc.vec.Vec.length]; omega
+      step as ⟨_, back, _, hback⟩
+      subst hback
+      simp only [alloc.vec.Vec.set_val_eq]
+      have hv1_sorted : SortedCoalesced v1.val := by
+        rw [hv1_eq]; exact sortedCoalesced_erase_split hsorted idx.val hidx_lt'
+      have hi_val : i.val = idx.val - 1 := by omega
+      have hrv_new : RegionValid { base := r.base, size := sz } := by
+        have hnb : next.base.val = end_.val := by rw [hnext_eq]; exact hnext_touch
+        have := hprev_v.1; have := hnext_v.1; have := u64_le_max next_end
+        rw [hr_eq_prev]; simp only [RegionValid, RegionEnd] at hprev_touch ⊢; omega
+      refine ⟨?_, ?_⟩
+      · rw [hi_val, list_set_eq_erase_insert v1.val (idx.val - 1) _ (by omega)]
+        have hv1_er_sorted : SortedCoalesced (v1.val.take (idx.val - 1) ++ v1.val.drop (idx.val - 1 + 1)) :=
+          sortedCoalesced_erase_split hv1_sorted (idx.val - 1) (by omega)
+        have hlen_er := length_erase_split v1.val (idx.val - 1) (by omega)
+        refine sortedCoalesced_insert_split hv1_er_sorted (idx.val - 1) _ (by omega) hrv_new ?_ ?_
+        · intro hpos2
+          rw [getElem_erase_split v1.val (idx.val - 1) (by omega) (idx.val - 1 - 1) (by omega)]
+          simp only [show idx.val - 1 - 1 < idx.val - 1 by omega, ↓reduceDIte]
+          have hget1 : v1.val[idx.val - 1 - 1]'(by omega) = bk.available.val[idx.val - 1 - 1]'(by omega) := by
+            simp only [hv1_eq]
+            rw [getElem_erase_split bk.available.val idx.val hidx_lt' (idx.val - 1 - 1) (by omega)]
+            simp [show idx.val - 1 - 1 < idx.val by omega]
+          rw [hget1, hr_eq_prev]
+          exact sortedCoalesced_lt_of_lt hsorted (by omega) hprev_lt (by omega)
+        · intro hlt2
+          rw [getElem_erase_split v1.val (idx.val - 1) (by omega) (idx.val - 1) (by omega)]
+          simp only [show ¬ (idx.val - 1 < idx.val - 1) by omega, ↓reduceDIte]
+          have hget2 : v1.val[idx.val - 1 + 1]'(by omega) = bk.available.val[idx.val + 1]'(by omega) := by
+            simp only [hv1_eq]
+            rw [getElem_erase_split bk.available.val idx.val hidx_lt' (idx.val - 1 + 1) (by omega)]
+            simp only [show ¬ (idx.val - 1 + 1 < idx.val) by omega, ↓reduceDIte]
+            congr 1; omega
+          rw [hget2]
+          have hgap := sortedCoalesced_lt_of_lt hsorted hidx_lt' (show idx.val + 1 < bk.available.val.length by omega) (by omega)
+          have hne_eq : RegionEnd { base := r.base, size := sz } = RegionEnd (bk.available.val[idx.val]'hidx_lt') := by
+            simp only [RegionEnd]; rw [hr_eq_prev, ← hnext_eq]
+            have hnb : next.base.val = end_.val := by rw [hnext_eq]; exact hnext_touch
+            have := hprev_v.1; simp only [RegionEnd] at hprev_touch; omega
+          rw [hne_eq]; exact hgap
+      · intro addr
+        rw [hi_val, list_set_eq_erase_insert v1.val (idx.val - 1) _ (by omega),
+            inRegionList_insert_split,
+            inRegionList_erase_split_disjoint (idx.val - 1) (by omega)
+              (fun j hj hne => sortedCoalesced_disjoint_idx hv1_sorted (by omega) hj hne.symm)]
+        have hv1_prev : v1.val[idx.val - 1]'(by omega) = bk.available.val[idx.val - 1]'hprev_lt := by
+          simp only [hv1_eq]
+          rw [getElem_erase_split bk.available.val idx.val hidx_lt' (idx.val - 1) (by omega)]
+          simp [show idx.val - 1 < idx.val by omega]
+        rw [hv1_prev, hv1_eq,
+            inRegionList_erase_split_disjoint idx.val hidx_lt'
+              (fun j hj hne => sortedCoalesced_disjoint_idx hsorted hidx_lt' hj hne.symm)]
+        have hne_eq : RegionEnd { base := r.base, size := sz } = RegionEnd (bk.available.val[idx.val]'hidx_lt') := by
+          simp only [RegionEnd]; rw [hr_eq_prev, ← hnext_eq]
+          have hnb : next.base.val = end_.val := by rw [hnext_eq]; exact hnext_touch
+          have := hprev_v.1; simp only [RegionEnd] at hprev_touch; omega
+        simp only [InRegion]
+        rw [hne_eq, hr_eq_prev]
+        simp only [RegionEnd] at hprev_touch hnext_touch ⊢
+        have := hprev_v.1; have := hnext_v.1
+        have hpe_eq : (bk.available.val[idx.val - 1]'hprev_lt).base.val + (bk.available.val[idx.val - 1]'hprev_lt).size.val = base.val := hprev_touch
+        have hnb_eq' : (bk.available.val[idx.val]'hidx_lt').base.val = end_.val := hnext_touch
+        constructor
+        · rintro (⟨⟨hmem, _⟩, _⟩ | ⟨hb1, hb2⟩)
+          · exact Or.inl hmem
+          · by_cases h1 : addr < base.val
+            · left; refine ⟨bk.available.val[idx.val - 1]'hprev_lt, List.getElem_mem hprev_lt, ?_⟩
+              simp only [InRegion, RegionEnd]; omega
+            · by_cases h2 : addr < end_.val
               · right; omega
-          · rintro (hmem | ⟨hb1, hb2⟩)
-            · by_cases hpin : prev.base.val ≤ addr ∧ addr < RegionEnd prev
+              · left; refine ⟨bk.available.val[idx.val]'hidx_lt', List.getElem_mem hidx_lt', ?_⟩
+                simp only [InRegion, RegionEnd]; omega
+        · rintro (hmem | ⟨hb1, hb2⟩)
+          · by_cases h1 : (bk.available.val[idx.val - 1]'hprev_lt).base.val ≤ addr ∧
+                addr < (bk.available.val[idx.val - 1]'hprev_lt).base.val + (bk.available.val[idx.val - 1]'hprev_lt).size.val
+            · right; omega
+            · by_cases h2 : (bk.available.val[idx.val]'hidx_lt').base.val ≤ addr ∧
+                  addr < (bk.available.val[idx.val]'hidx_lt').base.val + (bk.available.val[idx.val]'hidx_lt').size.val
               · right; omega
-              · left; exact ⟨hmem, hpin⟩
-            · right; simp only [RegionValid, RegionEnd] at hprev_v hprev_end_eq; omega
-      · rename_i hntouch
-        simp only [WP.spec_ok]
-        refine ⟨hsorted, le_refl _, hidx_le, le_refl _, ?_, ?_, fun _ => Iff.rfl⟩
-        · intro _
+              · left; exact ⟨⟨hmem, h2⟩, h1⟩
+          · right; omega
+    · rename_i hmn_t
+      step as ⟨i, hi⟩
+      have hi_lt : i.val < bk.available.length := by simp [alloc.vec.Vec.length]; omega
+      step as ⟨r, hr⟩
+      have hr_eq_prev : r = bk.available.val[idx.val - 1]'hprev_lt := by simpa [hi] using hr
+      have hrb_le : r.base.val ≤ end_.val := by
+        have := hprev_v.1; rw [hr_eq_prev]; simp only [RegionEnd] at hprev_touch; omega
+      step as ⟨sz, hsz⟩
+      rw [hr_eq_prev] at hsz
+      step as ⟨_, back, _, hback⟩
+      subst hback
+      simp only [alloc.vec.Vec.set_val_eq]
+      have hi_val : i.val = idx.val - 1 := by omega
+      have hrv_new : RegionValid { base := r.base, size := sz } := by
+        have := hprev_v.1; have := u64_le_max end_
+        rw [hr_eq_prev]; simp only [RegionValid, RegionEnd] at hprev_touch ⊢; omega
+      refine ⟨?_, ?_⟩
+      · rw [hi_val, list_set_eq_erase_insert bk.available.val (idx.val - 1) _ hprev_lt]
+        have her_sorted := sortedCoalesced_erase_split hsorted (idx.val - 1) hprev_lt
+        have hlen_er := length_erase_split bk.available.val (idx.val - 1) hprev_lt
+        refine sortedCoalesced_insert_split her_sorted (idx.val - 1) _ (by omega) hrv_new ?_ ?_
+        · intro hpos2
+          rw [getElem_erase_split bk.available.val (idx.val - 1) hprev_lt (idx.val - 1 - 1) (by omega)]
+          simp only [show idx.val - 1 - 1 < idx.val - 1 by omega, ↓reduceDIte]
+          rw [hr_eq_prev]
+          exact sortedCoalesced_lt_of_lt hsorted (by omega) hprev_lt (by omega)
+        · intro hlt2
+          rw [getElem_erase_split bk.available.val (idx.val - 1) hprev_lt (idx.val - 1) (by omega)]
+          simp only [show ¬ (idx.val - 1 < idx.val - 1) by omega, ↓reduceDIte]
+          have hidx_lt' : idx.val < bk.available.val.length := by omega
+          have hge := hnext_base_ge idx.val hidx_lt' (le_refl _)
+          have hne : bk.available.val[idx.val].base.val ≠ end_.val := by
+            intro heq; exact hmn_t (hmn.mpr ⟨hidx_lt', heq⟩)
+          have heq_idx : idx.val - 1 + 1 = idx.val := by omega
+          have := hprev_v.1
+          simp only [heq_idx, RegionEnd] at hprev_touch ⊢; rw [hr_eq_prev]; omega
+      · intro addr
+        rw [hi_val, list_set_eq_erase_insert bk.available.val (idx.val - 1) _ hprev_lt,
+            inRegionList_insert_split,
+            inRegionList_erase_split_disjoint (idx.val - 1) hprev_lt
+              (fun j hj hne => sortedCoalesced_disjoint_idx hsorted hprev_lt hj hne.symm)]
+        simp only [InRegion, RegionEnd, hr_eq_prev]
+        have := hprev_v.1; simp only [RegionEnd] at hprev_touch
+        constructor
+        · rintro (⟨hmem, _⟩ | ⟨hb1, hb2⟩)
+          · exact Or.inl hmem
+          · by_cases h1 : addr < base.val
+            · left; refine ⟨bk.available.val[idx.val - 1]'hprev_lt, List.getElem_mem hprev_lt, ?_⟩
+              simp only [InRegion, RegionEnd]; omega
+            · right; omega
+        · rintro (hmem | ⟨hb1, hb2⟩)
+          · by_cases h1 : (bk.available.val[idx.val - 1]'hprev_lt).base.val ≤ addr ∧
+                addr < (bk.available.val[idx.val - 1]'hprev_lt).base.val + (bk.available.val[idx.val - 1]'hprev_lt).size.val
+            · right; omega
+            · left; exact ⟨hmem, h1⟩
+          · right; omega
+  · rename_i hmp_t
+    split
+    · rename_i hmn_t
+      obtain ⟨hidx_lt', hnext_touch⟩ := hmn.mp hmn_t
+      have hnext_v : RegionValid (bk.available.val[idx.val]'hidx_lt') :=
+        sortedCoalesced_mem_valid hsorted (List.getElem_mem hidx_lt')
+      have hidx_lt'' : idx.val < bk.available.length := by simpa [alloc.vec.Vec.length] using hidx_lt'
+      step as ⟨next, hnext⟩
+      have hnext_sum : next.base.val + next.size.val ≤ U64.max := by
+        rw [hnext]; exact hnext_v.2
+      step as ⟨next_end, hnext_end⟩
+      have hnb_eq : next.base.val = end_.val := by rw [hnext]; exact hnext_touch
+      have hb_le : base.val ≤ next_end.val := by have := hnext_v.1; omega
+      step as ⟨sz, hsz⟩
+      step as ⟨_, back, _, hback⟩
+      subst hback
+      simp only [alloc.vec.Vec.set_val_eq]
+      have hrv_new : RegionValid { base := base, size := sz } := by
+        have := hnext_v.1; have := u64_le_max next_end
+        simp only [RegionValid, RegionEnd]; omega
+      refine ⟨?_, ?_⟩
+      · rw [list_set_eq_erase_insert bk.available.val idx.val _ hidx_lt']
+        have her_sorted := sortedCoalesced_erase_split hsorted idx.val hidx_lt'
+        have hlen_er := length_erase_split bk.available.val idx.val hidx_lt'
+        refine sortedCoalesced_insert_split her_sorted idx.val _ (by omega) hrv_new ?_ ?_
+        · intro hpos
+          rw [getElem_erase_split bk.available.val idx.val hidx_lt' (idx.val - 1) (by omega)]
+          simp only [show idx.val - 1 < idx.val by omega, ↓reduceDIte]
           have hle := hprev_end_le (idx.val - 1) (by omega)
           have hne : RegionEnd (bk.available.val[idx.val - 1]'(by omega)) ≠ base.val := by
-            have : bk.available.val[idx.val - 1]'(by omega) = prev := by
-              simpa [hi] using hprev.symm
-            rw [this]
-            simp only [RegionEnd]; scalar_tac
+            intro heq; exact hmp_t (hmp.mpr ⟨hpos, heq⟩)
           omega
-        · intro hlt1; exact hnext_base_ge idx.val hlt1 (le_refl _)
-    · rename_i hnpos
-      have hidx0 : idx.val = 0 := by scalar_tac
-      simp only [WP.spec_ok]
-      refine ⟨hsorted, le_refl _, hidx_le, le_refl _, ?_, ?_, fun _ => Iff.rfl⟩
-      · intro h; omega
-      · intro hlt1; exact hnext_base_ge idx.val hlt1 (le_refl _)
-  apply WP.spec_bind hstep1
-  rintro ⟨v, idx1, new_base⟩ ⟨hv_sorted, hv_len_le, hidx1_le, hnb_le, hprev_gap, hnext_ge, hbytes1⟩
-  -- Step 2: optional coalesce with successor
-  have hstep2 :
-      (if idx1 < alloc.vec.Vec.len v then do
-        let next ← alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Region) v idx1
-        if next.base = end_ then
-          let (_, v2) ← vec_remove_at v idx1
-          let new_end1 ← next.base + next.size
-          ok (v2, new_end1)
-        else
-          ok (v, end_)
-      else ok (v, end_))
-      ⦃ v1 new_end =>
-        SortedCoalesced v1.val ∧
-        v1.val.length ≤ bk.available.val.length ∧
-        ∃ (hidx1_le' : idx1.val ≤ v1.val.length),
-          new_base.val < new_end.val ∧
-          (∀ h : 0 < idx1.val, RegionEnd (v1.val[idx1.val - 1]'(by omega)) < new_base.val) ∧
-          (∀ h : idx1.val < v1.val.length, new_end.val < v1.val[idx1.val].base.val) ∧
-          (∀ addr, (InRegionList v1.val addr ∨ (new_base.val ≤ addr ∧ addr < new_end.val)) ↔
-            (InRegionList bk.available.val addr ∨ (base.val ≤ addr ∧ addr < end_.val))) ⦄ := by
-    split
-    · rename_i hlt1
-      have hidx1_lt : idx1.val < v.val.length := by scalar_tac
-      have hidx1_lt' : idx1.val < v.length := by simpa [alloc.vec.Vec.length] using hidx1_lt
-      step as ⟨next, hnext⟩
-      have hnext_v : RegionValid next :=
-        sortedCoalesced_mem_valid hv_sorted (by rw [hnext]; exact List.getElem_mem hidx1_lt)
-      split
-      · rename_i htouch
-        apply WP.spec_bind (vec_remove_at_spec v idx1 hidx1_lt)
-        rintro ⟨_, v2⟩ ⟨_, hv2⟩
-        have hnext_sum : next.base.val + next.size.val ≤ U64.max := hnext_v.2
-        step as ⟨new_end1, hne1⟩
-        have hlen_er := length_erase_split v.val idx1.val hidx1_lt
-        have hv2_len : v2.val.length = v.val.length - 1 := by
-          rw [hv2]; exact hlen_er
-        have hnb_lt : new_base.val < new_end1.val := by
-          have := hnext_v.1; scalar_tac
-        refine ⟨by rw [hv2]; exact sortedCoalesced_erase_split hv_sorted idx1.val hidx1_lt,
-                by omega, by omega, hnb_lt, ?_, ?_, ?_⟩
-        · intro hpos1
-          have hget : v2.val[idx1.val - 1]'(by omega) = v.val[idx1.val - 1]'(by omega) := by
-            simp only [hv2]
-            rw [getElem_erase_split v.val idx1.val hidx1_lt (idx1.val - 1) (by omega)]
-            simp [show idx1.val - 1 < idx1.val by omega]
-          rw [hget]; exact hprev_gap hpos1
         · intro hlt2
-          have hget : v2.val[idx1.val]'(by omega) = v.val[idx1.val + 1]'(by omega) := by
-            simp only [hv2]
-            rw [getElem_erase_split v.val idx1.val hidx1_lt idx1.val (by omega)]
-            simp
-          rw [hget]
-          have hgap := sortedCoalesced_lt_of_lt hv_sorted hidx1_lt (by omega) (Nat.lt_succ_self _)
-          have hne_eq : new_end1.val = RegionEnd (v.val[idx1.val]'hidx1_lt) := by
-            rw [← hnext]; simp only [RegionEnd]; exact hne1
+          rw [getElem_erase_split bk.available.val idx.val hidx_lt' idx.val (by omega)]
+          simp only [show ¬ (idx.val < idx.val) by omega, ↓reduceDIte]
+          have hgap := sortedCoalesced_lt_of_lt hsorted hidx_lt' (by omega) (Nat.lt_succ_self _)
+          have hne_eq : RegionEnd { base := base, size := sz } = RegionEnd (bk.available.val[idx.val]'hidx_lt') := by
+            simp only [RegionEnd]; rw [← hnext]; omega
           rw [hne_eq]; exact hgap
-        · intro addr
-          rw [← hbytes1 addr, hv2,
-              inRegionList_erase_split_disjoint idx1.val hidx1_lt
-                (fun j hj hne => sortedCoalesced_disjoint_idx hv_sorted hidx1_lt hj hne.symm)]
-          have hn_eq : v.val[idx1.val]'hidx1_lt = next := hnext.symm
-          rw [hn_eq]
-          simp only [InRegion, RegionEnd]
-          have hnext_base_eq : next.base.val = end_.val := congrArg UScalar.val htouch
-          have hnext_pos : 0 < next.size.val := hnext_v.1
-          constructor
-          · rintro (⟨hmem, _⟩ | ⟨hb1, hb2⟩)
-            · exact Or.inl hmem
-            · by_cases hlt_e : addr < end_.val
-              · exact Or.inr ⟨hb1, hlt_e⟩
-              · left; refine ⟨next, by rw [hnext]; exact List.getElem_mem hidx1_lt, ?_⟩
-                simp only [InRegion, RegionEnd]; omega
-          · rintro (hmem | ⟨hb1, hb2⟩)
-            · by_cases hnin : next.base.val ≤ addr ∧ addr < next.base.val + next.size.val
-              · right; omega
-              · left; exact ⟨hmem, hnin⟩
+      · intro addr
+        rw [list_set_eq_erase_insert bk.available.val idx.val _ hidx_lt',
+            inRegionList_insert_split,
+            inRegionList_erase_split_disjoint idx.val hidx_lt'
+              (fun j hj hne => sortedCoalesced_disjoint_idx hsorted hidx_lt' hj hne.symm)]
+        have hne_eq : RegionEnd { base := base, size := sz } = RegionEnd (bk.available.val[idx.val]'hidx_lt') := by
+          simp only [RegionEnd]; rw [← hnext]; omega
+        simp only [InRegion, hne_eq]
+        have := hnext_v.1; simp only [RegionEnd] at hnext_touch ⊢
+        constructor
+        · rintro (⟨hmem, _⟩ | ⟨hb1, hb2⟩)
+          · exact Or.inl hmem
+          · by_cases h1 : addr < end_.val
             · right; omega
-      · rename_i hntouch
-        simp only [WP.spec_ok]
-        refine ⟨hv_sorted, hv_len_le, hidx1_le, by omega, hprev_gap, ?_, hbytes1⟩
-        intro hlt2
-        have hge := hnext_ge hlt2
-        have hne : v.val[idx1.val].base.val ≠ end_.val := by
-          rw [← hnext]; scalar_tac
-        omega
-    · rename_i hnlt1
-      have hidx1_eq : idx1.val = v.val.length := by scalar_tac
+            · left; refine ⟨bk.available.val[idx.val]'hidx_lt', List.getElem_mem hidx_lt', ?_⟩
+              simp only [InRegion, RegionEnd]; omega
+        · rintro (hmem | ⟨hb1, hb2⟩)
+          · by_cases h1 : (bk.available.val[idx.val]'hidx_lt').base.val ≤ addr ∧
+                addr < (bk.available.val[idx.val]'hidx_lt').base.val + (bk.available.val[idx.val]'hidx_lt').size.val
+            · right; omega
+            · left; exact ⟨hmem, h1⟩
+          · right; omega
+    · rename_i hmn_t
+      step as ⟨sz, hsz⟩
+      apply WP.spec_bind (vec_insert_at_spec bk.available idx { base := base, size := sz } hidx_le (by omega))
+      intro v2 hv2
       simp only [WP.spec_ok]
-      refine ⟨hv_sorted, hv_len_le, hidx1_le, by omega, hprev_gap, ?_, hbytes1⟩
-      intro h; omega
-  apply WP.spec_bind hstep2
-  rintro ⟨v1, new_end⟩ ⟨hv1_sorted, hv1_len_le, hidx1_le', hnb_lt_ne, hprev_gap', hnext_gap', hbytes2⟩
-  step as ⟨sz, hsz⟩
-  apply WP.spec_bind (vec_insert_at_spec v1 idx1 { base := new_base, size := sz } hidx1_le' (by omega))
-  intro v2 hv2
-  simp only [WP.spec_ok]
-  refine ⟨trivial, trivial, ?_, ?_⟩
-  · rw [hv2]
-    have hrv : RegionValid { base := new_base, size := sz } := by
-      simp only [RegionValid, RegionEnd]
-      have := u64_le_max new_end
-      exact ⟨by omega, by omega⟩
-    refine sortedCoalesced_insert_split hv1_sorted idx1.val _ hidx1_le' hrv hprev_gap' ?_
-    intro hlt2
-    have hgap := hnext_gap' hlt2
-    simp only [RegionEnd]
-    omega
-  · intro addr
-    rw [hv2, inRegionList_insert_split, ← hbytes2 addr]
-    simp only [InRegion, RegionEnd]
-    have : new_base.val + sz.val = new_end.val := by omega
-    rw [this]
+      have hrv_new : RegionValid { base := base, size := sz } := by
+        have := u64_le_max end_; simp only [RegionValid, RegionEnd]; omega
+      refine ⟨trivial, trivial, ?_, ?_⟩
+      · rw [hv2]
+        refine sortedCoalesced_insert_split hsorted idx.val _ hidx_le hrv_new ?_ ?_
+        · intro hpos
+          have hle := hprev_end_le (idx.val - 1) (by omega)
+          have hne : RegionEnd (bk.available.val[idx.val - 1]'(by omega)) ≠ base.val := by
+            intro heq; exact hmp_t (hmp.mpr ⟨hpos, heq⟩)
+          dsimp only; omega
+        · intro hlt2
+          have hge := hnext_base_ge idx.val hlt2 (le_refl _)
+          have hne : bk.available.val[idx.val].base.val ≠ end_.val := by
+            intro heq; exact hmn_t (hmn.mpr ⟨hlt2, heq⟩)
+          simp only [RegionEnd]; omega
+      · intro addr
+        rw [hv2, inRegionList_insert_split]
+        simp only [InRegion, RegionEnd]
+        have : base.val + sz.val = end_.val := by omega
+        rw [this]
 
 -- ============================================================================
 -- Section 5: Pure List Splitting Lemmas (Shared by `subtract_region` and `get_region`)
@@ -1704,7 +1834,7 @@ theorem add_region_spec
       obtain ⟨he_val, he_le⟩ := ho
       have hrv : RegionValid region := ⟨hsz_pos, he_le⟩
       apply WP.spec_bind (has_overlap_spec (alloc.vec.Vec.deref bk.available) region.base e
-          (fun r hr => sortedCoalesced_mem_valid hav_s (by simpa using hr)))
+          (by simpa [vec_deref_val] using sortedCoalesced_to_sortedDisjoint hav_s))
       intro b hb
       simp only [vec_deref_val] at hb
       split
@@ -1715,7 +1845,7 @@ theorem add_region_spec
           have : b = true := hb.mpr ⟨r, hr, hov⟩
           exact hbf this
         apply WP.spec_bind (has_overlap_spec (alloc.vec.Vec.deref bk.allocated) region.base e
-            (fun r hr => sortedDisjoint_mem_valid hal_s (by simpa using hr)))
+            (by simpa [vec_deref_val] using hal_s))
         intro b1 hb1
         simp only [vec_deref_val] at hb1
         split
@@ -1806,11 +1936,12 @@ theorem subtract_region_spec
               step as ⟨r, hr⟩
               have hrv_r : RegionValid r :=
                 sortedCoalesced_mem_valid hav_s (by rw [hr]; exact List.getElem_mem hilt)
-              have hsum_r : r.base.val + r.size.val ≤ U64.max := hrv_r.2
-              step as ⟨r_end, hr_end⟩
               have hvmax : bk.available.val.length ≤ Usize.max := bk.available.property
               split
-              · rename_i h1
+              · simp only [WP.spec_ok]
+              · rename_i hle_b
+                have hsum_r : r.base.val + r.size.val ≤ U64.max := hrv_r.2
+                step as ⟨r_end, hr_end⟩
                 split
                 · rename_i h2
                   simp only [WP.spec_ok]
@@ -1819,8 +1950,6 @@ theorem subtract_region_spec
                   · rw [← hr]; simp only [RegionEnd]; scalar_tac
                 · step as ⟨i3, hi3⟩
                   exact ⟨by omega, by omega⟩
-              · step as ⟨i3, hi3⟩
-                exact ⟨by omega, by omega⟩
             · simp only [WP.spec_ok]
           · exact Nat.zero_le _
         apply WP.spec_bind hloop
@@ -1831,14 +1960,12 @@ theorem subtract_region_spec
         | some idx =>
           obtain ⟨hidx, hbase_le, hend_le⟩ := hfound
           dsimp only
-          apply WP.spec_bind (vec_remove_at_spec bk.available idx hidx)
-          rintro ⟨avail, v⟩ ⟨havail_eq, hv_eq⟩
+          have hidx' : idx.val < bk.available.length := by simpa [alloc.vec.Vec.length] using hidx
+          step as ⟨avail, havail_eq⟩
           have havail_v : RegionValid avail :=
             sortedCoalesced_mem_valid hav_s (by rw [havail_eq]; exact List.getElem_mem hidx)
           have havail_sum : avail.base.val + avail.size.val ≤ U64.max := havail_v.2
           step as ⟨avail_end, havail_end⟩
-          have hv_len : v.val.length = bk.available.val.length - 1 := by
-            rw [hv_eq]; exact length_erase_split bk.available.val idx.val hidx
           have hcov : ∀ addr, InRegion region addr → InRegionList bk.available.val addr := by
             intro addr haddr
             refine ⟨bk.available.val[idx.val], List.getElem_mem hidx, ?_⟩
@@ -1863,45 +1990,86 @@ theorem subtract_region_spec
               intro addr ⟨hav_in, hal_in⟩
               exact (crossDisjoint_iff_byte_disjoint _ _).mp hcd addr ⟨((hbytes' addr).mp hav_in).1, hal_in⟩
             exact ⟨⟨hv_s', hal_s, hcd', by dsimp only; omega⟩, hrv, hcov, rfl, hb_val, hbytes'⟩
-          apply WP.spec_bind
-            (Pₘ := fun p => SplitLeftInv bk.available.val avail (RegionEnd avail) region.base.val e.val p.1.val p.2.val)
-          · split
-            · rename_i hgt
-              have hgt' : avail.base.val < region.base.val := by scalar_tac
-              step as ⟨i, hi⟩
-              apply WP.spec_bind (vec_insert_at_spec v idx { avail with size := i } (by omega) (by omega))
-              intro v2 hv2
-              step as ⟨insert_idx1, hi1⟩
-              rw [hv2, hv_eq, hi1]
-              exact split_left_some_lem hav_s hidx havail_eq hgt' (by omega)
-                (by rw [havail_eq]; exact hend_le) hi
-            · rename_i hle
-              have heq_l : region.base.val = avail.base.val := by
-                rw [← havail_eq] at hbase_le; scalar_tac
-              simp only [WP.spec_ok]
-              rw [hv_eq]
-              exact split_left_none_lem hav_s hidx havail_eq heq_l (by omega)
-          · rintro ⟨v1, insert_idx⟩ hinv
-            dsimp only at hinv
-            have ⟨_, hv1_len_le, hins_le, _, _, _⟩ := hinv
+          split
+          · rename_i hleft_t
+            have hleft : avail.base.val < region.base.val := by scalar_tac
             split
-            · rename_i hlt_r
-              have hlt_r' : e.val < avail_end.val := by scalar_tac
-              step as ⟨i, hi⟩
-              apply WP.spec_bind (vec_insert_at_spec v1 insert_idx { base := e, size := i } hins_le (by omega))
+            · rename_i hright_t
+              have hright : e.val < avail_end.val := by scalar_tac
+              step as ⟨lsz, hlsz⟩
+              step as ⟨_, back, _, hback⟩
+              subst hback
+              step as ⟨idx1, hidx1⟩
+              step as ⟨rsz, hrsz⟩
+              have hv1_eq : (bk.available.set idx { avail with size := lsz }).val =
+                  (bk.available.val.take idx.val ++ bk.available.val.drop (idx.val + 1)).take idx.val ++
+                    { avail with size := lsz } :: (bk.available.val.take idx.val ++ bk.available.val.drop (idx.val + 1)).drop idx.val := by
+                simp only [alloc.vec.Vec.set_val_eq]
+                exact list_set_eq_erase_insert bk.available.val idx.val _ hidx
+              have hinv := split_left_some_lem (cut_end := e) hav_s hidx havail_eq hleft (by omega)
+                (by rw [havail_eq]; exact hend_le) hlsz
+              dsimp only at hinv
+              rw [← hv1_eq] at hinv
+              have ⟨_, hv1_len_le, hins_le, _, _, _⟩ := hinv
+              have hv1_len : (bk.available.set idx { avail with size := lsz }).val.length = bk.available.val.length := by
+                simp
+              apply WP.spec_bind (vec_insert_at_spec (bk.available.set idx { avail with size := lsz }) idx1 { base := e, size := rsz } (by omega) (by omega))
               intro v2 hv2
               have ⟨hv2_s, hv2_b⟩ := split_right_some_lem hidx havail_eq
                 (by simp only [RegionEnd]; exact havail_end)
-                (by rw [havail_eq]; exact hbase_le) (by omega) hlt_r' hi hinv
+                (by rw [havail_eq]; exact hbase_le) (by omega) hright hrsz hinv
+              rw [hidx1] at hv2
               rw [← hv2] at hv2_s hv2_b
               simp only [WP.spec_ok]
               have hf := hfinish v2 hv2_s hv2_b
               exact ⟨hf.1, hf.2.1, hf.2.2.1, trivial, hf.2.2.2.2.1, hf.2.2.2.2.2⟩
-            · rename_i hge_r
+            · rename_i hright_f
+              step as ⟨lsz, hlsz⟩
+              step as ⟨_, back, _, hback⟩
+              subst hback
+              have hv1_eq : (bk.available.set idx { avail with size := lsz }).val =
+                  (bk.available.val.take idx.val ++ bk.available.val.drop (idx.val + 1)).take idx.val ++
+                    { avail with size := lsz } :: (bk.available.val.take idx.val ++ bk.available.val.drop (idx.val + 1)).drop idx.val := by
+                simp only [alloc.vec.Vec.set_val_eq]
+                exact list_set_eq_erase_insert bk.available.val idx.val _ hidx
+              have hinv := split_left_some_lem (cut_end := e) hav_s hidx havail_eq hleft (by omega)
+                (by rw [havail_eq]; exact hend_le) hlsz
+              dsimp only at hinv
+              rw [← hv1_eq] at hinv
               have heq_r : e.val = RegionEnd avail := by
-                rw [← havail_eq] at hend_le
-                simp only [RegionEnd] at hend_le ⊢
-                scalar_tac
+                rw [← havail_eq] at hend_le; simp only [RegionEnd] at hend_le ⊢; scalar_tac
+              have ⟨hv1_s, hv1_b⟩ := split_right_none_lem hidx havail_eq
+                (by rw [havail_eq]; exact hbase_le) (by omega) heq_r hinv
+              have hf := hfinish (bk.available.set idx { avail with size := lsz }) hv1_s hv1_b
+              exact ⟨hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2⟩
+          · rename_i hleft_f
+            have heq_l : region.base.val = avail.base.val := by
+              rw [← havail_eq] at hbase_le; scalar_tac
+            split
+            · rename_i hright_t
+              have hright : e.val < avail_end.val := by scalar_tac
+              step as ⟨rsz, hrsz⟩
+              step as ⟨_, back, _, hback⟩
+              subst hback
+              have hv1_eq : (bk.available.set idx { base := e, size := rsz }).val =
+                  (bk.available.val.take idx.val ++ bk.available.val.drop (idx.val + 1)).take idx.val ++
+                    { base := e, size := rsz } :: (bk.available.val.take idx.val ++ bk.available.val.drop (idx.val + 1)).drop idx.val := by
+                simp only [alloc.vec.Vec.set_val_eq]
+                exact list_set_eq_erase_insert bk.available.val idx.val _ hidx
+              have hinv := split_left_none_lem (cut_end := e) hav_s hidx havail_eq heq_l (by omega)
+              have ⟨hv1_s, hv1_b⟩ := split_right_some_lem hidx havail_eq
+                (by simp only [RegionEnd]; exact havail_end)
+                (by rw [havail_eq]; exact hbase_le) (by omega) hright hrsz hinv
+              rw [← hv1_eq] at hv1_s hv1_b
+              have hf := hfinish (bk.available.set idx { base := e, size := rsz }) hv1_s hv1_b
+              exact ⟨hf.1, hf.2.1, hf.2.2.1, hf.2.2.2.2.1, hf.2.2.2.2.2⟩
+            · rename_i hright_f
+              apply WP.spec_bind (vec_remove_at_spec bk.available idx hidx)
+              rintro ⟨_, v1⟩ ⟨_, hv1⟩
+              have hinv := split_left_none_lem (cut_end := e) hav_s hidx havail_eq heq_l (by omega)
+              rw [← hv1] at hinv
+              have heq_r : e.val = RegionEnd avail := by
+                rw [← havail_eq] at hend_le; simp only [RegionEnd] at hend_le ⊢; scalar_tac
               have ⟨hv1_s, hv1_b⟩ := split_right_none_lem hidx havail_eq
                 (by rw [havail_eq]; exact hbase_le) (by omega) heq_r hinv
               have hf := hfinish v1 hv1_s hv1_b
@@ -1963,61 +2131,97 @@ theorem get_region_spec
             sortedCoalesced_mem_valid hav_s (List.getElem_mem hidx)
           have halloc_sum : best_aligned_base.val + size.val ≤ U64.max := by
             have := horig_v.2; omega
-          -- Refactor the `available` split out cleanly by executing the first steps
-          apply WP.spec_bind (vec_remove_at_spec bk.available best_idx hidx)
-          rintro ⟨avail, v⟩ ⟨havail_eq, hv_eq⟩
+          have hidx' : best_idx.val < bk.available.length := by simpa [alloc.vec.Vec.length] using hidx
+          step as ⟨avail, havail_eq⟩
           have havail_v : RegionValid avail := by rw [havail_eq]; exact horig_v
           have havail_sum : avail.base.val + avail.size.val ≤ U64.max := havail_v.2
           step as ⟨avail_end, havail_end⟩
           step as ⟨alloc_end, halloc_end⟩
-          have hv_len : v.val.length = bk.available.val.length - 1 := by
-            rw [hv_eq]; exact length_erase_split bk.available.val best_idx.val hidx
           apply WP.spec_bind
-            (Pₘ := fun p => SplitLeftInv bk.available.val avail (RegionEnd avail) best_aligned_base.val alloc_end.val p.1.val p.2.val)
+            (Pₘ := fun v2 => SortedCoalesced v2.val ∧
+              ∀ addr, InRegionList v2.val addr ↔
+                (InRegionList bk.available.val addr ∧
+                  ¬ (best_aligned_base.val ≤ addr ∧ addr < alloc_end.val)))
           · split
-            · rename_i hgt
-              have hgt' : avail.base.val < best_aligned_base.val := by scalar_tac
-              step as ⟨i, hi⟩
-              apply WP.spec_bind (vec_insert_at_spec v best_idx { avail with size := i } (by omega) (by omega))
-              intro v2 hv2
-              step as ⟨insert_idx1, hi1⟩
-              rw [hv2, hv_eq, hi1]
-              exact split_left_some_lem hav_s hidx havail_eq hgt' (by omega)
-                (by rw [havail_eq]; omega) hi
-            · rename_i hle
-              have heq_l : best_aligned_base.val = avail.base.val := by
-                rw [← havail_eq] at hbase_ge; scalar_tac
-              simp only [WP.spec_ok]
-              rw [hv_eq]
-              exact split_left_none_lem hav_s hidx havail_eq heq_l (by omega)
-          · rintro ⟨v1, insert_idx⟩ hinv
-            dsimp only at hinv
-            have ⟨_, hv1_len_le, hins_le, _, _, _⟩ := hinv
-            apply WP.spec_bind
-              (Pₘ := fun v2 => SortedCoalesced v2.val ∧
-                ∀ addr, InRegionList v2.val addr ↔
-                  (InRegionList bk.available.val addr ∧
-                    ¬ (best_aligned_base.val ≤ addr ∧ addr < alloc_end.val)))
-            · split
-              · rename_i hlt_r
-                have hlt_r' : alloc_end.val < avail_end.val := by scalar_tac
-                step as ⟨i, hi⟩
-                apply WP.spec_mono (vec_insert_at_spec v1 insert_idx { base := alloc_end, size := i } hins_le (by omega))
+            · rename_i hleft_t
+              have hleft : avail.base.val < best_aligned_base.val := by scalar_tac
+              split
+              · rename_i hright_t
+                have hright : alloc_end.val < avail_end.val := by scalar_tac
+                step as ⟨lsz, hlsz⟩
+                step as ⟨_, back, _, hback⟩
+                subst hback
+                step as ⟨idx1, hidx1⟩
+                step as ⟨rsz, hrsz⟩
+                have hv1_eq : (bk.available.set best_idx { avail with size := lsz }).val =
+                    (bk.available.val.take best_idx.val ++ bk.available.val.drop (best_idx.val + 1)).take best_idx.val ++
+                      { avail with size := lsz } :: (bk.available.val.take best_idx.val ++ bk.available.val.drop (best_idx.val + 1)).drop best_idx.val := by
+                  simp only [alloc.vec.Vec.set_val_eq]
+                  exact list_set_eq_erase_insert bk.available.val best_idx.val _ hidx
+                have hinv := split_left_some_lem (cut_end := alloc_end) hav_s hidx havail_eq hleft (by omega)
+                  (by rw [havail_eq]; omega) hlsz
+                dsimp only at hinv
+                rw [← hv1_eq] at hinv
+                have ⟨_, hv1_len_le, hins_le, _, _, _⟩ := hinv
+                have hv1_len : (bk.available.set best_idx { avail with size := lsz }).val.length = bk.available.val.length := by
+                  simp
+                apply WP.spec_mono (vec_insert_at_spec (bk.available.set best_idx { avail with size := lsz }) idx1 { base := alloc_end, size := rsz } (by omega) (by omega))
                 intro v2 hv2
                 have ⟨hv2_s, hv2_b⟩ := split_right_some_lem hidx havail_eq
                   (by simp only [RegionEnd]; exact havail_end)
-                  (by rw [havail_eq]; exact hbase_ge) (by omega) hlt_r' hi hinv
+                  (by rw [havail_eq]; exact hbase_ge) (by omega) hright hrsz hinv
+                rw [hidx1] at hv2
                 rw [← hv2] at hv2_s hv2_b
                 exact ⟨hv2_s, hv2_b⟩
-              · rename_i hge_r
+              · rename_i hright_f
+                step as ⟨lsz, hlsz⟩
+                step as ⟨_, back, _, hback⟩
+                subst hback
+                have hv1_eq : (bk.available.set best_idx { avail with size := lsz }).val =
+                    (bk.available.val.take best_idx.val ++ bk.available.val.drop (best_idx.val + 1)).take best_idx.val ++
+                      { avail with size := lsz } :: (bk.available.val.take best_idx.val ++ bk.available.val.drop (best_idx.val + 1)).drop best_idx.val := by
+                  simp only [alloc.vec.Vec.set_val_eq]
+                  exact list_set_eq_erase_insert bk.available.val best_idx.val _ hidx
+                have hinv := split_left_some_lem (cut_end := alloc_end) hav_s hidx havail_eq hleft (by omega)
+                  (by rw [havail_eq]; omega) hlsz
+                dsimp only at hinv
+                rw [← hv1_eq] at hinv
                 have heq_r : alloc_end.val = RegionEnd avail := by
-                  rw [← havail_eq] at hend_le
-                  simp only [RegionEnd] at hend_le ⊢
-                  scalar_tac
-                simp only [WP.spec_ok]
-                exact split_right_none_lem hidx havail_eq
+                  rw [← havail_eq] at hend_le; simp only [RegionEnd] at hend_le ⊢; scalar_tac
+                have ⟨hv1_s, hv1_b⟩ := split_right_none_lem hidx havail_eq
                   (by rw [havail_eq]; exact hbase_ge) (by omega) heq_r hinv
-            · intro v2 ⟨hv2_sorted, hv2_bytes⟩
+                exact ⟨hv1_s, hv1_b⟩
+            · rename_i hleft_f
+              have heq_l : best_aligned_base.val = avail.base.val := by
+                rw [← havail_eq] at hbase_ge; scalar_tac
+              split
+              · rename_i hright_t
+                have hright : alloc_end.val < avail_end.val := by scalar_tac
+                step as ⟨rsz, hrsz⟩
+                step as ⟨_, back, _, hback⟩
+                subst hback
+                have hv1_eq : (bk.available.set best_idx { base := alloc_end, size := rsz }).val =
+                    (bk.available.val.take best_idx.val ++ bk.available.val.drop (best_idx.val + 1)).take best_idx.val ++
+                      { base := alloc_end, size := rsz } :: (bk.available.val.take best_idx.val ++ bk.available.val.drop (best_idx.val + 1)).drop best_idx.val := by
+                  simp only [alloc.vec.Vec.set_val_eq]
+                  exact list_set_eq_erase_insert bk.available.val best_idx.val _ hidx
+                have hinv := split_left_none_lem (cut_end := alloc_end) hav_s hidx havail_eq heq_l (by omega)
+                have ⟨hv1_s, hv1_b⟩ := split_right_some_lem hidx havail_eq
+                  (by simp only [RegionEnd]; exact havail_end)
+                  (by rw [havail_eq]; exact hbase_ge) (by omega) hright hrsz hinv
+                rw [← hv1_eq] at hv1_s hv1_b
+                exact ⟨hv1_s, hv1_b⟩
+              · rename_i hright_f
+                apply WP.spec_bind (vec_remove_at_spec bk.available best_idx hidx)
+                rintro ⟨_, v1⟩ ⟨_, hv1⟩
+                have hinv := split_left_none_lem (cut_end := alloc_end) hav_s hidx havail_eq heq_l (by omega)
+                rw [← hv1] at hinv
+                have heq_r : alloc_end.val = RegionEnd avail := by
+                  rw [← havail_eq] at hend_le; simp only [RegionEnd] at hend_le ⊢; scalar_tac
+                exact (WP.spec_ok _).mpr (split_right_none_lem hidx havail_eq
+                  (by rw [havail_eq]; exact hbase_ge) (by omega) heq_r hinv)
+          ·
+              intro v2 ⟨hv2_sorted, hv2_bytes⟩
               let alloc_region : Region := { base := best_aligned_base, size := size }
               have halloc_v : RegionValid alloc_region := ⟨hsz_pos, halloc_sum⟩
               apply WP.spec_bind (lower_bound_base_spec (alloc.vec.Vec.deref bk.allocated) best_aligned_base)
@@ -2087,7 +2291,7 @@ theorem return_region_spec
     ∃ res bk', RegionBookkeeper.return_region bk region = .ok (res, bk') ∧
       ValidBookkeeper bk' ∧
       match res with
-      | .Err _ => bk' = bk
+      | .Err _ => bk' = bk ∧ region ∉ bk.allocated.val
       | .Ok () =>
           region ∈ bk.allocated.val ∧
           region ∉ bk'.allocated.val ∧
@@ -2105,14 +2309,16 @@ theorem return_region_spec
         p.1 = bk.available ∧ p.2.1 = bk.allocated ∧ p.2.2.1 = bk.allocated_bytes ∧
         p.2.2.2.1 = region ∧
         match p.2.2.2.2 with
-        | none => True
+        | none => region ∉ bk.allocated.val
         | some idx =>
             ∃ (hidx : idx.val < bk.allocated.val.length),
               bk.allocated.val[idx.val] = region ⦄ := by
     unfold RegionBookkeeper.return_region_loop
-    apply loop.spec_decr_nat (fun i => bk.allocated.val.length - i.val)
-      (fun i => i.val ≤ bk.allocated.val.length)
-    · intro i hile
+    let inv : Usize → Prop := fun i =>
+      ∃ (hile : i.val ≤ bk.allocated.val.length),
+        ∀ j (hj : j < i.val), bk.allocated.val[j]'(by omega) ≠ region
+    apply loop.spec_decr_nat (fun i => bk.allocated.val.length - i.val) inv
+    · intro i ⟨hile, hno⟩
       unfold RegionBookkeeper.return_region_loop.body
       dsimp only
       split
@@ -2122,19 +2328,48 @@ theorem return_region_spec
         step as ⟨r, hr⟩
         have hvmax : bk.allocated.val.length ≤ Usize.max := bk.allocated.property
         split
-        · rename_i hb_eq
+        · rename_i hgt
+          simp only [WP.spec_ok]
+          refine ⟨trivial, trivial, trivial, trivial, ?_⟩
+          intro hmem
+          obtain ⟨j, hj, hjeq⟩ := List.getElem_of_mem hmem
+          by_cases hji : j < i.val
+          · exact hno j hji hjeq
+          · by_cases hj_eq : j = i.val
+            · subst hj_eq; rw [← hr] at hjeq; rw [hjeq] at hgt; scalar_tac
+            · have hblt := sortedDisjoint_base_lt_of_lt hal_s hilt hj (by omega)
+              rw [← hr, hjeq] at hblt; scalar_tac
+        · rename_i hle_b
           split
-          · rename_i hs_eq
-            simp only [WP.spec_ok]
-            refine ⟨trivial, trivial, trivial, trivial, hilt, ?_⟩
-            rw [← hr]
-            exact region_ext hb_eq hs_eq
-          · step as ⟨i2, hi2⟩
-            exact ⟨by omega, by omega⟩
-        · step as ⟨i2, hi2⟩
-          exact ⟨by omega, by omega⟩
-      · simp only [WP.spec_ok]; exact ⟨trivial, trivial, trivial, trivial, trivial⟩
-    · exact Nat.zero_le _
+          · rename_i hb_eq
+            split
+            · rename_i hs_eq
+              simp only [WP.spec_ok]
+              refine ⟨trivial, trivial, trivial, trivial, hilt, ?_⟩
+              rw [← hr]
+              exact region_ext hb_eq hs_eq
+            · rename_i hs_ne
+              step as ⟨i2, hi2⟩
+              refine ⟨⟨by omega, ?_⟩, by omega⟩
+              intro j hj
+              by_cases hjeq : j = i.val
+              · subst hjeq; rw [← hr]; intro hreg; exact hs_ne (congrArg Region.size hreg)
+              · exact hno j (by omega)
+          · rename_i hb_ne
+            step as ⟨i2, hi2⟩
+            refine ⟨⟨by omega, ?_⟩, by omega⟩
+            intro j hj
+            by_cases hjeq : j = i.val
+            · subst hjeq; rw [← hr]; intro hreg; exact hb_ne (congrArg Region.base hreg)
+            · exact hno j (by omega)
+      · rename_i hcmp
+        simp only [WP.spec_ok]
+        have hieq : i.val = bk.allocated.val.length := by scalar_tac
+        refine ⟨trivial, trivial, trivial, trivial, ?_⟩
+        intro hmem
+        obtain ⟨j, hj, hjeq⟩ := List.getElem_of_mem hmem
+        exact hno j (by omega) hjeq
+    · exact ⟨Nat.zero_le _, by intro j hj; simp at hj⟩
   apply WP.spec_bind hloop
   rintro ⟨v, v1, ab, reg1, found⟩ ⟨hv_eq, hv1_eq, hab_eq, hreg1_eq, hfound⟩
   dsimp only at hv_eq hv1_eq hab_eq hreg1_eq hfound
@@ -2142,7 +2377,7 @@ theorem return_region_spec
   cases found with
   | none =>
     apply (WP.spec_ok _).mpr
-    exact ⟨⟨hav_s, hal_s, hcd, hsum⟩, rfl⟩
+    exact ⟨⟨hav_s, hal_s, hcd, hsum⟩, rfl, hfound⟩
   | some idx =>
     obtain ⟨hidx, hreg_eq⟩ := hfound
     change
@@ -2158,8 +2393,11 @@ theorem return_region_spec
             removed.base «end»
         ok (core.result.Result.Ok (), self1)) ⦃ _ ⦄
     split
-    · simp only [WP.spec_ok]
-      exact ⟨⟨hav_s, hal_s, hcd, hsum⟩, trivial⟩
+    · rename_i hlt_ab
+      exfalso
+      have he := sumSizes_erase_split bk.allocated.val idx.val hidx
+      rw [hreg_eq] at he
+      scalar_tac
     · rename_i hge
       apply WP.spec_bind (vec_remove_at_spec bk.allocated idx hidx)
       rintro ⟨removed, v2⟩ ⟨hrem_eq, hv2_eq⟩

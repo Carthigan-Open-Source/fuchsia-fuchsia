@@ -186,11 +186,12 @@ structure HwState where
 /--
 **Informal**: Single hardware operation transition (`HwOpStep req max_rc is_mod
 st op st'`) enforcing all intra-operation hardware and TEE safety contracts:
-transient HW range count `≤ max_rc`, continuous DMA protection under TEE
-disruption rules on `DelProtectedRange` and `ModProtectedRange`, exact single-
-range non-overlapping coverage on `ZeroProtectedSubRange`, and exact
-`UseRange` / `UnUseRange` pairing with no double-use or un-using of protected
-bytes.
+transient HW range count `≤ max_rc`, no duplicate HW ranges on
+`AddProtectedRange` or `ModProtectedRange`, continuous DMA protection and
+non-overlap-during-zeroing under TEE disruption rules on `DelProtectedRange`
+and `ModProtectedRange`, exact single-range non-overlapping coverage on
+`ZeroProtectedSubRange`, and exact `UseRange` / `UnUseRange` pairing with no
+double-use or un-using of protected bytes.
 -/
 def HwOpStep (req : List Range) (max_rc : Nat) (is_mod : Bool)
     (st : HwState) (op : HwOp) (st' : HwState) : Prop :=
@@ -214,7 +215,8 @@ def HwOpStep (req : List Range) (max_rc : Nat) (is_mod : Bool)
       st'.used = st.used
   | .DelProtectedRange r =>
       r ∈ st.hw_ranges ∧
-      ((∀ a, InRange r a → ¬ InRangeList req a) ∨
+      (((∀ a, InRange r a → ¬ InRangeList req a) ∧
+        (∀ a, InRange r a → ¬ InRangeList (st.hw_ranges.erase r) a)) ∨
        (∀ a, InRange r a → InRangeList (st.hw_ranges.erase r) a)) ∧
       st'.hw_ranges = st.hw_ranges.erase r ∧
       st'.used = st.used
@@ -222,9 +224,11 @@ def HwOpStep (req : List Range) (max_rc : Nat) (is_mod : Bool)
       is_mod = true ∧
       old_r ∈ st.hw_ranges ∧
       RangeValid new_r ∧
+      new_r ∉ st.hw_ranges.erase old_r ∧
       (old_r.begin = new_r.begin ∨ RangeEnd old_r = RangeEnd new_r) ∧
       (∀ a, InRange new_r a → st.used a) ∧
-      ((∀ a, InRange old_r a → ¬ InRangeList req a) ∨
+      (((∀ a, InRange old_r a → ¬ InRangeList req a) ∧
+        (∀ a, InRange old_r a → ¬ InRangeList (st.hw_ranges.erase old_r) a)) ∨
        (∀ a, InRange old_r a → ¬ InRange new_r a →
          InRangeList (st.hw_ranges.erase old_r) a)) ∧
       st'.hw_ranges = new_r :: st.hw_ranges.erase old_r ∧
