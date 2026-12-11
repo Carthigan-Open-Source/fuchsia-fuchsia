@@ -698,24 +698,29 @@ pub async fn dir_contains_with_timeout(
     Ok(readdir_with_timeout(&dir, timeout).await?.iter().any(|e| e.name == name))
 }
 
+#[derive(KnownLayout, FromBytes, Immutable, Unaligned)]
+#[repr(C, packed)]
+struct Dirent {
+    /// The inode number of the entry.
+    _ino: u64,
+    /// The length of the filename located after this entry.
+    size: u8,
+    /// The type of the entry. One of the `fio::DIRENT_TYPE_*` constants.
+    kind: u8,
+    // The unterminated name of the entry.  Length is the `size` field above.
+    // char name[0],
+}
+
+#[cfg(fuchsia_api_level_at_least = "NEXT")]
+static_assertions::const_assert_eq!(std::mem::size_of::<Dirent>() as u64, fio::DIRENT_HEADER_SIZE);
+#[cfg(not(fuchsia_api_level_at_least = "NEXT"))]
+static_assertions::const_assert_eq!(std::mem::size_of::<Dirent>(), 10);
+
 /// Parses the buffer returned by a read_dirents FIDL call.
 ///
 /// Returns either an error or a parsed entry for each entry in the supplied buffer (see
 /// read_dirents for the format of this buffer).
 pub fn parse_dir_entries(mut buf: &[u8]) -> Vec<Result<DirEntry, DecodeDirentError>> {
-    #[derive(KnownLayout, FromBytes, Immutable, Unaligned)]
-    #[repr(C, packed)]
-    struct Dirent {
-        /// The inode number of the entry.
-        _ino: u64,
-        /// The length of the filename located after this entry.
-        size: u8,
-        /// The type of the entry. One of the `fio::DIRENT_TYPE_*` constants.
-        kind: u8,
-        // The unterminated name of the entry.  Length is the `size` field above.
-        // char name[0],
-    }
-
     let mut entries = vec![];
 
     while !buf.is_empty() {

@@ -305,6 +305,11 @@ type ModeType = strict bits : uint32 {
 /// This capacity is currently set somewhat arbitrarily.
 const MAX_BUF uint64 = 8192;
 
+/// The fixed size (in bytes) of an encoded [`Directory.ReadDirents`] entry header
+/// (`ino`, `size`, and `type`), excluding the variable-length entry name.
+@available(added=NEXT)
+const DIRENT_HEADER_SIZE uint64 = 10;
+
 // Dirent type information associated with the results of ReadDirents.
 // The following values are aligned with the values from libc's "dirent.h" "DT_...".
 type DirentType = flexible enum : uint8 {
