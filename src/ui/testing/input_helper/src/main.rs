@@ -15,10 +15,9 @@ enum Service {
 /// Note to contributors: This component is test-only, so it should panic liberally. Loud crashes
 /// are much easier to debug than silent failures. Please use `expect()` and `panic!` where
 /// applicable.
-#[fuchsia::main(logging_tags = ["input_helper"])]
+#[fuchsia::main(logging_tags = ["input_helper"], tracing = true)]
 async fn main() -> Result<(), Error> {
     info!("starting input synthesis test component");
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
 
     let mut fs = ServiceFs::new_local();
     fs.dir("svc").add_fidl_service(Service::RegistryServer);
