@@ -8,8 +8,9 @@ use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, Kernel};
 use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
 use crate::vfs::{
-    DirectoryEntryType, DirectoryMode, DirentSink, FileHandle, FileObject, FsStr, FsString,
-    LookupContext, NamespaceNode, OpenAccessCheck, RenameFlags, SeekTarget, UnlinkKind,
+    DirectoryEntryType, DirectoryMode, DirentSink, FileHandle, FileObject, FsNodeAttributesUpdate,
+    FsStr, FsString, LookupContext, NamespaceNode, OpenAccessCheck, RenameFlags, SeekTarget,
+    UnlinkKind,
 };
 use fidl::endpoints::{ClientEnd, ServerEnd};
 use fidl_fuchsia_io as fio;
@@ -24,6 +25,7 @@ use starnix_uapi::auth::Credentials;
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{ENOSPC, Errno};
 use starnix_uapi::file_mode::FileMode;
+use starnix_uapi::inotify_mask::InotifyMask;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::ResolveFlags;
 use starnix_uapi::{errno, error, from_status_like_fdio, ino_t, off_t};
@@ -667,30 +669,72 @@ impl StarnixNodeConnection {
         .await
     }
 
-    fn update_attributes(&self, attributes: fio::MutableNodeAttributes) {
-        let _ = self.spawn_task(async move |_, file| {
-            file.node().update_info(|info| {
-                if let Some(time) = attributes.creation_time {
-                    info.time_status_change = UtcInstant::from_nanos(time as i64);
+    async fn update_attributes(
+        &self,
+        mut attributes: fio::MutableNodeAttributes,
+    ) -> Result<(), Errno> {
+        self.spawn_task_async(async move |current_task, file| {
+            let modification_time = attributes.modification_time.take();
+            let access_time = attributes.access_time.take();
+            let mode = attributes.mode.take();
+            let uid = attributes.uid.take();
+            let gid = attributes.gid.take();
+
+            if attributes != fio::MutableNodeAttributes::default() {
+                return error!(ENOTSUP);
+            }
+
+            let parse_timestamp = |time: Option<u64>| -> Result<Option<UtcInstant>, Errno> {
+                time.map(|t| i64::try_from(t).map(UtcInstant::from_nanos))
+                    .transpose()
+                    .map_err(|_| errno!(EINVAL))
+            };
+            let atime = parse_timestamp(access_time)?;
+            let mtime = parse_timestamp(modification_time)?;
+
+            let validated_mode = if let Some(raw_mode) = mode {
+                let requested_mode = FileMode::from_bits(raw_mode);
+                if (requested_mode & !(FileMode::IFMT | FileMode::PERMISSIONS)) != FileMode::EMPTY {
+                    return error!(EINVAL);
                 }
-                if let Some(time) = attributes.modification_time {
-                    info.time_modify = UtcInstant::from_nanos(time as i64);
+                let requested_fmt = requested_mode.fmt();
+                if requested_fmt != FileMode::EMPTY
+                    && requested_fmt != file.node().cached_file_mode().fmt()
+                {
+                    return error!(EINVAL);
                 }
-                if let Some(mode) = attributes.mode {
-                    info.mode = FileMode::from_bits(mode);
+                Some(requested_mode & FileMode::PERMISSIONS)
+            } else {
+                None
+            };
+
+            file.node().set_attributes(
+                current_task,
+                &file.name.mount,
+                FsNodeAttributesUpdate {
+                    owner: uid,
+                    group: gid,
+                    mode: validated_mode,
+                    atime,
+                    mtime,
+                },
+            )?;
+
+            let both_times = access_time.is_some() && modification_time.is_some();
+            if uid.is_some() || gid.is_some() || validated_mode.is_some() || both_times {
+                file.name.entry.notify_ignoring_excl_unlink(InotifyMask::ATTRIB);
+            }
+            if !both_times {
+                if access_time.is_some() {
+                    file.name.entry.notify_ignoring_excl_unlink(InotifyMask::ACCESS);
+                } else if modification_time.is_some() {
+                    file.name.entry.notify_ignoring_excl_unlink(InotifyMask::MODIFY);
                 }
-                if let Some(uid) = attributes.uid {
-                    info.uid = uid;
-                }
-                if let Some(gid) = attributes.gid {
-                    info.gid = gid;
-                }
-                if let Some(rdev) = attributes.rdev {
-                    info.rdev = DeviceId::from_bits(rdev);
-                }
-            });
+            }
+
             Ok(())
-        });
+        })
+        .await
     }
 }
 
@@ -752,8 +796,7 @@ impl directory::entry_container::MutableDirectory for StarnixNodeConnection {
         &self,
         attributes: fio::MutableNodeAttributes,
     ) -> Result<(), zx::Status> {
-        StarnixNodeConnection::update_attributes(self, attributes);
-        Ok(())
+        Ok(StarnixNodeConnection::update_attributes(self, attributes).await?)
     }
     async fn unlink(
         self: Arc<Self>,
@@ -882,8 +925,7 @@ impl file::File for StarnixNodeConnection {
         &self,
         attributes: fio::MutableNodeAttributes,
     ) -> Result<(), zx::Status> {
-        StarnixNodeConnection::update_attributes(self, attributes);
-        Ok(())
+        Ok(StarnixNodeConnection::update_attributes(self, attributes).await?)
     }
     async fn sync(&self, _mode: file::SyncMode) -> Result<(), zx::Status> {
         Ok(())
@@ -981,16 +1023,27 @@ mod tests {
     use crate::fs::tmpfs::TmpFs;
     use crate::testing::*;
     use crate::vfs::fs_node::DEFAULT_BYTES_PER_BLOCK;
+    use crate::vfs::inotify_hook::{InotifyWatchers, NotifyHook};
     use crate::vfs::{
-        DirEntry, FileOps, FsNode, FsNodeInfo, FsNodeOps, FsString, MountInfo, Namespace,
-        StatxFlags, fs_node_impl_not_dir,
+        DirEntry, FileOps, FsNode, FsNodeAttrFlags, FsNodeInfo, FsNodeOps, FsString, MountInfo,
+        Namespace, StatxFlags, WdNumber, XattrOp, fs_node_impl_not_dir, new_memfd,
     };
     use crate::{fileops_impl_dataless, fileops_impl_nonseekable, fileops_impl_noop_sync};
-    use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard};
-    use starnix_uapi::auth::{Capabilities, Credentials};
+    use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, WriteProofToken};
+    use starnix_uapi::arc_key::WeakKey;
+    use starnix_uapi::auth::{
+        CAP_CHOWN, CAP_FOWNER, CAP_FSETID, CAP_NET_RAW, Capabilities, Credentials,
+    };
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::seal_flags::SealFlags;
+    use starnix_uapi::{
+        VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_CAPS, uapi, vfs_cap_data,
+        vfs_cap_data__bindgen_ty_1,
+    };
     use std::collections::HashSet;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use syncio::{Zxio, ZxioOpenOptions, zxio_node_attr_has_t};
+    use zerocopy::IntoBytes;
 
     fn assert_directory_content(zxio: &Zxio, content: &[&[u8]]) {
         let expected = content.iter().map(|&x| FsString::from(x)).collect::<HashSet<_>>();
@@ -1027,22 +1080,25 @@ mod tests {
                 assert_eq!(attrs.id, root_ino);
 
                 let mut attrs = syncio::zxio_node_attributes_t::default();
-                attrs.has.creation_time = true;
+                attrs.has.access_time = true;
                 attrs.has.modification_time = true;
-                attrs.creation_time = 0;
+                attrs.access_time = 21;
                 attrs.modification_time = 42;
                 root_zxio.attr_set(&attrs).expect("attr_set");
                 let attrs = root_zxio
                     .attr_get(zxio_node_attr_has_t {
                         creation_time: true,
+                        access_time: true,
                         modification_time: true,
                         change_time: true,
                         ..Default::default()
                     })
                     .expect("attr_get");
                 assert!(!attrs.has.creation_time);
+                assert!(attrs.has.access_time);
                 assert!(attrs.has.modification_time);
                 assert!(attrs.has.change_time);
+                assert_eq!(attrs.access_time, 21);
                 assert_eq!(attrs.modification_time, 42);
 
                 assert_eq!(
@@ -1079,22 +1135,25 @@ mod tests {
                 assert_ne!(foo_id, root_ino);
 
                 let mut attrs = syncio::zxio_node_attributes_t::default();
-                attrs.has.creation_time = true;
+                attrs.has.access_time = true;
                 attrs.has.modification_time = true;
-                attrs.creation_time = 0;
+                attrs.access_time = 21;
                 attrs.modification_time = 42;
                 foo_zxio.attr_set(&attrs).expect("attr_set");
                 let attrs = foo_zxio
                     .attr_get(zxio_node_attr_has_t {
                         creation_time: true,
+                        access_time: true,
                         modification_time: true,
                         change_time: true,
                         ..Default::default()
                     })
                     .expect("attr_get");
                 assert!(!attrs.has.creation_time);
+                assert!(attrs.has.access_time);
                 assert!(attrs.has.modification_time);
                 assert!(attrs.has.change_time);
+                assert_eq!(attrs.access_time, 21);
                 assert_eq!(attrs.modification_time, 42);
 
                 assert_eq!(
@@ -1597,6 +1656,1304 @@ mod tests {
         drop(proxy);
         scope.shutdown();
         scope.wait().await;
+    }
+
+    async fn with_writable_dir_proxy<F>(
+        current_task: &CurrentTask,
+        file: &FileObject,
+        credentials: Arc<Credentials>,
+        f: F,
+    ) where
+        F: AsyncFnOnce(&fio::DirectoryProxy),
+    {
+        let kernel = current_task.kernel();
+        let stats = FileServerRegistry::get(&kernel).get_stats("default");
+        let starnix_file =
+            StarnixNodeConnection::new(&kernel, file.to_file_handle(), credentials, stats);
+        let (client, server_end) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+        let scope = execution_scope::ExecutionScope::new();
+        let fidl_flags = fio::OpenFlags::RIGHT_READABLE | fio::OpenFlags::RIGHT_WRITABLE;
+        fidl_flags.to_object_request(server_end).handle(|object_request| {
+            object_request.take().create_connection_sync::<MutableConnection<_>, _>(
+                scope.clone(),
+                starnix_file,
+                fidl_flags,
+            );
+            Ok(())
+        });
+        let proxy = ClientEnd::<fio::DirectoryMarker>::new(client.into_channel()).into_proxy();
+        f(&proxy).await;
+        drop(proxy);
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    async fn update_file_attrs(
+        proxy: &fio::FileProxy,
+        attrs: &fio::MutableNodeAttributes,
+    ) -> Result<(), zx::Status> {
+        proxy.update_attributes(attrs).await.expect("fidl call").map_err(zx::Status::err_from_raw)
+    }
+
+    async fn update_dir_attrs(
+        proxy: &fio::DirectoryProxy,
+        attrs: &fio::MutableNodeAttributes,
+    ) -> Result<(), zx::Status> {
+        proxy.update_attributes(attrs).await.expect("fidl call").map_err(zx::Status::err_from_raw)
+    }
+
+    fn unprivileged_creds(uid: u32, gid: u32, groups: Vec<u32>, caps: Capabilities) -> Credentials {
+        Credentials {
+            groups,
+            cap_effective: caps,
+            cap_permitted: caps,
+            cap_bounding: caps,
+            ..Credentials::with_ids(uid, gid)
+        }
+    }
+
+    fn set_security_capability(current_task: &CurrentTask, node: &NamespaceNode) {
+        let (permitted_low, permitted_high) = CAP_NET_RAW.as_abi_v3();
+        let cap_data = vfs_cap_data {
+            magic_etc: (VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE).to_le(),
+            data: [
+                vfs_cap_data__bindgen_ty_1 { permitted: permitted_low.to_le(), inheritable: 0 },
+                vfs_cap_data__bindgen_ty_1 { permitted: permitted_high.to_le(), inheritable: 0 },
+            ],
+        };
+        let cap_xattr = XATTR_NAME_CAPS.to_bytes().into();
+        node.entry
+            .node
+            .set_xattr(current_task, &node.mount, cap_xattr, cap_data.as_bytes(), XattrOp::Create)
+            .expect("set_xattr security.capability");
+    }
+
+    fn has_security_capability(current_task: &CurrentTask, node: &NamespaceNode) -> bool {
+        let cap_xattr = XATTR_NAME_CAPS.to_bytes().into();
+        node.entry
+            .node
+            .ops()
+            .get_xattr(
+                &node.entry.node,
+                current_task,
+                cap_xattr,
+                std::mem::size_of::<vfs_cap_data>(),
+            )
+            .is_ok()
+    }
+
+    struct RecordingNotifyHook {
+        sender: futures::channel::mpsc::UnboundedSender<InotifyMask>,
+    }
+
+    impl NotifyHook for RecordingNotifyHook {
+        fn notify(
+            &self,
+            _watchers: &InotifyWatchers,
+            event_mask: InotifyMask,
+            _cookie: u32,
+            _name: &FsStr,
+            _mode: FileMode,
+            _is_dead: bool,
+        ) {
+            if event_mask
+                .intersects(InotifyMask::ATTRIB | InotifyMask::ACCESS | InotifyMask::MODIFY)
+            {
+                let _ = self.sender.unbounded_send(event_mask);
+            }
+        }
+
+        fn get_next_cookie(&self) -> u32 {
+            1
+        }
+    }
+
+    fn register_notify_hook(
+        kernel: &Kernel,
+    ) -> futures::channel::mpsc::UnboundedReceiver<InotifyMask> {
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        let hook: Arc<dyn NotifyHook> = Arc::new(RecordingNotifyHook { sender });
+        kernel.expando.get_or_init(move || hook);
+        receiver
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_enforces_readonly_mount() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let rw_ns = Namespace::new(fs.clone());
+            // Use a FIFO special file so it can be opened writable on a read-only mount (non-
+            // special nodes reject writable opens with `EROFS` before `update_attributes`), while
+            // `FsNode::set_attributes` still enforces the read-only mount guard.
+            let created = rw_ns
+                .root()
+                .create_node(
+                    current_task,
+                    "fifo".into(),
+                    FileMode::IFIFO | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create fifo");
+            let orig_mode = created.entry.node.info().mode;
+            let orig_mtime = created.entry.node.info().time_modify;
+
+            let ro_ns = Namespace::new_with_flags(fs, MountpointFlags::RDONLY);
+            let ro_root = ro_ns.root();
+            let orig_dir_mode = ro_root.entry.node.info().mode;
+            let orig_dir_mtime = ro_root.entry.node.info().time_modify;
+            let ro_fifo_node = ro_root
+                .lookup_child(current_task, &mut LookupContext::default(), "fifo".into())
+                .expect("lookup fifo");
+
+            let ro_dir_handle = ro_root
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open ro dir");
+            let ro_fifo_handle = ro_fifo_node
+                .open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR | OpenFlags::NONBLOCK))
+                .expect("open ro fifo");
+
+            with_writable_dir_proxy(
+                current_task,
+                &ro_dir_handle,
+                Credentials::root(),
+                async |dir_proxy| {
+                    with_proxy::<fio::FileMarker, _>(
+                        current_task,
+                        &ro_fifo_handle,
+                        Credentials::root(),
+                        async |file_proxy| {
+                            for attrs in [
+                                fio::MutableNodeAttributes {
+                                    mode: Some(0o777),
+                                    ..Default::default()
+                                },
+                                fio::MutableNodeAttributes {
+                                    uid: Some(1234),
+                                    ..Default::default()
+                                },
+                                fio::MutableNodeAttributes {
+                                    gid: Some(1234),
+                                    ..Default::default()
+                                },
+                                fio::MutableNodeAttributes {
+                                    modification_time: Some(42),
+                                    ..Default::default()
+                                },
+                                fio::MutableNodeAttributes {
+                                    access_time: Some(21),
+                                    ..Default::default()
+                                },
+                            ] {
+                                assert_eq!(
+                                    update_dir_attrs(dir_proxy, &attrs).await,
+                                    Err(zx::Status::ACCESS_DENIED),
+                                    "dir update {attrs:?} should fail on MS_RDONLY"
+                                );
+                                assert_eq!(
+                                    update_file_attrs(file_proxy, &attrs).await,
+                                    Err(zx::Status::ACCESS_DENIED),
+                                    "file update {attrs:?} should fail on MS_RDONLY"
+                                );
+                            }
+                        },
+                    )
+                    .await;
+                },
+            )
+            .await;
+
+            {
+                let dir_info = ro_root.entry.node.info();
+                assert_eq!(dir_info.mode, orig_dir_mode);
+                assert_eq!(dir_info.uid, 0);
+                assert_eq!(dir_info.gid, 0);
+                assert_eq!(dir_info.time_modify, orig_dir_mtime);
+            }
+
+            {
+                let info = ro_fifo_node.entry.node.info();
+                assert_eq!(info.mode, orig_mode);
+                assert_eq!(info.uid, 0);
+                assert_eq!(info.gid, 0);
+                assert_eq!(info.time_modify, orig_mtime);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_enforces_dac_and_capabilities() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let node = root
+                .create_node(
+                    current_task,
+                    "target".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create target");
+            node.entry
+                .node
+                .chown(current_task, &node.mount, Some(1000), Some(1000))
+                .expect("chown");
+            let file =
+                node.open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR)).expect("open");
+
+            // 1. Non-owner without capabilities cannot chmod, chown, or set timestamps.
+            let non_owner_creds =
+                Arc::new(unprivileged_creds(2000, 2000, vec![], Capabilities::empty()));
+            with_proxy::<fio::FileMarker, _>(current_task, &file, non_owner_creds, async |proxy| {
+                for attrs in [
+                    fio::MutableNodeAttributes { mode: Some(0o777), ..Default::default() },
+                    fio::MutableNodeAttributes { uid: Some(2000), ..Default::default() },
+                    fio::MutableNodeAttributes { gid: Some(2000), ..Default::default() },
+                    fio::MutableNodeAttributes {
+                        modification_time: Some(100),
+                        ..Default::default()
+                    },
+                    fio::MutableNodeAttributes { access_time: Some(200), ..Default::default() },
+                ] {
+                    assert_eq!(
+                        update_file_attrs(proxy, &attrs).await,
+                        Err(zx::Status::ACCESS_DENIED),
+                        "non-owner should be denied {attrs:?}"
+                    );
+                }
+            })
+            .await;
+            assert_eq!(node.entry.node.info().mode, FileMode::IFREG | FileMode::from_bits(0o644));
+            assert_eq!(node.entry.node.info().uid, 1000);
+            assert_eq!(node.entry.node.info().gid, 1000);
+
+            // 2. Non-owner with CAP_FOWNER can chmod and update timestamps, but cannot chown uid.
+            let fowner_creds = Arc::new(unprivileged_creds(2000, 2000, vec![], CAP_FOWNER));
+            with_proxy::<fio::FileMarker, _>(current_task, &file, fowner_creds, async |proxy| {
+                update_file_attrs(
+                    proxy,
+                    &fio::MutableNodeAttributes {
+                        mode: Some(0o640),
+                        access_time: Some(111),
+                        modification_time: Some(222),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("CAP_FOWNER chmod/utimes");
+                assert_eq!(
+                    node.entry.node.info().mode,
+                    FileMode::IFREG | FileMode::from_bits(0o640)
+                );
+                assert_eq!(node.entry.node.info().time_access.into_nanos(), 111);
+                assert_eq!(node.entry.node.info().time_modify.into_nanos(), 222);
+                assert_eq!(
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes { uid: Some(2000), ..Default::default() },
+                    )
+                    .await,
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+            })
+            .await;
+            assert_eq!(node.entry.node.info().uid, 1000);
+
+            // 3. Owner without capabilities can chmod, update timestamps, and chgrp to a member
+            //    group, but cannot change uid or chgrp to a non-member group.
+            let owner_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![1500], Capabilities::empty()));
+            with_proxy::<fio::FileMarker, _>(current_task, &file, owner_creds, async |proxy| {
+                update_file_attrs(
+                    proxy,
+                    &fio::MutableNodeAttributes {
+                        mode: Some(0o600),
+                        gid: Some(1500),
+                        modification_time: Some(333),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("owner chmod/chgrp/utimes");
+                assert_eq!(
+                    node.entry.node.info().mode,
+                    FileMode::IFREG | FileMode::from_bits(0o600)
+                );
+                assert_eq!(node.entry.node.info().gid, 1500);
+                assert_eq!(node.entry.node.info().time_modify.into_nanos(), 333);
+
+                assert_eq!(
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes { gid: Some(3000), ..Default::default() },
+                    )
+                    .await,
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+                assert_eq!(
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes { uid: Some(0), ..Default::default() },
+                    )
+                    .await,
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+            })
+            .await;
+            assert_eq!(node.entry.node.info().uid, 1000);
+            assert_eq!(node.entry.node.info().gid, 1500);
+
+            // 4. Owner with CAP_CHOWN (without CAP_FOWNER) requesting both uid=0 and SUID mode
+            //    must fail atomically without mutating uid or mode.
+            let chown_only_creds = Arc::new(unprivileged_creds(1000, 1000, vec![], CAP_CHOWN));
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                chown_only_creds,
+                async |proxy| {
+                    assert_eq!(
+                        update_file_attrs(
+                            proxy,
+                            &fio::MutableNodeAttributes {
+                                uid: Some(0),
+                                mode: Some(0o4755),
+                                ..Default::default()
+                            },
+                        )
+                        .await,
+                        Err(zx::Status::ACCESS_DENIED)
+                    );
+                    assert_eq!(node.entry.node.info().uid, 1000);
+                    assert_eq!(
+                        node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o600)
+                    );
+
+                    // CAP_CHOWN alone can change uid/gid.
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            uid: Some(2500),
+                            gid: Some(2600),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("CAP_CHOWN uid/gid");
+                },
+            )
+            .await;
+            assert_eq!(node.entry.node.info().uid, 2500);
+            assert_eq!(node.entry.node.info().gid, 2600);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_rejects_ifmt_tampering_and_preserves_ifmt() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let file_node = root
+                .create_node(
+                    current_task,
+                    "regular".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create regular");
+            let dir_file =
+                root.open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR)).expect("open dir");
+            let reg_file = file_node
+                .open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR))
+                .expect("open regular");
+
+            with_proxy::<fio::DirectoryMarker, _>(
+                current_task,
+                &dir_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    assert_eq!(
+                        update_dir_attrs(
+                            dir_proxy,
+                            &fio::MutableNodeAttributes {
+                                mode: Some((FileMode::IFREG | FileMode::ALLOW_ALL).bits()),
+                                ..Default::default()
+                            },
+                        )
+                        .await,
+                        Err(zx::Status::INVALID_ARGS)
+                    );
+
+                    // Permission-only bits preserve IFDIR, and matching IFDIR bits are accepted.
+                    update_dir_attrs(
+                        dir_proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+                    )
+                    .await
+                    .expect("dir permission-only chmod");
+                    assert_eq!(
+                        root.entry.node.info().mode,
+                        FileMode::IFDIR | FileMode::from_bits(0o700)
+                    );
+
+                    update_dir_attrs(
+                        dir_proxy,
+                        &fio::MutableNodeAttributes {
+                            mode: Some((FileMode::IFDIR | FileMode::from_bits(0o755)).bits()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("dir matching IFDIR chmod");
+                    assert_eq!(
+                        root.entry.node.info().mode,
+                        FileMode::IFDIR | FileMode::from_bits(0o755)
+                    );
+                },
+            )
+            .await;
+
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &reg_file,
+                Credentials::root(),
+                async |file_proxy| {
+                    // Even root must not change a node's IFMT or set unknown high bits.
+                    for invalid_mode in [
+                        (FileMode::IFBLK | FileMode::ALLOW_ALL).bits(),
+                        (FileMode::IFCHR | FileMode::ALLOW_ALL).bits(),
+                        (FileMode::IFDIR | FileMode::ALLOW_ALL).bits(),
+                        (FileMode::IFIFO | FileMode::ALLOW_ALL).bits(),
+                        (FileMode::IFSOCK | FileMode::ALLOW_ALL).bits(),
+                        0x8000_0644,
+                    ] {
+                        assert_eq!(
+                            update_file_attrs(
+                                file_proxy,
+                                &fio::MutableNodeAttributes {
+                                    mode: Some(invalid_mode),
+                                    ..Default::default()
+                                },
+                            )
+                            .await,
+                            Err(zx::Status::INVALID_ARGS),
+                            "expected INVALID_ARGS for mode {invalid_mode:#o}"
+                        );
+                    }
+                    assert_eq!(
+                        file_node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o644)
+                    );
+
+                    // Permission-only bits preserve IFMT.
+                    update_file_attrs(
+                        file_proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o600), ..Default::default() },
+                    )
+                    .await
+                    .expect("permission-only chmod");
+                    assert_eq!(
+                        file_node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o600)
+                    );
+
+                    // Matching IFMT bits also succeed.
+                    update_file_attrs(
+                        file_proxy,
+                        &fio::MutableNodeAttributes {
+                            mode: Some((FileMode::IFREG | FileMode::from_bits(0o640)).bits()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("matching IFMT chmod");
+                    assert_eq!(
+                        file_node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o640)
+                    );
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_clears_suid_sgid_and_enforces_no_exec_seal() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let node = root
+                .create_node(
+                    current_task,
+                    "suid_bin".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create suid_bin");
+            node.entry
+                .node
+                .chmod(
+                    current_task,
+                    &node.mount,
+                    FileMode::ISUID | FileMode::ISGID | FileMode::from_bits(0o755),
+                )
+                .expect("set suid/sgid");
+            assert_eq!(
+                node.entry.node.info().mode,
+                FileMode::IFREG | FileMode::ISUID | FileMode::ISGID | FileMode::from_bits(0o755)
+            );
+
+            let file =
+                node.open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR)).expect("open");
+
+            // Changing uid via UpdateAttributes (even as root) clears SUID and SGID bits.
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                Credentials::root(),
+                async |proxy| {
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            uid: Some(1000),
+                            gid: Some(2000),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("root chown");
+                },
+            )
+            .await;
+            assert_eq!(node.entry.node.info().uid, 1000);
+            assert_eq!(node.entry.node.info().gid, 2000);
+            assert_eq!(node.entry.node.info().mode, FileMode::IFREG | FileMode::from_bits(0o755));
+
+            // Owner without CAP_FSETID and not in gid 2000 cannot retain S_ISGID on chmod.
+            let owner_no_fsetid =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+            with_proxy::<fio::FileMarker, _>(current_task, &file, owner_no_fsetid, async |proxy| {
+                update_file_attrs(
+                    proxy,
+                    &fio::MutableNodeAttributes { mode: Some(0o2755), ..Default::default() },
+                )
+                .await
+                .expect("owner chmod");
+            })
+            .await;
+            assert_eq!(node.entry.node.info().mode, FileMode::IFREG | FileMode::from_bits(0o755));
+
+            // Owner with CAP_CHOWN (without CAP_FSETID) updating both gid from a member group
+            // (1000) to a non-member group (3000) and mode 0o2755 must strip S_ISGID against the
+            // post-chown gid.
+            node.entry
+                .node
+                .chown(current_task, &node.mount, None, Some(1000))
+                .expect("chown gid to 1000");
+            assert_eq!(node.entry.node.info().gid, 1000);
+            let owner_chown_no_fsetid = Arc::new(unprivileged_creds(1000, 1000, vec![], CAP_CHOWN));
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                owner_chown_no_fsetid,
+                async |proxy| {
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            gid: Some(3000),
+                            mode: Some(0o2755),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("owner combined chown+chmod");
+                },
+            )
+            .await;
+            assert_eq!(node.entry.node.info().gid, 3000);
+            assert_eq!(node.entry.node.info().mode, FileMode::IFREG | FileMode::from_bits(0o755));
+
+            // Owner with CAP_FSETID retains S_ISGID on chmod.
+            let owner_fsetid = Arc::new(unprivileged_creds(1000, 1000, vec![], CAP_FSETID));
+            with_proxy::<fio::FileMarker, _>(current_task, &file, owner_fsetid, async |proxy| {
+                update_file_attrs(
+                    proxy,
+                    &fio::MutableNodeAttributes { mode: Some(0o2755), ..Default::default() },
+                )
+                .await
+                .expect("owner fsetid chmod");
+            })
+            .await;
+            assert_eq!(
+                node.entry.node.info().mode,
+                FileMode::IFREG | FileMode::ISGID | FileMode::from_bits(0o755)
+            );
+
+            // SealFlags::NO_EXEC prevents adding execute bits via UpdateAttributes.
+            let memfd =
+                new_memfd(current_task, "noexec".into(), SealFlags::NO_EXEC, OpenFlags::RDWR)
+                    .expect("new_memfd");
+            memfd
+                .node()
+                .chmod(current_task, &memfd.name.mount, FileMode::from_bits(0o644))
+                .expect("chmod 0o644");
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &memfd,
+                Credentials::root(),
+                async |proxy| {
+                    assert_eq!(
+                        update_file_attrs(
+                            proxy,
+                            &fio::MutableNodeAttributes { mode: Some(0o755), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::ACCESS_DENIED)
+                    );
+                    assert_eq!(
+                        memfd.node().info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o644)
+                    );
+
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o600), ..Default::default() },
+                    )
+                    .await
+                    .expect("non-exec chmod on NO_EXEC memfd");
+                },
+            )
+            .await;
+            assert_eq!(memfd.node().info().mode, FileMode::IFREG | FileMode::from_bits(0o600));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_clears_security_capability_on_owner_change() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let node = root
+                .create_node(
+                    current_task,
+                    "cap_bin".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create cap_bin");
+            let file =
+                node.open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR)).expect("open");
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                Credentials::root(),
+                async |proxy| {
+                    // 1. uid/gid-only UpdateAttributes clears `security.capability`.
+                    set_security_capability(current_task, &node);
+                    assert!(!node.entry.node.has_no_privileges());
+                    assert!(has_security_capability(current_task, &node));
+
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes { uid: Some(1000), ..Default::default() },
+                    )
+                    .await
+                    .expect("uid-only chown");
+                    assert_eq!(node.entry.node.info().uid, 1000);
+                    assert!(!has_security_capability(current_task, &node));
+                    assert!(node.entry.node.has_no_privileges());
+
+                    // 2. Combined uid/gid + mode UpdateAttributes clears `security.capability` while
+                    //    applying the requested mode (including SUID).
+                    set_security_capability(current_task, &node);
+                    assert!(!node.entry.node.has_no_privileges());
+                    assert!(has_security_capability(current_task, &node));
+
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            gid: Some(2000),
+                            mode: Some(0o4755),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("combined gid + suid mode");
+                    assert_eq!(node.entry.node.info().gid, 2000);
+                    assert_eq!(
+                        node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::ISUID | FileMode::from_bits(0o755)
+                    );
+                    assert!(!has_security_capability(current_task, &node));
+                    assert!(!node.entry.node.has_no_privileges());
+
+                    // 3. Combined uid/gid + non-setid mode clears `security.capability` and restores
+                    //    the `has_no_privileges` fast path.
+                    set_security_capability(current_task, &node);
+                    assert!(has_security_capability(current_task, &node));
+
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            gid: Some(1000),
+                            mode: Some(0o755),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("combined gid + normal mode");
+                    assert_eq!(node.entry.node.info().gid, 1000);
+                    assert_eq!(
+                        node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o755)
+                    );
+                    assert!(!has_security_capability(current_task, &node));
+                    assert!(node.entry.node.has_no_privileges());
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_rejects_unsupported_and_invalid_fields() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let node = root
+                .create_node(
+                    current_task,
+                    "file".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create file");
+            let file =
+                node.open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR)).expect("open");
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                Credentials::root(),
+                async |proxy| {
+                    let orig_ctime = node.entry.node.info().time_status_change;
+
+                    // Unsupported attributes must return NOT_SUPPORTED and leave the node unchanged.
+                    for unsupported in [
+                        fio::MutableNodeAttributes {
+                            rdev: Some(DeviceId::new(1, 3).bits()),
+                            ..Default::default()
+                        },
+                        fio::MutableNodeAttributes { creation_time: Some(0), ..Default::default() },
+                        fio::MutableNodeAttributes { casefold: Some(true), ..Default::default() },
+                        fio::MutableNodeAttributes {
+                            selinux_context: Some(fio::SelinuxContext::Data(b"u:r:t:s0".to_vec())),
+                            ..Default::default()
+                        },
+                        fio::MutableNodeAttributes {
+                            encryption_policy: Some(fio::FscryptPolicy {
+                                key_identifier: [0u8; 16],
+                                flags: fio::FscryptPolicyFlags::empty(),
+                            }),
+                            ..Default::default()
+                        },
+                    ] {
+                        assert_eq!(
+                            update_file_attrs(proxy, &unsupported).await,
+                            Err(zx::Status::NOT_SUPPORTED),
+                            "expected NOT_SUPPORTED for {unsupported:?}"
+                        );
+                    }
+                    assert_eq!(node.entry.node.info().rdev, DeviceId::NONE);
+                    assert_eq!(node.entry.node.info().time_status_change, orig_ctime);
+
+                    // Mixing a supported field with an unsupported field must fail atomically with
+                    // NOT_SUPPORTED without mutating the supported field.
+                    assert_eq!(
+                        update_file_attrs(
+                            proxy,
+                            &fio::MutableNodeAttributes {
+                                mode: Some(0o600),
+                                creation_time: Some(0),
+                                ..Default::default()
+                            },
+                        )
+                        .await,
+                        Err(zx::Status::NOT_SUPPORTED)
+                    );
+                    assert_eq!(
+                        node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o644)
+                    );
+                    assert_eq!(node.entry.node.info().time_status_change, orig_ctime);
+
+                    // Out-of-range timestamps and INVALID_UID/INVALID_GID (`u32::MAX`) must return
+                    // INVALID_ARGS without mutating node attributes.
+                    for invalid in [
+                        fio::MutableNodeAttributes {
+                            modification_time: Some(u64::MAX),
+                            ..Default::default()
+                        },
+                        fio::MutableNodeAttributes {
+                            access_time: Some(u64::MAX),
+                            ..Default::default()
+                        },
+                        fio::MutableNodeAttributes {
+                            uid: Some(u32::MAX),
+                            mode: Some(0o600),
+                            ..Default::default()
+                        },
+                        fio::MutableNodeAttributes {
+                            gid: Some(u32::MAX),
+                            mode: Some(0o600),
+                            ..Default::default()
+                        },
+                    ] {
+                        assert_eq!(
+                            update_file_attrs(proxy, &invalid).await,
+                            Err(zx::Status::INVALID_ARGS),
+                            "expected INVALID_ARGS for {invalid:?}"
+                        );
+                    }
+                    {
+                        let info = node.entry.node.info();
+                        assert_eq!(info.uid, 0);
+                        assert_eq!(info.gid, 0);
+                        assert_eq!(info.mode, FileMode::IFREG | FileMode::from_bits(0o644));
+                        assert_eq!(info.time_status_change, orig_ctime);
+                    }
+
+                    // Valid access_time and modification_time succeed and are readable via
+                    // GetAttributes.
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            access_time: Some(1234),
+                            modification_time: Some(5678),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("valid timestamp update");
+                    let (mutable, immutable) = proxy
+                        .get_attributes(
+                            fio::NodeAttributesQuery::ACCESS_TIME
+                                | fio::NodeAttributesQuery::MODIFICATION_TIME
+                                | fio::NodeAttributesQuery::CHANGE_TIME
+                                | fio::NodeAttributesQuery::CREATION_TIME,
+                        )
+                        .await
+                        .expect("get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("get_attributes");
+                    assert_eq!(mutable.access_time, Some(1234));
+                    assert_eq!(mutable.modification_time, Some(5678));
+                    assert_eq!(mutable.creation_time, None);
+                    assert!(immutable.change_time.is_some());
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_enforces_selinux_setattr() {
+        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            let kernel = current_task.kernel();
+            let mut inotify_events = register_notify_hook(&kernel);
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let node = root
+                .create_node(
+                    current_task,
+                    "selinux_file".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create selinux_file");
+            node.entry
+                .node
+                .chown(current_task, &node.mount, Some(1000), Some(1000))
+                .expect("chown selinux_file");
+            set_security_capability(current_task, &node);
+            assert!(has_security_capability(current_task, &node));
+
+            let dir_node = root
+                .create_node(
+                    current_task,
+                    "selinux_dir".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create selinux_dir");
+            dir_node
+                .entry
+                .node
+                .chown(current_task, &dir_node.mount, Some(1000), Some(1000))
+                .expect("chown selinux_dir");
+
+            let file =
+                node.open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR)).expect("open");
+            let watch_key = WeakKey::from(&file);
+            node.entry.node.ensure_watchers().add(
+                InotifyMask::ALL_EVENTS,
+                WdNumber::from_raw(1),
+                watch_key.clone(),
+            );
+
+            let dir_file = dir_node
+                .open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR))
+                .expect("open dir");
+            let dir_watch_key = WeakKey::from(&dir_file);
+            dir_node.entry.node.ensure_watchers().add(
+                InotifyMask::ALL_EVENTS,
+                WdNumber::from_raw(2),
+                dir_watch_key.clone(),
+            );
+
+            let owner_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                owner_creds.clone(),
+                async |proxy| {
+                    // Load a policy that does not grant `setattr` to `kernel_t` on
+                    // `unlabeled_file_t`.
+                    let policy_bytes = include_bytes!(
+                        "../../../lib/selinux/testdata/micro_policies/hooks_tests_policy"
+                    )
+                    .to_vec();
+                    security_server.set_enforcing(true);
+                    security::selinuxfs_load_policy(current_task, policy_bytes)
+                        .expect("load policy");
+
+                    // In enforcing mode, a no-op UpdateAttributes passing the current uid must be
+                    // denied, must not strip `security.capability`, and must not emit
+                    // `InotifyMask::ATTRIB`.
+                    assert_eq!(
+                        update_file_attrs(
+                            proxy,
+                            &fio::MutableNodeAttributes { uid: Some(1000), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::ACCESS_DENIED)
+                    );
+                    assert!(has_security_capability(current_task, &node));
+                    assert!(inotify_events.try_recv().is_err());
+
+                    // A no-op mode update and a real mode change must also be denied without
+                    // inotify.
+                    assert_eq!(
+                        update_file_attrs(
+                            proxy,
+                            &fio::MutableNodeAttributes { mode: Some(0o644), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::ACCESS_DENIED)
+                    );
+                    assert_eq!(
+                        update_file_attrs(
+                            proxy,
+                            &fio::MutableNodeAttributes { mode: Some(0o600), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::ACCESS_DENIED)
+                    );
+                    assert_eq!(
+                        node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o644)
+                    );
+                    assert!(has_security_capability(current_task, &node));
+                    assert!(inotify_events.try_recv().is_err());
+
+                    // In permissive mode, the no-op owner update succeeds, strips
+                    // `security.capability`, and emits `InotifyMask::ATTRIB`, and chmod succeeds.
+                    security_server.set_enforcing(false);
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes { uid: Some(1000), ..Default::default() },
+                    )
+                    .await
+                    .expect("permissive no-op uid update");
+                    assert!(!has_security_capability(current_task, &node));
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
+
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o600), ..Default::default() },
+                    )
+                    .await
+                    .expect("permissive mode update");
+                    assert_eq!(
+                        node.entry.node.info().mode,
+                        FileMode::IFREG | FileMode::from_bits(0o600)
+                    );
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
+                },
+            )
+            .await;
+
+            // Directory `UpdateAttributes` must enforce SELinux `setattr` identically.
+            with_proxy::<fio::DirectoryMarker, _>(
+                current_task,
+                &dir_file,
+                owner_creds,
+                async |dir_proxy| {
+                    // Synchronize while permissive so `handle_file` completes its initial open
+                    // before switching back to enforcing mode.
+                    dir_proxy
+                        .get_attributes(fio::NodeAttributesQuery::MODE)
+                        .await
+                        .expect("sync dir get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("sync dir get_attributes");
+
+                    security_server.set_enforcing(true);
+                    assert_eq!(
+                        update_dir_attrs(
+                            dir_proxy,
+                            &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::ACCESS_DENIED)
+                    );
+                    assert_eq!(
+                        dir_node.entry.node.info().mode,
+                        FileMode::IFDIR | FileMode::from_bits(0o755)
+                    );
+                    assert!(inotify_events.try_recv().is_err());
+
+                    security_server.set_enforcing(false);
+                    update_dir_attrs(
+                        dir_proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+                    )
+                    .await
+                    .expect("permissive dir mode update");
+                    assert_eq!(
+                        dir_node.entry.node.info().mode,
+                        FileMode::IFDIR | FileMode::from_bits(0o700)
+                    );
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
+                },
+            )
+            .await;
+
+            dir_node.entry.node.ensure_watchers().remove(&dir_watch_key);
+            node.entry.node.ensure_watchers().remove(&watch_key);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn update_attributes_emits_inotify_and_propagates_fs_errors() {
+        spawn_kernel_and_run(async |current_task| {
+            struct TrackingAttrsNodeOps {
+                update_error: Arc<AtomicU32>,
+            }
+
+            impl FsNodeOps for TrackingAttrsNodeOps {
+                fs_node_impl_not_dir!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(DummyFileOps))
+                }
+
+                fn update_attributes(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _info: &FsNodeInfo,
+                    _has: FsNodeAttrFlags,
+                    _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+                ) -> Result<(), Errno> {
+                    match self.update_error.load(Ordering::Relaxed) {
+                        0 => Ok(()),
+                        code if code == uapi::EIO => error!(EIO),
+                        code if code == uapi::ENOSPC => error!(ENOSPC),
+                        _ => error!(EINVAL),
+                    }
+                }
+            }
+
+            let kernel = current_task.kernel();
+            let mut inotify_events = register_notify_hook(&kernel);
+            let fs = TmpFs::new_fs(&kernel);
+
+            let update_error = Arc::new(AtomicU32::new(0));
+            let ino = fs.allocate_ino();
+            let info = FsNodeInfo::new(
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                current_task.current_fscred(),
+            );
+            let node = fs.create_node(
+                ino,
+                TrackingAttrsNodeOps { update_error: update_error.clone() },
+                info,
+            );
+            let dir_entry = DirEntry::new(node.clone(), None, "tracked".into());
+            let name = NamespaceNode::new_anonymous(dir_entry);
+            let file =
+                name.open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR)).expect("open");
+            let watch_key = WeakKey::from(&file);
+            node.ensure_watchers().add(
+                InotifyMask::ALL_EVENTS,
+                WdNumber::from_raw(1),
+                watch_key.clone(),
+            );
+
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                Credentials::root(),
+                async |proxy| {
+                    // Empty attribute update emits no inotify event.
+                    update_file_attrs(proxy, &fio::MutableNodeAttributes::default())
+                        .await
+                        .expect("empty update");
+                    assert!(inotify_events.try_recv().is_err());
+
+                    // access_time-only emits ACCESS; modification_time-only emits MODIFY; both emit
+                    // ATTRIB.
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            access_time: Some(100),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("atime update");
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ACCESS));
+
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            modification_time: Some(200),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("mtime update");
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::MODIFY));
+
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            access_time: Some(300),
+                            modification_time: Some(400),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("atime + mtime update");
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
+
+                    // Combined chown + chmod emits ATTRIB.
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            uid: Some(1000),
+                            gid: Some(1000),
+                            mode: Some(0o600),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("combined chown + chmod");
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
+                    assert!(inotify_events.try_recv().is_err());
+
+                    // Combining uid/gid/mode with a single timestamp emits ATTRIB and the
+                    // corresponding ACCESS/MODIFY event separately.
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            mode: Some(0o600),
+                            access_time: Some(500),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("mode + atime update");
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ACCESS));
+                    assert!(inotify_events.try_recv().is_err());
+
+                    update_file_attrs(
+                        proxy,
+                        &fio::MutableNodeAttributes {
+                            uid: Some(1000),
+                            modification_time: Some(600),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("uid + mtime update");
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
+                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::MODIFY));
+                    assert!(inotify_events.try_recv().is_err());
+
+                    // Backing `FsNodeOps::update_attributes` errors propagate to the FIDL caller, leave
+                    // node metadata unchanged, and do not emit inotify events.
+                    update_error.store(uapi::EIO, Ordering::Relaxed);
+                    assert_eq!(
+                        update_file_attrs(
+                            proxy,
+                            &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::IO)
+                    );
+                    assert_eq!(node.info().mode, FileMode::IFREG | FileMode::from_bits(0o600));
+                    assert!(inotify_events.try_recv().is_err());
+
+                    update_error.store(uapi::ENOSPC, Ordering::Relaxed);
+                    assert_eq!(
+                        update_file_attrs(
+                            proxy,
+                            &fio::MutableNodeAttributes { uid: Some(2000), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::NO_SPACE)
+                    );
+                    assert_eq!(node.info().uid, 1000);
+                    assert!(inotify_events.try_recv().is_err());
+                },
+            )
+            .await;
+
+            node.ensure_watchers().remove(&watch_key);
+        })
+        .await;
     }
 
     #[::fuchsia::test]
