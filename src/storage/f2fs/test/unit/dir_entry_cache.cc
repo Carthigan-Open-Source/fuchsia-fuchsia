@@ -20,7 +20,7 @@ TEST_F(DirEntryCacheTest, Basic) {
 
   // Create children
   for (auto &child : child_set) {
-    FileTester::CreateChild(root().get(), S_IFDIR, child.c_str());
+    root().CreateChild(S_IFDIR, child.c_str());
   }
 
   // Check if all children exist on the cache
@@ -29,7 +29,7 @@ TEST_F(DirEntryCacheTest, Basic) {
   }
 
   // Remove "bravo"
-  FileTester::DeleteChild(root().get(), "bravo");
+  root().DeleteDir("bravo");
   child_set.erase("bravo");
 
   // Check if "bravo" is not exist on the cache
@@ -43,33 +43,33 @@ TEST_F(DirEntryCacheTest, Basic) {
 
 TEST_F(DirEntryCacheTest, SubDirectory) {
   // Create "alpha"
-  FileTester::CreateChild(root().get(), S_IFDIR, "alpha");
+  root().CreateChild(S_IFDIR, "alpha");
   TestDir child_dir = root().OpenDir("alpha");
   ASSERT_TRUE(child_dir);
   ASSERT_TRUE(root()->GetDirEntryCache().IsElementInCache("alpha"));
 
   // Create "alpha/bravo"
-  FileTester::CreateChild(child_dir.get(), S_IFDIR, "bravo");
+  child_dir.CreateChild(S_IFDIR, "bravo");
   ASSERT_TRUE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Delete "alpha/bravo"
-  FileTester::DeleteChild(child_dir.get(), "bravo");
+  child_dir.DeleteDir("bravo");
   ASSERT_FALSE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Delete "alpha"
   child_dir.Close();
-  FileTester::DeleteChild(root().get(), "alpha");
+  root().DeleteDir("alpha");
   ASSERT_FALSE(root()->GetDirEntryCache().IsElementInCache("alpha"));
 
   // Create "alpha", and check if "alpha/bravo" is not exist
-  FileTester::CreateChild(root().get(), S_IFDIR, "alpha");
+  root().CreateChild(S_IFDIR, "alpha");
   ASSERT_TRUE(root()->GetDirEntryCache().IsElementInCache("alpha"));
   child_dir = root().OpenDir("alpha");
   ASSERT_TRUE(child_dir);
   ASSERT_FALSE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Create "alpha/bravo", move "alpha" to "charlie", and check if "charlie/bravo" is exist
-  FileTester::CreateChild(child_dir.get(), S_IFDIR, "bravo");
+  child_dir.CreateChild(S_IFDIR, "bravo");
   child_dir.Close();
   ASSERT_EQ(root()->Rename(fbl::RefPtr<Dir>(root().get()), "alpha", "charlie", true, true), ZX_OK);
   child_dir = root().OpenDir("charlie");
@@ -83,7 +83,7 @@ TEST_F(DirEntryCacheTest, CacheDataValidation) {
   // Create children
   for (uint32_t i = 0; i < nr_child; ++i) {
     std::string child = std::to_string(i);
-    FileTester::CreateChild(root().get(), S_IFDIR, child);
+    root().CreateChild(S_IFDIR, child);
     ASSERT_TRUE(root()->GetDirEntryCache().IsElementInCache(child));
   }
 

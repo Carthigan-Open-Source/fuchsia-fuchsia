@@ -94,6 +94,7 @@ fuchsia_unittest_component("f2fs-gc-unittest") {
 test("f2fs_large_volume_unit") {
   sources = [
     "unit/large_volume.cc",
+    "unit/test_env.cc",
     "unit/unit_lib.cc",
   ]
   public = [ "unit/unit_lib.h" ]

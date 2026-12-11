@@ -138,4 +138,185 @@ TestDir TestDir::OpenDir(std::string_view name) const {
   return TestDir(fbl::RefPtr<Dir>::Downcast(OpenChild(*get(), name, true)));
 }
 
+TestFile F2fsTestEnv::CreateFileWithoutParent() TA_NO_THREAD_SAFETY_ANALYSIS {
+  zx::result nid = fs().GetNodeManager().AllocNid();
+  EXPECT_TRUE(nid.is_ok()) << nid.status_string();
+  if (nid.is_error()) {
+    return {};
+  }
+  fbl::RefPtr<File> file = fbl::MakeRefCounted<File>(&fs(), *nid, static_cast<umode_t>(S_IFREG));
+  file->ClearFlag(InodeInfoFlag::kNewInode);
+  EXPECT_EQ(file->Open(nullptr), ZX_OK);
+  fs().GetVCache().Add(file.get());
+  file->ClearLinkCount();
+  file->SetOrphan();
+  return TestFile(std::move(file));
+}
+
+zx_status_t TestFile::Write(const void *data, size_t len, size_t offset, size_t *out_actual) {
+  ZX_ASSERT(get());
+  zx::result<zx::stream> stream = get()->CreateStream(ZX_STREAM_MODE_WRITE);
+  if (stream.is_error()) {
+    return stream.error_value();
+  }
+  // Since zx_iovec_t::buffer is not a const type, we make a copied buffer and use it.
+  auto copied = std::make_unique<uint8_t[]>(len);
+  std::memcpy(copied.get(), data, len);
+  zx_iovec_t iov = {
+      .buffer = copied.get(),
+      .capacity = len,
+  };
+  return stream->writev_at(0, offset, &iov, 1, out_actual);
+}
+
+zx_status_t TestFile::Read(void *data, size_t len, size_t offset, size_t *out_actual) {
+  ZX_ASSERT(get());
+  zx::result<zx::stream> stream = get()->CreateStream(ZX_STREAM_MODE_READ);
+  if (stream.is_error()) {
+    return stream.error_value();
+  }
+  zx_iovec_t iov = {
+      .buffer = data,
+      .capacity = len,
+  };
+  return stream->readv_at(0, offset, &iov, 1, out_actual);
+}
+
+void TestFile::Append(const void *data, size_t len) {
+  ZX_ASSERT(get());
+  size_t actual = 0;
+  ASSERT_EQ(Write(data, len, get()->GetSize(), &actual), ZX_OK);
+  ASSERT_EQ(actual, len);
+}
+
+void TestFile::ReadAt(void *data, size_t len, size_t offset) {
+  size_t actual = 0;
+  ASSERT_EQ(Read(data, len, offset, &actual), ZX_OK);
+  ASSERT_EQ(actual, len);
+}
+
+void TestFile::AppendInline(const void *data, size_t len) TA_NO_THREAD_SAFETY_ANALYSIS {
+  ZX_ASSERT(get());
+  File &file = *get();
+  const size_t offset = file.GetSize();
+  if (!file.TestFlag(InodeInfoFlag::kInlineData) || offset + len >= file.MaxInlineData()) {
+    return;
+  }
+
+  LockedPage inline_page;
+  ASSERT_EQ(file.fs()->GetNodeManager().GetNodePage(file.Ino(), &inline_page), ZX_OK);
+  inline_page.WaitOnWriteback();
+  inline_page->Write(data, file.InlineDataOffset() + offset, len);
+
+  file.SetFlag(InodeInfoFlag::kDataExist);
+  inline_page.SetDirty();
+
+  file.SetTime<Timestamps::ModificationTime>();
+  file.SetDirty();
+  file.SetSize(std::max(file.GetSize(), offset + len));
+}
+
+void TestDir::CreateChild(umode_t mode, std::string_view name) const {
+  ZX_ASSERT(get());
+  zx::result child = get()->CreateWithMode(name, mode);
+  ASSERT_TRUE(child.is_ok()) << child.status_string();
+  ASSERT_EQ(child->Close(), ZX_OK);
+}
+
+void TestDir::DeleteFile(std::string_view name) const {
+  ZX_ASSERT(get());
+  ASSERT_EQ(get()->Unlink(name, false), ZX_OK);
+}
+
+void TestDir::DeleteDir(std::string_view name) const {
+  ZX_ASSERT(get());
+  ASSERT_EQ(get()->Unlink(name, true), ZX_OK);
+}
+
+void TestDir::CheckChildren(std::unordered_set<std::string> children) const {
+  ZX_ASSERT(get());
+  children.insert(".");
+
+  fs::VdirCookie cookie;
+  uint8_t buf[kBlockSize];
+  size_t len;
+
+  ASSERT_EQ(get()->Readdir(&cookie, buf, sizeof(buf), &len), ZX_OK);
+
+  uint8_t *buf_ptr = buf;
+
+  while (len > 0 && buf_ptr < buf + kBlockSize) {
+    auto entry = reinterpret_cast<const fs::DirectoryEntry *>(buf_ptr);
+    size_t entry_size = entry->name_length + sizeof(fs::DirectoryEntry);
+
+    std::string_view entry_name(entry->name, entry->name_length);
+    auto iter = children.begin();
+    for (; iter != children.end(); ++iter) {
+      if (entry_name == *iter) {
+        break;
+      }
+    }
+
+    ASSERT_NE(iter, children.end());
+    children.erase(iter);
+
+    buf_ptr += entry_size;
+    len -= entry_size;
+  }
+
+  ASSERT_TRUE(children.empty());
+}
+
+void TestDir::CheckChildrenInBlock(uint64_t bidx, std::unordered_set<std::string> children) const {
+  ZX_ASSERT(get());
+  if (bidx == 0) {
+    children.insert(".");
+    children.insert("..");
+  }
+
+  if (children.empty()) {
+    ASSERT_EQ(get()->FindDataPage(bidx).status_value(), ZX_ERR_NOT_FOUND);
+    return;
+  }
+
+  auto page_or = get()->FindDataPage(bidx);
+  ZX_ASSERT(page_or.is_ok());
+  DentryBlock *dentry_blk = page_or->GetAddress<DentryBlock>();
+  PageBitmap dentry_bitmap(dentry_blk->dentry_bitmap, kNrDentryInBlock);
+
+  size_t bit_pos = 0;
+  while ((bit_pos = dentry_bitmap.FindNextBit(bit_pos)) < kNrDentryInBlock) {
+    DirEntry *de = &dentry_blk->dentry[bit_pos];
+    uint32_t slots = (LeToCpu(de->name_len) + kNameLen - 1) / kNameLen;
+
+    std::string_view dir_entry_name(reinterpret_cast<char *>(dentry_blk->filename[bit_pos]),
+                                    LeToCpu(de->name_len));
+    auto iter = children.begin();
+    for (; iter != children.end(); ++iter) {
+      if (dir_entry_name == *iter) {
+        break;
+      }
+    }
+
+    ASSERT_NE(iter, children.end());
+    children.erase(iter);
+
+    bit_pos += slots;
+  }
+
+  ASSERT_TRUE(children.empty());
+}
+
+void TestDir::CheckInline() const {
+  ZX_ASSERT(get());
+  ASSERT_TRUE(get()->TestFlag(InodeInfoFlag::kInlineDentry));
+  ASSERT_EQ(get()->GetSize(), get()->MaxInlineData());
+}
+
+void TestDir::CheckNotInline() const {
+  ZX_ASSERT(get());
+  ASSERT_FALSE(get()->TestFlag(InodeInfoFlag::kInlineDentry));
+  ASSERT_GT(get()->GetSize(), get()->MaxInlineData());
+}
+
 }  // namespace f2fs

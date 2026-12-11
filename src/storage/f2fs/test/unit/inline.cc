@@ -26,7 +26,7 @@ TEST(InlineDirTest, InlineDirCreation) {
   constexpr std::string_view kInlineDirName = "inline";
   TestDir inline_dir = env.root().CreateDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
-  FileTester::CheckInlineDir(inline_dir.get());
+  inline_dir.CheckInline();
   inline_dir.Close();
 
   // Disable inline dir option
@@ -37,12 +37,12 @@ TEST(InlineDirTest, InlineDirCreation) {
   // Check if existing inline dir is still inline regardless of mount option
   inline_dir = env.root().OpenDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
-  FileTester::CheckInlineDir(inline_dir.get());
+  inline_dir.CheckInline();
 
   // However, newly created dir should be non-inline
   TestDir non_inline_dir = env.root().CreateDir("noninline");
   ASSERT_TRUE(non_inline_dir);
-  FileTester::CheckNonInlineDir(non_inline_dir.get());
+  non_inline_dir.CheckNotInline();
 }
 
 TEST(InlineDirTest, InlineDirConvert) {
@@ -60,11 +60,11 @@ TEST(InlineDirTest, InlineDirConvert) {
   // Since two dentry slots are already allocated for "." and "..", decrease 2 from kNrInlineDentry
   for (; child_count < inline_dir->MaxInlineDentry() - 2; ++child_count) {
     umode_t mode = child_count % 2 == 0 ? S_IFDIR : S_IFREG;
-    FileTester::CreateChild(inline_dir.get(), mode, std::to_string(child_count));
+    inline_dir.CreateChild(mode, std::to_string(child_count));
   }
 
   // It should be inline
-  FileTester::CheckInlineDir(inline_dir.get());
+  inline_dir.CheckInline();
   inline_dir.Close();
 
   // Disable inline dir option
@@ -75,13 +75,13 @@ TEST(InlineDirTest, InlineDirConvert) {
   // Check if existing inline dir is still inline regardless of mount option
   inline_dir = env.root().OpenDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
-  FileTester::CheckInlineDir(inline_dir.get());
+  inline_dir.CheckInline();
 
   // If one more dentry is added, it should be converted to non-inline dir
   umode_t mode = child_count % 2 == 0 ? S_IFDIR : S_IFREG;
-  FileTester::CreateChild(inline_dir.get(), mode, std::to_string(child_count));
+  inline_dir.CreateChild(mode, std::to_string(child_count));
 
-  FileTester::CheckNonInlineDir(inline_dir.get());
+  inline_dir.CheckNotInline();
 }
 
 TEST(InlineDirTest, InlineDentryOps) {
@@ -96,48 +96,48 @@ TEST(InlineDirTest, InlineDentryOps) {
   std::unordered_set<std::string> child_set = {"a", "b", "c", "d", "e"};
 
   for (auto iter : child_set) {
-    FileTester::CreateChild(inline_dir.get(), S_IFDIR, iter);
+    inline_dir.CreateChild(S_IFDIR, iter);
   }
-  FileTester::CheckChildrenFromReaddir(inline_dir.get(), child_set);
+  inline_dir.CheckChildren(child_set);
 
   // remove "b" and "d"
   ASSERT_EQ(inline_dir->Unlink("b", true), ZX_OK);
   child_set.erase("b");
   ASSERT_EQ(inline_dir->Unlink("d", true), ZX_OK);
   child_set.erase("d");
-  FileTester::CheckChildrenFromReaddir(inline_dir.get(), child_set);
+  inline_dir.CheckChildren(child_set);
 
   // create "f" and "g"
-  FileTester::CreateChild(inline_dir.get(), S_IFDIR, "f");
+  inline_dir.CreateChild(S_IFDIR, "f");
   child_set.insert("f");
-  FileTester::CreateChild(inline_dir.get(), S_IFDIR, "g");
+  inline_dir.CreateChild(S_IFDIR, "g");
   child_set.insert("g");
-  FileTester::CheckChildrenFromReaddir(inline_dir.get(), child_set);
+  inline_dir.CheckChildren(child_set);
 
   // rename "g" to "h"
   ASSERT_EQ(inline_dir->Rename(fbl::RefPtr<Dir>(inline_dir.get()), "g", "h", true, true), ZX_OK);
   child_set.erase("g");
   child_set.insert("h");
-  FileTester::CheckChildrenFromReaddir(inline_dir.get(), child_set);
+  inline_dir.CheckChildren(child_set);
 
   // fill all inline dentry slots
   auto child_count = child_set.size();
   for (; child_count < inline_dir->MaxInlineDentry() - 2; ++child_count) {
-    FileTester::CreateChild(inline_dir.get(), S_IFDIR, std::to_string(child_count));
+    inline_dir.CreateChild(S_IFDIR, std::to_string(child_count));
     child_set.insert(std::to_string(child_count));
   }
-  FileTester::CheckChildrenFromReaddir(inline_dir.get(), child_set);
+  inline_dir.CheckChildren(child_set);
 
   // It should be inline
-  FileTester::CheckInlineDir(inline_dir.get());
+  inline_dir.CheckInline();
 
   // one more entry
-  FileTester::CreateChild(inline_dir.get(), S_IFDIR, std::to_string(child_count));
+  inline_dir.CreateChild(S_IFDIR, std::to_string(child_count));
   child_set.insert(std::to_string(child_count));
-  FileTester::CheckChildrenFromReaddir(inline_dir.get(), child_set);
+  inline_dir.CheckChildren(child_set);
 
   // It should be non inline
-  FileTester::CheckNonInlineDir(inline_dir.get());
+  inline_dir.CheckNotInline();
   inline_dir.Close();
 
   // Check dentry after remount
@@ -145,8 +145,8 @@ TEST(InlineDirTest, InlineDentryOps) {
 
   inline_dir = env.root().OpenDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
-  FileTester::CheckNonInlineDir(inline_dir.get());
-  FileTester::CheckChildrenFromReaddir(inline_dir.get(), child_set);
+  inline_dir.CheckNotInline();
+  inline_dir.CheckChildren(child_set);
 }
 
 TEST(InlineDirTest, NestedInlineDirectories) {
@@ -162,7 +162,7 @@ TEST(InlineDirTest, NestedInlineDirectories) {
   ASSERT_TRUE(child_file);
 
   char data[] = "Hello, world!";
-  FileTester::AppendToFile(child_file.get(), data, sizeof(data));
+  child_file.Append(data, sizeof(data));
 }
 
 TEST(InlineDirTest, InlineDirPino) {
@@ -229,7 +229,7 @@ TEST(InlineDataTest, InlineRegFileTruncate) {
   ASSERT_TRUE(inline_file);
 
   inline_file->SetFlag(InodeInfoFlag::kInlineData);
-  FileTester::CheckInlineFile(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
 
   // Write until entire inline data space is written
   size_t target_size = inline_file->MaxInlineData() - 1;
@@ -241,14 +241,14 @@ TEST(InlineDataTest, InlineRegFileTruncate) {
     w_buf[i] = static_cast<char>(rand());
   }
 
-  FileTester::AppendToInline(inline_file.get(), w_buf, target_size);
-  FileTester::CheckInlineFile(inline_file.get());
+  inline_file.AppendInline(w_buf, target_size);
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), target_size);
 
   // Truncate to reduced size, then verify
   target_size = inline_file->MaxInlineData() / 2;
   ASSERT_EQ(inline_file->Truncate(target_size), ZX_OK);
-  FileTester::CheckInlineFile(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), target_size);
 
   // Truncate to original size, then verify
@@ -259,17 +259,17 @@ TEST(InlineDataTest, InlineRegFileTruncate) {
   }
 
   ASSERT_EQ(inline_file->Truncate(target_size), ZX_OK);
-  FileTester::CheckInlineFile(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), target_size);
 
   // Truncate to more than inline data size, then verify
   target_size = kBlockSize;
 
   ASSERT_EQ(inline_file->Truncate(kBlockSize), ZX_OK);
-  FileTester::CheckNonInlineFile(inline_file.get());
+  ASSERT_FALSE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), target_size);
 
-  FileTester::ReadFromFile(inline_file.get(), r_buf, target_size, 0);
+  inline_file.ReadAt(r_buf, target_size, 0);
   ASSERT_EQ(memcmp(r_buf, w_buf, target_size), 0);
   inline_file.Close();
 
@@ -278,10 +278,10 @@ TEST(InlineDataTest, InlineRegFileTruncate) {
 
   inline_file = env.root().OpenFile(kInlineFileName);
   ASSERT_TRUE(inline_file);
-  FileTester::CheckNonInlineFile(inline_file.get());
+  ASSERT_FALSE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), target_size);
 
-  FileTester::ReadFromFile(inline_file.get(), r_buf, target_size, 0);
+  inline_file.ReadAt(r_buf, target_size, 0);
   ASSERT_EQ(memcmp(r_buf, w_buf, target_size), 0);
 }
 
@@ -294,34 +294,34 @@ TEST(InlineDataTest, DataExistFlag) {
   ASSERT_TRUE(inline_file);
 
   inline_file->SetFlag(InodeInfoFlag::kInlineData);
-  FileTester::CheckInlineFile(inline_file.get());
-  FileTester::CheckDataExistFlagUnset(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
+  ASSERT_FALSE(inline_file->TestFlag(InodeInfoFlag::kDataExist));
 
   // Write some data, then check if kDataExist flag is set
   constexpr std::string_view data_string = "hello";
 
-  FileTester::AppendToInline(inline_file.get(), data_string.data(), data_string.size());
-  FileTester::CheckInlineFile(inline_file.get());
+  inline_file.AppendInline(data_string.data(), data_string.size());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), data_string.size());
-  FileTester::CheckDataExistFlagSet(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kDataExist));
 
   // Truncate to non-zero size, then check if kDataExist flag is set
   ASSERT_EQ(inline_file->Truncate(data_string.size() / 2), ZX_OK);
-  FileTester::CheckInlineFile(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), data_string.size() / 2);
-  FileTester::CheckDataExistFlagSet(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kDataExist));
 
   // Truncate to zero size, then check if kDataExist flag is unset
   ASSERT_EQ(inline_file->Truncate(0), ZX_OK);
-  FileTester::CheckInlineFile(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), 0UL);
-  FileTester::CheckDataExistFlagUnset(inline_file.get());
+  ASSERT_FALSE(inline_file->TestFlag(InodeInfoFlag::kDataExist));
 
   // Write data again, then check if kDataExist flag is set
-  FileTester::AppendToInline(inline_file.get(), data_string.data(), data_string.size());
-  FileTester::CheckInlineFile(inline_file.get());
+  inline_file.AppendInline(data_string.data(), data_string.size());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
   ASSERT_EQ(inline_file->GetSize(), data_string.size());
-  FileTester::CheckDataExistFlagSet(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kDataExist));
   inline_file.Close();
 
   // Remount and check if KDataExist flag is still set
@@ -329,8 +329,8 @@ TEST(InlineDataTest, DataExistFlag) {
 
   inline_file = env.root().OpenFile(kInlineFileName);
   ASSERT_TRUE(inline_file);
-  FileTester::CheckInlineFile(inline_file.get());
-  FileTester::CheckDataExistFlagSet(inline_file.get());
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kInlineData));
+  ASSERT_TRUE(inline_file->TestFlag(InodeInfoFlag::kDataExist));
 }
 
 TEST(InlineXattrTest, InlineXattr) {
@@ -342,7 +342,7 @@ TEST(InlineXattrTest, InlineXattr) {
   TestFile test_file = env.root().CreateFile(kFileName);
   ASSERT_TRUE(test_file);
 
-  FileTester::CheckInlineXattr(test_file.get());
+  ASSERT_TRUE(test_file->TestFlag(InodeInfoFlag::kInlineXattr));
 
   // Set xattr
   constexpr uint8_t kNameLen = 4;
@@ -397,7 +397,7 @@ TEST(InlineXattrTest, InlineXattr) {
 
   test_file = env.root().OpenFile(kFileName);
   ASSERT_TRUE(test_file);
-  FileTester::CheckInlineXattr(test_file.get());
+  ASSERT_TRUE(test_file->TestFlag(InodeInfoFlag::kInlineXattr));
 
   // Get and verify
   for (auto &xattr : xattrs) {

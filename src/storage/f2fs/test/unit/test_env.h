@@ -9,7 +9,9 @@
 #include <lib/async-loop/default.h>
 
 #include <memory>
+#include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -58,6 +60,17 @@ class OpenVnode {
 class TestFile : public OpenVnode<File> {
  public:
   using OpenVnode<File>::OpenVnode;
+
+  // They write or read through a stream of the file, and return the status.
+  zx_status_t Write(const void *data, size_t len, size_t offset, size_t *out_actual);
+  zx_status_t Read(void *data, size_t len, size_t offset, size_t *out_actual);
+  // It writes |data| at the end of the file, and expects that the whole |data| is written.
+  void Append(const void *data, size_t len);
+  // It reads |len| bytes from |offset|, and expects that all of them are read.
+  void ReadAt(void *data, size_t len, size_t offset);
+  // It writes |data| at the end of the inline data of the file. It does nothing unless the file
+  // keeps inline data and has room for |data|.
+  void AppendInline(const void *data, size_t len);
 };
 
 // An open directory.
@@ -72,6 +85,20 @@ class TestDir : public OpenVnode<Dir> {
   // directory for OpenDir().
   TestFile OpenFile(std::string_view name) const;
   TestDir OpenDir(std::string_view name) const;
+
+  // It creates |name| whose type is |mode|, S_IFREG or S_IFDIR, and closes it.
+  void CreateChild(umode_t mode, std::string_view name) const;
+  // They delete |name|. DeleteDir() expects that |name| is a directory.
+  void DeleteFile(std::string_view name) const;
+  void DeleteDir(std::string_view name) const;
+
+  // It expects that Readdir() gives |children| and ".".
+  void CheckChildren(std::unordered_set<std::string> children) const;
+  // It expects that the dentry block |bidx| has |children|.
+  void CheckChildrenInBlock(uint64_t bidx, std::unordered_set<std::string> children) const;
+  // They expect that the directory keeps its entries in its inode, or in dentry blocks.
+  void CheckInline() const;
+  void CheckNotInline() const;
 };
 
 struct TestEnvOptions {
@@ -120,6 +147,9 @@ class F2fsTestEnv {
   // It gives the block device away. PutDevice() gets it back.
   std::unique_ptr<BcacheMapper> TakeDevice();
   void PutDevice(std::unique_ptr<BcacheMapper> device);
+
+  // It makes an open file that no directory has. The file does not have its inode block yet.
+  TestFile CreateFileWithoutParent();
 
   // It skips fsck when F2fsTestEnv goes out of scope.
   void DisableFsck() { options_.fsck_on_exit = false; }

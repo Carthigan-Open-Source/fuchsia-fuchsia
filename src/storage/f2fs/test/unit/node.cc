@@ -85,33 +85,33 @@ void BuildLevel2Tree(VnodeF2fs &vnode, Level2Tree *out) {
   out->path = *path_or;
 }
 
-void FaultInjectToDnodeAndTruncate(NodeManager &node_manager, fbl::RefPtr<VnodeF2fs> &vnode,
-                                   pgoff_t page_index, block_t fault_address,
+void FaultInjectToDnodeAndTruncate(NodeManager &node_manager, VnodeF2fs &vnode, pgoff_t page_index,
+                                   block_t fault_address,
                                    zx_status_t exception_type) TA_NO_THREAD_SAFETY_ANALYSIS {
   ino_t node_id;
   {
     LockedPage dnode_page;
-    ASSERT_EQ(GetLockedDnodePage(*vnode, page_index, &dnode_page), ZX_OK);
+    ASSERT_EQ(GetLockedDnodePage(vnode, page_index, &dnode_page), ZX_OK);
     node_id = dnode_page.GetPage<NodePage>().NidOfNode();
   }
   block_t temp_block_address;
 
   // Write out dirty nodes to allocate lba
-  vnode->fs()->GetNodeVnode().Writeback(true, true);
+  vnode.fs()->GetNodeVnode().Writeback(true, true);
   MapTester::GetCachedNatEntryBlockAddress(node_manager, node_id, temp_block_address);
-  vnode->fs()->GetNodeVnode().InvalidatePages();
+  vnode.fs()->GetNodeVnode().InvalidatePages();
 
   // Set fault_address to the NAT entry
   MapTester::SetCachedNatEntryBlockAddress(node_manager, node_id, fault_address);
 
-  ASSERT_EQ(vnode->TruncateInodeBlocks(page_index), exception_type);
+  ASSERT_EQ(vnode.TruncateInodeBlocks(page_index), exception_type);
 
   // Restore the NAT entry
   MapTester::SetCachedNatEntryBlockAddress(node_manager, node_id, temp_block_address);
 
   // Retry truncate
-  vnode->fs()->GetNodeVnode().InvalidatePages();
-  ASSERT_EQ(vnode->TruncateInodeBlocks(page_index), ZX_OK);
+  vnode.fs()->GetNodeVnode().InvalidatePages();
+  ASSERT_EQ(vnode.TruncateInodeBlocks(page_index), ZX_OK);
 }
 
 TEST_F(NodeManagerTest, NatCache) {
@@ -350,8 +350,8 @@ TEST_F(NodeManagerTest, BuildFreeNidsSkipsAllocatedNids) {
 
 TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   NodeManager &node_manager = fs().GetNodeManager();
@@ -464,15 +464,12 @@ TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   ASSERT_EQ(node_manager.GetFreeNidCount(), free_node_cnt -= 3);
 
   vnode->SetBlockCount(0);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   NodeManager &node_manager = fs().GetNodeManager();
@@ -543,8 +540,8 @@ TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   superblock_info.SetValidNodeCount(tmp_total_valid_node_count);
 
   // Check NewNodePage() exception case
-  fbl::RefPtr<VnodeF2fs> test_vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, test_vnode);
+  TestFile test_vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(test_vnode);
 
   test_vnode->SetFlag(InodeInfoFlag::kNoAlloc);
   test_vnode->ClearDirty();
@@ -554,8 +551,7 @@ TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   tmp_total_valid_block_count = superblock_info.GetValidBlockCount();
   superblock_info.SetValidBlockCount(superblock_info.GetTotalBlockCount());
   ASSERT_EQ(test_vnode->NewInodePage().status_value(), ZX_ERR_NO_SPACE);
-  ASSERT_EQ(test_vnode->Close(), ZX_OK);
-  test_vnode.reset();
+  test_vnode.Close();
   superblock_info.SetValidBlockCount(tmp_total_valid_block_count);
 
   vnode->SetBlockCount(0);
@@ -565,15 +561,12 @@ TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   uint32_t nat_segs = LeToCpu(sb_raw.segment_count_nat) >> 1;
   uint32_t nat_blocks = nat_segs << LeToCpu(sb_raw.log_blocks_per_seg);
   ASSERT_EQ(fs().GetNodeManager().GetMaxNid(), kNatEntryPerBlock * nat_blocks);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, TruncateDoubleIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
@@ -632,15 +625,12 @@ TEST_F(NodeManagerTest, TruncateDoubleIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   fs().SyncFs();
   // After checkpoint, we can reuse the removed nodes
   ASSERT_EQ(node_manager.GetFreeNidCount(), initial_free_nid_cnt);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, TruncateIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
@@ -704,15 +694,12 @@ TEST_F(NodeManagerTest, TruncateIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
   fs().SyncFs();
   // After checkpoint, we can reuse the removed nodes
   ASSERT_EQ(node_manager.GetFreeNidCount(), initial_free_nid_cnt);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, TruncateExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
@@ -762,26 +749,26 @@ TEST_F(NodeManagerTest, TruncateExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   block_t fault_addr = kNewAddr - 1;
   // 2. Check exception case of TruncatePartialNodes()
-  FaultInjectToDnodeAndTruncate(node_manager, vnode, indirect_index_lv3 + kNidsPerBlock, fault_addr,
-                                ZX_ERR_OUT_OF_RANGE);
-  FaultInjectToDnodeAndTruncate(node_manager, vnode, indirect_index_lv2 + kNidsPerBlock, fault_addr,
-                                ZX_ERR_OUT_OF_RANGE);
+  FaultInjectToDnodeAndTruncate(node_manager, *vnode, indirect_index_lv3 + kNidsPerBlock,
+                                fault_addr, ZX_ERR_OUT_OF_RANGE);
+  FaultInjectToDnodeAndTruncate(node_manager, *vnode, indirect_index_lv2 + kNidsPerBlock,
+                                fault_addr, ZX_ERR_OUT_OF_RANGE);
   --indirect_node_cnt;
 
   // 3. Check exception case of TruncateNodes()
-  FaultInjectToDnodeAndTruncate(node_manager, vnode, indirect_index_lv3, fault_addr,
+  FaultInjectToDnodeAndTruncate(node_manager, *vnode, indirect_index_lv3, fault_addr,
                                 ZX_ERR_OUT_OF_RANGE);
-  FaultInjectToDnodeAndTruncate(node_manager, vnode, indirect_index_lv2, fault_addr,
+  FaultInjectToDnodeAndTruncate(node_manager, *vnode, indirect_index_lv2, fault_addr,
                                 ZX_ERR_OUT_OF_RANGE);
   --indirect_node_cnt;
 
   // 4. Check exception case of TruncateDnode()
-  FaultInjectToDnodeAndTruncate(node_manager, vnode, indirect_index_lv1_2nd, fault_addr,
+  FaultInjectToDnodeAndTruncate(node_manager, *vnode, indirect_index_lv1_2nd, fault_addr,
                                 ZX_ERR_OUT_OF_RANGE);
   --indirect_node_cnt;
 
   // 5. Check exception case truncation of invalid address
-  FaultInjectToDnodeAndTruncate(node_manager, vnode, indirect_index_lv1, kNullAddr, ZX_OK);
+  FaultInjectToDnodeAndTruncate(node_manager, *vnode, indirect_index_lv1, kNullAddr, ZX_OK);
   --indirect_node_cnt;
   node_cnt = inode_cnt + indirect_node_cnt;
   ASSERT_EQ(superblock_info.GetValidNodeCount(), node_cnt);
@@ -796,15 +783,12 @@ TEST_F(NodeManagerTest, TruncateExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // After checkpoint, we can reuse the removed nodes
   ASSERT_EQ(node_manager.GetFreeNidCount(), initial_free_nid_cnt);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, NodeFooter) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
   nid_t inode_nid = vnode->Ino();
 
@@ -852,15 +836,12 @@ TEST_F(NodeManagerTest, NodeFooter) TA_NO_THREAD_SAFETY_ANALYSIS {
     page->SetDentryMark(mark);
     ASSERT_EQ(page->IsDentDnode(), false);
   }
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc inode
-  fbl::RefPtr<VnodeF2fs> file_vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, file_vnode);
-  auto vnode = fbl::RefPtr<File>::Downcast(std::move(file_vnode));
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   NodeManager &node_manager = fs().GetNodeManager();
@@ -884,7 +865,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANA
   pgoff_t file_offset = direct_index * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), direct_index, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), direct_index, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(direct_index, 1);
@@ -902,7 +883,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANA
   file_offset = indirect_index_lv1 * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv1, 1);
@@ -921,7 +902,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANA
   file_offset = indirect_index_lv2 * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv2, 1);
@@ -939,7 +920,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANA
   file_offset = (indirect_index_lv2 + indirect_blks) * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv2 + indirect_blks, 1);
@@ -957,7 +938,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANA
   file_offset = indirect_index_lv3 * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv3, 1);
@@ -971,16 +952,12 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesSinglePage) TA_NO_THREAD_SAFETY_ANA
   }
 
   vnode->SetBlockCount(0);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc inode
-  fbl::RefPtr<VnodeF2fs> file_vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, file_vnode);
-  auto vnode = fbl::RefPtr<File>::Downcast(std::move(file_vnode));
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   NodeManager &node_manager = fs().GetNodeManager();
@@ -1004,7 +981,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANAL
   pgoff_t file_offset = direct_index * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(direct_index, 2);
@@ -1025,7 +1002,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANAL
   file_offset = indirect_index_lv1 * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv1, 2);
@@ -1047,7 +1024,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANAL
   file_offset = indirect_index_lv2 * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv2, 2);
@@ -1068,7 +1045,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANAL
   file_offset = (indirect_index_lv2 + indirect_blks) * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv2 + indirect_blks, 2);
@@ -1089,7 +1066,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANAL
   file_offset = indirect_index_lv3 * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv3, 2);
@@ -1107,16 +1084,12 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesMultiPage) TA_NO_THREAD_SAFETY_ANAL
   }
 
   vnode->SetBlockCount(0);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc inode
-  fbl::RefPtr<VnodeF2fs> file_vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, file_vnode);
-  auto vnode = fbl::RefPtr<File>::Downcast(std::move(file_vnode));
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   NodeManager &node_manager = fs().GetNodeManager();
@@ -1139,7 +1112,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
   pgoff_t file_offset = static_cast<pgoff_t>((kAddrsPerInode - 1)) * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(kAddrsPerInode - 1, 2);
@@ -1163,7 +1136,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
   file_offset = (indirect_index_lv1 + direct_blks - 1) * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv1 + direct_blks - 1, 2);
@@ -1185,7 +1158,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
   file_offset = (indirect_index_lv1 + direct_blks * 2 - 1) * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv1 + direct_blks * 2 - 1, 2);
@@ -1209,7 +1182,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
   file_offset = (indirect_index_lv2 - 1) * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv2 - 1, 2);
@@ -1232,7 +1205,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
   file_offset = (indirect_index_lv2 + indirect_blks + direct_blks - 1) * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or =
@@ -1261,7 +1234,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
   file_offset = (indirect_index_lv3 + direct_blks - 1) * kBlockSize;
   {
     vnode->Truncate(file_offset);
-    ASSERT_EQ(FileTester::Write(vnode.get(), buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
+    ASSERT_EQ(vnode.Write(buf, sizeof(buf), file_offset, &out_actual), ZX_OK);
     ASSERT_EQ(vnode->SyncFile(false), ZX_OK);
 
     auto block_addresses_or = vnode->GetAddresses(indirect_index_lv3 + direct_blks - 1, 2);
@@ -1281,9 +1254,6 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
   }
 
   vnode->SetBlockCount(0);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, DnodeBidxConsistency) {
@@ -1306,12 +1276,12 @@ TEST_F(NodeManagerTest, DnodeBidxConsistency) {
 }
 
 TEST_F(NodeManagerTest, MalformedNodeTree) TA_NO_THREAD_SAFETY_ANALYSIS {
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  fbl::RefPtr<VnodeF2fs> vnode2;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode2);
+  TestFile vnode2 = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode2);
   ASSERT_TRUE(vnode2->NewInodePage().is_ok());
 
   const pgoff_t direct_index = kAddrsPerInode;
@@ -1339,11 +1309,6 @@ TEST_F(NodeManagerTest, MalformedNodeTree) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Attempting to truncate should safely succeed by treating the invalid node as already removed,
   // without out-of-bounds memory access.
   ASSERT_EQ(vnode->TruncateInodeBlocks(direct_index), ZX_OK);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
-  ASSERT_EQ(vnode2->Close(), ZX_OK);
-  vnode2.reset();
 }
 
 TEST_F(NodeManagerTest, MalformedNodeTreeAtIndirectLevel) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -1353,8 +1318,8 @@ TEST_F(NodeManagerTest, MalformedNodeTreeAtIndirectLevel) TA_NO_THREAD_SAFETY_AN
   // This test builds a level-2 (single-indirect) path and points the intermediate slot
   // at a *real* DirectNode, so dropping that clause in production makes these
   // assertions fail.
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   Level2Tree tree;
@@ -1387,8 +1352,6 @@ TEST_F(NodeManagerTest, MalformedNodeTreeAtIndirectLevel) TA_NO_THREAD_SAFETY_AN
   ASSERT_EQ(vnode->TruncateInodeBlocks(kLevel2Index), ZX_OK);
   vnode->SetBlockCount(0);
   fs().SyncFs();
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, MalformedNodeTreeLeafIsIndirect) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -1397,12 +1360,12 @@ TEST_F(NodeManagerTest, MalformedNodeTreeLeafIsIndirect) TA_NO_THREAD_SAFETY_ANA
   // wrong-typed node here is *another file's* IndirectNode, so no cycle/self-reference
   // is introduced -- pointing the leaf at its own parent would instead deadlock on
   // NodePage re-lock, which is a separate defect not under test here.
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
-  fbl::RefPtr<VnodeF2fs> vnode2;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode2);
+  TestFile vnode2 = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode2);
   ASSERT_TRUE(vnode2->NewInodePage().is_ok());
 
   Level2Tree tree, foreign;
@@ -1439,10 +1402,6 @@ TEST_F(NodeManagerTest, MalformedNodeTreeLeafIsIndirect) TA_NO_THREAD_SAFETY_ANA
   ASSERT_EQ(vnode2->TruncateInodeBlocks(kLevel2Index), ZX_OK);
   vnode2->SetBlockCount(0);
   fs().SyncFs();
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
-  ASSERT_EQ(vnode2->Close(), ZX_OK);
-  vnode2.reset();
 }
 
 TEST_F(NodeManagerTest, DnodeCacheKeyedOnRequestedOffset) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -1451,8 +1410,8 @@ TEST_F(NodeManagerTest, DnodeCacheKeyedOnRequestedOffset) TA_NO_THREAD_SAFETY_AN
   // must come from NodePath: keyed on the page's on-disk OfsOfNode() instead, a forged
   // footer collides with a deeper level's offset, and the inode page returned by the
   // depth-0 lookup gets reused where the level-1 direct node belongs.
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   // Index 0 lives in the inode's i_addr[]. kLevel1Index lives in the first direct node at
@@ -1487,9 +1446,6 @@ TEST_F(NodeManagerTest, DnodeCacheKeyedOnRequestedOffset) TA_NO_THREAD_SAFETY_AN
   ASSERT_TRUE(found.is_ok());
   EXPECT_EQ((*found)[1], level1_addr);
   EXPECT_NE((*found)[1], forged_reuse_result);
-
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -1497,8 +1453,8 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
   // and the accessors pick which arm of the union to use from that answer. A block whose
   // footer disagrees with the NAT entry it was found through therefore describes a layout
   // that is not its own, so it must not reach any of that.
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   constexpr pgoff_t kLevel1Index = kAddrsPerInode;
@@ -1554,8 +1510,6 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
   ASSERT_EQ(vnode->TruncateInodeBlocks(kLevel1Index), ZX_OK);
   vnode->SetBlockCount(0);
   fs().SyncFs();
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, BlockAddrArrayStaysWithinTheNodeBlock) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -1563,8 +1517,8 @@ TEST_F(NodeManagerTest, BlockAddrArrayStaysWithinTheNodeBlock) TA_NO_THREAD_SAFE
   // place that start beyond the array. Recovery and GC index node pages directly, without a
   // vnode to reject the inode first, so the page itself must not hand out addresses it does
   // not hold.
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   LockedPage ipage;
@@ -1605,8 +1559,6 @@ TEST_F(NodeManagerTest, BlockAddrArrayStaysWithinTheNodeBlock) TA_NO_THREAD_SAFE
   inode.i_addr[kAddrsPerInode - 1] = 0;
   inode.i_nid[0] = 0;
   ipage.reset();
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 TEST_F(NodeManagerTest, IsDnodeDoubleIndirectSubtree) TA_NO_THREAD_SAFETY_ANALYSIS {
@@ -1615,8 +1567,8 @@ TEST_F(NodeManagerTest, IsDnodeDoubleIndirectSubtree) TA_NO_THREAD_SAFETY_ANALYS
   // 1 Indirect Node followed by kNidsPerBlock Direct Nodes.
   constexpr uint32_t kOfsDoubleIndirectNode = 5 + 2 * kNidsPerBlock;
 
-  fbl::RefPtr<VnodeF2fs> vnode;
-  FileTester::VnodeWithoutParent(&fs(), S_IFREG, vnode);
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
   ASSERT_TRUE(vnode->NewInodePage().is_ok());
 
   // Allocate nodes in the double-indirect subtree (level 3).
@@ -1670,8 +1622,6 @@ TEST_F(NodeManagerTest, IsDnodeDoubleIndirectSubtree) TA_NO_THREAD_SAFETY_ANALYS
   ASSERT_EQ(vnode->TruncateInodeBlocks(double_indirect_index), ZX_OK);
   vnode->SetBlockCount(0);
   fs().SyncFs();
-  ASSERT_EQ(vnode->Close(), ZX_OK);
-  vnode.reset();
 }
 
 }  // namespace

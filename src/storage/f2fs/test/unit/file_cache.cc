@@ -20,7 +20,7 @@ using FileCacheTest = F2fsFileTest;
 
 TEST_F(FileCacheTest, WaitOnWriteback) {
   char buf[kBlockSize] = {};
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
 
   file().Writeback(false, true);
   LockedPage page = GetLockedPage(0);
@@ -49,8 +49,8 @@ TEST_F(FileCacheTest, EvictActivePages) {
   char buf[kBlockSize];
 
   // Make two dirty Pages.
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
 
   constexpr uint64_t kPageNum = 2;
   for (auto i = 0ULL; i < kPageNum; ++i) {
@@ -94,8 +94,8 @@ TEST_F(FileCacheTest, WritebackOperation) {
 
   // |vn| should not have any dirty Pages.
   ASSERT_EQ(file().GetDirtyPageCount(), 0U);
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
   // Flush the Page of 1st block.
   std::lock_guard gc_lock(f2fs::GetGlobalLock());
   {
@@ -181,8 +181,8 @@ void WriteAndRejectSecondPage(File &file, LockedPage second_page, bool hold_reje
 
 TEST_F(FileCacheTest, RejectedInactivePageIsReclaimed) {
   char buf[kBlockSize] = {};
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
   std::lock_guard gc_lock(f2fs::GetGlobalLock());
   ASSERT_NO_FATAL_FAILURE(
       WriteAndRejectSecondPage(file(), GetLockedPage(1), /*hold_rejected=*/false));
@@ -190,8 +190,8 @@ TEST_F(FileCacheTest, RejectedInactivePageIsReclaimed) {
 
 TEST_F(FileCacheTest, RejectedActivePageIsReclaimed) {
   char buf[kBlockSize] = {};
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
   std::lock_guard gc_lock(f2fs::GetGlobalLock());
   ASSERT_NO_FATAL_FAILURE(
       WriteAndRejectSecondPage(file(), GetLockedPage(1), /*hold_rejected=*/true));
@@ -199,7 +199,7 @@ TEST_F(FileCacheTest, RejectedActivePageIsReclaimed) {
 
 TEST_F(FileCacheTest, Recycle) {
   char buf[kBlockSize];
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
 
   LockedPage locked_page = GetLockedPage(0);
   ASSERT_EQ(locked_page->IsDirty(), true);
@@ -285,7 +285,7 @@ TEST_F(FileCacheTest, GetLockedPages) {
   constexpr uint32_t kTestEndNum = kTestNum * 2;
   char buf[kBlockSize * kTestNum];
 
-  FileTester::AppendToFile(&file(), buf, Page::Size() * kTestNum);
+  file_.Append(buf, Page::Size() * kTestNum);
 
   std::vector<LockedPage> locked_pages;
   zx::result pages_or = file().GrabLockedPages(0, kTestEndNum);
@@ -339,7 +339,7 @@ TEST_F(FileCacheTest, Basic) {
   // Each block is filled with its block offset.
   for (uint16_t i = 0; i < nblocks; ++i) {
     memset(buf, i, kBlockSize);
-    FileTester::AppendToFile(&file(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
 
   // All pages should be uptodated and dirty.
@@ -379,7 +379,7 @@ TEST_F(FileCacheTest, Truncate) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Each block is filled with its block offset.
   for (uint16_t i = 0; i < nblocks; ++i) {
     memset(buf, i, kBlockSize);
-    FileTester::AppendToFile(&file(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
 
   // All pages should be uptodated and dirty.
@@ -443,7 +443,7 @@ using WritebackTest = F2fsFileTest;
 
 TEST_F(WritebackTest, DataWriteFailure) {
   char buf[kBlockSize];
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
   fbl::RefPtr<Page> page;
   ASSERT_EQ(file().FindPage(0, &page), ZX_OK);
   ASSERT_TRUE(page->IsDirty());
@@ -474,7 +474,7 @@ TEST_F(WritebackTest, DataWriteFailure) {
 
 TEST_F(WritebackTest, InvalidPage) {
   char buf[kBlockSize];
-  FileTester::AppendToFile(&file(), buf, kBlockSize);
+  file_.Append(buf, kBlockSize);
   /// Schedule |page| for writeback
   file().Writeback();
 

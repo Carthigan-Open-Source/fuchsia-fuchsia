@@ -330,11 +330,11 @@ TEST(FsckTest, OrphanNodes) {
   char buf[kBlockSize] = {
       0,
   };
-  FileTester::AppendToFile(file.get(), buf, kBlockSize);
+  file.Append(buf, kBlockSize);
   file->Writeback(true, true);
   env.fs().SyncFs(false);
 
-  FileTester::DeleteChild(env.root().get(), "test", false);
+  env.root().DeleteFile("test");
   env.fs().SyncFs(false);
 
   file.Close();
@@ -426,7 +426,7 @@ TEST(FsckTest, InvalidSsaEntry) {
   // To allocate new data segment, kBufferSize must be bigger than f2fs segment size.
   constexpr uint32_t kBufferSize = kBlockSize * (kDefaultBlocksPerSegment + 1);
   std::vector<char> buf(kBufferSize);
-  FileTester::AppendToFile(file.get(), buf.data(), kBufferSize);
+  file.Append(buf.data(), kBufferSize);
   file->Writeback(true, true);
 
   // Find data blkaddr.
@@ -726,21 +726,21 @@ TEST(FsckTest, WrongDataExistFlag) {
   file->SetFlag(InodeInfoFlag::kInlineData);
 
   const std::string_view data_string = "hello";
-  FileTester::AppendToInline(file.get(), data_string.data(), data_string.size());
+  file.AppendInline(data_string.data(), data_string.size());
   ASSERT_EQ(file->GetSize(), data_string.size());
 
   auto r_buf = std::make_unique<char[]>(data_string.size());
   size_t out;
-  ASSERT_EQ(FileTester::Read(file.get(), r_buf.get(), data_string.size(), 0, &out), ZX_OK);
+  ASSERT_EQ(file.Read(r_buf.get(), data_string.size(), 0, &out), ZX_OK);
   ASSERT_EQ(out, data_string.size());
   ASSERT_EQ(memcmp(r_buf.get(), data_string.data(), data_string.size()), 0);
   // read() migrated inline data to a file block.
-  FileTester::CheckNonInlineFile(file.get());
+  ASSERT_FALSE(file->TestFlag(InodeInfoFlag::kInlineData));
 
   // fill inline data again.
   file->Truncate(0);
   file->SetFlag(InodeInfoFlag::kInlineData);
-  FileTester::AppendToInline(file.get(), data_string.data(), data_string.size());
+  file.AppendInline(data_string.data(), data_string.size());
 
   // Save the inode number for fsck to retrieve it
   const nid_t ino = file->GetKey();

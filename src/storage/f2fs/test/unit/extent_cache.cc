@@ -38,7 +38,7 @@ TEST_F(ExtentCacheTest, UpdateExtentCache) {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
   file_->Writeback(true, true);
 
@@ -99,7 +99,7 @@ TEST_F(ExtentCacheTest, Remount) {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
 
   // Remount
@@ -135,7 +135,7 @@ TEST_F(ExtentCacheTest, SplitAndMerge) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
   file_->Writeback(true, true);
 
@@ -194,7 +194,7 @@ TEST_F(ExtentCacheTest, GcConsistency) {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
   file_->Writeback(true, true);
 
@@ -257,7 +257,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
 
   char buf[kBlockSize];
   for (uint32_t i = 0; i < kNumPage; ++i) {
-    FileTester::AppendToFile(file_.get(), buf, kBlockSize);
+    file_.Append(buf, kBlockSize);
   }
   file_->Writeback(true, true);
 
@@ -285,7 +285,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   uint64_t pre_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   for (uint32_t i = 0; i < kNumPage; ++i) {
     size_t out_actual;
-    FileTester::Write(file_.get(), buf, kBlockSize, i * kBlockSize, &out_actual);
+    file_.Write(buf, kBlockSize, i * kBlockSize, &out_actual);
     ASSERT_EQ(out_actual, kBlockSize);
   }
 

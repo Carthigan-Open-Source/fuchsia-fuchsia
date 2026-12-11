@@ -135,43 +135,26 @@ class FileTester {
   static void CreateRoot(F2fs *fs, fbl::RefPtr<VnodeF2fs> *out);
   static void Lookup(VnodeF2fs *parent, std::string_view name, fbl::RefPtr<fs::Vnode> *out);
 
-  static void CreateChild(Dir *vn, umode_t mode, std::string_view name);
-  static void DeleteChild(Dir *vn, std::string_view name, bool is_dir = true);
-  static void RenameChild(fbl::RefPtr<Dir> &old_vnode, fbl::RefPtr<Dir> &new_vnode,
-                          std::string_view oldname, std::string_view newname);
   static void CreateChildren(F2fs *fs, std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes,
                              std::vector<uint32_t> &inos, Dir &parent, std::string name,
                              size_t inode_cnt);
   static void DeleteChildren(std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes, Dir &parent,
                              size_t inode_cnt);
 
-  static void VnodeWithoutParent(F2fs *fs, umode_t mode, fbl::RefPtr<VnodeF2fs> &vnode);
-
   static void CheckInlineDir(VnodeF2fs *vn);
-  static void CheckNonInlineDir(VnodeF2fs *vn);
 
   static void CheckInlineFile(VnodeF2fs *vn);
-  static void CheckNonInlineFile(VnodeF2fs *vn);
 
   static void CheckDataExistFlagSet(VnodeF2fs *vn);
   static void CheckDataExistFlagUnset(VnodeF2fs *vn);
 
-  static void CheckInlineXattr(VnodeF2fs *vn);
-
   static void CheckChildrenFromReaddir(Dir *dir, std::unordered_set<std::string> childs);
-  static void CheckChildrenInBlock(Dir *vn, uint64_t bidx, std::unordered_set<std::string> childs);
 
   static std::string GetRandomName(unsigned int len);
 
-  static void AppendToInline(File *file, const void *data, size_t len);
-  static void AppendToFile(File *file, const void *data, size_t len);
   static void ReadFromFile(File *file, void *data, size_t len, size_t off);
 
   static zx_status_t Read(File *file, void *data, size_t len, size_t off, size_t *out_actual);
-  static zx_status_t Write(File *file, const void *data, size_t len, size_t offset,
-                           size_t *out_actual);
-  static zx_status_t Append(File *file, const void *data, size_t len, size_t *out_end,
-                            size_t *out_actual);
 };
 
 class MapTester {

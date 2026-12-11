@@ -212,22 +212,6 @@ void FileTester::Lookup(VnodeF2fs *parent, std::string_view name, fbl::RefPtr<fs
   *out = std::move(vn);
 }
 
-void FileTester::CreateChild(Dir *vn, umode_t mode, std::string_view name) {
-  zx::result tmp_child = vn->CreateWithMode(name, mode);
-  ASSERT_TRUE(tmp_child.is_ok()) << tmp_child.status_string();
-  ASSERT_EQ(tmp_child->Close(), ZX_OK);
-}
-
-void FileTester::DeleteChild(Dir *vn, std::string_view name, bool is_dir) {
-  ASSERT_EQ(vn->Unlink(name, is_dir), ZX_OK);
-  // TODO: After EvictInode available, check if nids of the child are correctly freed
-}
-
-void FileTester::RenameChild(fbl::RefPtr<Dir> &old_vnode, fbl::RefPtr<Dir> &new_vnode,
-                             std::string_view oldname, std::string_view newname) {
-  ASSERT_EQ(old_vnode->Rename(new_vnode, oldname, newname, false, false), ZX_OK);
-}
-
 void FileTester::CreateChildren(F2fs *fs, std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes,
                                 std::vector<uint32_t> &inos, Dir &parent, std::string name,
                                 size_t inode_cnt) {
@@ -252,41 +236,13 @@ void FileTester::DeleteChildren(std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes, Dir
   ASSERT_EQ(deleted_file_cnt, inode_cnt);
 }
 
-void FileTester::VnodeWithoutParent(F2fs *fs, umode_t mode,
-                                    fbl::RefPtr<VnodeF2fs> &vnode) TA_NO_THREAD_SAFETY_ANALYSIS {
-  nid_t inode_nid;
-  auto nid_or = fs->GetNodeManager().AllocNid();
-  ASSERT_TRUE(nid_or.is_ok());
-  inode_nid = *nid_or;
-
-  if (S_ISDIR(mode)) {
-    vnode = fbl::MakeRefCounted<Dir>(fs, inode_nid, mode);
-  } else {
-    vnode = fbl::MakeRefCounted<File>(fs, inode_nid, mode);
-  }
-  vnode->ClearFlag(InodeInfoFlag::kNewInode);
-  ASSERT_EQ(vnode->Open(nullptr), ZX_OK);
-  fs->GetVCache().Add(vnode.get());
-  vnode->ClearLinkCount();
-  vnode->SetOrphan();
-}
-
 void FileTester::CheckInlineDir(VnodeF2fs *vn) {
   ASSERT_NE(vn->TestFlag(InodeInfoFlag::kInlineDentry), false);
   ASSERT_EQ(vn->GetSize(), vn->MaxInlineData());
 }
 
-void FileTester::CheckNonInlineDir(VnodeF2fs *vn) {
-  ASSERT_EQ(vn->TestFlag(InodeInfoFlag::kInlineDentry), false);
-  ASSERT_GT(vn->GetSize(), vn->MaxInlineData());
-}
-
 void FileTester::CheckInlineFile(VnodeF2fs *vn) {
   ASSERT_NE(vn->TestFlag(InodeInfoFlag::kInlineData), false);
-}
-
-void FileTester::CheckNonInlineFile(VnodeF2fs *vn) {
-  ASSERT_EQ(vn->TestFlag(InodeInfoFlag::kInlineData), false);
 }
 
 void FileTester::CheckDataExistFlagSet(VnodeF2fs *vn) {
@@ -295,10 +251,6 @@ void FileTester::CheckDataExistFlagSet(VnodeF2fs *vn) {
 
 void FileTester::CheckDataExistFlagUnset(VnodeF2fs *vn) {
   ASSERT_EQ(vn->TestFlag(InodeInfoFlag::kDataExist), false);
-}
-
-void FileTester::CheckInlineXattr(VnodeF2fs *vn) {
-  ASSERT_NE(vn->TestFlag(InodeInfoFlag::kInlineXattr), false);
 }
 
 void FileTester::CheckChildrenFromReaddir(Dir *dir, std::unordered_set<std::string> childs) {
@@ -334,46 +286,6 @@ void FileTester::CheckChildrenFromReaddir(Dir *dir, std::unordered_set<std::stri
   ASSERT_TRUE(childs.empty());
 }
 
-void FileTester::CheckChildrenInBlock(Dir *vn, uint64_t bidx,
-                                      std::unordered_set<std::string> childs) {
-  if (bidx == 0) {
-    childs.insert(".");
-    childs.insert("..");
-  }
-
-  if (childs.empty()) {
-    ASSERT_EQ(vn->FindDataPage(bidx).status_value(), ZX_ERR_NOT_FOUND);
-    return;
-  }
-
-  auto page_or = vn->FindDataPage(bidx);
-  ZX_ASSERT(page_or.is_ok());
-  DentryBlock *dentry_blk = page_or->GetAddress<DentryBlock>();
-  PageBitmap dentry_bitmap(dentry_blk->dentry_bitmap, kNrDentryInBlock);
-
-  size_t bit_pos = 0;
-  while ((bit_pos = dentry_bitmap.FindNextBit(bit_pos)) < kNrDentryInBlock) {
-    DirEntry *de = &dentry_blk->dentry[bit_pos];
-    uint32_t slots = (LeToCpu(de->name_len) + kNameLen - 1) / kNameLen;
-
-    std::string_view dir_entry_name(reinterpret_cast<char *>(dentry_blk->filename[bit_pos]),
-                                    LeToCpu(de->name_len));
-    auto iter = childs.begin();
-    for (; iter != childs.end(); ++iter) {
-      if (dir_entry_name == *iter) {
-        break;
-      }
-    }
-
-    ASSERT_NE(iter, childs.end());
-    childs.erase(iter);
-
-    bit_pos += slots;
-  }
-
-  ASSERT_TRUE(childs.empty());
-}
-
 std::string FileTester::GetRandomName(unsigned int len) {
   const char *char_list = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   auto char_list_len = strlen(char_list);
@@ -381,23 +293,6 @@ std::string FileTester::GetRandomName(unsigned int len) {
   std::string str(len, 0);
   std::generate_n(str.begin(), len, generator);
   return str;
-}
-
-void FileTester::AppendToInline(File *file, const void *data, size_t len) {
-  size_t offset = file->GetSize();
-  size_t ret = 0;
-  if (file->TestFlag(InodeInfoFlag::kInlineData) && offset + len < file->MaxInlineData()) {
-    ASSERT_EQ(file->WriteInline(data, len, offset, &ret), ZX_OK);
-    file->SetSize(std::max(file->GetSize(), offset + len));
-    ASSERT_EQ(ret, len);
-  }
-}
-
-void FileTester::AppendToFile(File *file, const void *data, size_t len) {
-  size_t actual;
-  size_t end;
-  ASSERT_EQ(Append(file, data, len, &end, &actual), ZX_OK);
-  ASSERT_EQ(actual, len);
 }
 
 void FileTester::ReadFromFile(File *file, void *data, size_t len, size_t off) {
@@ -416,28 +311,6 @@ zx_status_t FileTester::Read(File *file, void *data, size_t len, size_t off, siz
       .capacity = len,
   };
   return stream->readv_at(0, off, &iov, 1, out_actual);
-}
-
-zx_status_t FileTester::Write(File *file, const void *data, size_t len, size_t offset,
-                              size_t *out_actual) {
-  zx::result<zx::stream> stream = file->CreateStream(ZX_STREAM_MODE_WRITE);
-  if (stream.is_error()) {
-    return stream.error_value();
-  }
-  // Since zx_iovec_t::buffer is not a const type, we make a copied buffer and use it.
-  auto copied = std::make_unique<uint8_t[]>(len);
-  std::memcpy(copied.get(), data, len);
-  zx_iovec_t iov = {
-      .buffer = copied.get(),
-      .capacity = len,
-  };
-  return stream->writev_at(0, offset, &iov, 1, out_actual);
-}
-
-zx_status_t FileTester::Append(File *file, const void *data, size_t len, size_t *out_end,
-                               size_t *out_actual) {
-  *out_end = file->GetSize();
-  return Write(file, data, len, *out_end, out_actual);
 }
 
 void MapTester::CheckNodeLevel(F2fs *fs, VnodeF2fs *vn, uint32_t level) {

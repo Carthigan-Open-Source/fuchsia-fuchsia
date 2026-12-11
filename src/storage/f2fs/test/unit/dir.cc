@@ -37,9 +37,9 @@ TEST(DentryHashTest, BytesFollowingName) {
 TEST_F(DirectoryTest, NameInReusedSlot) {
   // "c." takes the slot that "ab." had, so '.' follows the name in the slot. fsck in TearDown()
   // checks the hash code of the entry.
-  FileTester::CreateChild(root().get(), S_IFREG, "ab.");
-  FileTester::DeleteChild(root().get(), "ab.", false);
-  FileTester::CreateChild(root().get(), S_IFREG, "c.");
+  root().CreateChild(S_IFREG, "ab.");
+  root().DeleteFile("ab.");
+  root().CreateChild(S_IFREG, "c.");
 }
 
 TEST_F(DirectoryTest, DentryReuse) {
@@ -49,23 +49,23 @@ TEST_F(DirectoryTest, DentryReuse) {
   std::unordered_set<std::string> child_set = {"a", "b", "c", "d", "e"};
 
   for (auto iter : child_set) {
-    FileTester::CreateChild(test_dir.get(), S_IFDIR, iter);
+    test_dir.CreateChild(S_IFDIR, iter);
   }
   ASSERT_EQ(test_dir->GetSize(), kBlockSize);
 
   // remove "b" and "d"
-  FileTester::DeleteChild(test_dir.get(), "b");
+  test_dir.DeleteDir("b");
   child_set.erase("b");
-  FileTester::DeleteChild(test_dir.get(), "d");
+  test_dir.DeleteDir("d");
   child_set.erase("d");
 
   // Check remain children are in first dentry page
-  FileTester::CheckChildrenInBlock(test_dir.get(), 0, child_set);
+  test_dir.CheckChildrenInBlock(0, child_set);
 
   // create "f" and "g", and rename "a" to "h"
-  FileTester::CreateChild(test_dir.get(), S_IFDIR, "f");
+  test_dir.CreateChild(S_IFDIR, "f");
   child_set.insert("f");
-  FileTester::CreateChild(test_dir.get(), S_IFDIR, "g");
+  test_dir.CreateChild(S_IFDIR, "g");
   child_set.insert("g");
 
   ASSERT_EQ(test_dir->Rename(fbl::RefPtr<Dir>(test_dir.get()), "a", "h", true, true), ZX_OK);
@@ -73,12 +73,12 @@ TEST_F(DirectoryTest, DentryReuse) {
   child_set.insert("h");
 
   // Check children are in first dentry page
-  FileTester::CheckChildrenInBlock(test_dir.get(), 0, child_set);
+  test_dir.CheckChildrenInBlock(0, child_set);
 
   // fill all dentry slots in first dentry page
   auto child_count = child_set.size();
   for (; child_count < kNrDentryInBlock - 2; ++child_count) {
-    FileTester::CreateChild(test_dir.get(), S_IFDIR, std::to_string(child_count));
+    test_dir.CreateChild(S_IFDIR, std::to_string(child_count));
     child_set.insert(std::to_string(child_count));
   }
 
@@ -86,27 +86,27 @@ TEST_F(DirectoryTest, DentryReuse) {
   ASSERT_EQ(test_dir->GetSize(), kBlockSize);
 
   // Check children are in first dentry page
-  FileTester::CheckChildrenInBlock(test_dir.get(), 0, child_set);
+  test_dir.CheckChildrenInBlock(0, child_set);
 
   // if one more child created, new dentry page will be allocated
   std::unordered_set<std::string> child_set_second_page;
-  FileTester::CreateChild(test_dir.get(), S_IFDIR, std::to_string(child_count));
+  test_dir.CreateChild(S_IFDIR, std::to_string(child_count));
   child_set_second_page.insert(std::to_string(child_count));
 
   ASSERT_EQ(test_dir->GetSize(), kBlockSize * 2);
 
-  FileTester::CheckChildrenInBlock(test_dir.get(), 1, child_set_second_page);
+  test_dir.CheckChildrenInBlock(1, child_set_second_page);
 
   // Delete the last child, then the second page should not be accessed
-  FileTester::DeleteChild(test_dir.get(), std::to_string(child_count));
+  test_dir.DeleteDir(std::to_string(child_count));
   std::unordered_set<std::string> empty_set;
-  FileTester::CheckChildrenInBlock(test_dir.get(), 1, empty_set);
+  test_dir.CheckChildrenInBlock(1, empty_set);
 
   // Delete all children, then check empty dir
   for (auto iter : child_set) {
-    FileTester::DeleteChild(test_dir.get(), iter);
+    test_dir.DeleteDir(iter);
   }
-  FileTester::CheckChildrenInBlock(test_dir.get(), 0, empty_set);
+  test_dir.CheckChildrenInBlock(0, empty_set);
 }
 
 TEST_F(DirectoryTest, DentryBucket) {
@@ -117,7 +117,7 @@ TEST_F(DirectoryTest, DentryBucket) {
   std::unordered_set<std::string> child_set;
   unsigned int child_count = 0;
   for (; child_count < kNrDentryInBlock * 2 - 2; ++child_count) {
-    FileTester::CreateChild(test_dir.get(), S_IFDIR, std::to_string(child_count));
+    test_dir.CreateChild(S_IFDIR, std::to_string(child_count));
     child_set.insert(std::to_string(child_count));
   }
 
@@ -129,7 +129,7 @@ TEST_F(DirectoryTest, DentryBucket) {
   std::unordered_set<std::string> second_bucket_child;
   for (; child_count < kNrDentryInBlock * 3 - 2; ++child_count) {
     std::string name(std::to_string(child_count));
-    FileTester::CreateChild(test_dir.get(), S_IFDIR, name);
+    test_dir.CreateChild(S_IFDIR, name);
 
     auto bucket_id = DentryHash(name) % 2;
 
@@ -142,30 +142,30 @@ TEST_F(DirectoryTest, DentryBucket) {
 
   // check level 1, bucket 0
   auto bidx = DirBlockIndex(1, 0, 0);
-  FileTester::CheckChildrenInBlock(test_dir.get(), bidx, first_bucket_child);
+  test_dir.CheckChildrenInBlock(bidx, first_bucket_child);
 
   // delete all children in level 1, bucket 0
   for (auto iter : first_bucket_child) {
-    FileTester::DeleteChild(test_dir.get(), iter);
+    test_dir.DeleteDir(iter);
   }
   std::unordered_set<std::string> empty_set;
-  FileTester::CheckChildrenInBlock(test_dir.get(), bidx, empty_set);
+  test_dir.CheckChildrenInBlock(bidx, empty_set);
 
   // check level 1, bucket 1
   bidx = DirBlockIndex(1, 0, 1);
-  FileTester::CheckChildrenInBlock(test_dir.get(), bidx, second_bucket_child);
+  test_dir.CheckChildrenInBlock(bidx, second_bucket_child);
 
   // delete all children in level 1, bucket 1
   for (auto iter : second_bucket_child) {
-    FileTester::DeleteChild(test_dir.get(), iter);
+    test_dir.DeleteDir(iter);
   }
-  FileTester::CheckChildrenInBlock(test_dir.get(), bidx, empty_set);
+  test_dir.CheckChildrenInBlock(bidx, empty_set);
 
   // Delete all children in level 0, then check empty dir
   for (auto iter : child_set) {
-    FileTester::DeleteChild(test_dir.get(), iter);
+    test_dir.DeleteDir(iter);
   }
-  FileTester::CheckChildrenInBlock(test_dir.get(), 0, empty_set);
+  test_dir.CheckChildrenInBlock(0, empty_set);
 }
 
 TEST_F(DirectoryTest, MultiSlotDentry) {
@@ -190,7 +190,7 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
       continue;
     }
 
-    FileTester::CreateChild(test_dir.get(), S_IFDIR, name);
+    test_dir.CreateChild(S_IFDIR, name);
     child_set.insert(name);
 
     slots_filled += slots;
@@ -200,7 +200,7 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
   ASSERT_EQ(test_dir->GetSize(), kBlockSize);
 
   // Check children are in first dentry page
-  FileTester::CheckChildrenInBlock(test_dir.get(), 0, child_set);
+  test_dir.CheckChildrenInBlock(0, child_set);
 
   // New child with large name than slot, then new dentry page allocated
   std::unordered_set<std::string> child_second_page;
@@ -210,12 +210,12 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
     name = FileTester::GetRandomName(namelen);
   } while (child_set.find(name) != child_set.end());
 
-  FileTester::CreateChild(test_dir.get(), S_IFDIR, name);
+  test_dir.CreateChild(S_IFDIR, name);
   child_second_page.insert(name);
 
   ASSERT_EQ(test_dir->GetSize(), kBlockSize * 2);
 
-  FileTester::CheckChildrenInBlock(test_dir.get(), 1, child_second_page);
+  test_dir.CheckChildrenInBlock(1, child_second_page);
 
   // Create new child that can be written in renaming slots in the first page,
   // then dentry will be written in the first page.
@@ -225,19 +225,19 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
   } while (child_set.find(name) != child_set.end() &&
            child_second_page.find(name) != child_second_page.end());
 
-  FileTester::CreateChild(test_dir.get(), S_IFDIR, name);
+  test_dir.CreateChild(S_IFDIR, name);
   child_set.insert(name);
 
-  FileTester::CheckChildrenInBlock(test_dir.get(), 0, child_set);
+  test_dir.CheckChildrenInBlock(0, child_set);
 
   // Delete all, and check empty dir
   child_set.merge(child_second_page);
   for (auto iter : child_set) {
-    FileTester::DeleteChild(test_dir.get(), iter);
+    test_dir.DeleteDir(iter);
   }
 
   std::unordered_set<std::string> empty_set;
-  FileTester::CheckChildrenInBlock(test_dir.get(), 0, empty_set);
+  test_dir.CheckChildrenInBlock(0, empty_set);
 }
 
 TEST_F(DirectoryTest, SetDentryLevel1DoWriteAndRead) {
@@ -254,7 +254,7 @@ TEST_F(DirectoryTest, SetDentryLevel1DoWriteAndRead) {
   std::unordered_set<std::string> second_bucket_child;
   for (; child_count < kNrDentryInBlock - 2; ++child_count) {
     std::string name(std::to_string(child_count));
-    FileTester::CreateChild(test_dir.get(), S_IFDIR, name);
+    test_dir.CreateChild(S_IFDIR, name);
 
     auto bucket_id = DentryHash(name) % 2;
 
@@ -267,24 +267,24 @@ TEST_F(DirectoryTest, SetDentryLevel1DoWriteAndRead) {
 
   // check level 0, bucket 0
   auto bidx = DirBlockIndex(0, 1, 0);
-  FileTester::CheckChildrenInBlock(test_dir.get(), bidx, first_bucket_child);
+  test_dir.CheckChildrenInBlock(bidx, first_bucket_child);
 
   // delete all children in level 0, bucket 0
   for (auto iter : first_bucket_child) {
-    FileTester::DeleteChild(test_dir.get(), iter);
+    test_dir.DeleteDir(iter);
   }
   std::unordered_set<std::string> empty_set;
-  FileTester::CheckChildrenInBlock(test_dir.get(), bidx, empty_set);
+  test_dir.CheckChildrenInBlock(bidx, empty_set);
 
   // check level 0, bucket 1
   bidx = DirBlockIndex(0, 1, 1);
-  FileTester::CheckChildrenInBlock(test_dir.get(), bidx, second_bucket_child);
+  test_dir.CheckChildrenInBlock(bidx, second_bucket_child);
 
   // delete all children in level 0, bucket 1
   for (auto iter : second_bucket_child) {
-    FileTester::DeleteChild(test_dir.get(), iter);
+    test_dir.DeleteDir(iter);
   }
-  FileTester::CheckChildrenInBlock(test_dir.get(), bidx, empty_set);
+  test_dir.CheckChildrenInBlock(bidx, empty_set);
 }
 
 constexpr std::string_view kTestDirName = "dir";

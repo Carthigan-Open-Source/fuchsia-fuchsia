@@ -44,18 +44,19 @@ std::vector<fbl::RefPtr<File>> MakeGcTriggerCondition(F2fsTestEnv &env,
       break;
     }
     std::string file_name = std::to_string(count++);
-    zx::result test_file = env.root()->Create(file_name, fs::CreationType::kFile);
-    EXPECT_TRUE(test_file.is_ok()) << test_file.status_string();
-    auto file_vn = fbl::RefPtr<File>::Downcast(*std::move(test_file));
+    TestFile file = env.root().CreateFile(file_name);
+    if (!file) {
+      break;
+    }
     std::array<char, Page::Size()> buf;
     f2fs_hash_t hash = DentryHash(file_name);
     std::memcpy(buf.data(), &hash, sizeof(hash));
     for (uint32_t i = 0; i < kFileBlocks; ++i) {
-      FileTester::AppendToFile(file_vn.get(), buf.data(), buf.size());
+      file.Append(buf.data(), buf.size());
     }
-    file_vn->Writeback(true, true);
-    EXPECT_EQ(file_vn->Close(), ZX_OK);
-    files.push_back(std::move(file_vn));
+    file->Writeback(true, true);
+    files.push_back(fbl::RefPtr<File>(file.get()));
+    file.Close();
     fs.SyncFs();
   }
 
@@ -80,8 +81,7 @@ TEST_F(GcTest, SsrWithoutGc) {
   size_t out;
   // Append |test_file| until the out of space
   while (true) {
-    zx_status_t ret =
-        FileTester::Write(test_file.get(), buf.data(), sizeof(buf), num_blocks * sizeof(buf), &out);
+    zx_status_t ret = test_file.Write(buf.data(), sizeof(buf), num_blocks * sizeof(buf), &out);
     if (ret == ZX_OK) {
       LockedPage page;
       zx_status_t ret = test_file->GrabLockedPage(num_blocks, &page);
@@ -102,17 +102,14 @@ TEST_F(GcTest, SsrWithoutGc) {
     for (size_t i = 0; i < num_blocks; ++i) {
       size_t index = rand() % num_blocks;
       buf[0] = static_cast<uint8_t>(index + j);
-      zx_status_t ret =
-          FileTester::Write(test_file.get(), buf.data(), sizeof(buf), index * sizeof(buf), &out);
+      zx_status_t ret = test_file.Write(buf.data(), sizeof(buf), index * sizeof(buf), &out);
       ASSERT_EQ(ret, ZX_OK);
       test_file->SyncFile();
       {
         auto pages = test_file->FindLockedPages(index, index + 1);
         ASSERT_EQ(pages.size(), 1U);
       }
-      ASSERT_EQ(
-          FileTester::Read(test_file.get(), buf.data(), sizeof(buf), index * sizeof(buf), &out),
-          ZX_OK);
+      ASSERT_EQ(test_file.Read(buf.data(), sizeof(buf), index * sizeof(buf), &out), ZX_OK);
       ASSERT_EQ(buf[0], static_cast<uint8_t>(index + j)) << index << " of " << num_blocks;
     }
   }
@@ -130,8 +127,7 @@ TEST_F(GcTest, TruncateAndLargeFsync) {
   size_t out;
   // Append |test_file| until the out of space
   while (true) {
-    zx_status_t ret =
-        FileTester::Write(test_file.get(), buf.data(), sizeof(buf), num_blocks * sizeof(buf), &out);
+    zx_status_t ret = test_file.Write(buf.data(), sizeof(buf), num_blocks * sizeof(buf), &out);
     if (ret == ZX_OK) {
       LockedPage page;
       zx_status_t ret = test_file->GrabLockedPage(num_blocks, &page);
@@ -148,8 +144,7 @@ TEST_F(GcTest, TruncateAndLargeFsync) {
   // 4KiB Rand W. & fsync() for 10 * the size of |test_file|
   for (uint32_t j = 1; j <= 10; ++j) {
     for (size_t i = 0; i < num_blocks; ++i) {
-      zx_status_t ret =
-          FileTester::Write(test_file.get(), buf.data(), sizeof(buf), i * sizeof(buf), &out);
+      zx_status_t ret = test_file.Write(buf.data(), sizeof(buf), i * sizeof(buf), &out);
       ASSERT_EQ(ret, ZX_OK);
     }
     test_file->Truncate((num_blocks - j) * kBlockSize);
@@ -207,7 +202,7 @@ TEST_F(GcTest, PageColdData) TA_NO_THREAD_SAFETY_ANALYSIS {
   char buf[Page::Size()] = {
       0,
   };
-  FileTester::AppendToFile(test_file.get(), buf, sizeof(buf));
+  test_file.Append(buf, sizeof(buf));
   test_file->SyncFile();
 
   MakeGcTriggerCondition(env_, 10);
@@ -256,14 +251,13 @@ TEST_F(GcTest, OrphanFileGc) {
   DirtySeglistInfo *dirty_info = &fs().GetSegmentManager().GetDirtySegmentInfo();
   FreeSegmapInfo *free_info = &fs().GetSegmentManager().GetFreeSegmentInfo();
 
-  zx::result vn = root()->Create("test", fs::CreationType::kFile);
-  ASSERT_TRUE(vn.is_ok()) << vn.status_string();
-  auto file = fbl::RefPtr<File>::Downcast(*std::move(vn));
+  TestFile file = root().CreateFile("test");
+  ASSERT_TRUE(file);
 
   uint8_t buffer[kBlockSize] = {
       0xAA,
   };
-  FileTester::AppendToFile(file.get(), buffer, kBlockSize);
+  file.Append(buffer, kBlockSize);
   file->Writeback(true, true);
 
   fs().GetSegmentManager().AllocateNewSegments();
@@ -280,7 +274,7 @@ TEST_F(GcTest, OrphanFileGc) {
   ASSERT_TRUE(free_info->free_segmap.GetOne(target_segno));
 
   // Unlink |file| while keeping open
-  FileTester::DeleteChild(root().get(), "test", false);
+  root().DeleteFile("test");
 
   fbl::RefPtr<fs::Vnode> deleted;
   ASSERT_EQ(root()->Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
@@ -300,11 +294,10 @@ TEST_F(GcTest, OrphanFileGc) {
   uint8_t read[kBlockSize] = {
       0,
   };
-  FileTester::ReadFromFile(file.get(), read, sizeof(read), 0);
+  file.ReadAt(read, sizeof(read), 0);
   ASSERT_EQ(std::memcmp(buffer, read, sizeof(read)), 0);
 
-  ASSERT_EQ(file->Close(), ZX_OK);
-  file = nullptr;
+  file.Close();
 
   ASSERT_EQ(root()->Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
 }
@@ -313,14 +306,13 @@ TEST_F(GcTest, ReadVmoDuringGc) {
   DirtySeglistInfo *dirty_info = &fs().GetSegmentManager().GetDirtySegmentInfo();
   FreeSegmapInfo *free_info = &fs().GetSegmentManager().GetFreeSegmentInfo();
 
-  zx::result vn = root()->Create("test", fs::CreationType::kFile);
-  ASSERT_TRUE(vn.is_ok()) << vn.status_string();
-  auto file = fbl::RefPtr<File>::Downcast(*std::move(vn));
+  TestFile file = root().CreateFile("test");
+  ASSERT_TRUE(file);
 
   uint8_t buffer[kBlockSize] = {
       0xAA,
   };
-  FileTester::AppendToFile(file.get(), buffer, kBlockSize);
+  file.Append(buffer, kBlockSize);
   file->Writeback(true, true);
 
   fs().GetSegmentManager().AllocateNewSegments();
@@ -337,9 +329,10 @@ TEST_F(GcTest, ReadVmoDuringGc) {
   ASSERT_TRUE(free_info->free_segmap.GetOne(target_segno));
 
   // Evict |file| to delete paged_vmo
-  ASSERT_EQ(file->Close(), ZX_OK);
-  ASSERT_EQ(fs().GetVCache().Evict(file.get()), ZX_OK);
-  file.reset();
+  fbl::RefPtr<File> closed_file(file.get());
+  file.Close();
+  ASSERT_EQ(fs().GetVCache().Evict(closed_file.get()), ZX_OK);
+  closed_file.reset();
 
   // Do gc
   ASSERT_EQ(GcTester::DoGarbageCollect(fs().GetSegmentManager(), target_segno, GcType::kFgGc),
@@ -348,18 +341,16 @@ TEST_F(GcTest, ReadVmoDuringGc) {
   // Check victim seg is clean
   ASSERT_FALSE(dirty_info->dirty_segmap[static_cast<int>(DirtyType::kDirty)].GetOne(target_segno));
 
-  fbl::RefPtr<fs::Vnode> vnode;
-  FileTester::Lookup(root().get(), "test", &vnode);
-  file = fbl::RefPtr<File>::Downcast(std::move(vnode));
+  file = root().OpenFile("test");
+  ASSERT_TRUE(file);
   // Check data after gc
   uint8_t read[kBlockSize] = {
       0,
   };
-  FileTester::ReadFromFile(file.get(), read, sizeof(read), 0);
+  file.ReadAt(read, sizeof(read), 0);
   ASSERT_EQ(std::memcmp(buffer, read, sizeof(read)), 0);
 
-  ASSERT_EQ(file->Close(), ZX_OK);
-  file = nullptr;
+  file.Close();
 }
 
 class GcTestWithLargeSec : public F2fsTest,
@@ -506,16 +497,14 @@ TEST_P(GcTestWithLargeSec, GcConsistency) {
   ASSERT_TRUE(secs_or.is_ok());
 
   for (auto &file : files) {
-    fbl::RefPtr<fs::Vnode> vn;
-    FileTester::Lookup(root().get(), file->GetNameView(), &vn);
-    ASSERT_EQ(vn, file);
+    TestFile opened = root().OpenFile(file->GetNameView());
+    ASSERT_EQ(opened.get(), file.get());
     char buf[kBlockSize] = {
         0,
     };
-    FileTester::ReadFromFile(file.get(), buf, sizeof(buf), 0);
+    opened.ReadAt(buf, sizeof(buf), 0);
     f2fs_hash_t hash = DentryHash(file->GetNameView());
     ASSERT_EQ(std::memcmp(buf, &hash, sizeof(hash)), 0);
-    file->Close();
   }
 }
 
@@ -537,8 +526,7 @@ TEST_P(GcTestWithSsrAndLfs, TruncateAndLargeFsync) {
   size_t out;
   // Append |test_file| until the out of space
   while (true) {
-    zx_status_t ret =
-        FileTester::Write(test_file.get(), buf.data(), sizeof(buf), num_blocks * sizeof(buf), &out);
+    zx_status_t ret = test_file.Write(buf.data(), sizeof(buf), num_blocks * sizeof(buf), &out);
     if (ret == ZX_OK) {
       LockedPage page;
       zx_status_t ret = test_file->GrabLockedPage(num_blocks, &page);
@@ -555,8 +543,7 @@ TEST_P(GcTestWithSsrAndLfs, TruncateAndLargeFsync) {
   // 4KiB Rand W. & fsync() for 10 * the size of |test_file|
   for (uint32_t j = 1; j <= 10; ++j) {
     for (size_t i = 0; i < num_blocks; ++i) {
-      zx_status_t ret =
-          FileTester::Write(test_file.get(), buf.data(), sizeof(buf), i * sizeof(buf), &out);
+      zx_status_t ret = test_file.Write(buf.data(), sizeof(buf), i * sizeof(buf), &out);
       ASSERT_EQ(ret, ZX_OK);
     }
     test_file->Truncate((num_blocks - j) * kBlockSize);
@@ -602,16 +589,15 @@ TEST_P(GcTestWithSsrAndLfs, FillAndRemount) {
   // Punch holes on node segments.
   size_t num_holes = 0;
   {
-    fbl::RefPtr<fs::Vnode> vnode;
-    FileTester::Lookup(root().get(), "test", &vnode);
-    auto dir = fbl::RefPtr<Dir>::Downcast(std::move(vnode));
+    TestDir dir = root().OpenDir("test");
+    ASSERT_TRUE(dir);
     for (size_t i = 1;; i += 2) {
       if (dir->Unlink(std::string(prefix + std::to_string(i)), false) != ZX_OK) {
         break;
       }
       num_holes++;
     }
-    dir->Close();
+    dir.Close();
     FX_LOGS(WARNING) << " deleted : " << num_holes;
   }
   env_.Remount();
@@ -625,41 +611,34 @@ TEST_P(GcTestWithSsrAndLfs, FillAndRemount) {
   constexpr char buf[kBlockSize] = {
       0,
   };
-  fbl::RefPtr<fs::Vnode> vnode, dir;
-  FileTester::Lookup(root().get(), "test", &dir);
-  FileTester::Lookup(fbl::RefPtr<VnodeF2fs>::Downcast(dir).get(), std::string(prefix + "0"),
-                     &vnode);
+  TestDir dir = root().OpenDir("test");
+  ASSERT_TRUE(dir);
+  TestFile file = dir.OpenFile(std::string(prefix + "0"));
+  ASSERT_TRUE(file);
   size_t num_blocks = 0;
-  fbl::RefPtr<File> file = fbl::RefPtr<File>::Downcast(std::move(vnode));
   while (true) {
     size_t out;
-    zx_status_t ret =
-        FileTester::Write(file.get(), buf, sizeof(buf), num_blocks++ * sizeof(buf), &out);
+    zx_status_t ret = file.Write(buf, sizeof(buf), num_blocks++ * sizeof(buf), &out);
     if (ret != ZX_OK || num_blocks >= num_holes / 2) {
       break;
     }
   }
-  file->Close();
-  file.reset();
+  file.Close();
   FX_LOGS(WARNING) << " written data blocks : " << num_blocks;
 
   // Fill holes with vnodes
   num_blocks = 0;
-  {
-    auto test_dir = fbl::RefPtr<Dir>::Downcast(dir);
-    while (true) {
-      zx::result child_or = test_dir->Create(std::string(prefix + std::to_string(++file_no)),
-                                             fs::CreationType::kFile);
-      if (child_or.is_error()) {
-        break;
-      }
-      child_or->Close();
-      num_blocks++;
+  while (true) {
+    zx::result child_or =
+        dir->Create(std::string(prefix + std::to_string(++file_no)), fs::CreationType::kFile);
+    if (child_or.is_error()) {
+      break;
     }
+    child_or->Close();
+    num_blocks++;
   }
   FX_LOGS(WARNING) << " created vnodes : " << num_blocks;
-  dir->Close();
-  dir.reset();
+  dir.Close();
   env_.Remount();
 
   // GC ran already.

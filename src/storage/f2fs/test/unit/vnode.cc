@@ -25,7 +25,7 @@ void VgetFaultInjetionAndTest(F2fsTestEnv &env, std::string_view name, T fault_i
                               zx_status_t expected_status) {
   F2fs &fs = env.fs();
   // Create a child
-  FileTester::CreateChild(env.root().get(), S_IFDIR, name);
+  env.root().CreateChild(S_IFDIR, name);
   // Log updates on disk
   fs.SyncFs();
 
@@ -77,14 +77,14 @@ TEST_F(VnodeTest, Advise) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   ASSERT_EQ(test_vnode->GetNameView(), dir_name);
 
-  FileTester::CreateChild(test_vnode.get(), S_IFDIR, "f2fs_lower_case.avi");
+  test_vnode.CreateChild(S_IFDIR, "f2fs_lower_case.avi");
   TestDir file_vnode = test_vnode.OpenDir("f2fs_lower_case.avi");
   ASSERT_TRUE(file_vnode);
 
   ASSERT_FALSE(file_vnode->IsAdviseSet(FAdvise::kCold));
   file_vnode.Close();
 
-  FileTester::CreateChild(test_vnode.get(), S_IFDIR, "f2fs_upper_case.AVI");
+  test_vnode.CreateChild(S_IFDIR, "f2fs_upper_case.AVI");
   file_vnode = test_vnode.OpenDir("f2fs_upper_case.AVI");
   ASSERT_TRUE(file_vnode);
 
@@ -140,7 +140,7 @@ TEST_F(VnodeTest, WriteInode) {
   ASSERT_EQ(fs().GetVnode(fs().GetSuperblockInfo().GetNodeIno()).status_value(), ZX_ERR_NOT_FOUND);
 
   // 2. Check GetNodePage() exception
-  FileTester::CreateChild(root().get(), S_IFDIR, "write_inode_dir");
+  root().CreateChild(S_IFDIR, "write_inode_dir");
   TestDir test_vnode = root().OpenDir("write_inode_dir");
   ASSERT_TRUE(test_vnode);
 
@@ -350,7 +350,7 @@ TEST_F(VnodeTest, GetLockedDataPages) TA_NO_THREAD_SAFETY_ANALYSIS {
 }
 
 TEST_F(VnodeTest, PagedVmoSharedWritableSlice) TA_NO_THREAD_SAFETY_ANALYSIS {
-  FileTester::CreateChild(root().get(), S_IFREG, "stream_size_test");
+  root().CreateChild(S_IFREG, "stream_size_test");
   TestFile file_vnode = root().OpenFile("stream_size_test");
   ASSERT_TRUE(file_vnode);
 
