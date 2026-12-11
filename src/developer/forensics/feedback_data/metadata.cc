@@ -137,7 +137,7 @@ void AddUtcBootDifferences(const std::optional<zx::duration> utc_boot_difference
 
 void AddAttachments(const feedback::AttachmentKeys& attachment_allowlist,
                     const feedback::Attachments& attachments, Document* metadata_json) {
-  if (attachment_allowlist.empty()) {
+  if (attachment_allowlist.empty() && attachments.empty()) {
     return;
   }
 
@@ -289,7 +289,7 @@ std::string Metadata::MakeMetadata(const feedback::Annotations& annotations,
       annotations.size() > default_snapshot_annotations_.size();
 
   if (default_snapshot_annotations_.empty() && attachment_allowlist_.empty() &&
-      !has_non_platform_annotations && !missing_non_platform_annotations) {
+      attachments.empty() && !has_non_platform_annotations && !missing_non_platform_annotations) {
     return MetadataString();
   }
 

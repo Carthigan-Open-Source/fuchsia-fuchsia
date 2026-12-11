@@ -76,6 +76,7 @@ class SimpleAttachmentProvider : public AttachmentProvider {
   }
 
   void ForceCompletion(uint64_t ticket, Error error) override {
+    ++force_completion_count_;
     if (completers_.contains(ticket)) {
       AttachmentDataMap result;
       for (const auto& [key, _] : data_) {
@@ -87,6 +88,7 @@ class SimpleAttachmentProvider : public AttachmentProvider {
   }
 
   size_t GetCount() const { return get_count_; }
+  size_t ForceCompletionCount() const { return force_completion_count_; }
 
  private:
   async_dispatcher_t* dispatcher_;
@@ -94,6 +96,7 @@ class SimpleAttachmentProvider : public AttachmentProvider {
   zx::duration delay_;
   std::map<AttachmentKey, std::string> data_;
   size_t get_count_;
+  size_t force_completion_count_{0};
   std::map<uint64_t, ::fpromise::completer<AttachmentDataMap>> completers_;
 };
 
@@ -313,6 +316,68 @@ TEST_F(AttachmentManagerTest, CallsProvidersInOrder) {
                                    Pair("second", AttachmentValueIs("value")),
                                    Pair("third", AttachmentValueIs("value"))));
   EXPECT_THAT(call_order, ElementsAre("third", "first", "second"));
+}
+
+TEST_F(AttachmentManagerTest, OptInProviderSkippedUnlessRequested) {
+  SimpleAttachmentProvider default_provider(dispatcher(), zx::sec(1), "default", "val1");
+  SimpleAttachmentProvider opt_in_provider(dispatcher(), zx::sec(1), "opt_in", "val2");
+
+  AttachmentManager manager(dispatcher(), Clock(), {"default"}, {&default_provider},
+                            {&opt_in_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite()), zx::sec(1)),
+              UnorderedElementsAre(Pair("default", AttachmentValueIs("val1"))));
+  EXPECT_EQ(opt_in_provider.GetCount(), 0u);
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite(), {"opt_in"}), zx::sec(1)),
+              UnorderedElementsAre(Pair("default", AttachmentValueIs("val1")),
+                                   Pair("opt_in", AttachmentValueIs("val2"))));
+  EXPECT_EQ(opt_in_provider.GetCount(), 1u);
+}
+
+TEST_F(AttachmentManagerTest, OptInProviderTimesOut) {
+  SimpleAttachmentProvider default_provider(dispatcher(), zx::sec(1), "default", "val1");
+  SimpleAttachmentProvider opt_in_provider(dispatcher(), zx::sec(3), "opt_in", "val2");
+
+  AttachmentManager manager(dispatcher(), Clock(), {"default"}, {&default_provider},
+                            {&opt_in_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::sec(1), {"opt_in"}), zx::sec(1)),
+              UnorderedElementsAre(Pair("default", AttachmentValueIs("val1")),
+                                   Pair("opt_in", AttachmentValueIs(Error::kTimeout))));
+}
+
+TEST_F(AttachmentManagerTest, UnrequestedOptInProviderNotForcedOnTimeout) {
+  SimpleAttachmentProvider default_provider(dispatcher(), zx::sec(3), "default", "val1");
+  SimpleAttachmentProvider opt_in_provider(dispatcher(), zx::sec(3), "opt_in", "val2");
+
+  AttachmentManager manager(dispatcher(), Clock(), {"default"}, {&default_provider},
+                            {&opt_in_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::sec(1)), zx::sec(1)),
+              UnorderedElementsAre(Pair("default", AttachmentValueIs(Error::kTimeout))));
+  EXPECT_EQ(opt_in_provider.GetCount(), 0u);
+  EXPECT_EQ(opt_in_provider.ForceCompletionCount(), 0u);
+}
+
+TEST_F(AttachmentManagerTest, UnregisteredOptInKeyReturnsLogicError) {
+  SimpleAttachmentProvider default_provider(dispatcher(), zx::sec(0), "default", "val1");
+
+  AttachmentManager manager(dispatcher(), Clock(), {"default"}, {&default_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite(), {"unknown"})),
+              UnorderedElementsAre(Pair("default", AttachmentValueIs("val1")),
+                                   Pair("unknown", AttachmentValueIs(Error::kLogicError))));
+}
+
+TEST_F(AttachmentManagerTest, AllowlistedOptInKeyIsCollectedOnce) {
+  SimpleAttachmentProvider default_provider(dispatcher(), zx::sec(0), "default", "val1");
+
+  AttachmentManager manager(dispatcher(), Clock(), {"default"}, {&default_provider});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite(), {"default"})),
+              UnorderedElementsAre(Pair("default", AttachmentValueIs("val1"))));
+  EXPECT_EQ(default_provider.GetCount(), 1u);
 }
 
 }  // namespace

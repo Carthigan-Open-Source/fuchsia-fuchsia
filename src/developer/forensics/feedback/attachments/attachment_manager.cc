@@ -8,6 +8,7 @@
 #include <lib/fpromise/promise.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <set>
@@ -18,10 +19,24 @@
 #include "src/developer/forensics/feedback/attachments/types.h"
 
 namespace forensics::feedback {
+namespace {
+
+AttachmentKeys FilterKeys(const AttachmentKeys& requested, const AttachmentKeys& available) {
+  AttachmentKeys matched;
+  for (const AttachmentKey& key : available) {
+    if (requested.contains(key)) {
+      matched.insert(key);
+    }
+  }
+  return matched;
+}
+
+}  // namespace
 
 AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
                                      const std::set<std::string>& allowlist,
-                                     const std::vector<AttachmentProvider*>& providers)
+                                     const std::vector<AttachmentProvider*>& providers,
+                                     const std::vector<AttachmentProvider*>& opt_in_providers)
     : dispatcher_(dispatcher), clock_(clock) {
   for (AttachmentProvider* provider : providers) {
     FX_CHECK(provider != nullptr);
@@ -51,16 +66,37 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
     FX_CHECK(num_providers == 1) << "Attachment \"" << k << "\" collected by " << num_providers
                                  << " providers";
   }
+
+  AttachmentKeys seen_opt_in_keys;
+  for (AttachmentProvider* provider : opt_in_providers) {
+    FX_CHECK(provider != nullptr);
+    AttachmentKeys keys = provider->GetKeys();
+    for (const AttachmentKey& key : keys) {
+      FX_CHECK(!allowlist.contains(key)) << "Opt-in attachment \"" << key << "\" also in allowlist";
+      FX_CHECK(seen_opt_in_keys.insert(key).second)
+          << "Opt-in attachment \"" << key << "\" registered by multiple providers";
+    }
+
+    if (!keys.empty()) {
+      opt_in_providers_.push_back(ActiveProvider{
+          .keys = std::move(keys),
+          .provider = provider,
+      });
+    }
+  }
 }
 
-::fpromise::promise<Attachments> AttachmentManager::GetAttachments(const zx::duration timeout) {
+::fpromise::promise<Attachments> AttachmentManager::GetAttachments(
+    const zx::duration timeout, const AttachmentKeys& opt_in_keys) {
   std::vector<::fpromise::promise<Attachments>> promises;
+  std::vector<AttachmentProvider*> started_providers;
 
   const uint64_t ticket = ++next_ticket_;
-  for (ActiveProvider& active : providers_) {
+  auto collect_from = [&](AttachmentProvider* provider, AttachmentKeys allowed_keys) {
+    started_providers.push_back(provider);
     const zx::time_monotonic start = clock_->MonotonicNow();
-    promises.push_back(active.provider->Get(ticket).then(
-        [clock = clock_, start, allowed_keys = active.keys](
+    promises.push_back(provider->Get(ticket).then(
+        [clock = clock_, start, allowed_keys = std::move(allowed_keys)](
             ::fpromise::result<AttachmentDataMap>& result) -> ::fpromise::result<Attachments> {
           const zx::time_monotonic end = clock->MonotonicNow();
           const zx::duration duration = end - start;
@@ -92,16 +128,44 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
 
           return ::fpromise::ok(std::move(collected));
         }));
+  };
+
+  for (ActiveProvider& active : providers_) {
+    collect_from(active.provider, active.keys);
+  }
+
+  AttachmentKeys matched_opt_in_keys;
+  for (ActiveProvider& active : opt_in_providers_) {
+    AttachmentKeys requested_keys = FilterKeys(opt_in_keys, active.keys);
+    if (!requested_keys.empty()) {
+      matched_opt_in_keys.insert(requested_keys.begin(), requested_keys.end());
+      collect_from(active.provider, std::move(requested_keys));
+    }
+  }
+
+  Attachments unmatched_opt_in;
+  for (const AttachmentKey& key : opt_in_keys) {
+    if (matched_opt_in_keys.contains(key)) {
+      continue;
+    }
+    const bool already_allowlisted = std::ranges::any_of(
+        providers_, [&key](const ActiveProvider& active) { return active.keys.contains(key); });
+    if (already_allowlisted) {
+      FX_LOGS(WARNING) << "Requested opt-in attachment \"" << key << "\" is already allowlisted";
+      continue;
+    }
+    FX_LOGS(WARNING) << "Requested opt-in attachment \"" << key << "\" has no provider";
+    unmatched_opt_in.emplace(key, AttachmentValue(Error::kLogicError, zx::duration(0)));
   }
 
   // Complete the collection after |timeout| elapses.
   fxl::WeakPtr<AttachmentManager> self = weak_factory_.GetWeakPtr();
   async::PostDelayedTask(
       dispatcher_,
-      [ticket, self] {
+      [ticket, self, started_providers = std::move(started_providers)] {
         if (self) {
-          for (ActiveProvider& active : self->providers_) {
-            active.provider->ForceCompletion(ticket, Error::kTimeout);
+          for (AttachmentProvider* provider : started_providers) {
+            provider->ForceCompletion(ticket, Error::kTimeout);
           }
         }
       },
@@ -110,8 +174,8 @@ AttachmentManager::AttachmentManager(async_dispatcher_t* dispatcher, timekeeper:
   auto join = ::fpromise::join_promise_vector(std::move(promises));
   using result_t = decltype(join)::value_type;
 
-  return join.and_then([](result_t& results) {
-    Attachments attachments;
+  return join.and_then([unmatched_opt_in = std::move(unmatched_opt_in)](result_t& results) mutable {
+    Attachments attachments = std::move(unmatched_opt_in);
     for (auto& result : results) {
       FX_CHECK(result.is_ok());
       Attachments collected = result.take_value();
