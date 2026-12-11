@@ -309,7 +309,10 @@ where
     fn close(&mut self) -> (impl Iterator<Item = S> + use<S, R, N>, N) {
         let AcceptQueueInner { ready_queue, all_sockets, notifier } = self;
         // Remove the notifier, this signals that the queue is closed.
-        let notifier = notifier.take().expect("queue is already closed");
+        let mut notifier = notifier.take().expect("queue is already closed");
+        if !ready_queue.is_empty() {
+            notifier.accept_queue_changed(AcceptQueueChange::ConnectionRemoved { is_empty: true });
+        }
         // Remove all items from the ready queue by replacing it with an empty
         // VecDeque. This ensures that it'll immediately free all of its memory
         // as opposed to just calling clear.
@@ -397,7 +400,13 @@ mod tests {
             queue.push_pending(s.clone());
             assert!(expect.insert(s));
         }
-        let (socks, _notifier) = queue.close();
+        queue.notify_ready(&Socket(0), Ready(0));
+        assert_eq!(
+            queue.clear_notifier(),
+            Some(AcceptQueueChange::ConnectionAdded { was_empty: true })
+        );
+        let (socks, Notifier(change)) = queue.close();
+        assert_eq!(change, Some(AcceptQueueChange::ConnectionRemoved { is_empty: true }));
         let got = socks.collect::<HashSet<_>>();
         assert_eq!(got, expect);
 
