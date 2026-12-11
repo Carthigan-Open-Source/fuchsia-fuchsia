@@ -60,6 +60,11 @@ def _base_env(
 
 class MetricsTest(unittest.TestCase):
     def setUp(self) -> None:
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop("FUCHSIA_ANALYTICS_DISABLED", None)
+
         self._tmp = tempfile.TemporaryDirectory()
         self.root_dir = pathlib.Path(self._tmp.name)
         self.fuchsia_dir = self.root_dir / "fuchsia"
@@ -2496,6 +2501,213 @@ class MetricsTest(unittest.TestCase):
                 self.assertEqual(metrics.main(should_track_args), 1)
         finally:
             mock_marker.unlink()
+
+    def test_analytics_disabled_env_presence_semantics(self) -> None:
+        self._write_fx_metrics_cfg('METRICS_ENABLED=1\nMETRICS_UUID="ext"\n')
+        base_env = _base_env(self.home_dir, xdg_data_home=self.xdg_dir)
+        cfg = metrics.init_command_metrics(
+            self.fuchsia_dir, "build", (), stderr=io.StringIO(), env=base_env
+        )
+        self.assertTrue(cfg.should_report)
+        for value in ("1", "0", "", "false"):
+            with self.subTest(value=value):
+                env = base_env | {"FUCHSIA_ANALYTICS_DISABLED": value}
+                cfg = metrics.init_command_metrics(
+                    self.fuchsia_dir, "build", (), stderr=io.StringIO(), env=env
+                )
+                self.assertFalse(cfg.should_report)
+
+    def test_read_config_preserves_persisted_config_when_disabled_by_env(
+        self,
+    ) -> None:
+        self._write_fx_metrics_cfg('METRICS_ENABLED=1\nMETRICS_UUID="ext"\n')
+        env = _base_env(
+            self.home_dir,
+            xdg_data_home=self.xdg_dir,
+            extra={"FUCHSIA_ANALYTICS_DISABLED": "1"},
+        )
+        cfg, ok = metrics.read_config(self.fuchsia_dir, env=env)
+        self.assertTrue(ok)
+        self.assertEqual((cfg.level, cfg.enabled, cfg.uuid), (1, 1, "ext"))
+        self.assertTrue(cfg.should_report)
+
+    @mock.patch.object(metrics, "subprocess", autospec=True, spec_set=True)
+    def test_init_and_read_and_validate_disabled_by_env(
+        self, mock_subprocess: mock.MagicMock
+    ) -> None:
+        env_log = self.root_dir / "env_dbg.log"
+        disk_log = self.root_dir / "disk.log"
+        env = _base_env(
+            self.home_dir,
+            hostname="box.corp.google.com",
+            xdg_data_home=self.xdg_dir,
+            extra={
+                "FUCHSIA_ANALYTICS_DISABLED": "1",
+                "_METRICS_DEBUG_LOG_FILE": str(env_log),
+            },
+        )
+        # Opted-in internal level-2 config + debug log override is suppressed.
+        (self._internal_dir() / "analytics-status-internal").write_text("2\n")
+        self._write_fx_metrics_cfg(
+            f'METRICS_UUID="int"\n_METRICS_DEBUG_LOG_FILE={disk_log}\n'
+        )
+        err = io.StringIO()
+        cfg = metrics.init_command_metrics(
+            self.fuchsia_dir, "build", (), stderr=err, env=env
+        )
+        self.assertEqual(
+            (cfg.level, cfg.enabled, cfg.should_report), (0, 0, False)
+        )
+        self.assertEqual(cfg.debug_log_file, "")
+        self.assertTrue(cfg.is_internal)
+        self.assertFalse(cfg.is_mocked)
+        self.assertEqual(err.getvalue(), "")
+
+        # Unconfigured internal user does not spawn send-new-user.
+        (self._internal_dir() / "analytics-status-internal").unlink()
+        err = io.StringIO()
+        unconfigured_cfg = metrics.init_command_metrics(
+            self.fuchsia_dir, "build", (), stderr=err, env=env
+        )
+        self.assertFalse(unconfigured_cfg.should_report)
+        self.assertEqual(unconfigured_cfg.debug_log_file, "")
+        self.assertEqual(err.getvalue(), "")
+        mock_subprocess.run.assert_not_called()
+        mock_subprocess.Popen.assert_not_called()
+
+        # Legacy .fx-metrics-config is untouched with no migration warning.
+        legacy_dir = self.root_dir / "legacy"
+        legacy_dir.mkdir()
+        legacy_cfg = legacy_dir / ".fx-metrics-config"
+        legacy_cfg.write_text('METRICS_ENABLED=1\nMETRICS_UUID="legacy"\n')
+        err = io.StringIO()
+        cfg, ok = metrics.read_and_validate(
+            legacy_dir, False, stderr=err, env=env
+        )
+        self.assertTrue(ok)
+        self.assertFalse(cfg.should_report)
+        self.assertEqual(err.getvalue(), "")
+        self.assertTrue(legacy_cfg.is_file())
+        self.assertFalse((legacy_dir / ".fx" / "config" / "metrics").exists())
+
+        # metrics.sh.mock_side_effects still reports is_mocked=True.
+        mock_dir = self.root_dir / "mocked"
+        marker = mock_dir / "tools/devshell/lib/metrics.sh.mock_side_effects"
+        marker.parent.mkdir(parents=True)
+        marker.write_text("# mock\n")
+        mocked = metrics.init_command_metrics(
+            mock_dir, "build", (), stderr=io.StringIO(), env=env
+        )
+        self.assertTrue(mocked.is_mocked)
+        self.assertFalse(mocked.should_report)
+
+    @mock.patch.object(metrics, "subprocess", autospec=True, spec_set=True)
+    def test_cli_subcommands_disabled_by_env(
+        self, mock_subprocess: mock.MagicMock
+    ) -> None:
+        disk_log = self.root_dir / "disk.log"
+        env_log = self.root_dir / "env.log"
+        uuid_path = self.xdg_dir / "Fuchsia/metrics/uuid"
+        (self._internal_dir() / "analytics-status-internal").write_text("2\n")
+        self._write_fx_metrics_cfg(
+            f'METRICS_UUID="int"\n_METRICS_DEBUG_LOG_FILE={disk_log}\n'
+        )
+        env = _base_env(
+            self.home_dir,
+            hostname="box.corp.google.com",
+            xdg_data_home=self.xdg_dir,
+            extra={
+                "FUCHSIA_ANALYTICS_DISABLED": "1",
+                "_METRICS_DEBUG_LOG_FILE": str(env_log),
+            },
+        )
+        common = ("--fuchsia-dir", str(self.fuchsia_dir))
+        cases = (
+            (
+                "init",
+                ("init", *common, "--command-name", "build", "t"),
+                0,
+                True,
+            ),
+            ("read-and-validate", ("read-and-validate", *common), 0, True),
+            (
+                "report-start",
+                ("report-start", *common, "--command-name", "build", "--", "t"),
+                0,
+                False,
+            ),
+            (
+                "track-custom-event-allowed",
+                (
+                    "track-custom-event",
+                    *common,
+                    "--subcommand",
+                    "worktree",
+                    "--action",
+                    "daily_snapshot",
+                    "--",
+                    "label",
+                ),
+                0,
+                False,
+            ),
+            (
+                "track-custom-event-disallowed",
+                (
+                    "track-custom-event",
+                    *common,
+                    "--subcommand",
+                    "disallowed",
+                    "--action",
+                    "daily_snapshot",
+                    "--",
+                    "label",
+                ),
+                1,
+                False,
+            ),
+            ("should-track-test", ("should-track-test", *common), 1, False),
+        )
+        for label, argv, expected_rc, check_out in cases:
+            with self.subTest(cmd=label):
+                mock_subprocess.reset_mock()
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    self.assertEqual(metrics.main(argv), expected_rc)
+                if check_out:
+                    self.assertIn("METRICS_LEVEL=0", out.getvalue())
+                    self.assertIn("METRICS_ENABLED=0", out.getvalue())
+                    self.assertEqual(err.getvalue(), "")
+                mock_subprocess.run.assert_not_called()
+                mock_subprocess.Popen.assert_not_called()
+                self.assertFalse(
+                    disk_log.exists() or env_log.exists() or uuid_path.exists()
+                )
+
+        # send-new-user on an unconfigured internal user creates no uuid or log.
+        unconf_xdg = self.root_dir / "unconf_xdg"
+        unconf_log = self.root_dir / "new_user.log"
+        unconf_env = env | {
+            "XDG_DATA_HOME": str(unconf_xdg),
+            "_METRICS_DEBUG_LOG_FILE": str(unconf_log),
+        }
+        mock_subprocess.reset_mock()
+        with (
+            mock.patch.dict(os.environ, unconf_env, clear=True),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(metrics.main(("send-new-user", *common)), 0)
+        mock_subprocess.run.assert_not_called()
+        mock_subprocess.Popen.assert_not_called()
+        self.assertFalse(
+            (unconf_xdg / "Fuchsia/metrics/uuid").exists()
+            or unconf_log.exists()
+        )
 
 
 if __name__ == "__main__":

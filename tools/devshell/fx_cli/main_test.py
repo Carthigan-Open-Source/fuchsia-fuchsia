@@ -126,6 +126,7 @@ class MainTest(unittest.TestCase):
         os.environ.pop("_FX_BASH_VERSION", None)
         os.environ.pop("_FX_ZSH_VERSION", None)
         os.environ.pop("FUCHSIA_METRICS_CALL_STACK", None)
+        os.environ.pop("FUCHSIA_ANALYTICS_DISABLED", None)
 
         self._tmp = tempfile.TemporaryDirectory()
         self.fuchsia_dir = pathlib.Path(self._tmp.name)
@@ -4211,6 +4212,60 @@ class MainTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, msg=completed.stderr)
         self.assertEqual(completed.stdout, "y\n")
         self.assertEqual(completed.stderr, "")
+
+    @mock.patch.object(
+        fx_main.metrics,
+        "_spawn_detached_metrics_cli",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_analytics_disabled_suppresses_detached_metrics_spawn(
+        self, mock_spawn: mock.MagicMock
+    ) -> None:
+        metrics_cfg = self.fuchsia_dir / ".fx" / "config" / "metrics"
+        log_path = self.fuchsia_dir / "disabled_main.log"
+        xdg_dir = self.fuchsia_dir / "xdg_disabled"
+        cases = (
+            ("1", True, "ext.example.com"),
+            ("", False, "box.corp.google.com"),
+        )
+        for disabled_val, is_enabled_cfg, hostname in cases:
+            with self.subTest(
+                disabled_val=disabled_val, is_enabled_cfg=is_enabled_cfg
+            ):
+                mock_spawn.reset_mock()
+                log_path.unlink(missing_ok=True)
+                if is_enabled_cfg:
+                    metrics_cfg.parent.mkdir(parents=True, exist_ok=True)
+                    metrics_cfg.write_text(
+                        'METRICS_ENABLED=1\nMETRICS_UUID="ext-uuid"\n',
+                        encoding="utf-8",
+                    )
+                else:
+                    metrics_cfg.unlink(missing_ok=True)
+
+                err_buf = io.StringIO()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(self.fuchsia_dir),
+                        "XDG_DATA_HOME": str(xdg_dir),
+                        "HOSTNAME": hostname,
+                        "FUCHSIA_ANALYTICS_DISABLED": disabled_val,
+                        "_METRICS_DEBUG_LOG_FILE": str(log_path),
+                    },
+                    clear=True,
+                ):
+                    rc = fx_main.main(
+                        ["get-src-dir"],
+                        fuchsia_dir=self.fuchsia_dir,
+                        stdout=io.StringIO(),
+                        stderr=err_buf,
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(err_buf.getvalue(), "")
+                mock_spawn.assert_not_called()
+                self.assertFalse(log_path.exists())
 
 
 if __name__ == "__main__":

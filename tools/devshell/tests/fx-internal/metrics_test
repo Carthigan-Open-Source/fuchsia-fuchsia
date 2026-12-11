@@ -813,4 +813,91 @@ TEST_metrics_custom_report_and_should_track_test() {
   BT_EXPECT_FAIL bash "${report_script}" worktree
 }
 
+TEST_analytics_disabled_env_var() {
+  local env_dbg_log report_script rc=0
+  env_dbg_log="${BT_TEMP_DIR}/disabled_env_debug.log"
+  report_script="${BT_TEMP_DIR}/tools/devshell/lib/metrics_custom_report.sh"
+
+  _assert_fx_build_suppresses_notice() {
+    local cli_mode="$1"
+    local val="$2"
+    set_up_environment "N" "N" "N" "1"
+    export HOSTNAME
+    rc=0
+    (
+      _unset_agent_env_vars
+      unset _METRICS_DEBUG _METRICS_DEBUG_LOG_FILE _METRICS_TESTING_DEBUG_LOG_FILE
+      FX_PYTHON_CLI="${cli_mode}" FUCHSIA_ANALYTICS_DISABLED="${val}" \
+        "${fx}" build >/dev/null 2>"${metrics_notice}"
+    ) || rc=$?
+    BT_EXPECT_EQ "${rc}" "0"
+    expect_not_show_notice
+  }
+
+  _run_disabled_reporting_pipeline() {
+    track-command-execution "build" "something" &&
+      track-command-finished "1000" "2000" "0" "build" "0" "something" &&
+      bash "${report_script}" worktree daily_snapshot '{"at":1.0}'
+  }
+
+  # Notice suppression across FX_PYTHON_CLI=1 ("1") and FX_PYTHON_CLI=0 ("").
+  _assert_fx_build_suppresses_notice "1" "1"
+  _assert_fx_build_suppresses_notice "0" ""
+
+  # Live curl and env debug-log suppression on enabled internal level-2 config.
+  set_up_environment "N" "N" "2" "1"
+  write_fx_metrics_fixture "" "TESTUUID" ""
+  export HOSTNAME
+  rm -f "${mycurl}.mock_state"* "${env_dbg_log}"
+  rc=0
+  (
+    unset _METRICS_DEBUG _METRICS_TESTING_MODE _METRICS_DEBUG_LOG_FILE _METRICS_TESTING_DEBUG_LOG_FILE
+    export _METRICS_DEBUG=0 _METRICS_TESTING_MODE=0 FUCHSIA_ANALYTICS_DISABLED=1
+    _run_disabled_reporting_pipeline
+  ) || rc=$?
+  BT_EXPECT_EQ "${rc}" "0"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${mycurl}.mock_state"
+  rc=0
+  (
+    unset _METRICS_TESTING_DEBUG_LOG_FILE
+    export _METRICS_DEBUG_LOG_FILE="${env_dbg_log}" FUCHSIA_ANALYTICS_DISABLED=""
+    _run_disabled_reporting_pipeline
+  ) || rc=$?
+  BT_EXPECT_EQ "${rc}" "0"
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${env_dbg_log}"
+
+  # should-track-test: 0 when unset, 1 when set (including unexported "").
+  rc=0
+  (
+    unset FUCHSIA_ANALYTICS_DISABLED
+    _fx-metrics-run should-track-test --fuchsia-dir="${BT_TEMP_DIR}"
+  ) || rc=$?
+  BT_EXPECT_EQ "${rc}" "0"
+  rc=0
+  (
+    unset FUCHSIA_ANALYTICS_DISABLED
+    FUCHSIA_ANALYTICS_DISABLED="1" \
+      _fx-metrics-run should-track-test --fuchsia-dir="${BT_TEMP_DIR}"
+  ) || rc=$?
+  BT_EXPECT_EQ "${rc}" "1"
+  rc=0
+  (
+    unset FUCHSIA_ANALYTICS_DISABLED
+    FUCHSIA_ANALYTICS_DISABLED=""
+    _fx-metrics-run should-track-test --fuchsia-dir="${BT_TEMP_DIR}"
+  ) || rc=$?
+  BT_EXPECT_EQ "${rc}" "1"
+
+  # metrics-init with unexported "" resets METRICS_LEVEL=0 and METRICS_ENABLED=0.
+  rm -f "${metrics_notice}"
+  rc=0
+  (
+    unset FUCHSIA_ANALYTICS_DISABLED
+    METRICS_LEVEL=2 METRICS_ENABLED=1 FUCHSIA_ANALYTICS_DISABLED=""
+    metrics-init "build" "something" 2>"${metrics_notice}"
+    [[ "${METRICS_LEVEL}" -eq 0 && "${METRICS_ENABLED}" -eq 0 && ! -s "${metrics_notice}" ]]
+  ) || rc=$?
+  BT_EXPECT_EQ "${rc}" "0"
+}
+
 BT_RUN_TESTS "$@"

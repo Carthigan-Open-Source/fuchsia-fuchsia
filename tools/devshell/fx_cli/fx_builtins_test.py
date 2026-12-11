@@ -3118,6 +3118,41 @@ class BuiltinsTest(unittest.TestCase):
                 debug_log.read_text(encoding="utf-8"),
             )
 
+    def test_metrics_builtin_preserves_config_management_when_disabled_by_env(
+        self,
+    ) -> None:
+        xdg_dir = self.fuchsia_dir / "xdg"
+        xdg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_file = self.fuchsia_dir / ".fx" / "config" / "metrics"
+        env_map = {
+            "HOSTNAME": "developer.local",
+            "XDG_DATA_HOME": str(xdg_dir),
+            "FUCHSIA_ANALYTICS_DISABLED": "1",
+        }
+        with mock.patch.dict(os.environ, env_map, clear=True):
+            for cmd, expected in (
+                (("enable",), "\033[1;92menabled\033[0m"),
+                (("status",), "\033[1;92menabled\033[0m"),
+                (("disable",), "\033[1;91mdisabled\033[0m"),
+                (("status",), "\033[1;91mdisabled\033[0m"),
+            ):
+                out_buf = io.StringIO()
+                rc = fx_builtins.run_metrics(
+                    self.fuchsia_dir, cmd, stdout=out_buf, stderr=io.StringIO()
+                )
+                self.assertEqual(rc, 0)
+                self.assertIn(expected, out_buf.getvalue())
+                if cmd == ("enable",):
+                    self.assertIn(
+                        "METRICS_ENABLED=1",
+                        cfg_file.read_text(encoding="utf-8"),
+                    )
+                elif cmd == ("disable",):
+                    self.assertIn(
+                        "METRICS_ENABLED=0",
+                        cfg_file.read_text(encoding="utf-8"),
+                    )
+
     def test_exec_subprocess_fallbacks_and_errors(self) -> None:
         text_script = self.fuchsia_dir / "text_script.sh"
         text_script.write_text("echo hello-from-script\n", encoding="utf-8")

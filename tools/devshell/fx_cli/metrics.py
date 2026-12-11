@@ -56,6 +56,7 @@ _ALLOWED_NINJA_PERSISTENT_MODES = frozenset(
     {"", "0", "1", "on", "off", "client", "server"}
 )
 _INTERNAL_HOST_SUFFIXES = (".c.googlers.com", ".corp.google.com")
+_ANALYTICS_DISABLED_ENV_VAR = "FUCHSIA_ANALYTICS_DISABLED"
 
 _TRACK_REGEX_PATTERNS = (
     re.compile(r"^run (fuchsia-pkg://\S*)"),
@@ -533,22 +534,32 @@ def _spawn_detached_metrics_cli(
     return proc
 
 
+def _is_analytics_disabled_by_env(env_map: Mapping[str, str]) -> bool:
+    return _ANALYTICS_DISABLED_ENV_VAR in env_map
+
+
+def _disabled_config(env_map: Mapping[str, str]) -> MetricsConfig:
+    return MetricsConfig(
+        level=0,
+        enabled=0,
+        uuid="",
+        debug_log_file="",
+        other_uuid="",
+        is_internal=is_internal_user(env_map),
+    )
+
+
 def _resolve_reporting_config(
     fuchsia_dir: pathlib.Path, env_map: Mapping[str, str]
 ) -> MetricsConfig:
+    if _is_analytics_disabled_by_env(env_map):
+        return _disabled_config(env_map)
     if (
         not env_map.get("HOME")
         and not env_map.get("_METRICS_DEBUG_LOG_FILE")
         and not env_map.get("_METRICS_TESTING_DEBUG_LOG_FILE")
     ):
-        return MetricsConfig(
-            level=0,
-            enabled=0,
-            uuid="",
-            debug_log_file="",
-            other_uuid="",
-            is_internal=is_internal_user(env_map),
-        )
+        return _disabled_config(env_map)
     cfg, _ = read_config(fuchsia_dir, env=env_map)
     if cfg.is_mocked:
         return cfg
@@ -688,7 +699,12 @@ def read_config(
     fuchsia_dir: pathlib.Path,
     env: Mapping[str, str] | None = None,
 ) -> tuple[MetricsConfig, bool]:
-    """Read fx metrics configuration and return (MetricsConfig, config_ok)."""
+    """Read fx metrics configuration and return (MetricsConfig, config_ok).
+
+    Always reads persisted on-disk settings without applying
+    FUCHSIA_ANALYTICS_DISABLED so `fx metrics status|enable|disable` can still
+    inspect and modify saved configuration.
+    """
     if _is_mocked(fuchsia_dir):
         return (
             MetricsConfig(
@@ -920,6 +936,8 @@ def read_and_validate(
         )
 
     env_map = os.environ if env is None else env
+    if _is_analytics_disabled_by_env(env_map):
+        return _disabled_config(env_map), True
     old_cfg = fuchsia_dir / ".fx-metrics-config"
     if old_cfg.is_file():
         new_cfg = _metrics_config_path(fuchsia_dir, env_map)
@@ -1040,6 +1058,8 @@ def init_command_metrics(
         )
 
     env_map = os.environ if env is None else env
+    if _is_analytics_disabled_by_env(env_map):
+        return _disabled_config(env_map)
     if not env_map.get("HOME") and not env_map.get(
         "_METRICS_TESTING_DEBUG_LOG_FILE"
     ):
@@ -1057,14 +1077,7 @@ def init_command_metrics(
                     env_map.get("_METRICS_USE_VALIDATION_SERVER") == "1"
                 ),
             )
-        return MetricsConfig(
-            level=0,
-            enabled=0,
-            uuid="",
-            debug_log_file="",
-            other_uuid="",
-            is_internal=is_internal_user(env_map),
-        )
+        return _disabled_config(env_map)
 
     hide = should_hide_init_warning(
         command_name,
@@ -1820,7 +1833,11 @@ def _cmd_report_start(ns: argparse.Namespace) -> int:
 
 
 def _cmd_send_new_user(ns: argparse.Namespace) -> int:
-    if _is_mocked(ns.fuchsia_dir) or not is_internal_user(os.environ):
+    if (
+        _is_mocked(ns.fuchsia_dir)
+        or _is_analytics_disabled_by_env(os.environ)
+        or not is_internal_user(os.environ)
+    ):
         return 0
     analytics_dir = _analytics_dir(os.environ)
     if analytics_dir is None:

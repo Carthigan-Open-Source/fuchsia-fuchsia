@@ -146,6 +146,10 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
 3.  User-facing management (`fx metrics status|enable|disable`) lives in
     [`fx_builtins/metrics_cmd.py`](../fx_builtins/metrics_cmd.py), calling into
     `metrics.py` without introducing any reverse dependency.
+4.  Setting `FUCHSIA_ANALYTICS_DISABLED` (to any value, including empty,
+    matching Fuchsia's Rust and C++ analytics libraries) suppresses runtime
+    notices, config/UUID writes, and reporting while leaving persisted config
+    management via `fx metrics` intact.
 
 ### 4. Standalone Helpdoc & Docsgen (`tools/devshell/helpdoc` -> `helpdoc.py`)
 

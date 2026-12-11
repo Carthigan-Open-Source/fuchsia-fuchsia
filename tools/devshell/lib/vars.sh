@@ -1271,6 +1271,9 @@ function _fx-metrics-run {
       _m_py_env_args+=(-u PYTHONHOME -u PYTHONPATH -u PYTHONSAFEPATH)
       ;;
   esac
+  if [[ -n "${FUCHSIA_ANALYTICS_DISABLED+x}" ]]; then
+    _m_py_env_args+=("FUCHSIA_ANALYTICS_DISABLED=${FUCHSIA_ANALYTICS_DISABLED}")
+  fi
   if [[ -n "${_METRICS_DEBUG_LOG_FILE:-}" ]]; then
     _m_py_env_args+=("_METRICS_DEBUG_LOG_FILE=${_METRICS_DEBUG_LOG_FILE}")
   fi
