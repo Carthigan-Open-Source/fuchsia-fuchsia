@@ -285,8 +285,24 @@ void Device::CompleteUnbind() {
 }
 
 void Device::CompleteSuspend() {
-  ZX_ASSERT(suspend_completer_);
-  suspend_completer_.complete_ok();
+  auto task = fpromise::make_ok_promise()
+                  .and_then([this]() mutable {
+                    // Suspend is the last lifecycle operation this device receives before the
+                    // driver is stopped and destroyed. As in CompleteUnbind(), remove ourself from
+                    // devfs and close all outstanding devfs connections before completing, so that
+                    // no devfs connection can outlive `devfs_server_`. Also stop accepting new
+                    // controller connections, which could otherwise open new devfs connections via
+                    // ConnectToDeviceFidl().
+                    devfs_connector_.reset();
+                    devfs_controller_connector_.reset();
+                    dev_controller_bindings_.CloseAll(ZX_OK);
+                    devfs_server_.CloseAllConnections([this]() {
+                      ZX_ASSERT(suspend_completer_);
+                      suspend_completer_.complete_ok();
+                    });
+                  })
+                  .wrap_with(scope_);
+  executor_.schedule_task(std::move(task));
 }
 
 const char* Device::Name() const { return name_.c_str(); }

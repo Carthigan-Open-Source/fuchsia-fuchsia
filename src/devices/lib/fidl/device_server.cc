@@ -9,6 +9,8 @@
 #include <lib/fidl/cpp/wire/status.h>
 #include <zircon/errors.h>
 
+#include <utility>
+
 #include <ddktl/fidl.h>
 
 namespace devfs_fidl {
@@ -16,48 +18,68 @@ namespace devfs_fidl {
 DeviceServer::DeviceServer(DeviceInterface& device, async_dispatcher_t* dispatcher)
     : controller_(device), dispatcher_(dispatcher) {}
 
+DeviceServer::~DeviceServer() {
+  // `fidl::ServerBindingRef` does not unbind when dropped, and the bindings dispatch messages to
+  // `device_`, a member of this object. Unbinding from the dispatcher thread synchronously cancels
+  // each binding's pending wait, so no further messages are dispatched to `device_`. The teardown
+  // handlers run later and do nothing because `alive_` has expired by then.
+  for (auto& [handle, binding] : std::exchange(bindings_, {})) {
+    binding.Unbind();
+  }
+}
+
 void DeviceServer::CloseAllConnections(fit::callback<void()> callback) {
-  async::PostTask(dispatcher_, [this, callback = std::move(callback)]() mutable {
-    if (bindings_.empty()) {
-      if (callback != nullptr) {
-        callback();
-      }
-      return;
-    }
-    if (callback != nullptr) {
-      ZX_ASSERT(!std::exchange(callback_, std::move(callback)).has_value());
-    }
-    for (auto& [handle, binding] : bindings_) {
-      binding.Unbind();
-    }
-  });
+  async::PostTask(dispatcher_,
+                  [this, alive = std::weak_ptr(alive_), callback = std::move(callback)]() mutable {
+                    if (alive.expired()) {
+                      return;
+                    }
+                    if (bindings_.empty()) {
+                      if (callback != nullptr) {
+                        callback();
+                      }
+                      return;
+                    }
+                    if (callback != nullptr) {
+                      callbacks_.push_back(std::move(callback));
+                    }
+                    for (auto& [handle, binding] : bindings_) {
+                      binding.Unbind();
+                    }
+                  });
 }
 
 void DeviceServer::ServeDeviceFidl(zx::channel channel) {
   fidl::ServerEnd<TypeErasedProtocol> server_end(std::move(channel));
-  async::PostTask(
-      dispatcher_, [this, server_end = std::move(server_end), impl = &device_]() mutable {
-        const zx_handle_t key = server_end.channel().get();
-        const auto binding =
-            fidl::ServerBindingRef<TypeErasedProtocol>{fidl::internal::BindServerTypeErased(
-                dispatcher_, fidl::internal::MakeAnyTransport(server_end.TakeHandle()), impl,
-                fidl::internal::ThreadingPolicy::kCreateAndTeardownFromDispatcherThread,
-                [this, key](fidl::internal::IncomingMessageDispatcher*, fidl::UnbindInfo,
-                            fidl::internal::AnyTransport) {
-                  DeviceServer& self = *this;
-                  size_t erased = self.bindings_.erase(key);
-                  ZX_ASSERT_MSG(erased == 1, "erased=%zu", erased);
-                  if (self.bindings_.empty()) {
-                    if (std::optional callback = std::exchange(self.callback_, {});
-                        callback.has_value()) {
-                      callback.value()();
-                    }
-                  }
-                })};
+  async::PostTask(dispatcher_, [this, alive = std::weak_ptr(alive_),
+                                server_end = std::move(server_end), impl = &device_]() mutable {
+    if (alive.expired()) {
+      return;
+    }
+    const zx_handle_t key = server_end.channel().get();
+    const auto binding =
+        fidl::ServerBindingRef<TypeErasedProtocol>{fidl::internal::BindServerTypeErased(
+            dispatcher_, fidl::internal::MakeAnyTransport(server_end.TakeHandle()), impl,
+            fidl::internal::ThreadingPolicy::kCreateAndTeardownFromDispatcherThread,
+            [this, alive = std::weak_ptr(alive_), key](fidl::internal::IncomingMessageDispatcher*,
+                                                       fidl::UnbindInfo,
+                                                       fidl::internal::AnyTransport) {
+              if (alive.expired()) {
+                return;
+              }
+              DeviceServer& self = *this;
+              size_t erased = self.bindings_.erase(key);
+              ZX_ASSERT_MSG(erased == 1, "erased=%zu", erased);
+              if (self.bindings_.empty()) {
+                for (fit::callback<void()>& callback : std::exchange(self.callbacks_, {})) {
+                  callback();
+                }
+              }
+            })};
 
-        auto [it, inserted] = bindings_.try_emplace(key, binding);
-        ZX_ASSERT_MSG(inserted, "handle=%d", key);
-      });
+    auto [it, inserted] = bindings_.try_emplace(key, binding);
+    ZX_ASSERT_MSG(inserted, "handle=%d", key);
+  });
 }
 
 DeviceServer::MessageDispatcher::MessageDispatcher(DeviceServer& parent) : parent_(parent) {}
