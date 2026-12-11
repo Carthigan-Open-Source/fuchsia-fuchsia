@@ -12,16 +12,21 @@ pub use legacy::{
 };
 
 // TODO(https://fxbug.dev/294069602): need validation after deserialization.
+use crate::checksum::{Checksum, Checksums};
 use crate::errors::FxfsError;
 use crate::log::error;
+use crate::lsm_tree::persistent_layer::PER_DATA_BLOCK_HEADER_SIZE;
 use crate::lsm_tree::types::{
     Coalesce, FuzzyHash, Item, ItemRef, LayerKey, MergeType, OrdLowerBound, OrdUpperBound,
     SortByU64, Value,
 };
 use crate::object_store::ProjectId;
 use crate::object_store::extent::{Extent, ExtentPartitionIterator};
-use crate::object_store::extent_record::{ExtentMode, ExtentValue, ExtentValueV38, ExtentValueV65};
-use crate::serialized_types::Versioned;
+use crate::object_store::extent_record::{
+    ExtentMode, ExtentValue, ExtentValueV38, ExtentValueV65, MAX_EXTENT_KEY_SERIALIZED_SIZE,
+    MAX_EXTENT_VALUE_SERIALIZED_SIZE,
+};
+use crate::serialized_types::{DEFAULT_MAX_SERIALIZED_RECORD_SIZE, Versioned};
 use anyhow::{Error, ensure};
 use fprint::TypeFingerprint;
 use fxfs_crypto::{WrappedKey, WrappingKeyId};
@@ -492,7 +497,10 @@ impl Coalesce<ObjectValue> for ObjectKey {
                 ObjectKeyData::Attribute(_, AttributeKey::Extent(_)),
                 ObjectValue::Extent(
                     ExtentValue::None
-                        | ExtentValue::Some { mode: ExtentMode::Raw | ExtentMode::Overwrite, .. }
+                        | ExtentValue::Some {
+                            mode: ExtentMode::Raw | ExtentMode::Overwrite | ExtentMode::Cow(_),
+                            ..
+                        }
                 ),
             )
         )
@@ -541,9 +549,11 @@ impl Coalesce<ObjectValue> for ObjectKey {
                     ObjectValue::deleted_extent(),
                 )))
             }
-            // Only `Raw` and `Overwrite` extents have fixed-size values; `Cow` and
-            // `OverwritePartial` carry per-block metadata (`Checksums` / `Bitmap`) that could
-            // exceed the single-block serialized record limit if coalesced.
+            // Coalesce physically contiguous `Raw`, `Overwrite`, and `Cow` extents sharing the
+            // same `key_id`. `Cow` coalescing requires matching per-block checksum granularity and
+            // caps the concatenated checksum count so the serialized record fits within a single
+            // layer block and `DEFAULT_MAX_SERIALIZED_RECORD_SIZE`. `OverwritePartial` extents are
+            // left separate to avoid concatenating/re-aligning arbitrary block bitmaps.
             (
                 ObjectValue::Extent(ExtentValue::Some {
                     device_offset: left_dev,
@@ -556,24 +566,70 @@ impl Coalesce<ObjectValue> for ObjectKey {
                     key_id: right_key_id,
                 }),
             ) if left_key_id == right_key_id
-                && matches!(
-                    (left_mode, right_mode),
-                    (ExtentMode::Raw, ExtentMode::Raw)
-                        | (ExtentMode::Overwrite, ExtentMode::Overwrite)
-                )
                 && left_extent
                     .end
                     .checked_sub(left_extent.start)
                     .and_then(|len| left_dev.checked_add(len))
                     == Some(*right_dev) =>
             {
+                let merged_mode = match (left_mode, right_mode) {
+                    (ExtentMode::Raw, ExtentMode::Raw) => ExtentMode::Raw,
+                    (ExtentMode::Overwrite, ExtentMode::Overwrite) => ExtentMode::Overwrite,
+                    (ExtentMode::Cow(left_sums), ExtentMode::Cow(right_sums)) => {
+                        if !left_sums.is_valid() || !right_sums.is_valid() {
+                            return Ok(None);
+                        }
+                        let left_count = left_sums.len() as u64;
+                        let right_count = right_sums.len() as u64;
+                        if left_count == 0 && right_count == 0 {
+                            ExtentMode::Cow(Checksums::fletcher(Vec::new()))
+                        } else if left_count > 0 && right_count > 0 {
+                            let left_len = left_extent.end - left_extent.start;
+                            let right_len = right_extent.end - right_extent.start;
+                            if left_len % left_count != 0 || right_len % right_count != 0 {
+                                return Ok(None);
+                            }
+                            let bytes_per_checksum = left_len / left_count;
+                            if bytes_per_checksum != right_len / right_count {
+                                return Ok(None);
+                            }
+                            // Cap concatenated checksums so the serialized extent fits within both
+                            // `DEFAULT_MAX_SERIALIZED_RECORD_SIZE` and a single `PersistentLayer`
+                            // block. Using `bytes_per_checksum` as a stand-in for the layer
+                            // `block_size` assumes both equal the filesystem block size.
+                            // `PersistentLayer` does not serialize sequence numbers and omits a
+                            // seek-table entry for the first item in a block; `+ 1` accounts for
+                            // the `> block_size - 1` flush threshold in
+                            // `PersistentLayerWriter::write`.
+                            const RECORD_OVERHEAD_BYTES: u64 = (MAX_EXTENT_KEY_SERIALIZED_SIZE
+                                + MAX_EXTENT_VALUE_SERIALIZED_SIZE
+                                + PER_DATA_BLOCK_HEADER_SIZE
+                                + 1)
+                                as u64;
+                            let max_checksums = bytes_per_checksum
+                                .min(DEFAULT_MAX_SERIALIZED_RECORD_SIZE)
+                                .saturating_sub(RECORD_OVERHEAD_BYTES)
+                                / std::mem::size_of::<Checksum>() as u64;
+                            if left_count
+                                .checked_add(right_count)
+                                .is_none_or(|total| total > max_checksums)
+                            {
+                                return Ok(None);
+                            }
+                            ExtentMode::Cow(left_sums.concat(right_sums))
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    _ => return Ok(None),
+                };
                 Ok(Some(Item::new(
                     ObjectKey::extent(
                         left.key.object_id,
                         *left_attr_id,
                         left_extent.start..right_extent.end,
                     ),
-                    left.value.clone(),
+                    ObjectValue::Extent(ExtentValue::new(*left_dev, merged_mode, *left_key_id)),
                 )))
             }
             _ => Ok(None),

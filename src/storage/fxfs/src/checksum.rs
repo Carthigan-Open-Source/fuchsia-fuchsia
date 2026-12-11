@@ -59,6 +59,22 @@ impl Checksums {
         self.sums.len() / std::mem::size_of::<Checksum>()
     }
 
+    pub fn is_valid(&self) -> bool {
+        self.sums.len() % std::mem::size_of::<Checksum>() == 0
+    }
+
+    /// Concatenates the checksums of `self` followed by `other`.
+    ///
+    /// Both `self` and `other` must satisfy [`Self::is_valid`] (byte length divisible by
+    /// `size_of::<Checksum>()`); violates a `debug_assert!` in debug builds otherwise.
+    pub fn concat(&self, other: &Self) -> Self {
+        debug_assert!(self.is_valid() && other.is_valid());
+        let mut sums = Vec::with_capacity(self.sums.len() + other.sums.len());
+        sums.extend_from_slice(&self.sums);
+        sums.extend_from_slice(&other.sums);
+        Self { sums }
+    }
+
     pub fn maybe_as_ref(&self) -> Result<&[Checksum], Error> {
         assert_cfg!(target_endian = "little");
         <[Checksum]>::ref_from_bytes(&self.sums).map_err(|_| FxfsError::Inconsistent.into())
@@ -92,7 +108,19 @@ mod tests {
     #[test]
     fn deserialize_invalid_checksum() {
         let bad = Checksums { sums: vec![0, 1, 2, 3, 4, 5, 6] };
+        assert!(!bad.is_valid());
         let res = bad.maybe_as_ref().expect_err("deserialization should fail");
         assert!(FxfsError::Inconsistent.matches(&res));
+    }
+
+    #[test]
+    fn concat_checksums() {
+        let left = Checksums::fletcher(vec![1, 2]);
+        let right = Checksums::fletcher(vec![3, 4, 5]);
+        assert!(left.is_valid());
+        assert!(right.is_valid());
+        let merged = left.concat(&right);
+        assert!(merged.is_valid());
+        assert_eq!(merged.maybe_as_ref().unwrap(), &[1, 2, 3, 4, 5]);
     }
 }

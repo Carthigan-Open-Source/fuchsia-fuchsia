@@ -4285,12 +4285,15 @@ mod tests {
         let store_id = object.store().store_object_id();
         let bs = fs.block_size().get();
 
-        // Preallocate 5 blocks, then perform three 2-block writes (total 6 blocks): the first two
-        // writes come out of the preallocation and the third write tears across the boundary (its
-        // first block consumes the last preallocated block contiguously and its second block falls
-        // back to regular allocation).
+        // Preallocate 5 blocks, then hold the immediately following block with a second
+        // preallocation so regular fallback allocation cannot land contiguously after `hold`.
+        // Perform three 2-block writes (total 6 blocks): the first 5 blocks must consume `hold`
+        // contiguously (coalescing into `0..5*bs`), while the 6th block falls back to regular
+        // allocation after the blocker (leaving a second discontiguous extent).
         let mut hold = fs.allocator().preallocate(store_id, 5 * bs).await.expect("hold failed");
         assert_eq!(hold.remaining(), 5 * bs);
+        let blocker = fs.allocator().preallocate(store_id, bs).await.expect("blocker failed");
+        assert_eq!(blocker.remaining(), bs);
 
         for i in 0..3u64 {
             let mut buf = object.allocate_buffer((2 * bs) as usize).await;
@@ -4312,6 +4315,7 @@ mod tests {
         }
         assert!(hold.is_empty());
         std::mem::drop(hold);
+        std::mem::drop(blocker);
 
         let layer_set = object.store().tree().layer_set();
         let mut merger = layer_set.merger();
@@ -4337,11 +4341,12 @@ mod tests {
             }
             iter.advance().await.expect("advance");
         }
-        assert_eq!(extents.len(), 4, "unexpected extents: {extents:?}");
-        assert_eq!(extents[0].0, 0..2 * bs);
-        assert_eq!(extents[1], (2 * bs..4 * bs, extents[0].1 + 2 * bs));
-        assert_eq!(extents[2], (4 * bs..5 * bs, extents[0].1 + 4 * bs));
-        assert_eq!(extents[3].0, 5 * bs..6 * bs);
+        // All 5 preallocated blocks (`0..5*bs`) coalesce into one contiguous extent; the blocker
+        // occupies the next block (`extents[0].1 + 5*bs`), forcing the fallback 6th block
+        // (`5*bs..6*bs`) onto a separate discontiguous extent right after it.
+        assert_eq!(extents.len(), 2, "unexpected extents: {extents:?}");
+        assert_eq!(extents[0].0, 0..5 * bs);
+        assert_eq!(extents[1], (5 * bs..6 * bs, extents[0].1 + 6 * bs));
 
         let mut read_buf = object.allocate_buffer((6 * bs) as usize).await;
         assert_eq!(object.read_aligned(0, read_buf.as_mut()).await.unwrap(), (6 * bs) as usize);
@@ -4349,6 +4354,46 @@ mod tests {
         for i in 0..3usize {
             let slice = &read_vec[i * (2 * bs as usize)..(i + 1) * (2 * bs as usize)];
             assert!(slice.iter().all(|&b| b == (i as u8) + 1));
+        }
+
+        crate::fsck::fsck(fs.clone()).await.expect("fsck");
+        fs.close().await.expect("close");
+    }
+
+    #[fuchsia::test]
+    async fn test_contiguous_cow_appends_coalesce_reads() {
+        let (fs, object) = test_filesystem_and_empty_object().await;
+        let bs = fs.block_size().get();
+        const NUM_BLOCKS: u64 = 16;
+
+        // Append 16 separate 1-block `Cow` transactions. On an empty filesystem they allocate
+        // contiguously and should coalesce into a single extent, yielding 1.00x Read IOP amp.
+        for blk in 0..NUM_BLOCKS {
+            let mut buf = object.allocate_buffer(bs as usize).await;
+            buf.fill((blk as u8) + 1);
+            object.write_or_append(Some(blk * bs), buf.as_ref()).await.expect("append");
+        }
+
+        let store = object.store();
+        let before = (
+            store.logical_read_ops.load(std::sync::atomic::Ordering::Relaxed),
+            store.device_read_ops.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let total_len = (NUM_BLOCKS * bs) as usize;
+        let mut read_buf = object.allocate_buffer(total_len).await;
+        assert_eq!(object.read_aligned(0, read_buf.as_mut()).await.expect("read"), total_len);
+        let logical_reads =
+            store.logical_read_ops.load(std::sync::atomic::Ordering::Relaxed) - before.0;
+        let device_reads =
+            store.device_read_ops.load(std::sync::atomic::Ordering::Relaxed) - before.1;
+        assert_eq!(
+            device_reads, logical_reads,
+            "contiguous small Cow appends should coalesce to 1.00x Read IOP amp (got {device_reads}/{logical_reads})"
+        );
+        let bytes = read_buf.as_ptr_slice().to_vec();
+        for blk in 0..NUM_BLOCKS as usize {
+            let slice = &bytes[blk * bs as usize..(blk + 1) * bs as usize];
+            assert!(slice.iter().all(|&b| b == (blk as u8) + 1));
         }
 
         crate::fsck::fsck(fs.clone()).await.expect("fsck");
