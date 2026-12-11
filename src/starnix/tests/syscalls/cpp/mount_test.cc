@@ -11,8 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -632,6 +634,219 @@ TEST_F(MountTest, RemountReadWriteToReadOnlyWithOpenReaderSucceeds) {
   // Remount read-only should succeed.
   ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
               SyscallSucceeds());
+}
+
+struct MappedWriterRemountParam {
+  const char *name;
+  int prot;
+};
+
+class RemountMappedWriterTest : public MountTest,
+                                public ::testing::WithParamInterface<MappedWriterRemountParam> {};
+
+TEST_P(RemountMappedWriterTest, RemountReadWriteToReadOnlyFailsWhileMapped) {
+  ASSERT_SUCCESS(MakeDir("a"));
+  auto dir = TestPath("a");
+  ASSERT_THAT(mount(nullptr, dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  fbl::unique_fd writer = MakeFile("a/foo");
+  ASSERT_THAT(writer.get(), SyscallSucceeds());
+  ASSERT_THAT(ftruncate(writer.get(), static_cast<off_t>(page_size)), SyscallSucceeds());
+
+  auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, GetParam().prot, MAP_SHARED, writer.get(), 0));
+
+  // Closing the fd leaves the shared mapping holding the writable open file description.
+  writer.reset();
+
+  ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+  ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+
+  mapped.Unmap();
+
+  ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("a/bar").c_str(), O_CREAT | O_RDWR, 0644)).get(),
+              SyscallFailsWithErrno(EROFS));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MountTest, RemountMappedWriterTest,
+    ::testing::Values(MappedWriterRemountParam{"ReadWrite", PROT_READ | PROT_WRITE},
+                      MappedWriterRemountParam{"ReadOnly", PROT_READ}),
+    [](const ::testing::TestParamInfo<MappedWriterRemountParam> &info) { return info.param.name; });
+
+TEST_F(MountTest, RemountReadWriteToReadOnlyWithOpenSpecialFileWriterSucceeds) {
+  ASSERT_SUCCESS(MakeDir("a"));
+  auto dir = TestPath("a");
+  ASSERT_THAT(mount(nullptr, dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+
+  auto fifo_path = TestPath("a/fifo");
+  ASSERT_THAT(mkfifo(fifo_path.c_str(), 0666), SyscallSucceeds());
+
+  fbl::unique_fd fifo_fd(open(fifo_path.c_str(), O_RDWR | O_NONBLOCK));
+  ASSERT_THAT(fifo_fd.get(), SyscallSucceeds());
+
+  // Open writers on special files (FIFOs, devices, sockets) do not block MS_REMOUNT | MS_RDONLY.
+  ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  // Opening the special file for writing on the now read-only mount also succeeds.
+  fbl::unique_fd fifo_fd2(open(fifo_path.c_str(), O_RDWR | O_NONBLOCK));
+  ASSERT_THAT(fifo_fd2.get(), SyscallSucceeds());
+}
+
+TEST_F(MountTest, FailedRemountReadOnlyPreservesState) {
+  ASSERT_SUCCESS(MakeDir("proc"));
+  auto proc_dir = TestPath("proc");
+  ASSERT_THAT(mount("proc", proc_dir.c_str(), "proc", 0, nullptr), SyscallSucceeds());
+
+  const std::string writable_path = proc_dir + "/self/comm";
+
+  // Failing MS_REMOUNT | MS_RDONLY on a writable mount must roll back the read-only seal.
+  EXPECT_THAT(mount("proc", proc_dir.c_str(), "proc", MS_REMOUNT | MS_RDONLY, "hidepid=invalid"),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(fbl::unique_fd(open(writable_path.c_str(), O_WRONLY)).get(), SyscallSucceeds());
+
+  // Remount read-only, then verify a failing read-only remount keeps the mount read-only.
+  ASSERT_THAT(mount("proc", proc_dir.c_str(), "proc", MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  EXPECT_THAT(mount("proc", proc_dir.c_str(), "proc", MS_REMOUNT | MS_RDONLY, "hidepid=invalid"),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(fbl::unique_fd(open(writable_path.c_str(), O_WRONLY)).get(),
+              SyscallFailsWithErrno(EROFS));
+}
+
+TEST_F(MountTest, NonReadOnlyRemountPreservesOpenWriters) {
+  ASSERT_SUCCESS(MakeDir("a"));
+  auto dir = TestPath("a");
+  ASSERT_THAT(mount(nullptr, dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup = fit::defer([&] { umount2(dir.c_str(), MNT_DETACH); });
+
+  fbl::unique_fd writer = MakeFile("a/foo");
+  ASSERT_THAT(writer.get(), SyscallSucceeds());
+
+  // Non-MS_RDONLY remounts succeed with an open writer and preserve the active writer count.
+  ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_REMOUNT | MS_NOEXEC, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_NOEXEC, nullptr),
+              SyscallSucceeds());
+
+  EXPECT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+
+  writer.reset();
+
+  ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+}
+
+TEST_F(MountTest, RemountReadOnlyToReadWriteAllowsWriters) {
+  ASSERT_SUCCESS(MakeDir("a"));
+  ASSERT_SUCCESS(MakeDir("b"));
+  ASSERT_SUCCESS(MakeDir("c"));
+  auto dir_a = TestPath("a");
+  auto dir_b = TestPath("b");
+  auto dir_c = TestPath("c");
+
+  ASSERT_THAT(mount(nullptr, dir_a.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_a = fit::defer([&] { umount2(dir_a.c_str(), MNT_DETACH); });
+  {
+    fbl::unique_fd init_file = MakeFile("a/foo");
+    ASSERT_THAT(init_file.get(), SyscallSucceeds());
+  }
+  ASSERT_THAT(mount(dir_a.c_str(), dir_b.c_str(), nullptr, MS_BIND, nullptr), SyscallSucceeds());
+  auto cleanup_b = fit::defer([&] { umount2(dir_b.c_str(), MNT_DETACH); });
+  ASSERT_THAT(mount(dir_a.c_str(), dir_c.c_str(), nullptr, MS_BIND, nullptr), SyscallSucceeds());
+  auto cleanup_c = fit::defer([&] { umount2(dir_c.c_str(), MNT_DETACH); });
+
+  ASSERT_THAT(mount(nullptr, dir_a.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, dir_b.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, dir_c.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  // Unsealing only a bind mount still fails writable opens until the superblock is writable.
+  ASSERT_THAT(mount(nullptr, dir_b.c_str(), nullptr, MS_BIND | MS_REMOUNT, nullptr),
+              SyscallSucceeds());
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("b/foo").c_str(), O_WRONLY)).get(),
+              SyscallFailsWithErrno(EROFS));
+
+  // Unsealing the superblock allows writes on `a` and `b`, while `c` remains per-mount read-only.
+  ASSERT_THAT(mount(nullptr, dir_a.c_str(), nullptr, MS_REMOUNT, nullptr), SyscallSucceeds());
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("c/foo").c_str(), O_WRONLY)).get(),
+              SyscallFailsWithErrno(EROFS));
+
+  fbl::unique_fd writer_b(open(TestPath("b/foo").c_str(), O_WRONLY));
+  ASSERT_THAT(writer_b.get(), SyscallSucceeds());
+  EXPECT_THAT(mount(nullptr, dir_a.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(mount(nullptr, dir_b.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+  writer_b.reset();
+
+  // After closing the writer, read-only remounts succeed again, and unsealing `c` allows writes.
+  ASSERT_THAT(mount(nullptr, dir_b.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, dir_a.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, dir_a.c_str(), nullptr, MS_REMOUNT, nullptr), SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, dir_c.c_str(), nullptr, MS_BIND | MS_REMOUNT, nullptr),
+              SyscallSucceeds());
+  fbl::unique_fd writer_c(open(TestPath("c/foo").c_str(), O_WRONLY));
+  ASSERT_THAT(writer_c.get(), SyscallSucceeds());
+}
+
+TEST_F(MountTest, OverlayUpperRemountReadOnlyWithOpenOverlayWriter) {
+  ASSERT_SUCCESS(MakeDir("lower_root"));
+  ASSERT_SUCCESS(MakeDir("upper_root"));
+  ASSERT_SUCCESS(MakeDir("merged"));
+  auto lower_root = TestPath("lower_root");
+  auto upper_root = TestPath("upper_root");
+  auto merged = TestPath("merged");
+
+  ASSERT_THAT(mount(nullptr, lower_root.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_lower = fit::defer([&] { umount2(lower_root.c_str(), MNT_DETACH); });
+  ASSERT_THAT(mount(nullptr, upper_root.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  auto cleanup_upper = fit::defer([&] { umount2(upper_root.c_str(), MNT_DETACH); });
+
+  ASSERT_SUCCESS(MakeDir("upper_root/upper"));
+  ASSERT_SUCCESS(MakeDir("upper_root/work"));
+  {
+    fbl::unique_fd init_file = MakeFile("lower_root/file");
+    ASSERT_THAT(init_file.get(), SyscallSucceeds());
+  }
+
+  std::string options = "lowerdir=" + lower_root + ",upperdir=" + TestPath("upper_root/upper") +
+                        ",workdir=" + TestPath("upper_root/work");
+  ASSERT_THAT(mount("overlay", merged.c_str(), "overlay", 0, options.c_str()), SyscallSucceeds());
+  auto cleanup_merged = fit::defer([&] { umount2(merged.c_str(), MNT_DETACH); });
+
+  // Open a writable overlay file, triggering copy-up to the upper filesystem.
+  fbl::unique_fd overlay_writer(open(TestPath("merged/file").c_str(), O_RDWR));
+  ASSERT_THAT(overlay_writer.get(), SyscallSucceeds());
+
+  // Remounting the overlay itself read-only fails with `EBUSY` while `overlay_writer` is open,
+  // whereas a per-mount read-only remount on `upper_root` succeeds.
+  EXPECT_THAT(mount(nullptr, merged.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallFailsWithErrno(EBUSY));
+  ASSERT_THAT(
+      mount(nullptr, upper_root.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+      SyscallSucceeds());
+
+  // After closing the overlay writer, remounting the upper superblock read-only succeeds and
+  // subsequent writable opens through the overlay fail with `EROFS`.
+  overlay_writer.reset();
+  ASSERT_THAT(mount(nullptr, upper_root.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("merged/file").c_str(), O_RDWR)).get(),
+              SyscallFailsWithErrno(EROFS));
 }
 
 // Test that we can successfully mount ext4 images backed files in an fs that returns resizable

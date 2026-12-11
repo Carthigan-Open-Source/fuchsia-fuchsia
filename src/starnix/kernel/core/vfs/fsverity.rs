@@ -392,7 +392,12 @@ mod tests {
             let ro_mount = root
                 .lookup_child(current_task, &mut LookupContext::default(), "ro".into())
                 .expect("lookup ro");
-            ro_mount.mount.as_ref().expect("ro mount").update_flags(MountpointFlags::RDONLY);
+            ro_mount
+                .mount
+                .as_ref()
+                .expect("ro mount")
+                .update_flags(MountpointFlags::RDONLY)
+                .expect("update_flags");
 
             let ro_file =
                 current_task.open_file("ro/file".into(), OpenFlags::RDONLY).expect("open ro/file");

@@ -20,8 +20,8 @@ pub use crate::vfs::pipe::{SpliceInputBuffer, SpliceOutputBuffer};
 use crate::vfs::{
     ActiveNamespaceNode, AppendLockWriteGuard, DirentSink, EpollFileObject, EpollKey, FallocMode,
     FdTableId, FileMapping, FileSystemHandle, FileWriteGuardMode, FileWriteGuardRef,
-    FsNodeAttrFlags, FsNodeHandle, FsString, FscryptPolicyFlags, NamespaceNode, RecordLockCommand,
-    RecordLockOwner,
+    FsNodeAttrFlags, FsNodeHandle, FsString, FscryptPolicyFlags, MountWriteGuard, NamespaceNode,
+    RecordLockCommand, RecordLockOwner,
 };
 use starnix_crypt::EncryptionKeyId;
 use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
@@ -2530,6 +2530,16 @@ pub struct FileObjectState {
     /// A unique identifier for this file object.
     pub id: FileObjectId,
 
+    /// Writer reservation held for writable opens of non-special nodes, released after
+    /// `FileOps::close` and `ops` drop.
+    ///
+    /// Drop-order invariant: MUST be declared before `name` so that `mount.writers`,
+    /// `mount.fs.writers`, and the guard's `Arc<Mount>` are released before `name` releases its
+    /// active client pin. Otherwise, a concurrent non-`MNT_DETACH` unmount could observe zero
+    /// active clients and detach the mount while this file's writer count and `Arc<Mount>` are
+    /// still held.
+    _mount_write_guard: Option<MountWriteGuard>,
+
     /// The NamespaceNode associated with this FileObject.
     ///
     /// Represents the name the process used to open this file.
@@ -2641,18 +2651,24 @@ impl FileObject {
         name: NamespaceNode,
         flags: OpenFlags,
     ) -> Result<FileHandle, Errno> {
-        Self::new_with_write_guard(current_task, ops, name, flags, None)
+        let mount_write_guard = if flags.can_write() && !name.entry.node.is_special() {
+            name.mount.try_add_writer()?
+        } else {
+            None
+        };
+        Self::new_with_write_guard(current_task, ops, name, flags, None, mount_write_guard)
     }
 
     /// Creates a [`FileObject`] adopting an optional pre-acquired [`FileWriteGuardMode::WriteFile`]
     /// reservation (falling back to acquiring one if `flags.can_write()` and `write_guard` is
-    /// `None`).
+    /// `None`) and an optional pre-acquired [`MountWriteGuard`].
     pub(in crate::vfs) fn new_with_write_guard(
         current_task: &CurrentTask,
         ops: Box<dyn FileOps>,
         name: NamespaceNode,
         flags: OpenFlags,
         write_guard: Option<FileWriteGuardRef<'_>>,
+        mount_write_guard: Option<MountWriteGuard>,
     ) -> Result<FileHandle, Errno> {
         let _mysterious_node = if flags.can_write() {
             if let Some(guard) = write_guard {
@@ -2691,6 +2707,7 @@ impl FileObject {
                     epoll_files: Default::default(),
                     lease: Default::default(),
                     _mysterious_node,
+                    _mount_write_guard: mount_write_guard,
                     security_state,
                 },
             }
@@ -7555,7 +7572,7 @@ mod tests {
                 "pt_2hop_noexec_outer",
             );
             assert!(noexec_2hop_outer.can_map_executable());
-            tmpfs_mount.update_flags(MountpointFlags::NOEXEC);
+            tmpfs_mount.update_flags(MountpointFlags::NOEXEC).expect("update_flags NOEXEC");
             assert!(!noexec_2hop_outer.can_map_executable());
         })
         .await;
@@ -7602,7 +7619,7 @@ mod tests {
                     _length: Option<usize>,
                     _prot: ProtectionFlags,
                 ) -> Result<Arc<MemoryObject>, Errno> {
-                    self.mount.update_flags(MountpointFlags::NOEXEC);
+                    self.mount.update_flags(MountpointFlags::NOEXEC).expect("update_flags NOEXEC");
                     error!(EPERM)
                 }
             }
@@ -7735,7 +7752,9 @@ mod tests {
             let mount_for_open = outer_remount_mount.clone();
             let remount_on_open_node = outer_remount_fs.create_node_and_allocate_node_id(
                 SimpleFileNode::new(move |_| {
-                    mount_for_open.update_flags(MountpointFlags::NOEXEC);
+                    mount_for_open
+                        .update_flags(MountpointFlags::NOEXEC)
+                        .expect("update_flags NOEXEC");
                     Ok(PassthroughOps {
                         backing: backing_weak.clone(),
                         supports_write_upgrade: true,
@@ -7752,7 +7771,7 @@ mod tests {
             // Reset mount flags to executable before invoking `open_file_for_exec()` so
             // `name.open(OpenAccessCheck::for_exec())` passes its pre-open `MS_NOEXEC` check and
             // `create_file_ops` triggers the concurrent remount during open.
-            outer_remount_mount.update_flags(MountpointFlags::empty());
+            outer_remount_mount.update_flags(MountpointFlags::empty()).expect("update_flags empty");
             assert!(remount_on_open_file.can_exec());
             let remount_on_open_fd = current_task
                 .add_file(remount_on_open_file.clone(), FdFlags::empty())

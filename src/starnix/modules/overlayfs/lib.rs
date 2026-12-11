@@ -5258,14 +5258,20 @@ mod test {
                 explicit_atime
             );
 
-            // After remounting `upper_fs` read-only, reading through the writable overlay mount
-            // skips forwarding `atime` updates so `upper` neither mutates `atime` nor queues
+            // Close the writable handle before remounting `upper_fs` read-only (open writers keep
+            // `upper_fs` busy), then verify that reading through the writable overlay mount skips
+            // forwarding `atime` updates so `upper` neither mutates `atime` nor queues
             // `pending_time_access_update`.
+            drop(file);
+            current_task.trigger_delayed_releaser();
+            let ro_file =
+                file_entry.open(current_task, OpenFlags::RDONLY).expect("open upper_file RO");
             upper
                 .fs()
                 .reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default())
                 .expect("remount upper_fs read-only");
-            file.read_at(current_task, 0, &mut VecOutputBuffer::new(16))
+            ro_file
+                .read_at(current_task, 0, &mut VecOutputBuffer::new(16))
                 .expect("read after upper_fs ro remount");
             assert_eq!(upper.info().time_access, explicit_atime);
             assert!(!upper.info().pending_time_access_update);

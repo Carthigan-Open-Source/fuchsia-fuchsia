@@ -19,8 +19,8 @@ use crate::vfs::{
     CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryHandle,
     DirEntryOps, FileObject, FileObjectState, FileOps, FileSystem, FileSystemHandle,
     FileWriteGuardMode, FileWriteGuardRef, FileWriteGuardState, FsLockDepType, FsStr, FsString,
-    MAX_LFS_FILESIZE, MountInfo, NamespaceNode, OPathOps, OpenAccessCheck, PosixAcl,
-    RecordLockCommand, RecordLockOwner, RecordLocks, WeakFileHandle, inotify_hook,
+    MAX_LFS_FILESIZE, MountInfo, MountWriteGuard, NamespaceNode, OPathOps, OpenAccessCheck,
+    PosixAcl, RecordLockCommand, RecordLockOwner, RecordLocks, WeakFileHandle, inotify_hook,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -1630,35 +1630,47 @@ impl FsNode {
         self.ops().create_file_ops(self, current_task, flags)
     }
 
-    /// Opens `self` for `namespace_node`, enforcing open-time permission checks and acquiring a
-    /// [`FileWriteGuardMode::WriteFile`] reservation before calling `open_device()` or
-    /// `create_file_ops()` for writable opens.
+    /// Opens `self` for `namespace_node`, enforcing open-time permission checks and acquiring
+    /// mount writer and [`FileWriteGuardMode::WriteFile`] reservations before calling
+    /// `open_device()` or `create_file_ops()` for writable opens.
     ///
-    /// Callers pass the returned [`FileWriteGuardRef`] into [`FileObject::new_with_write_guard`]
-    /// so `FileObject` adopts the reservation directly without re-acquiring or failing with
-    /// `ETXTBSY` after `FileOps` has already been created.
+    /// Callers pass the returned guards into [`FileObject::new_with_write_guard`] so `FileObject`
+    /// adopts the reservations directly without re-acquiring or failing with `ETXTBSY` / `EROFS`
+    /// after `FileOps` has already been created.
     pub(in crate::vfs) fn open(
         &self,
         current_task: &CurrentTask,
         namespace_node: &NamespaceNode,
         open_check: impl Into<OpenAccessCheck>,
-    ) -> Result<(Box<dyn FileOps>, Option<FileWriteGuardRef<'_>>), Errno> {
+    ) -> Result<(Box<dyn FileOps>, Option<FileWriteGuardRef<'_>>, Option<MountWriteGuard>), Errno>
+    {
         let open_check = open_check.into();
         let flags = open_check.open_flags();
         // If O_PATH is set, there is no need to create a real FileOps because
         // most file operations are disabled.
         if flags.contains(OpenFlags::PATH) {
-            return Ok((Box::new(OPathOps::new()), None));
+            return Ok((Box::new(OPathOps::new()), None, None));
         }
 
-        if let Some(access_check) = open_check.access_check() {
+        let access_check = open_check.access_check();
+        if access_check.is_some() && flags.contains(OpenFlags::NOATIME) {
             // Per open(2), `O_NOATIME` requires the caller to own the file or hold `CAP_FOWNER`
             // on all non-`O_PATH` opens, even when `permission_flags` is empty (e.g., access mode
             // 3 / `O_ACCMODE`).
-            if flags.contains(OpenFlags::NOATIME) {
-                self.check_o_noatime_allowed(current_task)?;
-            }
+            self.check_o_noatime_allowed(current_task)?;
+        }
 
+        // Acquire the mount writer guard before `check_access` and `create_file_ops` so
+        // open-time mutations (such as OverlayFS copy-up) cannot race with `MS_REMOUNT |
+        // MS_RDONLY`. Special files (devices, FIFOs, sockets) do not write to the mount and may be
+        // opened for writing on read-only mounts.
+        let mount_write_guard = if flags.can_write() && !self.is_special() {
+            namespace_node.mount.try_add_writer()?
+        } else {
+            None
+        };
+
+        if let Some(access_check) = access_check {
             let permission_flags = access_check.permission_flags();
             if !permission_flags.is_empty() {
                 self.check_access(
@@ -1692,14 +1704,14 @@ impl FsNode {
                     rdev,
                     device_mode,
                 )?;
-                Ok((ops, write_guard))
+                Ok((ops, write_guard, mount_write_guard))
             }
             // UNIX domain sockets can't be opened.
             FileMode::IFSOCK => error!(ENXIO),
             _ => {
                 let write_guard = self.create_write_guard_for_open(flags)?;
                 let ops = self.create_file_ops(current_task, flags)?;
-                Ok((ops, write_guard))
+                Ok((ops, write_guard, mount_write_guard))
             }
         }
     }
@@ -2907,6 +2919,11 @@ impl FsNode {
     /// Whether this node is a symbolic link.
     pub fn is_lnk(&self) -> bool {
         self.cached_file_mode().is_lnk()
+    }
+
+    /// Whether this node is a special file (device, FIFO, or socket).
+    pub fn is_special(&self) -> bool {
+        self.cached_file_mode().is_special()
     }
 
     pub fn dev(&self) -> DeviceId {

@@ -7,8 +7,8 @@ use crate::task::CurrentTask;
 use crate::vfs::{
     CheckAccessReason, DirectoryMode, FileHandle, FileObject, FileSystemHandle,
     FileSystemRenameToken, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo,
-    FsNodeLinkBehavior, FsStr, FsString, FscryptNodePolicy, LookupVec, MountInfo, Mounts,
-    NamespaceNode, PathBuilder, UnlinkKind, inotify_hook, path,
+    FsNodeLinkBehavior, FsStr, FsString, FscryptNodePolicy, LookupVec, MountInfo, MountWriteGuard,
+    Mounts, NamespaceNode, PathBuilder, UnlinkKind, inotify_hook, path,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -277,6 +277,14 @@ impl DirEntry {
         current_task: &CurrentTask,
         flags: OpenFlags,
     ) -> Result<FileHandle, Errno> {
+        // Acquire a filesystem-level writer reservation before `create_file_ops` for writable
+        // non-special opens so anonymous backing files (such as OverlayFS upper-layer files)
+        // hold a writer count on the superblock without bumping any per-mount counter.
+        let mount_write_guard = if flags.can_write() && !self.node.is_special() {
+            Some(MountWriteGuard::try_new_for_filesystem(self.node.fs())?)
+        } else {
+            None
+        };
         let write_guard = self.node.create_write_guard_for_open(flags)?;
         let ops = self.node.create_file_ops(current_task, flags)?;
         FileObject::new_with_write_guard(
@@ -285,6 +293,7 @@ impl DirEntry {
             NamespaceNode::new_anonymous(self.clone()),
             flags,
             write_guard,
+            mount_write_guard,
         )
     }
 
