@@ -398,7 +398,7 @@ if (is_host) {
              "//third_party/rust_crates:tokio",
            ] +
            [
-             "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust",
+             "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_rust_common",
              "//sdk/rust/zx-status",
              "//third_party/rust_crates:byteorder",
              "//third_party/rust_crates:futures-test",

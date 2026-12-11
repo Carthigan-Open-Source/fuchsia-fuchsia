@@ -708,7 +708,7 @@ pub unsafe extern "C" fn ffx_free_error_buffer(ptr: *mut u8, len: u64) {
 mod test {
     use super::*;
     use byteorder::{NativeEndian, ReadBytesExt};
-    use fidl_fuchsia_fdomain as fdproto;
+    use fidl_fuchsia_fdomain_common as fdproto;
     use std::cell::RefCell;
     use std::ffi::CString;
     use std::io::Read;
