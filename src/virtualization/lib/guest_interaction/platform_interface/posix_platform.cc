@@ -113,15 +113,24 @@ typedef struct sockaddr_vm {
 } sockaddr_vm;
 
 int PosixPlatform::GetStubFD(uint32_t cid, uint32_t port) {
-  int sockfd = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0);
+  int sockfd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (sockfd < 0) {
+    return -errno;
+  }
   sockaddr_vm addr = {
       .svm_family = AF_VSOCK,
       .svm_reserved1 = 0,
       .svm_port = port,
       .svm_cid = cid,
-      .svm_zero = {0},
+      .svm_zero = {},
   };
-  return connect(sockfd, reinterpret_cast<sockaddr*>(&addr), sizeof(sockaddr_vm));
+  if (connect(sockfd, reinterpret_cast<sockaddr*>(&addr), sizeof(sockaddr_vm)) != 0) {
+    int err = errno;
+    close(sockfd);
+    return -err;
+  }
+  SetFileNonblocking(sockfd);
+  return sockfd;
 }
 
 int PosixPlatform::GetServerFD(uint32_t cid, uint32_t port) {

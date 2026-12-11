@@ -72,6 +72,7 @@ source_set("client_lib") {
 source_set("server_lib") {
   sources = [
     "platform_interface/platform_interface.h",
+    "server/server_impl.h",
     "server/server_operation_state.h",
   ]
   deps = [ ":common" ]
@@ -148,10 +149,14 @@ cc_test_executable("server_operation_test") {
     ":proto",
     ":server_lib",
     "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/fdio",
     "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
+    "//src/virtualization/lib/grpc",
     "//third_party/grpc:grpc++",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
   ]
 }
 

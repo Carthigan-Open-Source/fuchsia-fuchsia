@@ -4,98 +4,80 @@
 
 #include "src/virtualization/lib/guest_interaction/interactive_guest/interactive_guest_impl.h"
 
+#include <lib/async-loop/cpp/loop.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/fd.h>
-#include <lib/fdio/fdio.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/socket.h>
+#include <lib/zx/time.h>
 #include <zircon/errors.h>
 
 #include <fbl/unique_fd.h>
 
-#include "lib/zx/time.h"
 #include "src/virtualization/lib/guest_interaction/common.h"
-#include "src/virtualization/tests/lib/guest_console.h"
-#include "src/virtualization/tests/lib/socket.h"
 
 using fuchsia_virtualization::GuestManager;
 
 namespace interactive_guest {
 
-// How long to wait for the guest interaction daemon to become responsive, both whilst issuing the
-// bringup command as well as pausing between re-attempting to issue the command.
-const zx::duration kInteractionBringupRepeatRate = zx::sec(5);
-// The total time to wait whilst attempting to bringup the guest interaction daemon.
-const zx::duration kInteractionBringupDeadline = zx::sec(90);
+zx::result<fbl::unique_fd> WaitForGuestVsock(
+    const char* guest_name,
+    fidl::ServerEnd<fuchsia_virtualization::HostVsockAcceptor> acceptor_server,
+    zx::duration timeout) {
+  async::Loop accept_loop(&kAsyncLoopConfigNeverAttachToThread);
+  zx::result<zx::socket> client_socket = zx::error(ZX_ERR_TIMED_OUT);
 
-namespace {
+  class Acceptor final : public fidl::Server<fuchsia_virtualization::HostVsockAcceptor> {
+   public:
+    Acceptor(async::Loop& loop, zx::result<zx::socket>& client_socket)
+        : loop_(loop), client_socket_(client_socket) {}
 
-fbl::unique_fd GetHostVsockFd(const char* guest_name,
-                              fidl::SyncClient<fuchsia_virtualization::Guest>& guest) {
-  zx::result vsock_endpoints = fidl::CreateEndpoints<fuchsia_virtualization::HostVsockEndpoint>();
-  FX_CHECK(!vsock_endpoints.is_error()) << std::format("[{}] Failed to create guest endpoints: {}",
-                                                       guest_name, vsock_endpoints.status_value());
+    void Accept(AcceptRequest& request, AcceptCompleter::Sync& completer) override {
+      zx::socket client, device;
+      FX_CHECK(zx::socket::create(ZX_SOCKET_STREAM, &client, &device) == ZX_OK);
+      completer.Reply(
+          fit::ok(fuchsia_virtualization::HostVsockAcceptorAcceptResponse(std::move(device))));
+      if (fidl::Status reply_status = completer.result_of_reply(); !reply_status.ok()) {
+        client_socket_ = zx::error(reply_status.status());
+      } else if (client.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), nullptr) ==
+                 ZX_OK) {
+        // Channel writes mask ZX_ERR_PEER_CLOSED as ZX_OK after dropping `device`, so check the
+        // peer socket directly to avoid returning an already-disconnected endpoint.
+        client_socket_ = zx::error(ZX_ERR_PEER_CLOSED);
+      } else {
+        client_socket_ = zx::ok(std::move(client));
+      }
+      loop_.Quit();
+    }
 
-  auto [vsock_client_end, vsock_server_end] = *std::move(vsock_endpoints);
-  fidl::SyncClient vsock{std::move(vsock_client_end)};
-  fidl::Result<fuchsia_virtualization::Guest::GetHostVsockEndpoint> vsock_res =
-      guest->GetHostVsockEndpoint(std::move(vsock_server_end));
-  FX_CHECK(vsock_res.is_ok()) << std::format(
-      "[{}] Failed to get host vsock endpoint with error: {}", guest_name,
-      vsock_res.error_value().FormatDescription());
+   private:
+    async::Loop& loop_;
+    zx::result<zx::socket>& client_socket_;
+  } acceptor(accept_loop, client_socket);
 
-  fidl::Result<fuchsia_virtualization::HostVsockEndpoint::Connect> connect_res =
-      vsock->Connect(/*guest_interaction/common::*/ GUEST_INTERACTION_PORT);
-  FX_CHECK(connect_res.is_ok()) << std::format(
-      "[{}] Failed to connect to the vsock server with error: {}", guest_name,
-      connect_res.error_value().FormatDescription());
+  fidl::ServerBinding binding(accept_loop.dispatcher(), std::move(acceptor_server), &acceptor,
+                              [&](fidl::UnbindInfo info) {
+                                client_socket = zx::error(info.status());
+                                accept_loop.Quit();
+                              });
+
+  accept_loop.Run(zx::deadline_after(timeout));
+  if (client_socket.is_error()) {
+    FX_PLOGST(ERROR, guest_name, client_socket.status_value())
+        << "Failed waiting for guest_interaction_daemon over vsock.";
+    return client_socket.take_error();
+  }
 
   fbl::unique_fd vsock_fd;
-  zx_status_t status =
-      fdio_fd_create(connect_res->socket().release(), vsock_fd.reset_and_get_address());
-  FX_CHECK(status == ZX_OK) << std::format(
-      "[{}] Failed to create vsock file descriptor from Zircon socket with error: {}", guest_name,
-      status);
-
-  return vsock_fd;
-}
-
-// https://fxbug.dev/432092584: We should bootstrap the daemon implicitly on guest bringup.
-bool AttemptGuestInteractionDaemonBringup(const char* guest_name,
-                                          fidl::SyncClient<fuchsia_virtualization::Guest>& guest) {
-  FX_LOGST(INFO, guest_name) << "Attempting serial connection.";
-  fidl::Result<fuchsia_virtualization::Guest::GetConsole> get_serial_console_result =
-      guest->GetConsole();
-  if (get_serial_console_result.is_error()) {
-    FX_LOGST(ERROR, guest_name) << "Failed to get guest console with error: "
-                                << get_serial_console_result.error_value().FormatDescription();
-    return false;
-  }
-
-  GuestConsole serial(std::make_unique<ZxSocket>(std::move(get_serial_console_result->socket())));
-  zx_status_t status = serial.Start(zx::time::infinite());
-  if (status != ZX_OK) {
-    FX_PLOGST(ERROR, guest_name, status) << "Failed to start serial.";
-    return false;
-  }
-
-  FX_LOGST(INFO, guest_name)
-      << "Serial connection established, attempting guest_interaction_deamon bringup.";
-  constexpr std::string_view kGuestInteractionOutputMarker = "Listening";
-  std::stringstream command;
-  command << "journalctl -f --no-tail -u guest_interaction_daemon | grep -m1 "
-          << kGuestInteractionOutputMarker;
-  if (zx_status_t status = serial.RepeatCommandTillSuccess(
-          command.str(), "$", std::string(kGuestInteractionOutputMarker),
-          zx::deadline_after(kInteractionBringupDeadline), kInteractionBringupRepeatRate);
+  if (zx_status_t status =
+          fdio_fd_create(client_socket->release(), vsock_fd.reset_and_get_address());
       status != ZX_OK) {
-    FX_PLOGST(ERROR, guest_name, status) << "Failed to bringup the guest_interaction daemon.";
-    return false;
+    FX_PLOGST(ERROR, guest_name, status)
+        << "Failed to create vsock file descriptor from Zircon socket.";
+    return zx::error(status);
   }
-
-  return true;
+  return zx::ok(std::move(vsock_fd));
 }
-
-}  // namespace
 
 InteractiveGuestImpl::~InteractiveGuestImpl() {
   if (running_guest_) {
@@ -145,6 +127,17 @@ void InteractiveGuestImpl::Start(StartRequest& request, StartCompleter::Sync& co
 
   guest_manager_sync_ = fidl::SyncClient<GuestManager>(std::move(client_end_result.value()));
 
+  // Register a host vsock listener in GuestConfig before launching the VM so it is guaranteed to
+  // be bound before guest_interaction_daemon starts and dials the host.
+  auto [acceptor_client_end, acceptor_server_end] =
+      fidl::Endpoints<fuchsia_virtualization::HostVsockAcceptor>::Create();
+
+  auto& vsock_listeners = request.guest_config().vsock_listeners();
+  if (!vsock_listeners.has_value()) {
+    vsock_listeners.emplace();
+  }
+  vsock_listeners->emplace_back(GUEST_INTERACTION_PORT, std::move(acceptor_client_end));
+
   // Attempt to launch the Guest session.
   zx::result guest_endpoints = fidl::CreateEndpoints<fuchsia_virtualization::Guest>();
   FX_CHECK(!guest_endpoints.is_error()) << std::format(
@@ -165,17 +158,17 @@ void InteractiveGuestImpl::Start(StartRequest& request, StartCompleter::Sync& co
   fidl::SyncClient<fuchsia_virtualization::Guest> guest =
       fidl::SyncClient<fuchsia_virtualization::Guest>({std::move(guest_client_end)});
 
-  // Bringup the guest interaction daemon, e.g. the Guest gRPC server
-  // that fulfills interaction requests over vsock.
-  if (!AttemptGuestInteractionDaemonBringup(request_name, guest)) {
+  FX_LOGST(INFO, request_name)
+      << "Guest launched; waiting for guest_interaction_daemon over vsock.";
+  zx::result<fbl::unique_fd> vsock_fd =
+      WaitForGuestVsock(request_name, std::move(acceptor_server_end));
+  if (vsock_fd.is_error()) {
     DoShutdown();
     completer.Close(ZX_ERR_INTERNAL);
     return;
   }
 
-  // The host-side vsock, used for client-side gRPC interaction.
-  auto vsock_fd = GetHostVsockFd(request_name, guest);
-  running_guest_.emplace(std::move(request.name()), std::move(vsock_fd), std::move(guest));
+  running_guest_.emplace(std::move(request.name()), std::move(*vsock_fd), std::move(guest));
   completer.Reply();
 }
 

@@ -2,18 +2,25 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fdio/fd.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/socket.h>
 
 #include <algorithm>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <fbl/unique_fd.h>
 #include <grpc/support/log.h>
 #include <gtest/gtest.h>
 
+#include "src/virtualization/lib/grpc/fdio_util.h"
+#include "src/virtualization/lib/guest_interaction/server/server_impl.h"
 #include "src/virtualization/lib/guest_interaction/server/server_operation_state.h"
 #include "src/virtualization/lib/guest_interaction/test/operation_test_lib.h"
 
@@ -1087,3 +1094,102 @@ TEST_F(AsyncEndToEndTest, Server_ExecWrite_PreservesEmbeddedNuls) {
   ASSERT_GRPC_CQ_NEXT(client_cq_, &exec_response, true);
   ASSERT_TRUE(grpc_status.ok()) << grpc_status.error_message();
 }
+
+namespace {
+
+class HostDialFakePlatform final : public PlatformInterface {
+ public:
+  void set_stub_fd(fbl::unique_fd fd) { stub_fd_ = std::move(fd); }
+  int get_stub_fd_calls() const { return get_stub_fd_calls_; }
+  std::optional<uint32_t> dialed_cid() const { return dialed_cid_; }
+  std::optional<uint32_t> dialed_port() const { return dialed_port_; }
+  bool get_server_fd_called() const { return get_server_fd_called_; }
+
+  int OpenFile(std::string file_path, FileOpenMode mode) override { return -1; }
+  int CloseFile(int fd) override { return 0; }
+  ssize_t WriteFile(int fd, const char* file_contents, size_t write_size) override { return -1; }
+  ssize_t ReadFile(int fd, char* file_buf, size_t read_size) override { return 0; }
+  bool FileExists(std::string file_path) override { return false; }
+  bool DirectoryExists(std::string dir_path) override { return false; }
+  bool CreateDirectory(std::string dir_path) override { return false; }
+
+  int GetStubFD(uint32_t cid, uint32_t port) override {
+    ++get_stub_fd_calls_;
+    dialed_cid_ = cid;
+    dialed_port_ = port;
+    return stub_fd_.is_valid() ? stub_fd_.release() : -ECONNREFUSED;
+  }
+
+  int GetServerFD(uint32_t cid, uint32_t port) override {
+    get_server_fd_called_ = true;
+    return -1;
+  }
+
+  int Accept(uint32_t sockfd) override { return -1; }
+  int32_t Exec(char** args, char** env, int32_t* std_in, int32_t* std_out,
+               int32_t* std_err) override {
+    return -1;
+  }
+  int32_t WaitPid(int32_t pid, int32_t* status, int32_t flags) override { return -1; }
+  int KillPid(int32_t pid, int32_t signal) override { return 0; }
+  void SetFileNonblocking(int fd) override {}
+  std::vector<std::string> ParseCommand(std::string command) override { return {}; }
+
+ private:
+  fbl::unique_fd stub_fd_;
+  int get_stub_fd_calls_ = 0;
+  std::optional<uint32_t> dialed_cid_;
+  std::optional<uint32_t> dialed_port_;
+  bool get_server_fd_called_ = false;
+};
+
+TEST(ServerImplHostDialTest, DialsHostListenerAndServesRpc) {
+  zx::socket host_socket, guest_socket;
+  ASSERT_EQ(zx::socket::create(ZX_SOCKET_STREAM, &host_socket, &guest_socket), ZX_OK);
+
+  fbl::unique_fd host_fd, guest_fd;
+  ASSERT_EQ(fdio_fd_create(host_socket.release(), host_fd.reset_and_get_address()), ZX_OK);
+  ASSERT_EQ(fdio_fd_create(guest_socket.release(), guest_fd.reset_and_get_address()), ZX_OK);
+  ASSERT_EQ(SetNonBlocking(host_fd), 0);
+  ASSERT_EQ(SetNonBlocking(guest_fd), 0);
+
+  ServerImpl<HostDialFakePlatform> server;
+  server.platform_interface().set_stub_fd(std::move(guest_fd));
+  std::thread server_thread([&] { server.Run(); });
+
+  {
+    std::unique_ptr<GuestInteractionService::Stub> stub = GuestInteractionService::NewStub(
+        grpc::CreateInsecureChannelFromFd("vsock", host_fd.release()));
+    grpc::ClientContext ctx;
+    GetRequest request;
+    request.set_source("/nonexistent");
+    std::unique_ptr<grpc::ClientReader<GetResponse>> reader = stub->Get(&ctx, request);
+
+    GetResponse response;
+    EXPECT_TRUE(reader->Read(&response));
+    EXPECT_EQ(response.status(), OperationStatus::SERVER_MISSING_FILE_FAILURE);
+    EXPECT_FALSE(reader->Read(&response));
+    grpc::Status status = reader->Finish();
+    EXPECT_TRUE(status.ok()) << status.error_message();
+  }
+
+  server.Shutdown();
+  server_thread.join();
+
+  const HostDialFakePlatform& platform = server.platform_interface();
+  EXPECT_EQ(platform.get_stub_fd_calls(), 1);
+  EXPECT_EQ(platform.dialed_cid(), VMADDR_CID_HOST);
+  EXPECT_EQ(platform.dialed_port(), static_cast<uint32_t>(GUEST_INTERACTION_PORT));
+  EXPECT_FALSE(platform.get_server_fd_called());
+}
+
+TEST(ServerImplHostDialTest, RunReturnsImmediatelyAfterShutdown) {
+  ServerImpl<HostDialFakePlatform> server;
+  server.Shutdown();
+  server.Run();
+
+  EXPECT_EQ(server.platform_interface().get_stub_fd_calls(), 0);
+  EXPECT_FALSE(server.platform_interface().get_server_fd_called());
+}
+
+}  // namespace

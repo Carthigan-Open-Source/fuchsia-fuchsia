@@ -25,13 +25,14 @@ source_set("lib") {
     "//src/virtualization/lib/guest_interaction:guest_interaction_client",
     "//src/virtualization/lib/guest_interaction:platform_interface_posix",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
   ]
 
   deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/fdio",
     "//src/virtualization/lib/grpc",
     "//src/virtualization/lib/guest_interaction:common",
-    "//src/virtualization/tests/lib:guest_console",
   ]
 }
 
@@ -69,6 +70,24 @@ fuchsia_package("interactive_guest_pkg") {
       [ "//src/virtualization/bin/guest_manager:debian_guest_manager" ]
 }
 
+cc_test_executable("interactive_guest_test") {
+  testonly = true
+  sources = [ "interactive_guest_impl_test.cc" ]
+  deps = [
+    ":lib",
+    "//sdk/fidl/fuchsia.virtualization:fuchsia.virtualization_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/virtualization/lib/guest_interaction:common",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_unittest_component("interactive_guest_test_cmp") {
+  deps = [ ":interactive_guest_test" ]
+}
+
 cc_test_executable("running_guest_test_bin") {
   testonly = true
   sources = [ "running_guest_test.cc" ]
@@ -81,8 +100,15 @@ cc_test_executable("running_guest_test_bin") {
   ]
 }
 
-fuchsia_unittest_package("interactive_guest_tests") {
+fuchsia_unittest_component("running_guest_test_cmp") {
   deps = [ ":running_guest_test_bin" ]
+}
+
+fuchsia_test_package("interactive_guest_tests") {
+  test_components = [
+    ":interactive_guest_test_cmp",
+    ":running_guest_test_cmp",
+  ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"
