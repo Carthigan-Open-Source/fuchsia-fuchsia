@@ -263,8 +263,6 @@ const char* StackFrame::TrustToString(Trust trust) {
       return "FP";
     case debug_ipc::StackFrame::Trust::kPLT:
       return "PLT";
-    case debug_ipc::StackFrame::Trust::kArmEhAbi:
-      return "ArmEhAbi";
     case debug_ipc::StackFrame::Trust::kCFI:
       return "CFI";
     case debug_ipc::StackFrame::Trust::kContext:
@@ -273,8 +271,9 @@ const char* StackFrame::TrustToString(Trust trust) {
       return "Unknown";
   }
 
-  FX_NOTREACHED();
-  return nullptr;
+  // Older peers in the supported protocol window may send retired wire values (such as 5 for the
+  // removed ArmEhAbi unwinder).
+  return "Unknown";
 }
 
 }  // namespace debug_ipc

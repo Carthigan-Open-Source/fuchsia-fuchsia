@@ -27,27 +27,6 @@ fit::result<Error, std::pair<uint64_t, uint64_t>> GetPCAndOffsetFromRegs(const R
   switch (regs.arch()) {
     case Registers::Arch::kX64:
       return fit::error(Error("SigReturnUnwinder not implemented for X64"));
-    case Registers::Arch::kArm32: {
-      // The sp points to an rt_sigframe:
-      //
-      // 128 byte siginfo struct
-      // ucontext struct:
-      //     4 byte long: uc_flags
-      //     4 byte pointer: uc_link
-      //    12 byte stack_t
-      //       sigcontext
-      const uint64_t sigcontext_offset = 128 + 4 + 4 + 12;
-      // Add another 12 to skip over the trap_no, error_code, and oldmask fields in the sigcontext
-      // struct.
-      const uint64_t regs_offset = sigcontext_offset + 12;
-
-      uint64_t sp;
-      if (Error error = regs.GetSP(sp); error.has_err()) {
-        return fit::error(error);
-      }
-
-      return fit::ok(std::make_pair(pc, sp + regs_offset));
-    }
     case Registers::Arch::kArm64: {
       // The sp points to an rt_sigframe:
       //
@@ -92,8 +71,6 @@ Error SigReturnUnwinder::Step(Memory* stack, uint64_t pc, uint64_t sp_offset, Re
   switch (arch) {
     case Registers::Arch::kX64:
       return StepX64(stack, pc, sp_offset, next);
-    case Registers::Arch::kArm32:
-      return StepArm32(stack, pc, sp_offset, next);
     case Registers::Arch::kArm64:
       return StepArm64(stack, pc, sp_offset, next);
     case Registers::Arch::kRiscv64:
@@ -119,10 +96,6 @@ void SigReturnUnwinder::AsyncStep(AsyncMemory* stack, uint64_t pc, uint64_t sp_o
                                   Registers::Arch arch, fit::callback<void(Error, Registers)> cb) {
   uint32_t read_size = 0;
   switch (arch) {
-    case Registers::Arch::kArm32:
-      // The sigcontext struct has 16, 4 byte registers.
-      read_size = 4 * 16;
-      break;
     case Registers::Arch::kArm64:
       // The sigcontext struct has 33 (31 x0-x30 GP + SP + PC), 8 byte registers.
       read_size = 8 * 33;
@@ -166,8 +139,6 @@ Error SigReturnUnwinder::ProbePCForSigReturn(const ElfModuleCache& module_cache,
 
   Memory* binary_memory = loaded_elf_module->get().binary_memory();
   switch (arch) {
-    case Registers::Arch::kArm32:
-      return ProbeArm32SigReturn(binary_memory, pc);
     case Registers::Arch::kArm64:
       return ProbeArm64SigReturn(binary_memory, pc);
     default:
@@ -177,55 +148,6 @@ Error SigReturnUnwinder::ProbePCForSigReturn(const ElfModuleCache& module_cache,
 
 Error SigReturnUnwinder::StepX64(Memory* stack, uint64_t pc, uint64_t sp_offset, Registers& next) {
   return Error("not implemented");
-}
-
-Error SigReturnUnwinder::StepArm32(Memory* stack, uint64_t pc, uint64_t sp_offset,
-                                   Registers& next) {
-  // The sigreturn function looks like:
-  //
-  // 00000114 <__kernel_rt_sigreturn>:
-  //      114: e3a070ad      mov     r7, #173
-  //      118: ef000000      svc     #0x0
-  if (auto err = ProbePCForSigReturn(module_cache(), Registers::Arch::kArm32, pc); err.has_err()) {
-    return err;
-  }
-
-  // The layout of the sigcontext struct looks like this:
-  //
-  //  struct sigcontext {
-  //    unsigned long trap_no;
-  //    unsigned long error_code;
-  //    unsigned long oldmask;
-  //    unsigned long arm_r0;
-  //    unsigned long arm_r1;
-  //    unsigned long arm_r2;
-  //    unsigned long arm_r3;
-  //    unsigned long arm_r4;
-  //    unsigned long arm_r5;
-  //    unsigned long arm_r6;
-  //    unsigned long arm_r7;
-  //    unsigned long arm_r8;
-  //    unsigned long arm_r9;
-  //    unsigned long arm_r10;
-  //    unsigned long arm_fp;
-  //    unsigned long arm_ip;
-  //    unsigned long arm_sp;
-  //    unsigned long arm_lr;
-  //    unsigned long arm_pc;
-  //    unsigned long arm_cpsr;
-  //    unsigned long fault_address;
-  //  };
-  //
-  //  We don't care about anything other than the register values.
-  for (size_t i = 0; i < static_cast<size_t>(RegisterID::kArm32_last); i++) {
-    uint32_t gpr;
-    if (Error error = stack->Read(sp_offset + (i * sizeof(gpr)), gpr); error.has_err()) {
-      return error;
-    }
-    next.Set(static_cast<RegisterID>(i), gpr);
-  }
-
-  return Success();
 }
 
 Error SigReturnUnwinder::StepArm64(Memory* stack, uint64_t pc, uint64_t sp_offset,
@@ -255,19 +177,6 @@ Error SigReturnUnwinder::StepArm64(Memory* stack, uint64_t pc, uint64_t sp_offse
 Error SigReturnUnwinder::StepRiscv64(Memory* stack, uint64_t pc, uint64_t sp_offset,
                                      Registers& next) {
   return Error("not implemented");
-}
-
-Error SigReturnUnwinder::ProbeArm32SigReturn(Memory* stack, uint64_t pc) {
-  // Check for the sigreturn instruction sequence.
-  uint64_t instructions;
-  if (Error error = stack->Read(pc, instructions); error.has_err()) {
-    return error;
-  }
-  if (instructions != 0xef000000e3a070adULL) {
-    return Error("It doesn't look like a sigreturn function");
-  }
-
-  return Success();
 }
 
 Error SigReturnUnwinder::ProbeArm64SigReturn(Memory* stack, uint64_t pc) {

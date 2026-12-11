@@ -189,7 +189,6 @@ TEST(Unwind, UnsupportedForcedUnwinderReturnsError) {
 
   constexpr unwinder::Frame::Trust kUnsupported[] = {
       unwinder::Frame::Trust::kScan,
-      unwinder::Frame::Trust::kArmEhAbi,
       unwinder::Frame::Trust::kContext,
   };
   for (unwinder::Frame::Trust trust : kUnsupported) {

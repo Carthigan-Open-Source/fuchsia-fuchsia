@@ -30,7 +30,7 @@ Pointers) for the entire stack. In contrast, this library attempts multiple
 strategies in a prioritized order for *each* frame. If one strategy fails to
 recover the next frame, the next strategy in the list is tried.
 
-Because strategies like CFI, Frame Pointers, and ARM EHABI all restore the Stack
+Because strategies like CFI and Frame Pointers both restore the Stack
 Pointer (SP) and Program Counter (PC), they can be interleaved seamlessly. For
 example, if a stack contains a mix of code compiled with and without frame
 pointers, or code with and without CFI metadata, the unwinder can still recover
@@ -53,14 +53,12 @@ The general order of precedence for each frame is:
 2. **Call Frame Information (`kCFI`)**: Parses DWARF CFI from `.eh_frame` or
    `.debug_frame` sections. This is the most reliable and accurate method for
    standard function calls.
-3. **ARM Exception Handling ABI (`kArmEhAbi`)**: Parses `.ARM.exidx` and
-   `.ARM.extab` sections. Used primarily for 32-bit ARM binaries.
-4. **Procedure Linkage Table (`kPLT`)**: A specialized unwinder for the first
+3. **Procedure Linkage Table (`kPLT`)**: A specialized unwinder for the first
    frame when the instruction pointer is inside a PLT entry (where CFI is often
    inaccurate or missing).
-5. **Frame Pointers (`kFP`)**: Walks the linked list of frame pointers (e.g.,
+4. **Frame Pointers (`kFP`)**: Walks the linked list of frame pointers (e.g.,
    `RBP` on x64, `X29` on ARM64).
-6. **Shadow Call Stack (`kSCS`)**: Recovers the return address using the shadow
+5. **Shadow Call Stack (`kSCS`)**: Recovers the return address using the shadow
    call stack pointer (e.g., `X18` on ARM64). This only recovers the program
    counter (`PC`), as the stack pointer (`SP`) is lost. Subsequent frames will
    also be unwound via SCS.
@@ -81,7 +79,7 @@ The library provides several implementations:
 ### `ElfModuleCache` Manages the lifetime and lookup of `Module` objects.
 
 It is responsible for mapping an address to the corresponding ELF module and
-caching parsed unwind metadata (like CFI or ARM EHABI tables). Using a cache is
+caching parsed unwind metadata (such as CFI tables). Using a cache is
 highly recommended when performing multiple unwinding operations to avoid the
 overhead of re-parsing ELF files.
 

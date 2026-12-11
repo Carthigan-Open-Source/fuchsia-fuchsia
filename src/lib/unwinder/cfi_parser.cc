@@ -62,15 +62,6 @@ CfiParser::CfiParser(Registers::Arch arch, Module::AddressSize size, uint64_t co
       RegisterID::kArm64_x30,
   };
 
-  // Similar to arm64, arm32's LR is considered preserved for the same reason as arm64 (LR is
-  // clobbered by virtue of using the bl instruction). Likewise, SP is also not considered
-  // preserved, since it will be recovered either by CFA or ARM EHABI unwinding instructions.
-  static const RegisterID arm32_preserved[] = {
-      RegisterID::kArm64_x4,  RegisterID::kArm64_x5,  RegisterID::kArm64_x6,
-      RegisterID::kArm64_x7,  RegisterID::kArm64_x8,  RegisterID::kArm64_x9,
-      RegisterID::kArm64_x10, RegisterID::kArm64_x11, RegisterID::kArm32_lr,
-  };
-
   static const RegisterID riscv64_preserved[] = {
       RegisterID::kRiscv64_ra, RegisterID::kRiscv64_gp,  RegisterID::kRiscv64_tp,
       RegisterID::kRiscv64_s0, RegisterID::kRiscv64_s1,  RegisterID::kRiscv64_s2,
@@ -85,10 +76,6 @@ CfiParser::CfiParser(Registers::Arch arch, Module::AddressSize size, uint64_t co
     case Registers::Arch::kX64:
       preserved = x64_preserved;
       length = sizeof(x64_preserved) / sizeof(RegisterID);
-      break;
-    case Registers::Arch::kArm32:
-      preserved = arm32_preserved;
-      length = sizeof(arm32_preserved) / sizeof(RegisterID);
       break;
     case Registers::Arch::kArm64:
       preserved = arm64_preserved;
@@ -540,7 +527,7 @@ Error CfiParser::Step(Memory* stack, RegisterID return_address_register, const R
   // whether we skip the assignment or not as it's just a noop.
   if (uint64_t pc; next.GetPC(pc).has_err()) {
     // Return address is the address after the call instruction, so setting PC to that simulates a
-    // return. It's RIP on x64, LR on Arm64, r14 on Arm, and RA on Riscv64.
+    // return. It's RIP on x64, LR on Arm64, and RA on Riscv64.
     //
     // An unavailable return address, usually because of "DW_CFA_undefined: RIP/LR", marks the end
     // of the unwinding. We don't consider it an error.
@@ -585,10 +572,6 @@ void CfiParser::AsyncStep(AsyncMemory* stack, RegisterID return_address_register
     // Now we should have all the needed memory fetched from the target so we can call the
     // synchronous Step to do the evaluations.
     Registers next(current.arch());
-
-    if (address_size_ == Module::AddressSize::k32Bit) {
-      next = Registers(Registers::Arch::kArm32);
-    }
 
     auto err = Step(stack, return_address_register, current, next, cfa);
 

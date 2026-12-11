@@ -2,12 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_rules_common//packages:resources.bzl", "resource")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
-load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_files")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
@@ -17,8 +15,6 @@ package(default_applicable_licenses = ["//:license"])
 cc_library(
     name = "headers",
     hdrs = [
-        "arm_ehabi_module.h",
-        "arm_ehabi_unwinder.h",
         "cfi_unwinder.h",
         "elf_module_cache.h",
         "error.h",
@@ -51,7 +47,6 @@ cc_library(
 cc_library(
     name = "internal_headers",
     hdrs = [
-        "arm_ehabi_parser.h",
         "dwarf_expr.h",
     ],
     visibility = [":__pkg__"],
@@ -61,9 +56,6 @@ cc_library(
 cc_library(
     name = "unwinder",
     srcs = [
-        "arm_ehabi_module.cc",
-        "arm_ehabi_parser.cc",
-        "arm_ehabi_unwinder.cc",
         "cfi_module.cc",
         "cfi_module.h",
         "cfi_parser.cc",
@@ -104,29 +96,9 @@ cc_library(
     ],
 )
 
-# This test binary is always built in the linux_arm-shared toolchain. linux_arm
-# is the only toolchain that will produce 32 bit binaries with the ARM Exception
-# Handling unwinding ABI.
-host_test_data_files(
-    name = "host_test_data",
-    testonly = True,
-    srcs = ["//src/lib/unwinder/test_data:libunwind_info_test_data.targetso"],
-    dest_dir = "test_data/unwinder",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-)
-
-resource(
-    name = "test_so",
-    src = "//src/lib/unwinder/test_data:libunwind_info_test_data.targetso",
-    dest = "testdata/libunwind_info_test_data.targetso",
-    target_compatible_with = ["@platforms//os:fuchsia"],
-)
-
 fx_cc_test_binary(
     name = "unwinder_tests_bin",
     srcs = [
-        "arm_ehabi_module_unittest.cc",
-        "arm_ehabi_parser_unittest.cc",
         "dwarf_expr_unittest.cc",
         "elf_module_cache_unittest.cc",
         "loaded_elf_module_unittest.cc",
@@ -154,7 +126,6 @@ fx_cc_test_binary(
 host_test(
     name = "unwinder_tests_host_test",
     binary = ":unwinder_tests_bin",
-    data = [":host_test_data"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -164,13 +135,9 @@ fx_unittest_component(
     component_name = "unwinder_tests",
 )
 
-# This is a prebuilt test binary that we control ourselves. There won't be a
-# corresponding unstripped binary for it.
 fx_package(
     name = "unwinder_tests",
-    resources = [":test_so"],
     test_components = [":unwinder_tests_component"],
-    validate_elf_binaries = False,
 )
 
 fx_test(

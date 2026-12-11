@@ -190,16 +190,17 @@ struct ProcessTreeRecord {
 
 struct StackFrame {
   // The different unwinding methods available in the unwinder. See //src/lib/unwinder for details.
+  // Explicit values preserve wire compatibility across the supported protocol version window.
+  // Wire value 5 was previously kArmEhAbi and is reserved.
   enum class Trust {
-    kScan,
-    kSCS,
-    kSigReturn,
-    kFP,
-    kPLT,
-    kArmEhAbi,
-    kCFI,
-    kContext,
-    kUnknown,
+    kScan = 0,
+    kSCS = 1,
+    kSigReturn = 2,
+    kFP = 3,
+    kPLT = 4,
+    kCFI = 6,
+    kContext = 7,
+    kUnknown = 8,
   };
 
   // Whether or not the PC value for this frame is set from the "return address" register, or if it

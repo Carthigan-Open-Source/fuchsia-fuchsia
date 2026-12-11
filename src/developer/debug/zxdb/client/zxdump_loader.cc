@@ -23,7 +23,6 @@
 #include "src/developer/debug/zxdb/client/zxdump_memory.h"
 #include "src/developer/debug/zxdb/client/zxdump_preparer.h"
 #include "src/developer/debug/zxdb/client/zxdump_thread_state.h"
-#include "src/lib/unwinder/arm_ehabi_unwinder.h"
 #include "src/lib/unwinder/cfi_unwinder.h"
 #include "src/lib/unwinder/elf_module_cache.h"
 #include "src/lib/unwinder/fp_unwinder.h"
@@ -163,8 +162,6 @@ ErrOr<std::vector<unwinder::Frame>> UnwindWithOnly(unwinder::Frame::Trust trust,
       return unwinder::ShadowCallStackUnwinder(module_cache).Unwind(memory, registers, max_frames);
     case unwinder::Frame::Trust::kPLT:
       return unwinder::PltUnwinder(module_cache).Unwind(memory, registers, max_frames);
-    case unwinder::Frame::Trust::kArmEhAbi:
-      return unwinder::ArmEhAbiUnwinder(module_cache).Unwind(memory, registers, max_frames);
     case unwinder::Frame::Trust::kSigReturn:
       return unwinder::SigReturnUnwinder(module_cache).Unwind(memory, registers, max_frames);
     case unwinder::Frame::Trust::kScan:

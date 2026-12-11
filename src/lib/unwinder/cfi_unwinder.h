@@ -43,8 +43,6 @@ class CfiUnwinder : public UnwinderBase {
   void AsyncStep(AsyncMemory* stack, const Registers& current, bool is_return_address,
                  fit::callback<void(Error, Registers)> cb);
 
-  fit::result<Error, Registers> ConvertTo32BitIfNeeded(uint64_t pc, const Registers& current);
-
   using CfiModuleRef = std::reference_wrapper<const CfiModule>;
   fit::result<Error, CfiModuleRef> GetCfiModuleInfoForPc(uint64_t pc);
 
