@@ -1,7 +1,7 @@
 ================================================================================
 The following files are covered by this license:
-  - fuzzer/aac_dec_fuzzer.cpp
-  - fuzzer/aac_enc_fuzzer.cpp
+  - src/fuzzer/aac_dec_fuzzer.cpp
+  - src/fuzzer/aac_enc_fuzzer.cpp
 --------------------------------------------------------------------------------
 /******************************************************************************
  *

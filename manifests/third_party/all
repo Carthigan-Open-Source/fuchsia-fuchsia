@@ -31,7 +31,7 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="a334c65a5b362d6ea5f1d2fc55243ab1e4e36e70"/>
     <project name="third_party/android/platform/external/aac"
-             path="third_party/android/platform/external/aac"
+             path="third_party/android/platform/external/aac/src"
              remote="https://fuchsia.googlesource.com/third_party/android/platform/external/aac"
              revision="dab6322079437f9a20fbc4cc061ca915efa45ba4"/>
     <project name="third_party/android/platform/external/avb"
