@@ -152,6 +152,7 @@ _COMMON_DEPS = [
     "//third_party/rust_crates/vendor:futures",
     "//third_party/rust_crates/vendor:itertools",
     "//third_party/rust_crates/vendor:libc",
+    "//third_party/rust_crates/vendor:litemap",
     "//third_party/rust_crates/vendor:log",
     "//third_party/rust_crates/vendor:once_cell",
     "//third_party/rust_crates/vendor:pin-project",
