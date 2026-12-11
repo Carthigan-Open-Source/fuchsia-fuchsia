@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "unittests",
+    srcs = [
+        "a11y_legacy_contender_test.cc",
+        "accessibility_pointer_events_test.cc",
+        "dispatch_policy_test.cc",
+        "gesture_arena_test.cc",
+        "gesture_contender_inspector_unittest.cc",
+        "gesture_disambiguation_test.cc",
+        "helper_unittest.cc",
+        "injector_unittest.cc",
+        "mouse_source_test.cc",
+        "mouse_source_v2_test.cc",
+        "mouse_test.cc",
+        "pointerinjector_registry_unittest.cc",
+        "touch_source_test.cc",
+        "touch_source_v2_test.cc",
+    ],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # TODO(https://fxbug.dev/379153784): In GN, -Wno-unused-variable is
+    # inherited from //src/ui/lib/escher:vk_mem_alloc public_configs.
+    # @bazel2gn:skip
+    copts = [
+        "-Wno-newline-eof",
+        "-Wno-unused-variable",
+    ],
+    gn_output_name = "input_unittests",
+    visibility = ["//src/ui/scenic:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.ui.input.accessibility:fuchsia.ui.input.accessibility_cpp",
+        "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_cpp",
+        "//sdk/fidl/fuchsia.ui.pointerinjector:fuchsia.ui.pointerinjector_cpp",
+        "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/input",
+        "//src/ui/scenic/lib/input:gesture_contender_interface",
+        "//src/ui/scenic/lib/input:injection",
+        "//src/ui/scenic/lib/input:legacy",
+        "//src/ui/scenic/lib/input:mouse",
+        "//src/ui/scenic/lib/input:touch",
+        "//src/ui/scenic/lib/input:utils",
+        "//src/ui/scenic/lib/utils",
+        "@com_google_googletest//:gtest",
+    ],
+)

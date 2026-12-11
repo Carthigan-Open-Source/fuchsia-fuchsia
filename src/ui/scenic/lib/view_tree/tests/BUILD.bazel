@@ -1,0 +1,74 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "common_deps",
+    testonly = True,
+    srcs = ["utils.cc"],
+    hdrs = ["utils.h"],
+    # Unguarded Zircon types (zx_koid_t) and Fuchsia-only deps
+    # (//src/ui/scenic/lib/view_tree:view_tree_snapshot).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/ui/scenic/lib/view_tree:view_tree_snapshot"],
+    alwayslink = True,
+)
+
+# fx test view_tree_unittests
+fx_cc_test_binary(
+    name = "view_tree_test_bin",
+    srcs = [
+        "input_ownership_evaluator_unittest.cc",
+        "snapshot_dump_unittest.cc",
+        "snapshot_types_unittest.cc",
+        "view_ref_installed_impl_unittest.cc",
+        "view_tree_snapshotter_unittest.cc",
+    ],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    visibility = ["//src/ui/scenic:__pkg__"],
+    deps = [
+        ":common_deps",
+        "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-testing",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/utils",
+        "//src/ui/scenic/lib/view_tree:view_ref_installed",
+        "//src/ui/scenic/lib/view_tree:view_tree_snapshot",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# fx test geometry_provider_unittests
+fx_cc_test_binary(
+    name = "geometry_provider_test_bin",
+    srcs = ["geometry_provider_unittest.cc"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    visibility = ["//src/ui/scenic:__pkg__"],
+    deps = [
+        ":common_deps",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-testing",
+        "//sdk/lib/ui/scenic/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/ui/scenic/lib/view_tree:geometry_provider",
+        "//src/ui/scenic/lib/view_tree:view_tree_snapshot",
+        "@com_google_googletest//:gtest",
+    ],
+)

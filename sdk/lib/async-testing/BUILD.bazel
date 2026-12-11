@@ -52,6 +52,8 @@ idk_cc_source_library_zx(
         "//src/media/audio/services/mixer/fidl:__subpackages__",
         "//src/memory/thrasher:__pkg__",
         "//src/storage/lib/vfs/cpp:__pkg__",
+        "//src/ui/scenic/lib/focus/tests:__pkg__",
+        "//src/ui/scenic/lib/view_tree/tests:__pkg__",
         "//src/ui/scenic/tests:__pkg__",
         "//vendor/google:__subpackages__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
