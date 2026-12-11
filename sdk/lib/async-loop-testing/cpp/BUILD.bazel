@@ -27,6 +27,7 @@ idk_cc_source_library(
         "//sdk/lib/async-loop-testing/cpp/tests:__pkg__",
         "//sdk/lib/async_patterns/cpp/tests:__pkg__",
         "//src/developer/adb/bin/adb-shell:__pkg__",
+        "//src/graphics/display/drivers/aml-canvas:__pkg__",
         "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",
         "//src/graphics/drivers/misc/goldfish_address_space:__pkg__",
         "//src/graphics/drivers/misc/goldfish_control:__pkg__",
