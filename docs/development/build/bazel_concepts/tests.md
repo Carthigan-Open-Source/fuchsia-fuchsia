@@ -333,8 +333,11 @@ Builders can also include tests through a `product_bundle_test_group()` in
 `//bundles/buildbot`, which runs the tests it reaches against a specific
 product bundle instead of the builder's default one. A group reaches
 `bazel_test_suite()` targets through its `target_tests` and `host_tests`.
-Walking `target_tests` only keeps device tests, and walking `host_tests` only
-keeps host tests.
+Walking `target_tests` only keeps device tests and end-to-end host tests (host
+tests with a device environment, such as `python_mobly_test()`), and walking
+`host_tests` only keeps host tests. Like device tests, an end-to-end host test
+that's only reachable behind a `tests_barrier` outside every group is built,
+but doesn't run.
 
 ### Recommended layout
 
