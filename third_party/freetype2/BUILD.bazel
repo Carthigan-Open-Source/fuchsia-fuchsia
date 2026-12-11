@@ -15,7 +15,7 @@ license(
     name = "license",
     package_name = "freetype2",
     license_kinds = ["@rules_license//licenses/spdx:FTL"],
-    license_text = "docs/FTL.TXT",
+    license_text = "src/docs/FTL.TXT",
     package_url = "https://www.freetype.org/",
 )
 
@@ -351,15 +351,15 @@ _COMMON_DEFINES = [
 
 fx_cc_library(
     name = "_freetype2_headers",
-    hdrs = _HDRS,
-    includes = ["include"],
+    hdrs = ["src/" + p for p in _HDRS],
+    includes = ["src/include"],
     visibility = ["//visibility:private"],
 )
 
 fx_cc_library(
     name = "_freetype2_shared_cc",
-    srcs = _SRCS,
-    hdrs = _HDRS,
+    srcs = ["src/" + p for p in _SRCS],
+    hdrs = ["src/" + p for p in _HDRS],
     copts = _COPTS,
     defines = _COMMON_DEFINES + [
         "'FT_EXPORT(x)=extern __attribute__(( visibility( \"default\" ) )) x'",
@@ -367,8 +367,8 @@ fx_cc_library(
         "'FT_EXPORT_VAR(x)=extern __attribute__(( visibility( \"default\" ) )) x'",
         "FT_CONFIG_OPTION_USE_PNG",
     ],
-    includes = ["include"],
-    textual_hdrs = _TEXTUAL_HDRS,
+    includes = ["src/include"],
+    textual_hdrs = ["src/" + p for p in _TEXTUAL_HDRS],
     visibility = ["//visibility:private"],
     deps = [
         "@@//third_party/libpng",
@@ -386,7 +386,7 @@ fx_cc_binary(
 
 cc_import(
     name = "freetype2",
-    hdrs = _HDRS,
+    hdrs = ["src/" + p for p in _HDRS],
     shared_library = ":libfreetype2.so",
     visibility = ["@//:__subpackages__"],
     deps = [":_freetype2_headers"],
@@ -395,8 +395,8 @@ cc_import(
 # TODO(https://fxbug.dev/42111830): Remove workaround for Rust host_toolchain
 fx_cc_library(
     name = "freetype2_for_rust_host",
-    srcs = _SRCS,
-    hdrs = _HDRS,
+    srcs = ["src/" + p for p in _SRCS],
+    hdrs = ["src/" + p for p in _HDRS],
     copts = _COPTS + [
         # Without `-fPIC`, we get the error:
         # > ld.lld: error: can't create dynamic relocation R_X86_64_64 against local symbol in readonly
@@ -407,8 +407,8 @@ fx_cc_library(
         # Reduce visibility of symbols.
         "FT_EXPORT(x)=x",
     ],
-    includes = ["include"],
-    textual_hdrs = _TEXTUAL_HDRS,
+    includes = ["src/include"],
+    textual_hdrs = ["src/" + p for p in _TEXTUAL_HDRS],
     visibility = ["@//:__subpackages__"],
     deps = ["@zlib"],
 )
