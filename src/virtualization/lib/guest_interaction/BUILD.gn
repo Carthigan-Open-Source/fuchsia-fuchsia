@@ -10,7 +10,10 @@ import("//third_party/protobuf/proto_library.gni")
 
 group("tests") {
   testonly = true
-  deps = [ ":guest_interaction_operation_tests" ]
+  deps = [
+    ":guest_interaction_operation_tests",
+    "interactive_guest:tests",
+  ]
 }
 
 group("tests-involving-guests") {

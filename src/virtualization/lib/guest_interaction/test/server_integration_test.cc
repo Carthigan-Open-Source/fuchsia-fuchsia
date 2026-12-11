@@ -180,7 +180,7 @@ TEST_F(GuestInteractionTest, GrpcExecScriptTest) {
       std::move(listener_endpoints.client), dispatcher(), &event_handler);
 
   client.Exec(command, env_vars, std::move(stdin_reader), std::move(stdout_writer),
-              std::move(stderr_writer), std::move(listener_endpoints.server), dispatcher());
+              std::move(stderr_writer), std::move(listener_endpoints.server));
 
   // Ensure that the process started cleanly.
   {

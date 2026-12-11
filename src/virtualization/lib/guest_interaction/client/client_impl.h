@@ -9,6 +9,7 @@
 #include <lib/fdio/fd.h>
 #include <lib/fdio/fdio.h>
 #include <lib/fit/function.h>
+#include <threads.h>
 #include <zircon/status.h>
 
 #include <filesystem>
@@ -53,7 +54,7 @@ class ClientImpl {
     int32_t fd;
     zx_status_t status = fdio_fd_create(local_file.TakeHandle().release(), &fd);
     if (status != ZX_OK) {
-      callback(OperationStatus::CLIENT_CREATE_FILE_FAILURE);
+      callback(translate_rpc_status(OperationStatus::CLIENT_CREATE_FILE_FAILURE));
       return;
     }
 
@@ -70,7 +71,7 @@ class ClientImpl {
     int32_t fd;
     zx_status_t status = fdio_fd_create(local_file.TakeHandle().release(), &fd);
     if (status != ZX_OK) {
-      callback(OperationStatus::CLIENT_FILE_READ_FAILURE);
+      callback(translate_rpc_status(OperationStatus::CLIENT_FILE_READ_FAILURE));
       return;
     }
 
@@ -81,8 +82,7 @@ class ClientImpl {
 
   void Exec(const std::string& command, const std::map<std::string, std::string>& env_vars,
             zx::socket std_in, zx::socket std_out, zx::socket std_err,
-            fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> req,
-            async_dispatcher_t* dispatcher) {
+            fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> req) {
     // Convert the provided zx::sockets into FDs.
     auto convert = [](zx::socket socket) {
       fbl::unique_fd fd;
@@ -104,12 +104,9 @@ class ClientImpl {
     fbl::unique_fd stdout_fd = convert(std::move(std_out));
     fbl::unique_fd stderr_fd = convert(std::move(std_err));
 
-    std::unique_ptr<ListenerInterface> listener =
-        std::make_unique<ListenerInterface>(dispatcher, std::move(req));
-
     ExecCallData<T>* call_data =
         new ExecCallData<T>(command, env_vars, stdin_fd.release(), stdout_fd.release(),
-                            stderr_fd.release(), std::move(listener));
+                            stderr_fd.release(), std::move(req));
     call_data->rw_ = stub_->PrepareAsyncExec(call_data->ctx_.get(), &cq_);
     call_data->rw_->StartCall(call_data);
   }

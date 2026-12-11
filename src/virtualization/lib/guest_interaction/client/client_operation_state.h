@@ -119,11 +119,10 @@ class GetCallData final : public CallData {
         return;
       case CallStatus::FINISH:
         platform_interface_.CloseFile(fd_);
-        if (ok || exit_status_ != OperationStatus::OK) {
-          callback_(translate_rpc_status(exit_status_));
-        } else {
-          callback_(translate_rpc_status(OperationStatus::GRPC_FAILURE));
+        if ((!ok || !termination_status_.ok()) && exit_status_ == OperationStatus::OK) {
+          exit_status_ = OperationStatus::GRPC_FAILURE;
         }
+        callback_(translate_rpc_status(exit_status_));
         delete this;
         return;
     }
@@ -156,11 +155,21 @@ class PutCallData final : public CallData {
         fd_(fd) {}
 
   void Proceed(bool ok) override {
-    // If the client gets a bad status while performing a streaming write, then
-    // the call is dead and no future messages will be sent.
     if (!ok) {
-      exit_status_ = OperationStatus::GRPC_FAILURE;
-      Finish();
+      if (status_ == FINISH) {
+        // Preserve any earlier local error (such as a file read failure during TRANSFER) rather
+        // than overwriting it with a generic transport failure when Finish() fails.
+        if (exit_status_ == OperationStatus::OK) {
+          exit_status_ = OperationStatus::GRPC_FAILURE;
+        }
+        Finish();
+        return;
+      }
+      // A failed write means the call is over, possibly because the server ended it early (for
+      // example, after failing to create the destination file). Read the final status so the
+      // server's reason is reported instead of a generic transport failure.
+      writer_->Finish(&finish_status_, this);
+      status_ = FINISH;
       return;
     }
 
@@ -200,6 +209,8 @@ class PutCallData final : public CallData {
       case FINISH:
         if (response_.status() != OperationStatus::OK) {
           exit_status_ = response_.status();
+        } else if (!finish_status_.ok() && exit_status_ == OperationStatus::OK) {
+          exit_status_ = OperationStatus::GRPC_FAILURE;
         }
         Finish();
         return;
@@ -231,33 +242,29 @@ class PutCallData final : public CallData {
   std::vector<char> read_buf_ = std::vector<char>(CHUNK_SIZE);
 };
 
-class ListenerInterface
-    : public fidl::Server<fuchsia_virtualization_guest_interaction::CommandListener> {
- public:
-  ListenerInterface(
-      async_dispatcher_t* dispatcher,
-      fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> server_end)
-      : binding_(fidl::BindServer(dispatcher, std::move(server_end), this)) {}
-
-  void OnStarted(zx_status_t status) {
-    fit::result<fidl::OneWayError> result =
-        fidl::SendEvent(binding_)->OnStarted({{.status = status}});
-    if (result.is_error()) {
-      FX_LOGS(ERROR) << "OnStarted failed: " << result.error_value().FormatDescription();
-    }
+// CommandListener server ends are passed to gRPC call state machines that run and destroy
+// themselves on the gRPC completion queue thread rather than the caller's FIDL dispatcher thread.
+// Keep the server end unbound and send one-way events directly over the channel so destruction on
+// the gRPC thread cannot race with a fidl::Server binding on the caller's dispatcher.
+inline void SendOnStarted(
+    const fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener>& server_end,
+    zx_status_t status) {
+  fit::result<fidl::OneWayError> result =
+      fidl::SendEvent(server_end)->OnStarted({{.status = status}});
+  if (result.is_error()) {
+    FX_LOGS(ERROR) << "OnStarted failed: " << result.error_value().FormatDescription();
   }
+}
 
-  void OnTerminated(zx_status_t status, int32_t ret_code) {
-    fit::result<fidl::OneWayError> result =
-        fidl::SendEvent(binding_)->OnTerminated({{.status = status, .return_code = ret_code}});
-    if (result.is_error()) {
-      FX_LOGS(ERROR) << "OnTerminated failed: " << result.error_value().FormatDescription();
-    }
+inline void SendOnTerminated(
+    const fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener>& server_end,
+    zx_status_t status, int32_t ret_code) {
+  fit::result<fidl::OneWayError> result =
+      fidl::SendEvent(server_end)->OnTerminated({{.status = status, .return_code = ret_code}});
+  if (result.is_error()) {
+    FX_LOGS(ERROR) << "OnTerminated failed: " << result.error_value().FormatDescription();
   }
-
- private:
-  fidl::ServerBindingRef<fuchsia_virtualization_guest_interaction::CommandListener> binding_;
-};
+}
 
 // Pump incoming stdin into the child process managed by the guest service.
 template <class T>
@@ -341,31 +348,33 @@ class ExecReadCallData final : public CallData {
   ExecReadCallData(
       int32_t std_out, int32_t std_err, std::shared_ptr<grpc::ClientContext> ctx,
       std::shared_ptr<grpc::ClientAsyncReaderWriterInterface<ExecRequest, ExecResponse>> rw,
-      std::unique_ptr<ListenerInterface> listener)
+      fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> listener)
       : stdout_(std_out),
         stderr_(std_err),
         ctx_(std::move(ctx)),
         reader_(std::move(rw)),
         listener_(std::move(listener)),
         ret_val_(0),
+        operation_status_(OperationStatus::OK),
         status_(CallStatus::READ) {
     reader_->Read(&response_, this);
   }
 
   void Proceed(bool ok) override {
-    if (!ok) {
-      reader_->Finish(&grpc_stream_status_, this);
-      status_ = CallStatus::FINISH;
-      return;
-    }
-    if (status_ != CallStatus::READ) {
-      FX_CHECK(status_ == CallStatus::FINISH);
-      if (!grpc_stream_status_.ok() && operation_status_ == OperationStatus::OK) {
+    // Check FINISH first: a failed Finish() completion (for example, on a cancelled call) must
+    // terminate the command rather than issue a second Finish().
+    if (status_ == CallStatus::FINISH) {
+      if ((!ok || !grpc_stream_status_.ok()) && operation_status_ == OperationStatus::OK) {
         operation_status_ = OperationStatus::GRPC_FAILURE;
       }
       Finish();
-      listener_->OnTerminated(translate_rpc_status(operation_status_), ret_val_);
+      SendOnTerminated(listener_, translate_rpc_status(operation_status_), ret_val_);
       delete this;
+      return;
+    }
+    if (!ok) {
+      reader_->Finish(&grpc_stream_status_, this);
+      status_ = CallStatus::FINISH;
       return;
     }
 
@@ -395,7 +404,7 @@ class ExecReadCallData final : public CallData {
   int32_t stderr_;
   std::shared_ptr<grpc::ClientContext> ctx_;
   std::shared_ptr<grpc::ClientAsyncReaderWriterInterface<ExecRequest, ExecResponse>> reader_;
-  std::unique_ptr<ListenerInterface> listener_;
+  fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> listener_;
   int32_t ret_val_;
 
   ExecResponse response_;
@@ -412,7 +421,7 @@ class ExecCallData final : public CallData {
  public:
   ExecCallData(std::string command, const std::map<std::string, std::string>& env_vars,
                int32_t std_in, int32_t std_out, int32_t std_err,
-               std::unique_ptr<ListenerInterface> listener)
+               fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> listener)
       : ctx_(std::make_shared<grpc::ClientContext>()),
         stdin_(std_in),
         stdout_(std_out),
@@ -427,10 +436,10 @@ class ExecCallData final : public CallData {
       platform_interface_.CloseFile(stdout_);
       platform_interface_.CloseFile(stderr_);
 
-      listener_->OnStarted(ZX_ERR_INTERNAL);
-      listener_->OnTerminated(translate_rpc_status(OperationStatus::GRPC_FAILURE), 0);
+      SendOnStarted(listener_, ZX_ERR_INTERNAL);
+      SendOnTerminated(listener_, translate_rpc_status(OperationStatus::GRPC_FAILURE), 0);
     } else {
-      listener_->OnStarted(ZX_OK);
+      SendOnStarted(listener_, ZX_OK);
 
       new ExecWriteCallData<T>(std::move(command_), std::move(env_), stdin_, ctx_, rw_);
       new ExecReadCallData<T>(stdout_, stderr_, ctx_, rw_, std::move(listener_));
@@ -458,7 +467,7 @@ class ExecCallData final : public CallData {
   int32_t stdin_;
   int32_t stdout_;
   int32_t stderr_;
-  std::unique_ptr<ListenerInterface> listener_;
+  fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> listener_;
   std::string command_;
   std::vector<ExecEnv> env_;
 };

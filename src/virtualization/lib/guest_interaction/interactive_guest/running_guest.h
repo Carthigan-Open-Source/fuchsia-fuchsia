@@ -7,7 +7,7 @@
 
 #include <fidl/fuchsia.io/cpp/fidl.h>
 #include <fidl/fuchsia.virtualization.guest.interaction/cpp/fidl.h>
-#include <lib/async-loop/cpp/loop.h>
+#include <threads.h>
 
 #include <string>
 
@@ -21,7 +21,7 @@ using FileTransferCallback = fit::function<void(zx_status_t status)>;
 
 class RunningGuest {
  public:
-  RunningGuest(std::string name, fbl::unique_fd vsock_fd, async_dispatcher_t* dispatcher,
+  RunningGuest(std::string name, fbl::unique_fd vsock_fd,
                fidl::SyncClient<fuchsia_virtualization::Guest> guest_sync);
   ~RunningGuest();
   void PutFile(fidl::ClientEnd<fuchsia_io::File> host_source, const std::string& guest_dest,
@@ -37,7 +37,6 @@ class RunningGuest {
  private:
   std::string name_;
   thrd_t guest_interaction_service_thread_;
-  async_dispatcher_t* dispatcher_;
   std::unique_ptr<ClientImpl<PosixPlatform>> interaction_client_;
 
   // Unused, but retained for lifecycle management.

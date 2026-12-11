@@ -8,7 +8,6 @@
 #include <lib/fdio/fd.h>
 #include <lib/fdio/fdio.h>
 #include <lib/syslog/cpp/macros.h>
-#include <lib/zxio/zxio.h>
 #include <zircon/errors.h>
 
 #include <fbl/unique_fd.h>
@@ -98,8 +97,6 @@ bool AttemptGuestInteractionDaemonBringup(const char* guest_name,
 
 }  // namespace
 
-InteractiveGuestImpl::InteractiveGuestImpl(async::Loop& loop) : loop_(loop) {}
-
 InteractiveGuestImpl::~InteractiveGuestImpl() {
   if (running_guest_) {
     // This represents an unexpected teardown, but since it's still feasible to gracefully
@@ -178,8 +175,7 @@ void InteractiveGuestImpl::Start(StartRequest& request, StartCompleter::Sync& co
 
   // The host-side vsock, used for client-side gRPC interaction.
   auto vsock_fd = GetHostVsockFd(request_name, guest);
-  running_guest_.emplace(std::move(request.name()), std::move(vsock_fd), loop_.dispatcher(),
-                         std::move(guest));
+  running_guest_.emplace(std::move(request.name()), std::move(vsock_fd), std::move(guest));
   completer.Reply();
 }
 

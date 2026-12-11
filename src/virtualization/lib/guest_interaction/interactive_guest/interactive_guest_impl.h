@@ -7,7 +7,6 @@
 
 #include <fidl/fuchsia.virtualization.guest.interaction/cpp/fidl.h>
 #include <fidl/fuchsia.virtualization/cpp/fidl.h>
-#include <lib/async-loop/cpp/loop.h>
 
 #include <optional>
 
@@ -18,7 +17,7 @@ namespace interactive_guest {
 class InteractiveGuestImpl
     : public fidl::Server<fuchsia_virtualization_guest_interaction::InteractiveGuest> {
  public:
-  explicit InteractiveGuestImpl(async::Loop& loop);
+  InteractiveGuestImpl() = default;
   ~InteractiveGuestImpl();
 
   // Implements `fuchsia_virtualization_guest_interaction::InteractiveGuest`.
@@ -38,7 +37,6 @@ class InteractiveGuestImpl
   void DoShutdown();
 
  private:
-  async::Loop& loop_;
   fidl::SyncClient<fuchsia_virtualization::GuestManager> guest_manager_sync_;
   std::optional<RunningGuest> running_guest_;
 };
