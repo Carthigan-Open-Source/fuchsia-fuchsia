@@ -2,34 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/dist/resource.gni")
-
 assert(is_fuchsia, "parser is target-only")
 
-# TODO(https://fxbug.dev/570694755): bazel2gn does not yet support fuchsia_package_resource_group() or resources on fx_unittest_package(), so the GN copy of this test is packaged by hand in BUILD.gn.
-# LINT.IfChange(test_images)
-resource("test-images") {
+group("tests") {
   testonly = true
-  sources = [
-    "../../test_files/1file.img",
-    "../../test_files/dac_attributes.img",
-    "../../test_files/nest.img",
-    "../../test_files/symlink.img",
-  ]
-  outputs = [ "data/{{source_file_part}}" ]
+  deps = [ ":storage-ext4-parser-tests" ]
 }
-
-fuchsia_unittest_package("tests") {
-  package_name = "storage-ext4-parser-tests-gn"
-  component_name = "storage-ext4-parser-tests-gn"
-  deps = [
-    ":parser_test",
-    ":test-images",
-  ]
-}
-
-# LINT.ThenChange(BUILD.bazel:test_images)
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
@@ -118,4 +96,24 @@ if (is_fuchsia) {
            ]
     output_name = "ext4_parser_lib_test"
   }
+}
+
+resource("test-images-bazel") {
+  testonly = true
+  sources = [
+    "//src/storage/ext4/test_files/1file.img",
+    "//src/storage/ext4/test_files/dac_attributes.img",
+    "//src/storage/ext4/test_files/nest.img",
+    "//src/storage/ext4/test_files/symlink.img",
+  ]
+  outputs = [ "data/{{source_file_part}}" ]
+}
+
+fuchsia_unittest_package("storage-ext4-parser-tests") {
+  package_name = "storage-ext4-parser-tests-gn"
+  component_name = "storage-ext4-parser-tests"
+  deps = [
+    ":parser_test",
+    ":test-images-bazel",
+  ]
 }

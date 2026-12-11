@@ -2,10 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load(
-    "@fuchsia_rules_common//packages:resources.bzl",
-    "fuchsia_package_resource_group",
-)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -61,10 +58,7 @@ rustc_test(
     ],
 )
 
-# TODO(https://fxbug.dev/570694755): bazel2gn does not yet support fuchsia_package_resource_group() or resources on fx_unittest_package(), so the GN copy of this test is packaged by hand in BUILD.gn.
-# LINT.IfChange(test_images)
-# @bazel2gn:skip
-fuchsia_package_resource_group(
+resource(
     name = "test-images-bazel",
     testonly = True,
     srcs = [
@@ -73,14 +67,11 @@ fuchsia_package_resource_group(
         "//src/storage/ext4:test_files/nest.img",
         "//src/storage/ext4:test_files/symlink.img",
     ],
-    basename_only = True,
-    dest = "data",
+    outputs = ["data/{{source_file_part}}"],
 )
 
-# @bazel2gn:skip
 fx_unittest_package(
     name = "storage-ext4-parser-tests",
     resources = [":test-images-bazel"],
     unit_tests = [":parser_test"],
 )
-# LINT.ThenChange(BUILD.gn:test_images)
