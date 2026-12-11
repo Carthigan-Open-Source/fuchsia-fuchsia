@@ -43,6 +43,12 @@ TEST(DentryHashTest, BytesFollowingName) {
   EXPECT_EQ(DentryHash(std::string_view(kSlot, kName.length())), DentryHash(kName));
 }
 
+TEST(DentryHashTest, DotAndDotDot) {
+  // The hash code of "." and ".." is zero.
+  EXPECT_EQ(DentryHash("."), 0U);
+  EXPECT_EQ(DentryHash(".."), 0U);
+}
+
 TEST_F(DirectoryTest, NameInReusedSlot) {
   // "c." takes the slot that "ab." had, so '.' follows the name in the slot. fsck in TearDown()
   // checks the hash code of the entry.

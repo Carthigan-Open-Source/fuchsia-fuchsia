@@ -29,6 +29,19 @@ TEST_F(FileCacheTest, WaitOnWriteback) {
   ASSERT_FALSE(page->IsWriteback());
 }
 
+TEST_F(FileCacheTest, ReadWriteOutOfRange) {
+  char buf[kBlockSize] = {};
+  file_.Append(buf, kBlockSize);
+
+  LockedPage page = GetLockedPage(0);
+  // The last byte of the page is available.
+  ASSERT_EQ(page->Read(buf, Page::Size() - 1, 1), ZX_OK);
+  ASSERT_EQ(page->Write(buf, Page::Size() - 1, 1), ZX_OK);
+  // It does not read or write over the end of the page.
+  ASSERT_EQ(page->Read(buf, Page::Size() - 1, 2), ZX_ERR_OUT_OF_RANGE);
+  ASSERT_EQ(page->Write(buf, Page::Size() - 1, 2), ZX_ERR_OUT_OF_RANGE);
+}
+
 TEST_F(FileCacheTest, Map) {
   constexpr size_t kNum = 0xAA00AA00AA00AA00;
   size_t *base = nullptr;

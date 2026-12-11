@@ -344,6 +344,23 @@ TEST_F(NodeManagerTest, BuildFreeNidsSkipsAllocatedNids) {
   MapTester::CheckNidsInuse(&fs(), inuse_nids);
 }
 
+TEST_F(NodeManagerTest, NextFreeNid) {
+  NodeManager &node_manager = fs().GetNodeManager();
+
+  // It is the nid that AllocNid() allocates next.
+  zx::result next_nid = node_manager.GetNextFreeNid();
+  ASSERT_TRUE(next_nid.is_ok());
+  zx::result nid = node_manager.AllocNid();
+  ASSERT_TRUE(nid.is_ok());
+  ASSERT_EQ(*nid, *next_nid);
+
+  // It is not available when the free nid tree is empty.
+  while (node_manager.GetFreeNidCount() > 0) {
+    ASSERT_TRUE(node_manager.AllocNid().is_ok());
+  }
+  ASSERT_EQ(node_manager.GetNextFreeNid().status_value(), ZX_ERR_NO_RESOURCES);
+}
+
 TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Alloc Inode
   TestFile vnode = env_.CreateFileWithoutParent();
@@ -1305,6 +1322,31 @@ TEST_F(NodeManagerTest, MalformedNodeTree) TA_NO_THREAD_SAFETY_ANALYSIS {
   // Attempting to truncate should safely succeed by treating the invalid node as already removed,
   // without out-of-bounds memory access.
   ASSERT_EQ(vnode->TruncateInodeBlocks(direct_index), ZX_OK);
+}
+
+TEST_F(NodeManagerTest, MalformedNodeTreeRootIsNotInode) TA_NO_THREAD_SAFETY_ANALYSIS {
+  TestFile vnode = env_.CreateFileWithoutParent();
+  ASSERT_TRUE(vnode);
+  ASSERT_TRUE(vnode->NewInodePage().is_ok());
+
+  Level2Tree tree;
+  ASSERT_NO_FATAL_FAILURE(BuildLevel2Tree(*vnode, &tree));
+
+  // Make a level-1 path that starts from the IndirectNode and ends at its DirectNode. Both are
+  // real nodes of |vnode|, and the leaf of the path is a DirectNode. Attempting to find or get
+  // the direct node page should fail with ZX_ERR_NOT_FOUND only because the root of the path is
+  // not an Inode.
+  NodePath path = tree.path;
+  path.ino = tree.indirect_nid;
+  path.depth = 1;
+  path.offset_in_node[0] = tree.path.offset_in_node[1];
+  path.node_offset[1] = tree.path.node_offset[2];
+  ASSERT_EQ(fs().GetNodeManager().FindLockedDnodePage(path).status_value(), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(fs().GetNodeManager().GetLockedDnodePage(path, false).status_value(), ZX_ERR_NOT_FOUND);
+
+  ASSERT_EQ(vnode->TruncateInodeBlocks(kLevel2Index), ZX_OK);
+  vnode->SetBlockCount(0);
+  fs().SyncFs();
 }
 
 TEST_F(NodeManagerTest, MalformedNodeTreeAtIndirectLevel) TA_NO_THREAD_SAFETY_ANALYSIS {
