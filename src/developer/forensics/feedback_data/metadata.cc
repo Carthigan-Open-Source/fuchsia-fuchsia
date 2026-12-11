@@ -185,8 +185,8 @@ void AddAnnotationsJson(const std::set<std::string>& default_snapshot_annotation
   Value present(kArrayType);
   Value missing(kObjectType);
 
-  size_t num_present_platform = 0u;
-  size_t num_missing_platform = 0u;
+  bool has_present_platform = false;
+  bool missing_platform_annotations = false;
   for (const auto& [k, v] : all_annotations) {
     if (!default_snapshot_annotations.contains(k)) {
       continue;
@@ -195,10 +195,14 @@ void AddAnnotationsJson(const std::set<std::string>& default_snapshot_annotation
     Value key(MakeValue(k));
     if (v.HasValue()) {
       present.PushBack(key, allocator);
-      ++num_present_platform;
+      has_present_platform = true;
     } else {
       missing.AddMember(key, MakeValue(ToReason(v.Error())), allocator);
-      ++num_missing_platform;
+      // Products intentionally exclude annotations that do not apply to them, so they do not count
+      // against completeness.
+      if (v.Error() != Error::kNotAvailableInProduct) {
+        missing_platform_annotations = true;
+      }
     }
   }
 
@@ -212,11 +216,9 @@ void AddAnnotationsJson(const std::set<std::string>& default_snapshot_annotation
   }
 
   Value state;
-  if (num_present_platform == default_snapshot_annotations.size() &&
-      !missing_non_platform_annotations) {
+  if (!missing_platform_annotations && !missing_non_platform_annotations) {
     state = "complete";
-  } else if (num_missing_platform == default_snapshot_annotations.size() && !has_non_platform &&
-             missing_non_platform_annotations) {
+  } else if (!has_present_platform && !has_non_platform) {
     state = "missing";
   } else {
     state = "partial";

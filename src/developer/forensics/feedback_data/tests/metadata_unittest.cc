@@ -298,6 +298,88 @@ TEST_F(MetadataTest, Check_FormatAnnotationsProperly) {
   HAS_MISSING_ANNOTATION(metadata_json, "missing annotation 2", "file write failure");
 }
 
+TEST_F(MetadataTest, NotAvailableInProductRecordedAsMissingButComplete) {
+  const std::set<std::string> annotation_allowlist = {
+      "present annotation 1",
+      "present annotation 2",
+      "unavailable annotation 1",
+      "unavailable annotation 2",
+  };
+
+  const feedback::Annotations annotations = {
+      {"present annotation 1", ErrorOrString("")},
+      {"present annotation 2", ErrorOrString("")},
+      {"unavailable annotation 1", ErrorOrString(Error::kNotAvailableInProduct)},
+      {"unavailable annotation 2", ErrorOrString(Error::kNotAvailableInProduct)},
+  };
+
+  SetUpMetadata(annotation_allowlist, /*attachment_allowlist=*/{});
+
+  const rapidjson::Document metadata_json = MakeJsonReport(annotations, {});
+
+  ANNOTATIONS_JSON_STATE_IS(metadata_json, "complete");
+
+  EXPECT_EQ(metadata_json["files"]["annotations.json"]["present annotations"].Size(), 2u);
+  HAS_PRESENT_ANNOTATION(metadata_json, "present annotation 1");
+  HAS_PRESENT_ANNOTATION(metadata_json, "present annotation 2");
+
+  EXPECT_EQ(metadata_json["files"]["annotations.json"]["missing annotations"].MemberCount(), 2u);
+  HAS_MISSING_ANNOTATION(metadata_json, "unavailable annotation 1", "not available in product");
+  HAS_MISSING_ANNOTATION(metadata_json, "unavailable annotation 2", "not available in product");
+}
+
+TEST_F(MetadataTest, NotAvailableInProductMixedWithRealAndLogicErrors) {
+  const std::set<std::string> annotation_allowlist = {
+      "present annotation",
+      "unavailable annotation",
+      "failed annotation",
+      "omitted annotation",
+  };
+
+  const feedback::Annotations annotations = {
+      {"present annotation", ErrorOrString("")},
+      {"unavailable annotation", ErrorOrString(Error::kNotAvailableInProduct)},
+      {"failed annotation", ErrorOrString(Error::kConnectionError)},
+  };
+
+  SetUpMetadata(annotation_allowlist, /*attachment_allowlist=*/{});
+
+  const rapidjson::Document metadata_json = MakeJsonReport(annotations, {});
+
+  ANNOTATIONS_JSON_STATE_IS(metadata_json, "partial");
+
+  EXPECT_EQ(metadata_json["files"]["annotations.json"]["present annotations"].Size(), 1u);
+  HAS_PRESENT_ANNOTATION(metadata_json, "present annotation");
+
+  EXPECT_EQ(metadata_json["files"]["annotations.json"]["missing annotations"].MemberCount(), 3u);
+  HAS_MISSING_ANNOTATION(metadata_json, "unavailable annotation", "not available in product");
+  HAS_MISSING_ANNOTATION(metadata_json, "failed annotation", "FIDL connection error");
+  HAS_MISSING_ANNOTATION(metadata_json, "omitted annotation", "feedback logic error");
+}
+
+TEST_F(MetadataTest, AllNotAvailableInProductRecordedAsMissingAndComplete) {
+  const std::set<std::string> annotation_allowlist = {
+      "unavailable annotation 1",
+      "unavailable annotation 2",
+  };
+
+  const feedback::Annotations annotations = {
+      {"unavailable annotation 1", ErrorOrString(Error::kNotAvailableInProduct)},
+      {"unavailable annotation 2", ErrorOrString(Error::kNotAvailableInProduct)},
+  };
+
+  SetUpMetadata(annotation_allowlist, /*attachment_allowlist=*/{});
+
+  const rapidjson::Document metadata_json = MakeJsonReport(annotations, {});
+
+  ANNOTATIONS_JSON_STATE_IS(metadata_json, "complete");
+
+  EXPECT_EQ(metadata_json["files"]["annotations.json"]["present annotations"].Size(), 0u);
+  EXPECT_EQ(metadata_json["files"]["annotations.json"]["missing annotations"].MemberCount(), 2u);
+  HAS_MISSING_ANNOTATION(metadata_json, "unavailable annotation 1", "not available in product");
+  HAS_MISSING_ANNOTATION(metadata_json, "unavailable annotation 2", "not available in product");
+}
+
 TEST_F(MetadataTest, Check_FormatAttachmentsProperly) {
   const feedback::AttachmentKeys attachment_allowlist = {
       "complete attachment 1", "complete attachment 2", "partial attachment 1",
@@ -909,6 +991,202 @@ INSTANTIATE_TEST_SUITE_P(WithVariousAnnotations, AnnotationsJsonStateTest,
                                  .missing_non_platform_annotations = true,
                                  .state = "missing",
 
+                             },
+                             TestParam{
+                                 .test_name = "CompletePlatform_NoNonPlatform",
+                                 .annotation_allowlist = {"platform"},
+                                 .annotations = {
+                                     {"platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "complete",
+                             },
+                             TestParam{
+                                 .test_name = "PartialPlatform_NoNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "MissingPlatform_NoNonPlatform",
+                                 .annotation_allowlist = {"platform"},
+                                 .annotations = {},
+                                 .missing_non_platform_annotations = false,
+                                 .state = "missing",
+                             },
+                             TestParam{
+                                 .test_name = "CompleteApplicablePlatform_NoNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "complete",
+                             },
+                             TestParam{
+                                 .test_name = "CompleteApplicablePlatform_CompleteNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "complete",
+                             },
+                             TestParam{
+                                 .test_name = "CompleteApplicablePlatform_PartialNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "CompleteApplicablePlatform_MissingNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "PartialApplicablePlatform_NoNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2", "platform 3"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString("")},
+                                     {"platform 2", ErrorOrString(Error::kTimeout)},
+                                     {"platform 3", ErrorOrString(Error::kNotAvailableInProduct)},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "MissingApplicablePlatform_NoNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString(Error::kTimeout)},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "missing",
+                             },
+                             TestParam{
+                                 .test_name = "MissingApplicablePlatform_CompleteNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString(Error::kTimeout)},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "MissingApplicablePlatform_PartialNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString(Error::kTimeout)},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "MissingApplicablePlatform_MissingNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString(Error::kTimeout)},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "missing",
+                             },
+                             TestParam{
+                                 .test_name = "AllNotAvailableInProduct_NoNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "complete",
+                             },
+                             TestParam{
+                                 .test_name = "AllNotAvailableInProduct_CompleteNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "complete",
+                             },
+                             TestParam{
+                                 .test_name = "AllNotAvailableInProduct_PartialNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "AllNotAvailableInProduct_MissingNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 1", ErrorOrString(Error::kNotAvailableInProduct)},
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "missing",
+                             },
+                             TestParam{
+                                 .test_name = "OmittedApplicablePlatform_NoNonPlatform",
+                                 .annotation_allowlist = {"platform 1", "platform 2"},
+                                 .annotations = {
+                                     {"platform 2", ErrorOrString(Error::kNotAvailableInProduct)},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "missing",
+                             },
+                             TestParam{
+                                 .test_name = "NoPlatform_CompleteNonPlatform",
+                                 .annotation_allowlist = {},
+                                 .annotations = {
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = false,
+                                 .state = "complete",
+                             },
+                             TestParam{
+                                 .test_name = "NoPlatform_PartialNonPlatform",
+                                 .annotation_allowlist = {},
+                                 .annotations = {
+                                     {"non-platform", ErrorOrString("")},
+                                 },
+                                 .missing_non_platform_annotations = true,
+                                 .state = "partial",
+                             },
+                             TestParam{
+                                 .test_name = "NoPlatform_MissingNonPlatform",
+                                 .annotation_allowlist = {},
+                                 .annotations = {},
+                                 .missing_non_platform_annotations = true,
+                                 .state = "missing",
                              },
                          })),
                          [](const testing::TestParamInfo<TestParam>& info) {
