@@ -22,119 +22,37 @@ is a target or a sub-target. In either case, the FIDL protocol to use is
 ### Target device
 
 First update the board driver so that the SPMI controller driver adds a node for
-your target. On devicetree platforms, this would involve adding a new node such
-as:
-
-```none {:.devsite-disable-click-to-copy}
-#include "sdk/lib/driver/devicetree/visitors/drivers/spmi-controllers/spmi/spmi.h"
-
-spmi@0xffff0000 {
-    /* The new node is below */
-    $TARGET_DEVICE_TYPE@$TARGET_ID {
-        reg = <$TARGET_ID_0 SPMI_USID>, <$TARGET_ID_1 SPMI_USID>;
-        reg-names = "$TARGET_NAME_0", "$TARGET_NAME_1";
-    };
-};
-```
-
-A target can have multiple `reg` entries (up to 16), allowing a single devicetree
-node to represent multiple SPMI targets (SIDs).
+your target (see [Writing an SPMI controller driver](#writing-an-spmi-controller-driver)).
 
 Your driver should connect to [fuchsia.hardware.spmi.TargetService][spmi.fidl],
 and have an entry for it in its component manifest. The SPMI controller driver
-will add a node for each target. The SPMI visitor will generate a composite
-node specification for your device with a parent for each target, using the
-following bind properties for each parent:
+will add a node for each target with the following bind properties:
 
 | Property | Optional | Purpose |
 | -------- | -------- | ------- |
 | `fuchsia.hardware.spmi.TargetService` | N | The SPMI target service. |
 | `fuchsia.ID` | N | The SPMI target ID. |
-| `fuchsia.NAME` | Y | A string name for the target. On devicetree platforms, this is generated from the target node's `reg-names` property. If multiple targets are defined, the corresponding name from `reg-names` is used. |
+| `fuchsia.NAME` | Y | A string name for the target. |
 
 ### Sub-target device
 
 First update the board driver so that the SPMI controller driver adds a node for
-your sub-target. On devicetree platforms, this would involve adding a new node
-such as:
-
-```none {:.devsite-disable-click-to-copy}
-#include "sdk/lib/driver/devicetree/visitors/drivers/spmi-controllers/spmi/spmi.h"
-
-spmi@0xffff0000 {
-    $TARGET_DEVICE_TYPE@$TARGET_ID {
-        reg = <$TARGET_ID SPMI_USID>;
-        reg-names = "$TARGET_NAME";
-
-        /* Your driver's node is below */
-        $SUB_TARGET_DEVICE_TYPE@$SUB_TARGET_ADDRESS {
-            compatible = "$COMPATIBLE"
-            reg = <$SUB_TARGET_ADDRESS $SUB_TARGET_SIZE>;
-            reg-names = "$SUB_TARGET_NAME";
-        };
-    };
-};
-```
-
-If your driver node must be the child of some other bus, you can also get access
-to a sub-target with an `spmis` reference property. For example:
-
-```none {:.devsite-disable-click-to-copy}
-#include "sdk/lib/driver/devicetree/visitors/drivers/spmi-controllers/spmi/spmi.h"
-
-$BUS@0xffff1000 {
-    /* Your driver's node is below */
-    $BUS_CHILD {
-        compatible = "$COMPATIBLE"
-        spmis = <&$SUB_TARGET_LABEL>;
-    };
-};
-
-spmi@0xffff0000 {
-    $TARGET_DEVICE_TYPE@$TARGET_ID {
-        reg = <$TARGET_ID SPMI_USID>;
-        reg-names = "$TARGET_NAME";
-
-        /* This is the sub-target your driver can access */
-        $SUB_TARGET_LABEL: $SUB_TARGET_DEVICE_TYPE@$SUB_TARGET_ADDRESS {
-            reg = <$SUB_TARGET_ADDRESS $SUB_TARGET_SIZE>;
-            reg-names = "$SUB_TARGET_NAME";
-        };
-    };
-};
-```
+your sub-target (see [Writing an SPMI controller driver](#writing-an-spmi-controller-driver)).
 
 Your driver should connect to
 [fuchsia.hardware.spmi.SubTargetService][spmi.fidl], and have an entry for it in
 its component manifest. The SPMI controller driver will add a node for your
-sub-target or reference property with the following bind properties:
+sub-target with the following bind properties:
 
 | Property | Optional | Purpose |
 | -------- | -------- | ------- |
 | `fuchsia.hardware.spmi.SubTargetService` | N | The SPMI sub-target service. |
 | `fuchsia.ID` | N | The SPMI sub-target global ID. |
-| `fuchsia.NAME` | Y | A string name for the sub-target. On devicetree platforms, this is generated from the sub-target node's `reg-names` property. |
+| `fuchsia.NAME` | Y | A string name for the sub-target. |
 
 Register accesses through [fuchsia.hardware.spmi.Device][spmi.fidl] will be
 mapped to the sub-target's starting address, and limited to the range assigned
 to the sub-target.
-
-Both sub-targets and their parent targets can have multiple `reg` entries, but
-they cannot be used together: a parent target with multiple SIDs is not allowed
-to have sub-targets. If a parent target has sub-targets, it must have a single
-SID, although the sub-targets themselves can still have multiple `reg` entries
-(regions).
-
-
-#### Sub-target devicetree bindings
-
-The following are prohibited by the [SPMI devicetree visitor][spmi-visitor]:
-
-- Target nodes being referenced in `spmis` properties
-- A sub-target node having a `compatible` property and also being referenced in
-  an `spmis` property
-- A sub-target node being referenced by `spmis` properties in multiple other
-  nodes
 
 ## Writing an SPMI controller driver
 
@@ -171,15 +89,10 @@ range [0, `size`) and offset them by `address`.
 
 ## Resources
 
-- [SPMI devicetree visitor][spmi-visitor]
 - [SPMI FIDL protocol][spmi.fidl]
 - [SPMI metadata][metadata.fidl]
 
 <!-- Reference links -->
 
-[board-driver]: /docs/glossary/README.md#board-driver
-[composite-node-spec]: /docs/glossary/README.md#composite-node-specification
 [metadata.fidl]: /sdk/fidl/fuchsia.hardware.spmi/metadata.fidl
 [spmi.fidl]: /sdk/fidl/fuchsia.hardware.spmi/spmi.fidl
-[spmi.yaml]: /sdk/lib/driver/devicetree/visitors/drivers/spmi-controllers/spmi/spmi.yaml
-[spmi-visitor]: /sdk/lib/driver/devicetree/visitors/drivers/spmi-controllers/spmi
