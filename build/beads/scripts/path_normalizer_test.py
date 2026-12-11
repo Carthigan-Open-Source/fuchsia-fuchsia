@@ -155,6 +155,63 @@ class PathNormalizerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bazel_normalizer.normalize_path("../unknown/repo/file.txt")
 
+    def test_normalize_pgo_profile_path(self) -> None:
+        # BazelPathNormalizer maps only the generated @fuchsia_build_info//:pgo.profdata
+        # symlink target (either execroot-relative or absolute) to <GENERATED>/pgo.profdata.
+        self.assertEqual(
+            path_normalizer.normalize_pgo_profile_path(
+                "external/fuchsia_build_info+/pgo.profdata",
+                self.bazel_normalizer,
+            ),
+            "<GENERATED>/pgo.profdata",
+        )
+        self.assertEqual(
+            path_normalizer.normalize_pgo_profile_path(
+                str(
+                    self.bazel_normalizer._output_base
+                    / "external/fuchsia_build_info+/pgo.profdata"
+                ),
+                self.bazel_normalizer,
+            ),
+            "<GENERATED>/pgo.profdata",
+        )
+        self.assertEqual(
+            path_normalizer.normalize_pgo_profile_path(
+                "src/other/profile.profdata",
+                self.bazel_normalizer,
+            ),
+            "{SOURCE_ROOT}/src/other/profile.profdata",
+        )
+
+        # GnPathNormalizer(pgo_profile_path=...) matches paths that normalize to the
+        # configured GN pgo_profile_path and preserves mismatched paths.
+        gn_with_pgo = path_normalizer.GnPathNormalizer(
+            self.fuchsia_dir,
+            self.build_dir,
+            pgo_profile_path="../../vendor/pgo/app.profdata",
+        )
+        self.assertEqual(
+            path_normalizer.normalize_pgo_profile_path(
+                "../../vendor/pgo/app.profdata",
+                gn_with_pgo,
+            ),
+            "<GENERATED>/pgo.profdata",
+        )
+        self.assertEqual(
+            path_normalizer.normalize_pgo_profile_path(
+                str(self.fuchsia_dir / "vendor/pgo/app.profdata"),
+                gn_with_pgo,
+            ),
+            "<GENERATED>/pgo.profdata",
+        )
+        self.assertEqual(
+            path_normalizer.normalize_pgo_profile_path(
+                "../../vendor/pgo/other.profdata",
+                gn_with_pgo,
+            ),
+            "{SOURCE_ROOT}/vendor/pgo/other.profdata",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

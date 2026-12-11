@@ -406,9 +406,10 @@ Bazel's reserved `"thin_lto"`):
   `:<feature>_false`, matching against `flag_values` on
   `//build/bazel/config/variant_features:<feature>`.
 - **Starlark transitions**: Rules that transition variants (such as
-  `disable_instrumentation` and `transitive_features` via
-  `@fuchsia_rules_common//:transition_utils.bzl`) manipulate `--features` and
-  propagate transitions across the build graph.
+  `exclude_toolchain_tags`, `disable_instrumentation`, and `transitive_features`
+  via `@fuchsia_rules_common//:transition_utils.bzl`) manipulate `--features` and
+  `--@fuchsia_rules_common//build_flags:enabled_features`, propagating
+  transitions across the build graph.
 
 ---
 

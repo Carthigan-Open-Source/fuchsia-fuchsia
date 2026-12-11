@@ -374,7 +374,7 @@ class TestBuildCommandQueryUtils(unittest.TestCase):
                 "--config=quiet",
                 "--consistent_labels",
                 "--output=jsonproto",
-                'mnemonic("Rustc", //foo:bar + //foo:baz)',
+                'mnemonic("Rustc", (//foo:bar + filter("^@*@*//foo:bar[.]actual(/.*)?$", deps(//foo:bar, 1))) + (//foo:baz + filter("^@*@*//foo:baz[.]actual(/.*)?$", deps(//foo:baz, 1))))',
             ],
         )
 
@@ -460,7 +460,7 @@ class TestBuildCommandQueryUtils(unittest.TestCase):
                 "--config=quiet",
                 "--consistent_labels",
                 "--output=jsonproto",
-                'mnemonic("Rustc", //foo:bar)',
+                'mnemonic("Rustc", (//foo:bar + filter("^@*@*//foo:bar[.]actual(/.*)?$", deps(//foo:bar, 1))))',
             ],
         )
         self.assertEqual(
@@ -472,7 +472,7 @@ class TestBuildCommandQueryUtils(unittest.TestCase):
                 "--config=quiet",
                 "--consistent_labels",
                 "--output=jsonproto",
-                'mnemonic("Rustc", //foo:bar)',
+                'mnemonic("Rustc", (//foo:bar + filter("^@*@*//foo:bar[.]actual(/.*)?$", deps(//foo:bar, 1))))',
             ],
         )
 
@@ -1118,6 +1118,104 @@ class TestBuildCommandQueryUtils(unittest.TestCase):
             results["//cc:c_lib"],
         )
 
+    def test_query_ninja_commands_novariant_fallback(self) -> None:
+        mock_output = (
+            "clang++ -target x86_64-unknown-fuchsia -o x64-novariant/my_bin obj/cc/main.o\n"
+            + "clang++ -target x86_64-unknown-linux-gnu -o host_x64/my_host_bin host_x64/obj/cc/main.o\n"
+        )
+        _, mock_ninja = self._get_ninja_runners(mock_output)
+        self._write_ninja_outputs(
+            {
+                "//cc:my_bin(//build/toolchain/fuchsia:x64-novariant)": [
+                    "x64-novariant/my_bin"
+                ],
+                "//cc:my_host_bin(//build/toolchain:host_x64)": [
+                    "host_x64/my_host_bin"
+                ],
+            }
+        )
+        targets = [
+            CompareCommandsQuery(
+                gn="//cc:my_bin(//build/toolchain/fuchsia:x64-asan)",
+                action_type="cpp_link",
+            ),
+            CompareCommandsQuery(
+                gn="//cc:my_host_bin(//build/toolchain:host_x64-asan)",
+                action_type="cpp_link",
+            ),
+        ]
+        results = compare_utils.query_ninja_commands(mock_ninja, targets)
+        self.assertIn(
+            "x64-novariant/my_bin",
+            results["//cc:my_bin(//build/toolchain/fuchsia:x64-asan)"],
+        )
+        self.assertIn(
+            "host_x64/my_host_bin",
+            results["//cc:my_host_bin(//build/toolchain:host_x64-asan)"],
+        )
+
+    def test_query_bazel_commands_actual_matching(self) -> None:
+        mock_launcher = build_utils.MockBazelLauncher()
+        mock_launcher.push_expected_outputs(
+            [
+                json.dumps(
+                    {
+                        "targets": [
+                            {"id": "1", "label": "@@//rust:my_bin.actual"},
+                            {
+                                "id": "2",
+                                "label": "@@//cc:my_shlib.actual/my_shlib",
+                            },
+                        ],
+                        "actions": [
+                            {
+                                "targetId": "1",
+                                "arguments": [
+                                    "rustc",
+                                    "--crate-name=my_bin",
+                                    "src/main.rs",
+                                    "-o",
+                                    "bin/my_bin.actual",
+                                ],
+                                "mnemonic": "Rustc",
+                            },
+                            {
+                                "targetId": "2",
+                                "arguments": [
+                                    "clang++",
+                                    "-shared",
+                                    "-o",
+                                    "bin/my_shlib.actual/libmy_shlib.so",
+                                ],
+                                "mnemonic": "CppLink",
+                            },
+                        ],
+                    }
+                )
+            ]
+        )
+        queries = [
+            CompareCommandsQuery(
+                bazel=ConfiguredBazelLabel("//rust:my_bin", "host"),
+                action_type="rustc",
+            ),
+            CompareCommandsQuery(
+                bazel=ConfiguredBazelLabel("//cc:my_shlib", "host"),
+                action_type="cpp_link",
+            ),
+        ]
+        cmds = compare_utils.query_bazel_commands(
+            mock_launcher, "execroot", queries
+        )
+        self.assertIn(
+            "--crate-name=my_bin",
+            cmds[ConfiguredBazelLabel("//rust:my_bin", "host")],
+        )
+        self.assertIn(
+            "-shared",
+            cmds[ConfiguredBazelLabel("//cc:my_shlib", "host")],
+        )
+
     def test_query_bazel_commands_batched(self) -> None:
         mock_launcher = build_utils.MockBazelLauncher()
         mock_launcher.push_expected_outputs(
@@ -1207,7 +1305,7 @@ class TestBuildCommandQueryUtils(unittest.TestCase):
                 "--config=quiet",
                 "--consistent_labels",
                 "--output=jsonproto",
-                'mnemonic("Rustc|CppCompile|CppLink", //rust:my_lib + //cc:cc_lib + //cc:cc_bin)',
+                'mnemonic("Rustc|CppCompile|CppLink", (//rust:my_lib + filter("^@*@*//rust:my_lib[.]actual(/.*)?$", deps(//rust:my_lib, 1))) + (//cc:cc_lib + filter("^@*@*//cc:cc_lib[.]actual(/.*)?$", deps(//cc:cc_lib, 1))) + (//cc:cc_bin + filter("^@*@*//cc:cc_bin[.]actual(/.*)?$", deps(//cc:cc_bin, 1))))',
             ],
         )
 
@@ -2031,44 +2129,202 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
         self.assertNotIn("-fPIC", res.normalized_bazel_args)
         self.assertNotEqual(res.normalized_gn_args, res.normalized_bazel_args)
 
-    def test_query_bazel_commands_raises_on_expansion_warnings(self) -> None:
+    @mock.patch.object(
+        compare_utils, "query_ninja_and_bazel_commands", autospec=True
+    )
+    def test_bazel8_non_opt_pic_matches_st_configuration(
+        self, mock_query: mock.MagicMock
+    ) -> None:
+        query = CompareCommandsQuery(
+            gn="//src:lib",
+            bazel=ConfiguredBazelLabel(
+                "//src:lib", "fuchsia_platform", use_pic=False
+            ),
+            action_type=ACTION_CPP_COMPILE,
+        )
+        gn_cmd = "clang++ -fPIE -c ../../src/lib.cc -o obj/src/lib.o"
+        bazel_cmd = "clang++ -fPIC -c src/lib.cc -o bazel-out/fuchsia_platform_x64-fastbuild-ST-ab9d0394aee7/bin/src/_objs/lib/lib.pic.o"
+
+        mock_query.return_value = (
+            {query.gn: gn_cmd},
+            {query.bazel: bazel_cmd},
+        )
+        results = compare_gn_and_bazel_commands_for([query], self.bazel_paths)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res.error, "")
+        self.assertIn("-fPIE", res.normalized_gn_args)
+        self.assertIn("-fPIE", res.normalized_bazel_args)
+        self.assertNotIn("-fPIC", res.normalized_bazel_args)
+        self.assertEqual(res.normalized_gn_args, res.normalized_bazel_args)
+
+    def test_query_bazel_commands_prefers_non_st_action_for_direct_target(
+        self,
+    ) -> None:
         mock_launcher = build_utils.MockBazelLauncher()
-        with mock.patch.object(
-            compare_utils.bazel_build_args,
-            "get_bazel_expanded_actions",
-            return_value=[
-                compare_utils.bazel_build_args.ExpandedAction(
-                    action="CppCompile //cc:my_lib",
-                    target="//cc:my_lib",
-                    configuration="k8-fastbuild",
-                    mnemonic="CppCompile",
-                    args=[
-                        "clang++",
-                        "@bazel-out/k8-fastbuild/bin/cc/my_lib.cpp_compile.build_flags",
-                        "-c",
-                        "lib.cc",
-                        "-o",
-                        "lib.o",
-                    ],
-                    warnings=[
-                        "Could not find static response file contents for "
-                        "@bazel-out/k8-fastbuild/bin/cc/my_lib.cpp_compile.build_flags"
-                    ],
+        mock_launcher.push_expected_outputs(
+            [
+                json.dumps(
+                    {
+                        "targets": [
+                            {"id": "1", "label": "//cc:my_lib"},
+                        ],
+                        "configuration": [
+                            {"id": "1", "mnemonic": "k8-fastbuild-ST-1234abcd"},
+                            {"id": "2", "mnemonic": "k8-fastbuild"},
+                        ],
+                        "actions": [
+                            {
+                                "targetId": "1",
+                                "configurationId": "1",
+                                "arguments": [
+                                    "clang++",
+                                    "-DFIRST_ST_FLAG",
+                                    "-c",
+                                    "lib.cc",
+                                    "-o",
+                                    "lib.o",
+                                ],
+                                "mnemonic": "CppCompile",
+                            },
+                            {
+                                "targetId": "1",
+                                "configurationId": "2",
+                                "arguments": [
+                                    "clang++",
+                                    "-DPRIMARY_FLAG",
+                                    "-c",
+                                    "lib.cc",
+                                    "-o",
+                                    "lib.o",
+                                ],
+                                "mnemonic": "CppCompile",
+                            },
+                        ],
+                    }
                 )
-            ],
-        ):
-            query = CompareCommandsQuery(
-                bazel=ConfiguredBazelLabel("//cc:my_lib", "host"),
-                action_type=ACTION_CPP_COMPILE,
+            ]
+        )
+        query = CompareCommandsQuery(
+            bazel=ConfiguredBazelLabel("//cc:my_lib", "host"),
+            action_type="cpp_compile",
+        )
+        cmds = compare_utils.query_bazel_commands(
+            mock_launcher, "execroot", [query]
+        )
+        self.assertIn(
+            "-DPRIMARY_FLAG", cmds[ConfiguredBazelLabel("//cc:my_lib", "host")]
+        )
+        self.assertNotIn(
+            "-DFIRST_ST_FLAG", cmds[ConfiguredBazelLabel("//cc:my_lib", "host")]
+        )
+
+    def test_query_bazel_commands_prefers_non_st_action_for_actual_fallback(
+        self,
+    ) -> None:
+        mock_launcher = build_utils.MockBazelLauncher()
+        mock_launcher.push_expected_outputs(
+            [
+                json.dumps(
+                    {
+                        "targets": [
+                            {
+                                "id": "1",
+                                "label": "//cc:my_shlib.actual/my_shlib",
+                            },
+                        ],
+                        "configuration": [
+                            {"id": "1", "mnemonic": "k8-fastbuild-ST-1234abcd"},
+                            {"id": "2", "mnemonic": "k8-fastbuild"},
+                        ],
+                        "actions": [
+                            {
+                                "targetId": "1",
+                                "configurationId": "1",
+                                "arguments": [
+                                    "clang++",
+                                    "-DFIRST_ST_FLAG",
+                                    "-shared",
+                                    "-o",
+                                    "libmy_shlib.so",
+                                ],
+                                "mnemonic": "CppLink",
+                            },
+                            {
+                                "targetId": "1",
+                                "configurationId": "2",
+                                "arguments": [
+                                    "clang++",
+                                    "-DPRIMARY_FLAG",
+                                    "-shared",
+                                    "-o",
+                                    "libmy_shlib.so",
+                                ],
+                                "mnemonic": "CppLink",
+                            },
+                        ],
+                    }
+                )
+            ]
+        )
+        query = CompareCommandsQuery(
+            bazel=ConfiguredBazelLabel("//cc:my_shlib", "host"),
+            action_type=ACTION_CPP_LINK,
+        )
+        cmds = compare_utils.query_bazel_commands(
+            mock_launcher, "execroot", [query]
+        )
+        self.assertIn(
+            "-DPRIMARY_FLAG",
+            cmds[ConfiguredBazelLabel("//cc:my_shlib", "host")],
+        )
+        self.assertNotIn(
+            "-DFIRST_ST_FLAG",
+            cmds[ConfiguredBazelLabel("//cc:my_shlib", "host")],
+        )
+
+    @mock.patch.object(
+        compare_utils.bazel_build_args,
+        "get_bazel_expanded_actions",
+        autospec=True,
+    )
+    def test_query_bazel_commands_raises_on_expansion_warnings(
+        self, mock_get_actions: mock.MagicMock
+    ) -> None:
+        mock_launcher = build_utils.MockBazelLauncher()
+        mock_get_actions.return_value = [
+            compare_utils.bazel_build_args.ExpandedAction(
+                action="CppCompile //cc:my_lib",
+                target="//cc:my_lib",
+                configuration="k8-fastbuild",
+                mnemonic="CppCompile",
+                args=[
+                    "clang++",
+                    "@bazel-out/k8-fastbuild/bin/cc/my_lib.cpp_compile.build_flags",
+                    "-c",
+                    "lib.cc",
+                    "-o",
+                    "lib.o",
+                ],
+                warnings=[
+                    "Could not find static response file contents for "
+                    "@bazel-out/k8-fastbuild/bin/cc/my_lib.cpp_compile.build_flags"
+                ],
             )
-            with self.assertRaisesRegex(
-                ValueError,
-                r"Warnings while expanding Bazel command for //cc:my_lib \(host\): "
-                r"Could not find static response file contents",
-            ):
-                compare_utils.query_bazel_commands(
-                    mock_launcher, "execroot", [query]
-                )
+        ]
+        query = CompareCommandsQuery(
+            bazel=ConfiguredBazelLabel("//cc:my_lib", "host"),
+            action_type=ACTION_CPP_COMPILE,
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            r"Warnings while expanding Bazel command for //cc:my_lib \(host\): "
+            r"Could not find static response file contents",
+        ):
+            compare_utils.query_bazel_commands(
+                mock_launcher, "execroot", [query]
+            )
 
 
 class ConfiguredBazelLabelCpuTest(unittest.TestCase):
@@ -2093,6 +2349,53 @@ class ConfiguredBazelLabelCpuTest(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             compare_utils.ConfiguredBazelLabel("//a:b", "host", cpu="arm64")
+
+
+class LoadConfiguredPgoProfilePathTest(unittest.TestCase):
+    def test_loads_configured_pgo_profile_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            build_dir = Path(tmpdir)
+            self.assertIsNone(
+                compare_utils._load_configured_pgo_profile_path(build_dir)
+            )
+            vars_file = build_dir / "gn_build_variables_for_bazel.json"
+            vars_file.write_text("{invalid json", encoding="utf-8")
+            self.assertIsNone(
+                compare_utils._load_configured_pgo_profile_path(build_dir)
+            )
+            vars_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "location": "//build/config/profile/config.gni",
+                            "name": "pgo_profile_path",
+                            "type": "string",
+                            "value": "",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(
+                compare_utils._load_configured_pgo_profile_path(build_dir)
+            )
+            vars_file.write_text(
+                json.dumps(
+                    [
+                        {
+                            "location": "//build/config/profile/config.gni",
+                            "name": "pgo_profile_path",
+                            "type": "string",
+                            "value": "../../src/custom.profdata",
+                        }
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                compare_utils._load_configured_pgo_profile_path(build_dir),
+                "../../src/custom.profdata",
+            )
 
 
 if __name__ == "__main__":

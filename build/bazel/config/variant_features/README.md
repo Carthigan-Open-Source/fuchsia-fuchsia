@@ -170,6 +170,26 @@ leaf Bazel features (e.g. `asan-ubsan` enables `asan` and `ubsan`, from which
   `asan` or `hwasan` is active, unless `lsan` itself is in
   `ctx.disabled_features`.
 
+### `variant_features/` vs. `exclude_toolchain_tags`
+
+While `variant_features/` only defines `feature_flag()` targets for the 20
+user-facing Bazel variant features, targets such as `fx_cc_*` and `rustc_*`
+still support GN property and constraint tags in `exclude_toolchain_tags = [...]`
+(including `"instrumented"`, `"instrumentation-runtime"`,
+`"needs-writable-globals"`, `"debugdata"`, `"replaces-allocator"`,
+`"uses-shadow"`, etc.).
+
+`FEATURE_TO_IMPLIED_GN_TAGS` and `compute_active_gn_variant_tags()` in
+`//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl` map the
+active set of Bazel variant features to the exact set of GN tags implied by
+those variants in `//build/toolchain/variant_tags.gni` and
+`//build/config/BUILDCONFIG.gn` (accounting for composite variants such as
+`asan-ubsan` and `hwasan-ubsan`, which use the ASan/HWASan runtime rather than
+standalone UBSan's `custom-runtime`). When any excluded tag matches,
+`//build/bazel_sdk/fuchsia_rules_common/transition_utils.bzl` disables active
+variant features (and auxiliary variant-coupled features such as
+`no_coverage_clang`) across that target's subgraph.
+
 ### GN Tags Not Forwarded as Separate Bazel Features
 
 Several tags in `//build/toolchain/variant_tags.gni` are intentionally omitted

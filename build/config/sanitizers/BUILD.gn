@@ -427,6 +427,7 @@ variant("tsan") {
     ":variant-libprefix",
     ":tsan.rustflags",
   ]
+  executable_deps = [ ":tsan_default_options" ]
 }
 
 # LINT.ThenChange(

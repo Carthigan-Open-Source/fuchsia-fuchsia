@@ -4,6 +4,7 @@
 
 import concurrent.futures
 import dataclasses
+import json
 import os
 import pathlib
 import re
@@ -531,7 +532,7 @@ def query_ninja_commands(
         )
 
     all_outputs_to_query: list[str] = []
-    query_outputs: list[tuple[CompareCommandsQuery, list[str]]] = []
+    query_outputs: list[tuple[CompareCommandsQuery, list[str], str]] = []
 
     for query in queries:
         if not query.gn:
@@ -539,14 +540,47 @@ def query_ninja_commands(
                 "CompareCommandsQuery 'gn' label must be set for Ninja queries."
             )
         gn_label = query.gn
+        resolved_gn_label = gn_label
         action_type = query.action_type
         _validate_action_type(action_type)
         outputs = database.gn_label_to_paths(gn_label)
+        if not outputs and "(" in gn_label:
+            base_label, _, tc_part = gn_label.partition("(")
+            tc = tc_part.rstrip(")")
+            fallback_labels: list[str] = []
+            if tc.startswith("//build/toolchain/fuchsia:"):
+                suffix = "-shared" if tc.endswith("-shared") else ""
+                tc_no_shared = tc[: -len("-shared")] if suffix else tc
+                arch = tc_no_shared.split(":", 1)[1].split("-", 1)[0]
+                fallback_labels.append(
+                    f"{base_label}(//build/toolchain/fuchsia:{arch}-novariant{suffix})"
+                )
+                fallback_labels.append(
+                    f"{base_label}(//build/toolchain/fuchsia:{arch}{suffix})"
+                )
+                if not suffix:
+                    fallback_labels.append(base_label)
+            elif tc.startswith("//build/toolchain:host_"):
+                host_arch = tc.split(":", 1)[1].split("-", 1)[0]
+                fallback_labels.append(
+                    f"{base_label}(//build/toolchain:{host_arch}-novariant)"
+                )
+                fallback_labels.append(
+                    f"{base_label}(//build/toolchain:{host_arch})"
+                )
+
+            for fallback_label in fallback_labels:
+                fallback_outputs = database.gn_label_to_paths(fallback_label)
+                if fallback_outputs:
+                    outputs = fallback_outputs
+                    resolved_gn_label = fallback_label
+                    break
+
         if not outputs:
             raise ValueError(
                 f"Could not find outputs for label {gn_label} in Ninja outputs database"
             )
-        query_outputs.append((query, outputs))
+        query_outputs.append((query, outputs, resolved_gn_label))
         all_outputs_to_query.extend(outputs)
 
     # Deduplicate query outputs while preserving order
@@ -568,7 +602,7 @@ def query_ninja_commands(
     tokenized_commands = [(cmd, shlex.split(cmd)) for cmd in commands]
 
     results = GnCommandMap()
-    for query, outputs in query_outputs:
+    for query, outputs, resolved_label in query_outputs:
         gn_label = query.gn
         action_type = query.action_type
         source_file = query.source
@@ -588,7 +622,7 @@ def query_ninja_commands(
         if matched_cmd:
             if action_type == ACTION_RUSTC and "@shell:" in matched_cmd:
                 matched_cmd = _expand_ninja_rustdeps(
-                    ninja_runner.build_dir, gn_label, matched_cmd
+                    ninja_runner.build_dir, resolved_label, matched_cmd
                 )
             results[gn_label] = matched_cmd
 
@@ -712,8 +746,14 @@ def query_bazel_commands(
                 unique_labels.append(normalized_label)
 
         mnemonic_expr = "|".join(mnemonics)
+        label_exprs = tuple(
+            '({l} + filter("^@*@*{esc}[.]actual(/.*)?$", deps({l}, 1)))'.format(
+                l=label, esc=re.sub(r"([.+])", r"[\1]", label)
+            )
+            for label in unique_labels
+        )
         bazel_target = 'mnemonic("{}", {})'.format(
-            mnemonic_expr, " + ".join(unique_labels)
+            mnemonic_expr, " + ".join(label_exprs)
         )
         config_args = [
             f"--config={bazel_config}",
@@ -763,6 +803,18 @@ def query_bazel_commands(
                 actions = target_actions_map.get(
                     f"{norm_label}.actual/{base_name}", []
                 )
+            if actions:
+                # When a direct target (or its `.actual` underlying target) is
+                # also depended upon by a Starlark-transitioned wrapper (e.g.,
+                # an `exclude_toolchain_tags` binary) in the same aquery, Bazel
+                # emits actions under both the primary configuration and the
+                # `-ST-<hash>` configuration. Prefer the primary configuration
+                # when available.
+                non_st_actions = [
+                    a for a in actions if "-ST-" not in a.configuration
+                ]
+                if non_st_actions:
+                    actions = non_st_actions
             matched_action: bazel_build_args.ExpandedAction | None = None
             matched_cmd: str | None = None
             fallback_action: bazel_build_args.ExpandedAction | None = None
@@ -895,6 +947,29 @@ def extract_rustc_cmd_with_env(
     return None
 
 
+def _load_configured_pgo_profile_path(build_dir: pathlib.Path) -> str | None:
+    """Read the configured GN `pgo_profile_path` from `gn_build_variables_for_bazel.json`."""
+    vars_path = build_dir / "gn_build_variables_for_bazel.json"
+    if not vars_path.is_file():
+        return None
+    try:
+        entries = json.loads(vars_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if (
+            isinstance(entry, dict)
+            and entry.get("location") == "//build/config/profile/config.gni"
+            and entry.get("name") == "pgo_profile_path"
+        ):
+            val = entry.get("value")
+            if isinstance(val, str) and val:
+                return val
+    return None
+
+
 def compare_gn_and_bazel_commands_for(
     target_queries: list[CompareCommandsQuery],
     bazel_paths: build_utils.BazelPaths,
@@ -920,7 +995,9 @@ def compare_gn_and_bazel_commands_for(
     )
 
     gn_path_normalizer = path_normalizer.GnPathNormalizer(
-        fuchsia_dir, build_dir
+        fuchsia_dir,
+        build_dir,
+        pgo_profile_path=_load_configured_pgo_profile_path(build_dir),
     )
     bazel_path_normalizer = path_normalizer.BazelPathNormalizer(bazel_paths)
 

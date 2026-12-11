@@ -70,3 +70,25 @@ fx_cc_library(
     build_flags = [":beads_example_flags"],
     disable_build_flags = ["//build/config:werror"],
 )
+
+fx_cc_library(
+    name = "beads_cc_no_sanitizers_lib",
+    srcs = ["src/cc_lib.cc"],
+    hdrs = ["include/cc_lib.h"],
+    build_flags = [
+        ":beads_example_flags",
+        "//build/config/sanitizers:no_sanitizers",
+    ],
+)
+
+fx_cc_binary(
+    name = "beads_cc_no_inst_bin",
+    srcs = ["src/main.cc"],
+    build_flags = [":beads_example_flags"],
+    exclude_toolchain_tags = ["instrumented"],
+    deps = [
+        ":beads_asm_example_lib",
+        ":beads_c_example_lib",
+        ":beads_cc_example_lib",
+    ],
+)

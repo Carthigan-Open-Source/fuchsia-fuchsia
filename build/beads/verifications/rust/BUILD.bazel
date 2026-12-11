@@ -62,3 +62,11 @@ rustc_cdylib(
     visibility = ["//build/beads/verifications:__pkg__"],
     deps = [":beads_rust_example_lib"],
 )
+
+rustc_binary(
+    name = "beads_rust_no_inst_bin",
+    srcs = ["src/main.rs"],
+    edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
+    deps = [":beads_rust_example_lib"],
+)

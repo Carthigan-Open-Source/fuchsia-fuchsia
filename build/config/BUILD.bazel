@@ -559,17 +559,6 @@ config_setting(
 )
 
 selects.config_setting_group(
-    name = "is_uninstrumented_host_toolchain",
-    match_all = [
-        ":is_linux_host_flavor",
-        "//build/bazel/config/variant_features:instrumented_false",
-        "//build/bazel/config/variant_features:fuzzer_false",
-        "//build/bazel/config/variant_features:lto_false",
-        "//build/bazel/config/variant_features:cfi_false",
-    ],
-)
-
-selects.config_setting_group(
     name = "standalone_lsan",
     match_all = [
         "//build/bazel/config/variant_features:lsan_true",
@@ -586,11 +575,23 @@ selects.config_setting_group(
     ],
 )
 
+selects.config_setting_group(
+    name = "is_linux_host_without_asan_or_lsan",
+    match_all = [
+        ":is_linux_host_flavor",
+        "//build/bazel/config/variant_features:asan_false",
+        "//build/bazel/config/variant_features:lsan_false",
+    ],
+)
+
 build_flags(
     name = "default_frame_pointers",
+    # In GN (BUILDCONFIG.gn), host_toolchain += toolchain_variant.suffix in all
+    # host variant toolchains, so enable_frame_pointers defaults to false across
+    # all Linux host configurations unless overridden by asan or standalone lsan.
     subflags = select({
         ":sanitizer_overrides_frame_pointers": [],
-        ":is_uninstrumented_host_toolchain": [":no_frame_pointers"],
+        ":is_linux_host_without_asan_or_lsan": [":no_frame_pointers"],
         "//conditions:default": [":frame_pointers"] if enable_frame_pointers else [":no_frame_pointers"],
     }),
     visibility = ["//visibility:public"],
