@@ -3844,16 +3844,18 @@ where
     ) -> RemoveResourceResultWithContext<O, C::BindingsContext>
     where
         O: Send,
-        F: Send + Clone + 'static + FnOnce(ReferenceState<I, DatagramApiWeakDeviceId<C>, S>) -> O,
+        F: Send + 'static + FnOnce(ReferenceState<I, DatagramApiWeakDeviceId<C>, S>) -> O,
     {
         let (core_ctx, bindings_ctx) = self.contexts();
         // Remove the socket from the list first to prevent double close.
         let primary = core_ctx.with_all_sockets_mut(|all_sockets| {
             all_sockets.remove(id.borrow()).expect("socket already closed")
         });
-        core_ctx.with_socket_state(&id, |core_ctx, state| {
+        let prev_inner = core_ctx.with_socket_state_mut(&id, |core_ctx, state| {
             let SocketState { ip_options, inner, sharing } = state;
-            match inner {
+            let prev_inner =
+                core::mem::replace(inner, SocketStateInner::Unbound(UnboundSocketState::default()));
+            match &prev_inner {
                 SocketStateInner::Unbound(UnboundSocketState { device: _ }) => {}
                 SocketStateInner::Bound(state) => match core_ctx.dual_stack_context_mut() {
                     MaybeDualStack::DualStack(dual_stack) => {
@@ -3886,13 +3888,22 @@ where
             DatagramBoundStateContext::<I, _, _>::with_transport_context(core_ctx, |core_ctx| {
                 leave_all_joined_groups(core_ctx, bindings_ctx, &ip_options.multicast_memberships)
             });
+            prev_inner
         });
 
         // Drop the (hopefully last) strong ID before unwrapping the primary
         // reference.
         core::mem::drop(id);
         <C::BindingsContext as ReferenceNotifiersExt>::unwrap_or_notify_with_new_reference_notifier(
-            primary, map,
+            primary,
+            move |reference_state| {
+                // Restore the pre-close state now that no other references
+                // remain so the caller observes the socket's state at close.
+                let ReferenceState { state, external_data, counters } = reference_state;
+                let mut state = state.into_inner();
+                state.inner = prev_inner;
+                map(ReferenceState { state: RwLock::new(state), external_data, counters })
+            },
         )
     }
 
@@ -5217,8 +5228,8 @@ mod test {
     };
     use netstack3_base::socketmap::SocketMap;
     use netstack3_base::testutil::{
-        FakeDeviceId, FakeReferencyDeviceId, FakeSendToken, FakeStrongDeviceId, FakeWeakDeviceId,
-        MultipleDevicesId, TestAddrs, TestIpExt,
+        ArcNotifier, FakeDeviceId, FakeReferencyDeviceId, FakeSendToken, FakeStrongDeviceId,
+        FakeWeakDeviceId, MultipleDevicesId, TestAddrs, TestIpExt,
     };
     use netstack3_base::{ContextProvider, CtxPair, UninstantiableWrapper};
     use netstack3_ip::DEFAULT_HOP_LIMITS;
@@ -5593,7 +5604,51 @@ mod test {
         }
     }
 
-    type FakeBindingsCtx = netstack3_base::testutil::FakeBindingsCtx<(), (), (), ()>;
+    type InnerFakeBindingsCtx = netstack3_base::testutil::FakeBindingsCtx<(), (), (), ()>;
+
+    #[derive(Default)]
+    struct FakeBindingsCtx(InnerFakeBindingsCtx);
+
+    impl ContextProvider for FakeBindingsCtx {
+        type Context = Self;
+        fn context(&mut self) -> &mut Self::Context {
+            self
+        }
+    }
+
+    impl RngContext for FakeBindingsCtx {
+        type Rng<'a>
+            = <InnerFakeBindingsCtx as RngContext>::Rng<'a>
+        where
+            Self: 'a;
+
+        fn rng(&mut self) -> Self::Rng<'_> {
+            self.0.rng()
+        }
+    }
+
+    impl TxMetadataBindingsTypes for FakeBindingsCtx {
+        type TxMetadata = <InnerFakeBindingsCtx as TxMetadataBindingsTypes>::TxMetadata;
+    }
+
+    impl BindingsSyncTypes for FakeBindingsCtx {
+        type Mutex = <InnerFakeBindingsCtx as BindingsSyncTypes>::Mutex;
+        type RwLock = <InnerFakeBindingsCtx as BindingsSyncTypes>::RwLock;
+        type Once = <InnerFakeBindingsCtx as BindingsSyncTypes>::Once;
+    }
+
+    impl ReferenceNotifiers for FakeBindingsCtx {
+        type ReferenceReceiver<T: 'static> = ArcNotifier<T, sync::lock_impl::RawMutex>;
+        type ReferenceNotifier<T: Send + 'static> = ArcNotifier<T, sync::lock_impl::RawMutex>;
+
+        fn new_reference_notifier<T: Send + 'static>(
+            _debug_references: sync::DynDebugReferences,
+        ) -> (Self::ReferenceNotifier<T>, Self::ReferenceReceiver<T>) {
+            let notifier = ArcNotifier::new();
+            (notifier.clone(), notifier)
+        }
+    }
+
     type FakeCtx<I, D> = CtxPair<FakeCoreCtx<I, D>, FakeBindingsCtx>;
 
     type FakeSocketSet<I, D> = DatagramSocketSet<I, FakeWeakDeviceId<D>, FakeStateSpec>;
@@ -6483,7 +6538,10 @@ mod test {
 
         // Verify the device can be unset.
         // NB: Close socket2 first, otherwise socket 1 will conflict with it.
-        api.close(socket2, |_: ReferenceState<_, _, _>| ()).into_removed();
+        assert_matches!(
+            api.close(socket2, |_: ReferenceState<_, _, _>| ()),
+            netstack3_base::RemoveResourceResult::Removed(())
+        );
         api.set_device(&socket1, None).expect("set device should succeed");
         assert_eq!(api.get_bound_device(&socket1), None,);
     }
@@ -6546,5 +6604,56 @@ mod test {
             })
         );
         result
+    }
+
+    #[ip_test(I)]
+    #[test_case(OriginalSocketState::Unbound; "unbound")]
+    #[test_case(OriginalSocketState::Listener; "listener")]
+    #[test_case(OriginalSocketState::Connected; "connected")]
+    fn disconnect_any_to_unbound_after_close<I: Ip + DatagramIpExt<FakeDeviceId>>(
+        original: OriginalSocketState,
+    ) {
+        const LOCAL_PORT: NonZeroU16 = NonZeroU16::new(10).unwrap();
+        const REMOTE_PORT: u16 = 1234;
+
+        let mut ctx = FakeCtx::with_core_ctx(FakeCoreCtx::<I, _>::new_with_ip_socket_ctx(
+            FakeDualStackIpSocketCtx::new([FakeDeviceConfig {
+                device: FakeDeviceId,
+                local_ips: vec![I::TEST_ADDRS.local_ip],
+                remote_ips: vec![I::TEST_ADDRS.remote_ip],
+            }]),
+        ));
+        let mut api = ctx.datagram_api::<I>();
+        let socket = api.create_default();
+        match original {
+            OriginalSocketState::Unbound => {}
+            OriginalSocketState::Listener => api
+                .listen(&socket, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.local_ip)), Some(LOCAL_PORT))
+                .expect("listen should succeed"),
+            OriginalSocketState::Connected => api
+                .connect(
+                    &socket,
+                    Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)),
+                    REMOTE_PORT,
+                    Default::default(),
+                )
+                .expect("connect should succeed"),
+        }
+
+        let expected_info = api.get_info(&socket);
+        let cloned_id = socket.clone();
+        let receiver = assert_matches!(
+            api.close(socket, |state| {
+                let (state, ()) = state.into_state_and_external_data();
+                state.to_socket_info()
+            }),
+            netstack3_base::RemoveResourceResult::Deferred(receiver) => receiver
+        );
+
+        api.disconnect_any_to_unbound(&cloned_id);
+        assert_eq!(receiver.take(), None);
+
+        drop(cloned_id);
+        assert_eq!(receiver.take(), Some(expected_info));
     }
 }
