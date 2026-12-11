@@ -2,23 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_build_info//:args.bzl", "target_cpu")
-load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
-
-# TODO(https://fxbug.dev/584843931): Switch to a non-IDK //third_party/Vulkan-Loader target once available.
-# @bazel2gn:skip
-cc_import(
-    name = "libvulkan",
-    interface_library = "@fuchsia_in_tree_idk//arch/" + target_cpu + ":lib/libvulkan.so",
-    shared_library = "@fuchsia_in_tree_idk//arch/" + target_cpu + ":debug/libvulkan.so",
-    target_compatible_with = ["@platforms//os:fuchsia"],
-)
 
 cml_shard(
     name = "meta/client.shard",
@@ -49,8 +38,9 @@ rustc_library(
     ],
     aspect_hints = [":diagnostic_overlay_includes"],
     edition = "2024",
-    link_deps = [":libvulkan"],
+    link_deps = ["//src/lib/vulkan"],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
@@ -99,7 +89,7 @@ rustc_test(
     ],
     crate_root = "src/vulkan_tests.rs",
     edition = "2024",
-    link_deps = [":libvulkan"],
+    link_deps = ["//src/lib/vulkan"],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [

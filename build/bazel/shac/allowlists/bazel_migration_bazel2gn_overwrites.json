@@ -166,13 +166,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/lib/ui/fuchsia-vulkan/BUILD.bazel",
-            "targets": [
-                "fuchsia-vulkan"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/lib/zbitl/BUILD.bazel",
             "targets": [
                 "headers"

@@ -5,10 +5,6 @@
 import("//build/components.gni")
 import("//src/lib/vulkan/vulkan.gni")
 
-group("libvulkan") {
-  public_deps = [ "//src/lib/vulkan" ]
-}
-
 # Keep test packages in GN until //src/lib/vulkan has a Ninja dependency edge
 # for fuchsia_platform Bazel builds and
 # //src/lib/vulkan:vulkan_validation_layers and vulkan_envs have Bazel
@@ -66,44 +62,45 @@ expect_includes("diagnostic_overlay_includes") {
   includes = [ "meta/client.shard.cml" ]
   deps = [ "//src/ui/lib/debug_telemetry:all_includes" ]
 }
-
-rustc_library("diagnostic_overlay") {
-  sources = [
-    "src/debug_font.rs",
-    "src/lib.rs",
-    "src/overlay.rs",
-    "src/renderer.rs",
-    "src/swapchain.rs",
-    "src/telemetry.rs",
-    "src/touch.rs",
-    "src/vulkan.rs",
-  ]
-  edition = "2024"
-  link_deps = [ ":libvulkan" ]
-  lint_config = "//build/config/rust/lints:clippy_warn_all"
-  deps = [
-    "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
-    "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
-    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
-    "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_rust",
-    "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_rust",
-    "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_rust",
-    "//sdk/rust/zx",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-component",
-    "//src/lib/fuchsia-runtime",
-    "//src/lib/fuchsia-sync",
-    "//src/lib/trace/rust:trace",
-    "//src/lib/ui/fuchsia-scenic",
-    "//src/ui/lib/debug_telemetry",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:ash",
-    "//third_party/rust_crates:futures",
-    "//third_party/rust_crates:log",
-  ]
-  deps += [ ":diagnostic_overlay_includes" ]
+if (is_fuchsia) {
+  rustc_library("diagnostic_overlay") {
+    sources = [
+      "src/debug_font.rs",
+      "src/lib.rs",
+      "src/overlay.rs",
+      "src/renderer.rs",
+      "src/swapchain.rs",
+      "src/telemetry.rs",
+      "src/touch.rs",
+      "src/vulkan.rs",
+    ]
+    edition = "2024"
+    link_deps = [ "//src/lib/vulkan" ]
+    lint_config = "//build/config/rust/lints:clippy_warn_all"
+    deps = [
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
+      "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
+      "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_rust",
+      "//sdk/fidl/fuchsia.ui.pointer:fuchsia.ui.pointer_rust",
+      "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_rust",
+      "//sdk/rust/zx",
+      "//src/lib/fidl/rust/fidl",
+      "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-component",
+      "//src/lib/fuchsia-runtime",
+      "//src/lib/fuchsia-sync",
+      "//src/lib/trace/rust:trace",
+      "//src/lib/ui/fuchsia-scenic",
+      "//src/ui/lib/debug_telemetry",
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:ash",
+      "//third_party/rust_crates:futures",
+      "//third_party/rust_crates:log",
+    ]
+    deps += [ ":diagnostic_overlay_includes" ]
+  }
 }
 if (is_fuchsia) {
   rustc_test("diagnostic_overlay_test") {
@@ -118,7 +115,7 @@ if (is_fuchsia) {
       "src/vulkan.rs",
     ]
     edition = "2024"
-    link_deps = [ ":libvulkan" ]
+    link_deps = [ "//src/lib/vulkan" ]
     deps = [
              "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
              "//sdk/fidl/fuchsia.math:fuchsia.math_rust",
@@ -157,7 +154,7 @@ if (is_fuchsia) {
     ]
     source_root = "src/vulkan_tests.rs"
     edition = "2024"
-    link_deps = [ ":libvulkan" ]
+    link_deps = [ "//src/lib/vulkan" ]
     lint_config = "//build/config/rust/lints:clippy_warn_all"
     deps = [
       "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",

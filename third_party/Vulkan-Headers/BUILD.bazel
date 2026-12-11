@@ -13,12 +13,12 @@ fx_cc_library(
         "src/include/vulkan/*.h",
         "src/include/vulkan/*.hpp",
     ]),
-    defines = (
-        ["VULKAN_HPP_NO_EXCEPTIONS"] + select({
-            "@platforms//os:fuchsia": ["VK_USE_PLATFORM_FUCHSIA"],
-            "//conditions:default": [],
-        })
-    ),
+    # Matches `vulkan_headers_config` in src/BUILD.gn. VULKAN_HPP_NO_EXCEPTIONS
+    # is defined by //src/lib/vulkan:vulkan instead.
+    defines = select({
+        "@platforms//os:fuchsia": ["VK_USE_PLATFORM_FUCHSIA"],
+        "//conditions:default": [],
+    }),
     includes = ["src/include"],
     visibility = ["//:__subpackages__"],
 )

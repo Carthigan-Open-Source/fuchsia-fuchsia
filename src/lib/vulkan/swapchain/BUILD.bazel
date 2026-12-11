@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_rules_common//packages:resources.bzl", "resource")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//src/lib/vulkan:vulkan_layer_group.bzl", "vulkan_layer_group")
 
 package(default_applicable_licenses = ["//:license"])
@@ -43,7 +43,12 @@ fx_cc_binary(
     ],
     copts = ["-Wno-unused-function"],
     gn_output_name = "VkLayer_image_pipe_swapchain",
-    linkopts = ["-static-libstdc++"],
+    linkopts = [
+        "-static-libstdc++",
+        # Match the DT_SONAME of the GN loadable_module() (and the installed
+        # file name) rather than the default `lib<name>.so`.
+        "-Wl,-soname=VkLayer_image_pipe_swapchain.so",
+    ],
     linkshared = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
@@ -75,7 +80,7 @@ fx_packaged_binary(
 resource(
     name = "swapchain-config",
     src = "VkLayer_image_pipe_swapchain.json",
-    dest = "data/vulkan/explicit_layer.d/{{source_file_part}}",
+    dest = "data/vulkan/explicit_layer.d/VkLayer_image_pipe_swapchain.json",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [":__pkg__"],
 )
@@ -136,7 +141,12 @@ fx_cc_binary(
     copts = ["-Wno-unused-function"],
     defines = ["USE_IMAGEPIPE_SURFACE_FB"],
     gn_output_name = "VkLayer_image_pipe_swapchain_fb",
-    linkopts = ["-static-libstdc++"],
+    linkopts = [
+        "-static-libstdc++",
+        # Match the DT_SONAME of the GN loadable_module() (and the installed
+        # file name) rather than the default `lib<name>.so`.
+        "-Wl,-soname=VkLayer_image_pipe_swapchain_fb.so",
+    ],
     linkshared = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
@@ -160,7 +170,7 @@ fx_packaged_binary(
 resource(
     name = "fb-config",
     src = "VkLayer_image_pipe_swapchain_fb.json",
-    dest = "data/vulkan/explicit_layer.d/{{source_file_part}}",
+    dest = "data/vulkan/explicit_layer.d/VkLayer_image_pipe_swapchain_fb.json",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [":__pkg__"],
 )
@@ -184,7 +194,12 @@ fx_cc_binary(
         "SKIP_PRESENT",
     ],
     gn_output_name = "VkLayer_image_pipe_swapchain_fb_skip_present",
-    linkopts = ["-static-libstdc++"],
+    linkopts = [
+        "-static-libstdc++",
+        # Match the DT_SONAME of the GN loadable_module() (and the installed
+        # file name) rather than the default `lib<name>.so`.
+        "-Wl,-soname=VkLayer_image_pipe_swapchain_fb_skip_present.so",
+    ],
     linkshared = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
@@ -208,7 +223,7 @@ fx_packaged_binary(
 resource(
     name = "fb_skip_present-config",
     src = "VkLayer_image_pipe_swapchain_fb_skip_present.json",
-    dest = "data/vulkan/explicit_layer.d/{{source_file_part}}",
+    dest = "data/vulkan/explicit_layer.d/VkLayer_image_pipe_swapchain_fb_skip_present.json",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [":__pkg__"],
 )
