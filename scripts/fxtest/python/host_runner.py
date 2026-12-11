@@ -13,7 +13,9 @@ import pathlib
 import re
 import shlex
 import zipfile
-from collections.abc import Sequence
+import zlib
+from collections.abc import Collection, Sequence
+from typing import Callable
 
 import test_list_file
 
@@ -22,6 +24,9 @@ MOBLY_TEST_OUTPUT_TEMPLATE = (
 )
 DEFAULT_TEST_OUTPUT_TEMPLATE = 'fx test {test_name} --test-filter "{test_case}"'
 
+_ANSI_ESCAPE_REGEX = re.compile(
+    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+)
 _MOBLY_CLASS_HEADER_REGEX = re.compile(
     r"^==========> (?P<class_name>.*) <==========$"
 )
@@ -62,6 +67,10 @@ class NoMatchingCasesError(Exception):
 
 class UnsupportedFilterError(Exception):
     """Raised when a host test runner does not support `--test-filter`."""
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_REGEX.sub("", text) if "\x1b" in text else text
 
 
 def _read_bounded_text(path: pathlib.Path) -> str | None:
@@ -143,9 +152,23 @@ def _strip_exec_env_prefix(tokens: Sequence[str]) -> Sequence[str]:
 
 def _pyz_uses_unittest_main(pyz_path: pathlib.Path) -> bool:
     try:
+        if not pyz_path.is_file():
+            return False
         with zipfile.ZipFile(pyz_path) as zf:
-            main_py = zf.read("__main__.py").decode("utf-8", errors="replace")
-    except (OSError, zipfile.BadZipFile, KeyError):
+            info = zf.getinfo("__main__.py")
+            if info.file_size > _MAX_WRAPPER_SCRIPT_BYTES:
+                return False
+            main_py = zf.read(info).decode("utf-8", errors="replace")
+    except (
+        OSError,
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        KeyError,
+        EOFError,
+        RuntimeError,
+        NotImplementedError,
+        zlib.error,
+    ):
         return False
     return _UNITTEST_MAIN_CALL_REGEX.search(main_py) is not None
 
@@ -209,38 +232,53 @@ def _python_wrapper_uses_unittest_main(
     return _bazel_launcher_uses_unittest_main(target_path)
 
 
-def _pattern_matches_case(pattern: str, case_name: str) -> bool:
-    """Match a single filter pattern against a test case name.
+def _compile_case_matcher(pattern: str) -> Callable[[str], bool]:
+    """Compile a single filter pattern into a reusable case-name predicate.
 
-    Patterns containing glob wildcards (`*`, `?`, `[`) use `fnmatchcase`
-    against the full case name, and also against the unqualified leaf test name
-    (after `.` or `::`) when `pattern` does not specify a suite/module separator.
-    Plain strings match as substrings (which includes exact matches).
+    Patterns containing glob wildcards (`*`, `?`, `[`) use `fnmatch` regex
+    semantics against the full case name, and also against the unqualified leaf
+    test name (after `.` or `::`) when `pattern` does not specify a suite/module
+    separator. Plain strings match as substrings (including exact matches).
     """
     if any(ch in pattern for ch in "*?["):
-        if fnmatch.fnmatchcase(case_name, pattern):
-            return True
-        if "." not in pattern and "::" not in pattern and "/" not in pattern:
-            leaf_name = case_name.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
-            return fnmatch.fnmatchcase(leaf_name, pattern)
-        return False
-    return pattern in case_name
+        compiled_re = re.compile(fnmatch.translate(pattern))
+        has_separator = "." in pattern or "::" in pattern or "/" in pattern
+
+        def _match_glob(case_name: str) -> bool:
+            if compiled_re.match(case_name) is not None:
+                return True
+            if not has_separator:
+                leaf_name = case_name.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+                return compiled_re.match(leaf_name) is not None
+            return False
+
+        return _match_glob
+
+    def _match_substring(case_name: str) -> bool:
+        return pattern in case_name
+
+    return _match_substring
 
 
 def _filter_test_cases(
     all_cases: Sequence[str], filters: Sequence[str]
 ) -> Sequence[str]:
     """Filter enumerated test case names using positive and `-` negative patterns."""
-    includes = tuple(f for f in filters if not f.startswith("-"))
-    excludes = tuple(f[1:] for f in filters if f.startswith("-") and len(f) > 1)
+    include_matchers = tuple(
+        _compile_case_matcher(f) for f in filters if not f.startswith("-")
+    )
+    exclude_matchers = tuple(
+        _compile_case_matcher(f[1:])
+        for f in filters
+        if f.startswith("-") and len(f) > 1
+    )
     return tuple(
-        case
-        for case in all_cases
-        if (
-            not includes
-            or any(_pattern_matches_case(pat, case) for pat in includes)
+        dict.fromkeys(
+            case
+            for case in all_cases
+            if (not include_matchers or any(m(case) for m in include_matchers))
+            and not any(m(case) for m in exclude_matchers)
         )
-        and not any(_pattern_matches_case(pat, case) for pat in excludes)
     )
 
 
@@ -256,17 +294,18 @@ def _require_matched_cases(
 
 
 def _parse_mobly_list_output(stdout: str) -> Sequence[str]:
-    clean_lines: list[str] = []
+    clean_lines: dict[str, None] = {}
     current_class: str | None = None
-    for raw_line in stdout.splitlines():
+    for raw_line in _strip_ansi(stdout).splitlines():
         line = raw_line.strip()
         if not line:
             continue
         if (header := _MOBLY_CLASS_HEADER_REGEX.match(line)) is not None:
-            current_class = header.group("class_name")
+            class_name = header.group("class_name").strip()
+            current_class = class_name if class_name else None
             continue
-        if current_class:
-            clean_lines.append(line)
+        if current_class is not None and not any(ch.isspace() for ch in line):
+            clean_lines[line] = None
     return tuple(clean_lines)
 
 
@@ -274,9 +313,9 @@ def _parse_gtest_list_output(
     stdout: str, *, include_disabled: bool
 ) -> Sequence[str]:
     """Extract `Suite.Case` names from GTest, gunit, or zxtest list stdout."""
-    cases: list[str] = []
+    cases: dict[str, None] = {}
     current_suite: str | None = None
-    for raw_line in stdout.splitlines():
+    for raw_line in _strip_ansi(stdout).splitlines():
         line = raw_line.split("#", 1)[0].rstrip()
         if not line:
             continue
@@ -299,8 +338,51 @@ def _parse_gtest_list_output(
             or case_part.startswith("DISABLED_")
         ):
             continue
-        cases.append(f"{current_suite}.{case_part}")
+        cases[f"{current_suite}.{case_part}"] = None
     return tuple(cases)
+
+
+def _encode_re2_hex_escape(ch: str) -> str:
+    code = ord(ch)
+    return f"\\x{code:02x}" if code <= 0xFF else f"\\x{{{code:x}}}"
+
+
+def _escape_re2_char_class_atom(ch: str) -> str:
+    if ch in ("\\", "[", "]", "-", "^"):
+        return f"\\{ch}"
+    if ch.isspace() or not ch.isprintable():
+        return _encode_re2_hex_escape(ch)
+    return ch
+
+
+def _escape_go_regex_literal(ch: str) -> str:
+    if not ch.isprintable() and not ch.isspace():
+        return _encode_re2_hex_escape(ch)
+    return re.escape(ch)
+
+
+def _translate_glob_char_class_to_re2(raw_body: str) -> str:
+    negated = raw_body.startswith("!")
+    content = raw_body[1:] if negated else raw_body
+    items: list[str] = []
+    idx = 0
+    length = len(content)
+    while idx < length:
+        c1 = content[idx]
+        if idx + 2 < length and content[idx + 1] == "-":
+            c2 = content[idx + 2]
+            if ord(c1) <= ord(c2):
+                items.append(
+                    f"{_escape_re2_char_class_atom(c1)}-{_escape_re2_char_class_atom(c2)}"
+                )
+            idx += 3
+        else:
+            items.append(_escape_re2_char_class_atom(c1))
+            idx += 1
+    if not items:
+        return "." if negated else r"[^\x00-\x{10FFFF}]"
+    prefix = "^" if negated else ""
+    return f"[{prefix}{''.join(items)}]"
 
 
 def _glob_segment_to_go_regex(segment: str) -> str:
@@ -323,17 +405,14 @@ def _glob_segment_to_go_regex(segment: str) -> str:
             while end < length and segment[end] != "]":
                 end += 1
             if end < length:
-                body = segment[idx + 1 : end].replace("\\", "\\\\")
-                if body.startswith("!"):
-                    body = "^" + body[1:]
-                elif body.startswith("^"):
-                    body = "\\" + body
-                parts.append(f"[{body}]")
+                parts.append(
+                    _translate_glob_char_class_to_re2(segment[idx + 1 : end])
+                )
                 idx = end
             else:
                 parts.append(r"\[")
         else:
-            parts.append(re.escape(ch))
+            parts.append(_escape_go_regex_literal(ch))
         idx += 1
     parts.append("$")
     return "".join(parts)
@@ -344,7 +423,7 @@ def _filter_to_go_regexp(pattern: str) -> str:
     segments = tuple(
         _glob_segment_to_go_regex(seg)
         if any(ch in seg for ch in "*?[")
-        else re.escape(seg)
+        else "".join(_escape_go_regex_literal(ch) for ch in seg)
         for seg in pattern.split("/")
     )
     return "/".join(segments)
@@ -356,16 +435,20 @@ def _build_go_filter_args(
     """Validate Go top-level matches and construct `-test.run` / `-test.skip` flags."""
     includes = tuple(f for f in filters if not f.startswith("-"))
     excludes = tuple(f[1:] for f in filters if f.startswith("-") and len(f) > 1)
-    top_includes = tuple(pat.split("/", 1)[0] for pat in includes)
-    top_excludes = tuple(pat for pat in excludes if "/" not in pat)
+    top_include_matchers = tuple(
+        _compile_case_matcher(pat.split("/", 1)[0]) for pat in includes
+    )
+    top_exclude_matchers = tuple(
+        _compile_case_matcher(pat) for pat in excludes if "/" not in pat
+    )
     matching_top_level = tuple(
         case
         for case in all_top_level_cases
         if (
-            not top_includes
-            or any(_pattern_matches_case(pat, case) for pat in top_includes)
+            not top_include_matchers
+            or any(m(case) for m in top_include_matchers)
         )
-        and not any(_pattern_matches_case(pat, case) for pat in top_excludes)
+        and not any(m(case) for m in top_exclude_matchers)
     )
     if not matching_top_level:
         raise NoMatchingCasesError(
@@ -432,8 +515,35 @@ def _expand_gtest_fallback_pattern(
     return (f"*{safe_pat}*",)
 
 
+def _compile_gtest_glob(pattern: str) -> re.Pattern[str]:
+    """Compile a GoogleTest wildcard pattern (`*` and `?` only; `[` is literal)."""
+    return re.compile(fnmatch.translate(pattern.replace("[", "[[]")))
+
+
+def _sanitize_gtest_case(case_name: str) -> str:
+    return case_name.replace(":", "?").replace("-", "?")
+
+
+def _safe_gtest_exclude_pattern(
+    case_name: str, matched_cases: Collection[str]
+) -> str | None:
+    """Return a GTest negative-list pattern for `case_name`, or None if unsafe.
+
+    Replaces GTest delimiters `:` and `-` with `?` and rejects any
+    wildcard-bearing pattern that would accidentally exclude a matched case.
+    """
+    safe_case = _sanitize_gtest_case(case_name)
+    if "?" not in safe_case and "*" not in safe_case:
+        return safe_case
+    case_re = _compile_gtest_glob(safe_case)
+    if any(case_re.match(m) is not None for m in matched_cases):
+        return None
+    return safe_case
+
+
 def _build_gtest_negative_fallback(
     all_cases: Sequence[str],
+    matched_cases: Sequence[str],
     matched_set: frozenset[str],
     includes: Sequence[str],
     pos_expr: str,
@@ -441,18 +551,22 @@ def _build_gtest_negative_fallback(
 ) -> str:
     if not exclude_pats:
         return ""
-    # `includes` contains GoogleTest globs, which treat `[` literally unlike fnmatch.
-    fnmatch_includes = tuple(inc.replace("[", "[[]") for inc in includes)
-    excluded_exact = ":".join(
-        c
-        for c in all_cases
-        if c not in matched_set
-        and (
-            not fnmatch_includes
-            or any(fnmatch.fnmatchcase(c, inc) for inc in fnmatch_includes)
-        )
-        and any(_pattern_matches_case(p, c) for p in exclude_pats)
-    )
+    fnmatch_include_res = tuple(_compile_gtest_glob(inc) for inc in includes)
+    exclude_matchers = tuple(_compile_case_matcher(p) for p in exclude_pats)
+    excluded_exact_list: list[str] = []
+    for c in all_cases:
+        if (
+            c not in matched_set
+            and (
+                not fnmatch_include_res
+                or any(r.match(c) is not None for r in fnmatch_include_res)
+            )
+            and any(m(c) for m in exclude_matchers)
+        ):
+            safe_unmatched = _safe_gtest_exclude_pattern(c, matched_cases)
+            if safe_unmatched is not None:
+                excluded_exact_list.append(safe_unmatched)
+    excluded_exact = ":".join(excluded_exact_list)
     if not excluded_exact:
         return ""
     if (
@@ -475,16 +589,48 @@ def _build_gtest_filter_arg(
     flag_prefix: str,
 ) -> str:
     """Build a `--gtest_filter=...` or `--gunit_filter=...` arg below MAX_ARG_STRLEN."""
-    exact_joined = ":".join(matched_cases)
-    if len(exact_joined) <= _MAX_GTEST_FILTER_ARG_LENGTH:
-        return f"--{flag_prefix}_filter={exact_joined}"
-
     matched_set = frozenset(matched_cases)
-    complement_joined = ":".join(c for c in all_cases if c not in matched_set)
-    if not complement_joined:
+    safe_matched = tuple(_sanitize_gtest_case(c) for c in matched_cases)
+    exact_joined = ":".join(safe_matched)
+    if len(exact_joined) <= _MAX_GTEST_FILTER_ARG_LENGTH:
+        safe_res = tuple(
+            _compile_gtest_glob(p) for p in safe_matched if "?" in p or "*" in p
+        )
+        if safe_res:
+            colliding_unmatched = tuple(
+                safe_unmatched
+                for c in all_cases
+                if c not in matched_set
+                and any(r.match(c) is not None for r in safe_res)
+                and (
+                    safe_unmatched := _safe_gtest_exclude_pattern(
+                        c, matched_cases
+                    )
+                )
+                is not None
+            )
+            if colliding_unmatched:
+                exact_joined = f"{exact_joined}-{':'.join(colliding_unmatched)}"
+        if len(exact_joined) <= _MAX_GTEST_FILTER_ARG_LENGTH:
+            return f"--{flag_prefix}_filter={exact_joined}"
+
+    unmatched_cases = tuple(c for c in all_cases if c not in matched_set)
+    if not unmatched_cases:
         return f"--{flag_prefix}_filter=*"
-    if len(complement_joined) + 2 <= _MAX_GTEST_FILTER_ARG_LENGTH:
-        return f"--{flag_prefix}_filter=*-{complement_joined}"
+    complement_length = (
+        sum(len(c) for c in unmatched_cases) + len(unmatched_cases) - 1 + 2
+    )
+    if complement_length <= _MAX_GTEST_FILTER_ARG_LENGTH:
+        safe_unmatched_list: list[str] = []
+        for c in unmatched_cases:
+            safe_unmatched = _safe_gtest_exclude_pattern(c, matched_cases)
+            if safe_unmatched is None:
+                break
+            safe_unmatched_list.append(safe_unmatched)
+        else:
+            complement_joined = ":".join(safe_unmatched_list)
+            if len(complement_joined) + 2 <= _MAX_GTEST_FILTER_ARG_LENGTH:
+                return f"--{flag_prefix}_filter=*-{complement_joined}"
 
     includes = tuple(
         expanded
@@ -493,12 +639,20 @@ def _build_gtest_filter_arg(
         for expanded in _expand_gtest_fallback_pattern(f, is_exclude=False)
     )
     pos_expr = ":".join(includes)
+    if len(pos_expr) > _MAX_GTEST_FILTER_ARG_LENGTH:
+        includes = ()
+        pos_expr = "*"
     exclude_pats = tuple(
         f[1:] for f in filters if f.startswith("-") and len(f) > 1
     )
     neg_expr = _build_gtest_negative_fallback(
-        all_cases, matched_set, includes, pos_expr, exclude_pats
+        all_cases, matched_cases, matched_set, includes, pos_expr, exclude_pats
     )
+    if (
+        neg_expr
+        and len(pos_expr) + 1 + len(neg_expr) > _MAX_GTEST_FILTER_ARG_LENGTH
+    ):
+        neg_expr = ""
     filter_expr = f"{pos_expr}-{neg_expr}" if neg_expr else (pos_expr or "*")
     return f"--{flag_prefix}_filter={filter_expr}"
 
@@ -506,7 +660,9 @@ def _build_gtest_filter_arg(
 class HostTestRunner(abc.ABC):
     """Strategy encapsulating CLI enumeration and filtering for a host test runner."""
 
-    is_mobly: bool = False
+    @property
+    def is_mobly(self) -> bool:
+        return False
 
     def output_template(self) -> str:
         return DEFAULT_TEST_OUTPUT_TEMPLATE
@@ -533,7 +689,9 @@ class HostTestRunner(abc.ABC):
 
 @dataclasses.dataclass(frozen=True)
 class MoblyRunner(HostTestRunner):
-    is_mobly: bool = dataclasses.field(default=True, init=False, repr=False)
+    @property
+    def is_mobly(self) -> bool:
+        return True
 
     def output_template(self) -> str:
         return MOBLY_TEST_OUTPUT_TEMPLATE
@@ -561,9 +719,13 @@ class PythonUnittestRunner(HostTestRunner):
         self, stdout: str, *, include_disabled: bool
     ) -> Sequence[str]:
         return tuple(
-            stripped
-            for line in stdout.splitlines()
-            if (stripped := line.strip())
+            dict.fromkeys(
+                stripped
+                for line in _strip_ansi(stdout).splitlines()
+                if (stripped := line.strip())
+                and "." in stripped
+                and all(part.isidentifier() for part in stripped.split("."))
+            )
         )
 
     def build_filter_args(
@@ -589,9 +751,13 @@ class RustRunner(HostTestRunner):
         self, stdout: str, *, include_disabled: bool
     ) -> Sequence[str]:
         return tuple(
-            stripped.removesuffix(": test")
-            for line in stdout.splitlines()
-            if (stripped := line.strip()).endswith(": test")
+            dict.fromkeys(
+                case_name
+                for line in _strip_ansi(stdout).splitlines()
+                if (stripped := line.strip()).endswith(": test")
+                and (case_name := stripped.removesuffix(": test"))
+                and not any(ch.isspace() for ch in case_name)
+            )
         )
 
     def build_filter_args(
@@ -609,9 +775,11 @@ class GoRunner(HostTestRunner):
         self, stdout: str, *, include_disabled: bool
     ) -> Sequence[str]:
         return tuple(
-            stripped
-            for line in stdout.splitlines()
-            if _GO_TEST_CASE_REGEX.match(stripped := line.strip())
+            dict.fromkeys(
+                stripped
+                for line in _strip_ansi(stdout).splitlines()
+                if _GO_TEST_CASE_REGEX.match(stripped := line.strip())
+            )
         )
 
     def build_filter_args(
@@ -661,6 +829,8 @@ def _detect_elf_gtest_runner(
 ) -> GTestRunner | None:
     """Inspect an ELF executable via mmap for gunit, GTest, or zxtest symbols."""
     try:
+        if not binary_path.is_file():
+            return None
         with binary_path.open("rb") as f:
             if f.read(4) != b"\x7fELF":
                 return None
@@ -687,7 +857,11 @@ def detect_host_test_runner(
     test: test_list_file.Test, out_dir: str
 ) -> HostTestRunner | None:
     """Identify the host/E2E test framework backing a path-based test."""
-    if test.info.execution is not None or not test.build.test.path:
+    if (
+        test.is_pure_device_test()
+        or test.info.execution is not None
+        or not test.build.test.path
+    ):
         return None
 
     raw_path = test.build.test.path

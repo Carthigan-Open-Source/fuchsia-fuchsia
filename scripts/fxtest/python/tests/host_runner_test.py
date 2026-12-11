@@ -2,12 +2,21 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import dataclasses
+import gc
+import io
+import os
 import pathlib
+import struct
+import sys
 import tempfile
 import unittest
+import warnings
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from unittest import mock
 
+import agents.agents as agents_lib
 import host_runner
 import test_list_file
 import tests_json_file
@@ -47,14 +56,229 @@ def _make_host_test(
     )
 
 
+def _write_fixture_files(
+    out_dir: pathlib.Path, files: Mapping[str, bytes | str]
+) -> None:
+    for rel_path, content in files.items():
+        dest = out_dir / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            dest.write_bytes(content)
+        else:
+            dest.write_text(content, encoding="utf-8")
+
+
+def _make_pyz_bytes(main_src: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("__main__.py", main_src)
+    return buf.getvalue()
+
+
+def _gn_py_wrapper(name: str) -> str:
+    return (
+        "#!/bin/bash\n"
+        'if [[ "$1" == "--list_host_python_unittests" ]]; then\n'
+        f"  exec python3 lister.pyz --list_tests '{name}.pyz'\n"
+        "fi\n"
+        f"exec python3 '{name}.pyz' -v \"$@\"\n"
+    )
+
+
+def _bazel_py_files(name: str, callable_expr: str) -> Mapping[str, str]:
+    rt = f"{name}.runtime_dir"
+    rf = f"{rt}/{name}_bin.runfiles/_main"
+    return {
+        f"{rt}/{name}_bin": '#!/bin/bash\nSTAGE2_BOOTSTRAP="_main/stage2.py"\n',
+        f"{rf}/stage2.py": 'MAIN_PATH = "_main/entry_main_callable.py"\n',
+        f"{rf}/entry_main_callable.py": f"_main_callable: _typing.Any = {callable_expr}\n",
+        f"{name}.sh": (
+            "#!/bin/bash\n"
+            f'cd -- "$(dirname "${{BASH_SOURCE[0]}}")/{rt}"\n'
+            'if [[ "$1" == "--list_host_python_unittests" ]]; then\n'
+            f'  exec test_data/python3 -S -u test_data/list_host_python_unittests.py --list_tests "{name}_bin"\n'
+            "fi\n"
+            f'exec test_data/python3 -S "{name}_bin" "$@"\n'
+        ),
+    }
+
+
+@dataclasses.dataclass(frozen=True)
+class _DetectCase:
+    name: str
+    rel_path: str
+    expected: host_runner.HostTestRunner | None
+    files: Mapping[str, bytes | str] = dataclasses.field(default_factory=dict)
+    list_arg: str | None = None
+    execution: test_list_file.TestListExecutionEntry | None = None
+
+
+_DETECT_CASES = tuple(
+    (c.name, c)
+    for c in (
+        _DetectCase(
+            "missing_mobly",
+            "missing",
+            host_runner.MoblyRunner(),
+            list_arg="list_mobly_tests",
+        ),
+        _DetectCase(
+            "missing_py_unittest",
+            "missing",
+            host_runner.PythonUnittestRunner(),
+            list_arg="list_host_python_unittests",
+        ),
+        _DetectCase(
+            "gn_py_unittest",
+            "gn_ok.sh",
+            host_runner.PythonUnittestRunner(),
+            {
+                "gn_ok.pyz": _make_pyz_bytes("import sys\nunittest.main()\n"),
+                "gn_ok.sh": _gn_py_wrapper("gn_ok"),
+            },
+            list_arg="list_host_python_unittests",
+        ),
+        _DetectCase(
+            "gn_py_custom",
+            "gn_c.sh",
+            None,
+            {
+                "gn_c.pyz": _make_pyz_bytes("import sys\ngn_test_main()\n"),
+                "gn_c.sh": _gn_py_wrapper("gn_c"),
+            },
+            list_arg="list_host_python_unittests",
+        ),
+        _DetectCase(
+            "bazel_py_unittest",
+            "bz_ok.sh",
+            host_runner.PythonUnittestRunner(),
+            _bazel_py_files("bz_ok", "unittest.main"),
+            list_arg="list_host_python_unittests",
+        ),
+        _DetectCase(
+            "bazel_py_custom",
+            "bz_c.sh",
+            None,
+            _bazel_py_files("bz_c", "custom_main"),
+            list_arg="list_host_python_unittests",
+        ),
+        _DetectCase(
+            "gn_rust_wrapper",
+            "rust.sh",
+            host_runner.RustRunner(),
+            {
+                "rust.sh": "#!/bin/bash\nexec env RUST_BACKTRACE=1 host_x64/rust_test_parser 'host_x64/my_bin' \"$@\"\n"
+            },
+        ),
+        _DetectCase(
+            "bazel_go_wrapper",
+            "go.sh",
+            host_runner.GoRunner(),
+            {
+                "go.sh": '#!/bin/bash\ncd -- "$(dirname "${BASH_SOURCE[0]}")/go.runtime_dir"\nexec "./go_test_parser" ./go_bin -test.timeout 5m -test.v "$@"\n'
+            },
+        ),
+        _DetectCase(
+            "direct_go_wrapper",
+            "dgo.sh",
+            host_runner.GoRunner(),
+            {"dgo.sh": '#!/bin/bash\nexec host_x64/my_go_bin -test.v "$@"\n'},
+        ),
+        _DetectCase(
+            "gtest_elf",
+            "gt",
+            host_runner.GTestRunner("gtest"),
+            {"gt": b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00"},
+        ),
+        _DetectCase(
+            "gunit_elf",
+            "gu",
+            host_runner.GTestRunner("gunit"),
+            {"gu": b"\x7fELF\x02\x01\x01\x00--gunit_filter\x00"},
+        ),
+        _DetectCase(
+            "gn_cc_wrapper",
+            "host_x64/cc.sh",
+            host_runner.GTestRunner("gtest"),
+            {
+                "host_x64/cc_bin": b"\x7fELF\x02\x01\x01\x00MakeAndRegisterTestInfo\x00",
+                "host_x64/cc.sh": '#!/bin/bash\nexec env KEY="val with spaces" env EXTRA=1 host_x64/cc_bin "$@"\n',
+            },
+        ),
+        _DetectCase(
+            "bazel_cc_gtest",
+            "bcc",
+            host_runner.GTestRunner("gtest"),
+            {
+                "bcc.runtime_dir/cc_bin": b"\x7fELF\x02\x01\x01\x00InitGoogleTest\x00",
+                "bcc": '#!/bin/bash\ncd -- "$(dirname "${BASH_SOURCE[0]}")/bcc.runtime_dir"\nexec "./cc_bin" "$@"\n',
+            },
+        ),
+        _DetectCase(
+            "bazel_cc_plain",
+            "pcc",
+            None,
+            {
+                "pcc.runtime_dir/p_bin": b"\x7fELF\x02\x01\x01\x00plain_main_only\x00",
+                "pcc": '#!/bin/bash\ncd -- "$(dirname "${BASH_SOURCE[0]}")/pcc.runtime_dir"\nexec "./p_bin" "$@"\n',
+            },
+        ),
+        _DetectCase(
+            "hermetic_mobly_wrapper",
+            "mobly.sh",
+            host_runner.MoblyRunner(),
+            {
+                "mobly.sh": '#!/bin/bash\nexec host_x64/mobly_test_parser ./driver ./test "$@"\n'
+            },
+        ),
+        _DetectCase(
+            "device_execution_entry_ignored",
+            "gt",
+            None,
+            {"gt": b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00"},
+            list_arg="list_host_python_unittests",
+            execution=test_list_file.TestListExecutionEntry(
+                "fuchsia-pkg://fuchsia.com/pkg#meta/comp.cm"
+            ),
+        ),
+    )
+)
+
+
 class TestHostRunner(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._unraisable_events: list[sys.UnraisableHookArgs] = []
+        self._orig_unraisablehook = sys.unraisablehook
+        sys.unraisablehook = self._unraisable_events.append
+        self._warnings_cm = warnings.catch_warnings(record=True)
+        self._caught_warnings = self._warnings_cm.__enter__()
+        warnings.simplefilter("always", ResourceWarning)
+        self.addCleanup(self._verify_no_leaks)
+
+        agent_vars = frozenset(agents_lib.get_agent_env_vars())
+        clean_env = {k: v for k, v in os.environ.items() if k not in agent_vars}
+        env_patcher = mock.patch.dict(os.environ, clean_env, clear=True)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+
+    def _verify_no_leaks(self) -> None:
+        gc.collect()
+        self._warnings_cm.__exit__(None, None, None)
+        sys.unraisablehook = self._orig_unraisablehook
+        self.assertSequenceEqual(
+            tuple(
+                w
+                for w in self._caught_warnings
+                if issubclass(w.category, ResourceWarning)
+            ),
+            (),
+        )
+        self.assertSequenceEqual(self._unraisable_events, ())
+
     @parameterized.expand(
         (
-            (
-                "substring_match",
-                ("case_2",),
-                ("Suite.test_case_2",),
-            ),
+            ("substring_match", ("case_2",), ("Suite.test_case_2",)),
             (
                 "glob_wildcard_match",
                 ("*case_[13]",),
@@ -85,6 +309,21 @@ class TestHostRunner(unittest.TestCase):
                 ("rust_leaf_*",),
                 ("mod::rust_leaf_a",),
             ),
+            (
+                "question_mark_glob_matches_leaf",
+                ("test_case_?",),
+                ("Suite.test_case_1", "Suite.test_case_2", "Suite.test_case_3"),
+            ),
+            (
+                "dot_separator_disables_leaf_fallback",
+                ("[!S.]*", "-Other*", "-mod*"),
+                (),
+            ),
+            (
+                "colon_separator_disables_leaf_fallback",
+                ("[!m::]*", "-Suite*", "-Other*"),
+                (),
+            ),
         )
     )
     def test_filter_test_cases(
@@ -104,14 +343,23 @@ class TestHostRunner(unittest.TestCase):
             host_runner._filter_test_cases(all_cases, filters),
             expected,
         )
+        self.assertSequenceEqual(
+            host_runner._filter_test_cases(("Suite.sub/case_1",), ("sub/*",)),
+            (),
+        )
 
     def test_parse_gtest_list_output_gtest_and_zxtest(self) -> None:
         raw_output = "\n".join(
             (
                 "starting tool fbl-gmock-test",
                 "Running main() from gmock_main.cc",
+                "  banner_detail_ignored",
+                "Running\tbanner",
+                "  tab_banner_detail_ignored",
                 "RefPtrGmockTest.",
                 "  PointeeProperty",
+                "  ignored space noise",
+                "  ignored\ttab_noise",
                 "  DISABLED_SkippedCase",
                 "Instantiation/ParamSuite.",
                 "  MyCase/0  # GetParam() = 42",
@@ -185,6 +433,61 @@ class TestHostRunner(unittest.TestCase):
                 "negative_only_omits_test_run",
                 ("-TestAEMU*",),
                 ("-test.skip", "^TestAEMU.*$"),
+            ),
+            (
+                "posix_like_bracket_escapes_inner_open_bracket_for_re2",
+                ("TestOther/[[:foo:]]*",),
+                ("-test.run", r"TestOther/^[\[:foo:]\].*$"),
+            ),
+            (
+                "reversed_char_range_uses_empty_re2_class",
+                ("TestOther/[z-a]*", "TestOther/[a-a]*"),
+                (
+                    "-test.run",
+                    r"TestOther/^[^\x00-\x{10FFFF}].*$|TestOther/^[a-a].*$",
+                ),
+            ),
+            (
+                "negated_reversed_char_range_matches_any_char",
+                ("TestOther/[!z-a]",),
+                ("-test.run", "TestOther/^.$"),
+            ),
+            (
+                "leading_close_bracket_hyphens_and_backslash_in_char_class",
+                (r"TestOther/[]a]/[-z]/[a-]/[\b]",),
+                ("-test.run", r"TestOther/^[\]a]$/^[\-z]$/^[a\-]$/^[\\b]$"),
+            ),
+            (
+                "leading_caret_range_and_reversed_prefix_caret_range",
+                ("TestOther/[^-c]*", "TestOther/[z-a^-c]*"),
+                ("-test.run", r"TestOther/^[\^-c].*$|TestOther/^[\^-c].*$"),
+            ),
+            (
+                "whitespace_and_nonprintable_in_char_class",
+                ("TestOther/[ -Z]*/[\t-Z]*/[\u200b]*",),
+                (
+                    "-test.run",
+                    r"TestOther/^[\x20-Z].*$/^[\x09-Z].*$/^[\x{200b}].*$",
+                ),
+            ),
+            (
+                "nonprintable_outside_char_class_plain_and_glob",
+                (
+                    "TestOther/foo\u200bbar/a\x00b",
+                    "TestOther/foo\u200b*/a\x08*",
+                ),
+                (
+                    "-test.run",
+                    r"TestOther/foo\x{200b}bar/a\x00b|TestOther/^foo\x{200b}.*$/^a\x08.*$",
+                ),
+            ),
+            (
+                "whitespace_outside_char_class_preserved_for_go_rewrite",
+                ("TestOther/my subtest/a\tb", "TestOther/my sub*/a\t*"),
+                (
+                    "-test.run",
+                    "TestOther/my\\ subtest/a\\\tb|TestOther/^my\\ sub.*$/^a\\\t.*$",
+                ),
             ),
         )
     )
@@ -336,24 +639,62 @@ class TestHostRunner(unittest.TestCase):
             unmarked_elf.write_bytes(b"\x7fELF" + (b"\x00" * 80))
             empty_file = tmp_dir / "empty_file"
             empty_file.write_bytes(b"")
+            three_byte_elf = tmp_dir / "three_byte_elf"
+            three_byte_elf.write_bytes(b"\x7fEL")
+            four_byte_elf = tmp_dir / "four_byte_elf"
+            four_byte_elf.write_bytes(b"\x7fELF")
+            dir_entry = tmp_dir / "dir_entry"
+            dir_entry.mkdir()
+            unreadable_elf = tmp_dir / "unreadable_elf"
+            unreadable_elf.write_bytes(b"\x7fELF--gtest_filter\x00")
+            unreadable_elf.chmod(0o000)
             non_elf_with_marker = tmp_dir / "script.sh"
             non_elf_with_marker.write_bytes(b"#!/bin/sh\n--gtest_filter\n")
+            symlink_elf = tmp_dir / "symlink_elf"
+            symlink_elf.symlink_to(zxtest_elf)
+            fifo_entry = tmp_dir / "fifo_entry"
+            os.mkfifo(fifo_entry)
 
-            self.assertEqual(
-                host_runner._detect_elf_gtest_runner(zxtest_elf),
-                host_runner.GTestRunner("gtest"),
-            )
-            self.assertEqual(
-                host_runner._detect_elf_gtest_runner(gunit_compat_elf),
-                host_runner.GTestRunner("gunit"),
-            )
-            self.assertIsNone(
-                host_runner._detect_elf_gtest_runner(unmarked_elf)
-            )
-            self.assertIsNone(host_runner._detect_elf_gtest_runner(empty_file))
-            self.assertIsNone(
-                host_runner._detect_elf_gtest_runner(non_elf_with_marker)
-            )
+            try:
+                self.assertEqual(
+                    host_runner._detect_elf_gtest_runner(zxtest_elf),
+                    host_runner.GTestRunner("gtest"),
+                )
+                self.assertEqual(
+                    host_runner._detect_elf_gtest_runner(symlink_elf),
+                    host_runner.GTestRunner("gtest"),
+                )
+                self.assertEqual(
+                    host_runner._detect_elf_gtest_runner(gunit_compat_elf),
+                    host_runner.GTestRunner("gunit"),
+                )
+                fifo_mock = mock.create_autospec(
+                    pathlib.Path, instance=True, spec_set=True
+                )
+                fifo_mock.is_file.side_effect = fifo_entry.is_file
+                fifo_mock.open.side_effect = AssertionError(
+                    "FIFO must not be opened"
+                )
+                self.assertIsNone(
+                    host_runner._detect_elf_gtest_runner(fifo_mock)
+                )
+                for non_matching in (
+                    unmarked_elf,
+                    empty_file,
+                    three_byte_elf,
+                    four_byte_elf,
+                    dir_entry,
+                    non_elf_with_marker,
+                ):
+                    self.assertIsNone(
+                        host_runner._detect_elf_gtest_runner(non_matching)
+                    )
+                if os.geteuid() != 0:
+                    self.assertIsNone(
+                        host_runner._detect_elf_gtest_runner(unreadable_elf)
+                    )
+            finally:
+                unreadable_elf.chmod(0o600)
 
         # Match fnmatchcase bracket semantics: [!a] negates, [^a] is literal ^ or a.
         self.assertEqual(
@@ -363,165 +704,361 @@ class TestHostRunner(unittest.TestCase):
             host_runner._glob_segment_to_go_regex("sub_[^a]"), r"^sub_[\^a]$"
         )
 
-    def test_detect_host_test_runner_wrappers_and_elfs(self) -> None:
+    @parameterized.expand(_DETECT_CASES)
+    def test_detect_host_test_runner(
+        self, _name: str, case: _DetectCase
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_fixture_files(pathlib.Path(tmp), case.files)
+            actual = host_runner.detect_host_test_runner(
+                _make_host_test(
+                    case.rel_path,
+                    list_cases_argument=case.list_arg,
+                    execution_entry=case.execution,
+                ),
+                tmp,
+            )
+            self.assertEqual(actual, case.expected)
+
+    def test_is_mobly_property_and_corrupt_or_oversized_pyz(self) -> None:
+        self.assertTrue(host_runner.MoblyRunner().is_mobly)
+        for non_mobly in (
+            host_runner.PythonUnittestRunner(),
+            host_runner.RustRunner(),
+            host_runner.GoRunner(),
+            host_runner.GTestRunner("gtest"),
+        ):
+            self.assertFalse(non_mobly.is_mobly)
+        with self.assertRaises(AttributeError):
+            setattr(host_runner.MoblyRunner(), "is_mobly", False)
+
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = pathlib.Path(tmp)
+            valid_pyz = bytearray(
+                _make_pyz_bytes("import unittest\nunittest.main()\n" * 10)
+            )
+            # 1. Corrupt deflate payload -> zlib.error
+            corrupt_deflate = bytearray(valid_pyz)
+            local_name_len = struct.unpack_from("<H", corrupt_deflate, 26)[0]
+            local_extra_len = struct.unpack_from("<H", corrupt_deflate, 28)[0]
+            data_offset = 30 + local_name_len + local_extra_len
+            corrupt_deflate[data_offset : data_offset + 6] = b"\xff" * 6
 
-            # GN Rust wrapper
-            (out_dir / "rust_test.sh").write_text(
-                "#!/bin/bash\nexec env RUST_BACKTRACE=1 host_x64/rust_test_parser 'host_x64/my_bin' \"$@\"\n"
-            )
-            # Bazel Go wrapper
-            (out_dir / "go_test.sh").write_text(
-                '#!/bin/bash\ncd -- "$(dirname "${BASH_SOURCE[0]}")/go_test.runtime_dir"\nexec "./go_test_parser" ./go_bin -test.timeout 5m -test.v "$@"\n'
-            )
-            # Direct Go wrapper without go_test_parser
-            (out_dir / "direct_go.sh").write_text(
-                '#!/bin/bash\nexec host_x64/my_go_bin -test.v "$@"\n'
-            )
-            # Direct GTest/zxtest ELF and gunit ELF
-            (out_dir / "gtest_bin").write_bytes(
-                b"\x7fELF\x02\x01\x01\x00--gtest_filter\x00"
-            )
-            (out_dir / "gunit_bin").write_bytes(
-                b"\x7fELF\x02\x01\x01\x00--gunit_filter\x00"
-            )
-            # GN create_test.sh C++ wrapper (out_dir-relative binary, repeated env tokens, quoted spaces)
-            host_subdir = out_dir / "host_x64"
-            host_subdir.mkdir()
-            (host_subdir / "gn_cc_bin").write_bytes(
-                b"\x7fELF\x02\x01\x01\x00MakeAndRegisterTestInfo\x00"
-            )
-            (host_subdir / "gn_cc_wrapper.sh").write_text(
-                '#!/bin/bash\nexec env KEY="val with spaces" env EXTRA=1 host_x64/gn_cc_bin "$@"\n'
-            )
-            # Bazel C++ wrapper -> GTest ELF
-            bazel_cc_runtime = out_dir / "bazel_cc.runtime_dir"
-            bazel_cc_runtime.mkdir()
-            (bazel_cc_runtime / "cc_bin").write_bytes(
-                b"\x7fELF\x02\x01\x01\x00InitGoogleTest\x00"
-            )
-            (out_dir / "bazel_cc").write_text(
-                '#!/bin/bash\ncd -- "$(dirname "${BASH_SOURCE[0]}")/bazel_cc.runtime_dir"\nexec "./cc_bin" "$@"\n'
-            )
-            # Bazel C++ wrapper -> plain int main() ELF (no gtest/zxtest)
-            plain_runtime = out_dir / "plain_cc.runtime_dir"
-            plain_runtime.mkdir()
-            (plain_runtime / "plain_bin").write_bytes(
-                b"\x7fELF\x02\x01\x01\x00plain_main_only\x00"
-            )
-            (out_dir / "plain_cc").write_text(
-                '#!/bin/bash\ncd -- "$(dirname "${BASH_SOURCE[0]}")/plain_cc.runtime_dir"\nexec "./plain_bin" "$@"\n'
-            )
+            # 2. Encrypted flag bit (general purpose bit 0) -> RuntimeError
+            encrypted_pyz = bytearray(valid_pyz)
+            cd_offset = encrypted_pyz.rfind(b"PK\x01\x02")
+            encrypted_pyz[6] |= 0x01
+            encrypted_pyz[cd_offset + 8] |= 0x01
 
-            # GN Python .pyz wrappers (unittest.main vs custom main_callable)
-            def write_gn_py_test(name: str, callable_expr: str) -> None:
-                pyz_path = out_dir / f"{name}.pyz"
-                with zipfile.ZipFile(pyz_path, "w") as zf:
-                    zf.writestr(
-                        "__main__.py",
-                        f"import sys\nsys.exit({callable_expr}())\n",
+            # 3. Unsupported compression method (99) -> NotImplementedError
+            bad_method_pyz = bytearray(valid_pyz)
+            struct.pack_into("<H", bad_method_pyz, 8, 99)
+            struct.pack_into("<H", bad_method_pyz, cd_offset + 10, 99)
+
+            # 4. Missing __main__.py -> KeyError
+            no_main_buf = io.BytesIO()
+            with zipfile.ZipFile(no_main_buf, "w") as zf:
+                zf.writestr("other.py", "unittest.main()\n")
+
+            # 5. Oversized __main__.py (> 64 KiB)
+            oversized_pyz = _make_pyz_bytes("unittest.main()\n" + ("#" * 70000))
+
+            for idx, payload in enumerate(
+                (
+                    bytes(corrupt_deflate),
+                    bytes(encrypted_pyz),
+                    bytes(bad_method_pyz),
+                    no_main_buf.getvalue(),
+                    oversized_pyz,
+                    b"not a zip archive",
+                )
+            ):
+                name = f"bad_{idx}"
+                (out_dir / f"{name}.pyz").write_bytes(payload)
+                (out_dir / f"{name}.sh").write_text(_gn_py_wrapper(name))
+                self.assertFalse(
+                    host_runner._pyz_uses_unittest_main(out_dir / f"{name}.pyz")
+                )
+                self.assertIsNone(
+                    host_runner.detect_host_test_runner(
+                        _make_host_test(
+                            f"{name}.sh",
+                            list_cases_argument="list_host_python_unittests",
+                        ),
+                        tmp,
                     )
-                (out_dir / f"{name}.sh").write_text(
-                    "#!/bin/bash\n"
-                    'if [[ "$1" == "--list_host_python_unittests" ]]; then\n'
-                    f"  exec python3 lister.pyz --list_tests '{name}.pyz'\n"
-                    "fi\n"
-                    f"exec python3 '{name}.pyz' -v \"$@\"\n"
                 )
 
-            write_gn_py_test("gn_py_ok", "unittest.main")
-            write_gn_py_test("gn_py_custom", "gn_test_main")
+            # Exact 64 KiB boundary & invalid UTF-8 bytes still decode and match.
+            exact_prefix = b"# \xff\xfe"
+            exact_suffix = b"\nunittest.main()\n"
+            exact_src = (
+                exact_prefix
+                + b"#"
+                * (
+                    host_runner._MAX_WRAPPER_SCRIPT_BYTES
+                    - len(exact_prefix)
+                    - len(exact_suffix)
+                )
+                + exact_suffix
+            )
+            exact_buf = io.BytesIO()
+            with zipfile.ZipFile(
+                exact_buf, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zf:
+                zf.writestr("__main__.py", exact_src)
+            exact_pyz = out_dir / "exact_64k.pyz"
+            exact_pyz.write_bytes(exact_buf.getvalue())
+            self.assertTrue(host_runner._pyz_uses_unittest_main(exact_pyz))
 
-            # Bazel host_py_test .runtime_dir wrappers (unittest.main vs custom_main)
-            def write_bazel_py_test(name: str, callable_expr: str) -> None:
-                rt_dir = out_dir / f"{name}.runtime_dir"
-                runfiles = rt_dir / f"{name}_bin.runfiles" / "_main"
-                runfiles.mkdir(parents=True)
-                (rt_dir / f"{name}_bin").write_text(
-                    '#!/bin/bash\nSTAGE2_BOOTSTRAP="_main/stage2.py"\n'
-                )
-                (runfiles / "stage2.py").write_text(
-                    'MAIN_PATH = "_main/entry_main_callable.py"\n'
-                )
-                (runfiles / "entry_main_callable.py").write_text(
-                    f"_main_callable: _typing.Any = {callable_expr}\n"
-                )
-                (out_dir / f"{name}.sh").write_text(
-                    "#!/bin/bash\n"
-                    f'cd -- "$(dirname "${{BASH_SOURCE[0]}}")/{name}.runtime_dir"\n'
-                    'if [[ "$1" == "--list_host_python_unittests" ]]; then\n'
-                    f'  exec test_data/python3 -S -u test_data/list_host_python_unittests.py --list_tests "{name}_bin"\n'
-                    "fi\n"
-                    f'exec test_data/python3 -S "{name}_bin" "$@"\n'
-                )
+            class _TruncatedZipFile(zipfile.ZipFile):
+                def read(
+                    self,
+                    name: str | zipfile.ZipInfo,
+                    pwd: bytes | None = None,
+                ) -> bytes:
+                    raise EOFError("truncated")
 
-            write_bazel_py_test("bazel_py_ok", "unittest.main")
-            write_bazel_py_test("bazel_py_custom", "custom_main")
+            with mock.patch.object(
+                host_runner,
+                "zipfile",
+                autospec=True,
+                spec_set=True,
+                wraps=zipfile,
+            ) as mock_zipfile:
+                mock_zipfile.ZipFile = _TruncatedZipFile
+                mock_zipfile.BadZipFile = zipfile.BadZipFile
+                mock_zipfile.LargeZipFile = zipfile.LargeZipFile
+                self.assertFalse(host_runner._pyz_uses_unittest_main(exact_pyz))
 
-            def detect(
-                rel_path: str,
-                list_arg: str | None = None,
-                execution_entry: test_list_file.TestListExecutionEntry
-                | None = None,
-            ) -> host_runner.HostTestRunner | None:
-                return host_runner.detect_host_test_runner(
-                    _make_host_test(
-                        rel_path,
-                        list_cases_argument=list_arg,
-                        execution_entry=execution_entry,
-                    ),
-                    tmp,
+            # Directory & FIFO must return False without opening ZipFile.
+            (out_dir / "dir_target.pyz").mkdir()
+            fifo_pyz = out_dir / "fifo_target.pyz"
+            os.mkfifo(fifo_pyz)
+            with mock.patch.object(
+                host_runner,
+                "zipfile",
+                autospec=True,
+                spec_set=True,
+                wraps=zipfile,
+            ) as mock_zipfile:
+                mock_zipfile.BadZipFile = zipfile.BadZipFile
+                mock_zipfile.LargeZipFile = zipfile.LargeZipFile
+                mock_zipfile.ZipFile.side_effect = AssertionError(
+                    "non-file must not be opened"
                 )
+                self.assertFalse(
+                    host_runner._pyz_uses_unittest_main(
+                        out_dir / "dir_target.pyz"
+                    )
+                )
+                self.assertFalse(host_runner._pyz_uses_unittest_main(fifo_pyz))
 
-            self.assertEqual(
-                detect("missing", "list_mobly_tests"),
-                host_runner.MoblyRunner(),
-            )
-            self.assertEqual(
-                detect("missing", "list_host_python_unittests"),
-                host_runner.PythonUnittestRunner(),
-            )
-            self.assertEqual(
-                detect("gn_py_ok.sh", "list_host_python_unittests"),
-                host_runner.PythonUnittestRunner(),
-            )
-            self.assertIsNone(
-                detect("gn_py_custom.sh", "list_host_python_unittests")
-            )
-            self.assertEqual(
-                detect("bazel_py_ok.sh", "list_host_python_unittests"),
-                host_runner.PythonUnittestRunner(),
-            )
-            self.assertIsNone(
-                detect("bazel_py_custom.sh", "list_host_python_unittests")
-            )
-            self.assertEqual(detect("rust_test.sh"), host_runner.RustRunner())
-            self.assertEqual(detect("go_test.sh"), host_runner.GoRunner())
-            self.assertEqual(detect("direct_go.sh"), host_runner.GoRunner())
-            self.assertEqual(
-                detect("gtest_bin"), host_runner.GTestRunner("gtest")
-            )
-            self.assertEqual(
-                detect("gunit_bin"), host_runner.GTestRunner("gunit")
-            )
-            self.assertEqual(
-                detect("host_x64/gn_cc_wrapper.sh"),
-                host_runner.GTestRunner("gtest"),
-            )
-            self.assertEqual(
-                detect("bazel_cc"), host_runner.GTestRunner("gtest")
-            )
-            self.assertIsNone(detect("plain_cc"))
-            self.assertIsNone(
-                detect(
-                    "gtest_bin",
-                    list_arg="list_host_python_unittests",
-                    execution_entry=test_list_file.TestListExecutionEntry(
-                        "fuchsia-pkg://fuchsia.com/pkg#meta/comp.cm"
-                    ),
-                )
-            )
+            # Unreadable regular .pyz file exercises OSError handling.
+            unreadable_pyz = out_dir / "unreadable.pyz"
+            unreadable_pyz.write_bytes(bytes(valid_pyz))
+            unreadable_pyz.chmod(0o000)
+            try:
+                if os.geteuid() != 0:
+                    self.assertFalse(
+                        host_runner._pyz_uses_unittest_main(unreadable_pyz)
+                    )
+            finally:
+                unreadable_pyz.chmod(0o600)
+
+    def test_parse_list_output_ansi_crlf_noise_and_gtest_delimiter_sanitization(
+        self,
+    ) -> None:
+        self.assertSequenceEqual(
+            host_runner.MoblyRunner().parse_list_output(
+                "\x1b[32m==========>   <==========\x1b[0m\r\n"
+                "ignored_under_empty_class\r\n"
+                "\x1b]0;title\x07\x1b[1;32m==========> RealSuite <==========\x1b[0m\r\n"
+                "  \x1b[36mtest_alpha\x1b[0m  \r\n"
+                "noise with spaces\r\n"
+                "test_alpha\r\n"
+                "\x1b]8;;https://example.com\x1b\\\x1b[1 qtest_beta\x1b]8;;\x1b\\\r\n",
+                include_disabled=False,
+            ),
+            ("test_alpha", "test_beta"),
+        )
+        self.assertSequenceEqual(
+            host_runner.PythonUnittestRunner().parse_list_output(
+                "Loading test fixtures...\r\n"
+                "bare_word\r\n"
+                "bad..name\r\n"
+                "123bad.test_x\r\n"
+                "\x1b[32mpkg.MySuite.test_one\x1b[0m\r\n"
+                "pkg.MySuite.test_one\r\n"
+                "\x1b[1;32mMySuite.test_two\x1b[0m\r\n",
+                include_disabled=False,
+            ),
+            ("pkg.MySuite.test_one", "MySuite.test_two"),
+        )
+        self.assertSequenceEqual(
+            host_runner.RustRunner().parse_list_output(
+                ": test\r\n"
+                "has space: test\r\n"
+                "\x1b[33mmod::case_one: test\x1b[0m\r\n"
+                "mod::case_one: test\r\n"
+                "\x1b[?25lcase_two: test\x1b[?25h\r\n",
+                include_disabled=False,
+            ),
+            ("mod::case_one", "case_two"),
+        )
+        self.assertSequenceEqual(
+            host_runner.GoRunner().parse_list_output(
+                "\x1b[32mTestAlpha\x1b[0m\r\nTestAlpha\r\nPASS\r\n\x1b[1;34mBenchmarkOne\x1b[0m\r\n",
+                include_disabled=False,
+            ),
+            ("TestAlpha", "BenchmarkOne"),
+        )
+        self.assertSequenceEqual(
+            host_runner.GTestRunner("gtest").parse_list_output(
+                "\x1b]0;gt\x07\x1b[1mSuite.\x1b[0m\r\n"
+                "  \x1b]8;;https://example.com\x1b\\\x1b[32mCaseA\x1b[0m\x1b]8;;\x1b\\\r\n"
+                "  CaseA\r\n  \x1b]0;a\x07CaseB  # \x07\r\n",
+                include_disabled=False,
+            ),
+            ("Suite.CaseA", "Suite.CaseB"),
+        )
+        self.assertSequenceEqual(
+            host_runner._filter_test_cases(
+                ("Suite.A", "Suite.A", "Suite.B"), ("Suite.*",)
+            ),
+            ("Suite.A", "Suite.B"),
+        )
+
+        # Delimiter-bearing GoogleTest case names sanitize ':' and '-' and exclude colliding cases.
+        gtest = host_runner.GTestRunner("gtest")
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("Suite.Case-1", "Suite.Other"), ("Case-1",)
+            ),
+            ("--gtest_filter=Suite.Case?1",),
+        )
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("Suite.Case-1", "Suite.Case_1"), ("Case-1",)
+            ),
+            ("--gtest_filter=Suite.Case?1-Suite.Case_1",),
+        )
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                (*_OVERSIZED_MATCHED_CASES, "Suite.Dash-Unmatched"),
+                ("Opt*",),
+            ),
+            ("--gtest_filter=*-Suite.Dash?Unmatched",),
+        )
+
+    def test_gtest_delimiter_collision_and_length_bounds(self) -> None:
+        gtest = host_runner.GTestRunner("gtest")
+        # 1. Namespaced '::' colliding unmatched sibling is safely sanitized and excluded.
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("ns::Suite.Case-1", "ns::Suite.Case_1"), ("Case-1",)
+            ),
+            ("--gtest_filter=ns??Suite.Case?1-ns??Suite.Case_1",),
+        )
+        # 1b. Literal '[' in GTest case names is not a glob character class in _compile_gtest_glob.
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("Suite[ab].Case-1", "Suite[ab].Case_1", "Suitea.Case_1"),
+                ("*Case-1",),
+            ),
+            ("--gtest_filter=Suite[ab].Case?1-Suite[ab].Case_1",),
+        )
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("Suite[ab].Case*", "Suitea.Case_1", "Suite[ab].Case-1"),
+                ("*Case[*]", "Suitea.Case_1"),
+            ),
+            ("--gtest_filter=Suite[ab].Case*:Suitea.Case_1-Suite[ab].Case?1",),
+        )
+        # 2. Literal '?' or '*' in matched case triggers collision check even without ':' or '-'.
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("Suite.Case?1", "Suite.Case_1"), ("Suite.Case[?]1",)
+            ),
+            ("--gtest_filter=Suite.Case?1-Suite.Case_1",),
+        )
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("Suite.Case*1", "Suite.Case_1"), ("Suite.Case[*]1",)
+            ),
+            ("--gtest_filter=Suite.Case*1-Suite.Case_1",),
+        )
+        # 3. Unmatched case whose sanitized or wildcard pattern collides with a matched case is NOT excluded.
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("Suite.Case-1", "Suite.Case:1"), ("Case-1",)
+            ),
+            ("--gtest_filter=Suite.Case?1",),
+        )
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                ("Suite.Case?1", "Suite.Case*1"), ("Suite.Case[?]1",)
+            ),
+            ("--gtest_filter=Suite.Case?1",),
+        )
+        # 4. Oversized complement falls back when an unmatched case collides after sanitization.
+        colliding_unmatched = f"OptSuite.Match-0000_{'a' * 1000}"
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                (*_OVERSIZED_MATCHED_CASES, colliding_unmatched),
+                ("OptSuite.Match_*",),
+            ),
+            ("--gtest_filter=OptSuite.Match_*",),
+        )
+        # 5. Negative fallback sanitizes safe delimiter-bearing excludes while skipping colliding ones.
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                (
+                    *_OVERSIZED_MATCHED_CASES,
+                    *_OVERSIZED_UNMATCHED_CASES,
+                    "OptSuite.Bad-1",
+                    colliding_unmatched,
+                ),
+                ("Opt*", "-Other*", "-Bad-*", "-*Match-0000*"),
+            ),
+            ("--gtest_filter=Opt*:*.Opt*-OptSuite.Bad?1",),
+        )
+        # 6. Oversized positive filter expression resets to '*' (and scopes excludes against '*').
+        huge_pos_filters = tuple(
+            f"HugePos_{i}_{'x' * 1000}" for i in range(140)
+        )
+        all_double_overflow = (
+            *_OVERSIZED_MATCHED_CASES,
+            *_OVERSIZED_UNMATCHED_CASES,
+        )
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                all_double_overflow, (*huge_pos_filters, "Opt*")
+            ),
+            ("--gtest_filter=*",),
+        )
+        self.assertSequenceEqual(
+            gtest.build_filter_args(
+                (*all_double_overflow, "SuiteC.DropMe"),
+                (*huge_pos_filters, "Opt*", "-SuiteC.DropMe"),
+            ),
+            ("--gtest_filter=*-SuiteC.DropMe",),
+        )
+        # 7. Oversized negative fallback expression is dropped to stay within _MAX_GTEST_FILTER_ARG_LENGTH.
+        huge_neg_filters = tuple(
+            f"-HugeNeg_{i}_{'z' * 1000}" for i in range(140)
+        )
+        neg_overflow_args = gtest.build_filter_args(
+            (*_OVERSIZED_MATCHED_CASES, *_OVERSIZED_SLOW_CASES),
+            ("Opt*", "-Slow*", *huge_neg_filters),
+        )
+        self.assertSequenceEqual(
+            neg_overflow_args, ("--gtest_filter=Opt*:*.Opt*",)
+        )
+        self.assertLessEqual(
+            len(neg_overflow_args[0]),
+            host_runner._MAX_GTEST_FILTER_ARG_LENGTH + 20,
+        )
 
 
 if __name__ == "__main__":
