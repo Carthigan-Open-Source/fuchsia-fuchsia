@@ -1971,6 +1971,7 @@ dependencies = [
  "regex",
  "regex-lite",
  "ring",
+ "ringbuf",
  "rkyv",
  "rsa",
  "rust_icu_common",

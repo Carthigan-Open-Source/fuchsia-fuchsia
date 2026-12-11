@@ -1795,6 +1795,14 @@ group("ring-0.17.14") {
   public_deps = [ ":ring-v0_17_14" ]
 }
 
+group("ringbuf") {
+  public_deps = [ ":ringbuf-v0_6_0" ]
+}
+
+group("ringbuf-0.6.0") {
+  public_deps = [ ":ringbuf-v0_6_0" ]
+}
+
 group("rkyv") {
   public_deps = [ ":rkyv-v0_8_18" ]
 }
@@ -18528,6 +18536,7 @@ rustc_library("ringbuf-v0_6_0") {
     "-Cmetadata=424f99754a2824ff",
     "-Cextra-filename=-424f99754a2824ff",
     "--cfg=feature=\"alloc\"",
+    "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
 
