@@ -168,9 +168,9 @@ TEST_F(PowerLibTest, AddElementNoDep) {
   fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
   zx::event invalid1;
-  auto call_result = fdf_power::AddElement(
-      endpoints.client, df_config, std::move(tokens), invalid1.borrow(), std::nullopt,
-      std::move(element_control.server), element_control.client.borrow(), std::nullopt);
+  auto call_result = fdf_power::AddElement(endpoints.client, df_config, std::move(tokens),
+                                           invalid1.borrow(), std::move(element_control.server),
+                                           element_control.client.borrow(), std::nullopt);
   ASSERT_TRUE(call_result.is_ok());
 
   RunLoopUntil([&fake_element_control] { return fake_element_control != nullptr; });
@@ -226,10 +226,10 @@ TEST_F(PowerLibTest, AddElementWithInitialLeaseToken) {
   fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
   zx::event invalid1;
-  auto call_result = fdf_power::AddElement(
-      endpoints.client, df_config, std::move(tokens), invalid1.borrow(), std::nullopt,
-      std::move(element_control.server), element_control.client.borrow(), std::nullopt,
-      std::move(lease_token_broker), static_cast<uint8_t>(1));
+  auto call_result =
+      fdf_power::AddElement(endpoints.client, df_config, std::move(tokens), invalid1.borrow(),
+                            std::move(element_control.server), element_control.client.borrow(),
+                            std::nullopt, std::move(lease_token_broker), static_cast<uint8_t>(1));
   ASSERT_TRUE(call_result.is_ok());
 
   RunLoopUntil([&schema_received] { return schema_received.load(std::memory_order_acquire); });
@@ -269,10 +269,10 @@ TEST_F(PowerLibTest, AddElementWithInitialLeaseTokenInvalidLevel) {
         fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
     std::unordered_map<fdf_power::ParentElement, zx::event> tokens;
 
-    auto call_result = fdf_power::AddElement(
-        endpoints.client, df_config, std::move(tokens), invalid1.borrow(), std::nullopt,
-        std::move(element_control.server), element_control.client.borrow(), std::nullopt,
-        std::move(lease_token_broker), invalid_level);
+    auto call_result =
+        fdf_power::AddElement(endpoints.client, df_config, std::move(tokens), invalid1.borrow(),
+                              std::move(element_control.server), element_control.client.borrow(),
+                              std::nullopt, std::move(lease_token_broker), invalid_level);
     ASSERT_TRUE(call_result.is_error());
     EXPECT_EQ(call_result.error_value(), fdf_power::Error::INVALID_ARGS);
   }
@@ -281,9 +281,9 @@ TEST_F(PowerLibTest, AddElementWithInitialLeaseTokenInvalidLevel) {
   fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
   auto invalid_token_result = fdf_power::AddElement(
-      endpoints.client, df_config, {}, invalid1.borrow(), std::nullopt,
-      std::move(element_control.server), element_control.client.borrow(), std::nullopt,
-      fuchsia_power_broker::LeaseToken{}, static_cast<uint8_t>(1));
+      endpoints.client, df_config, {}, invalid1.borrow(), std::move(element_control.server),
+      element_control.client.borrow(), std::nullopt, fuchsia_power_broker::LeaseToken{},
+      static_cast<uint8_t>(1));
   ASSERT_TRUE(invalid_token_result.is_error());
   EXPECT_EQ(invalid_token_result.error_value(), fdf_power::Error::INVALID_ARGS);
 }
@@ -399,10 +399,9 @@ TEST_F(PowerLibTest, AddElementWithInitialCurrentLevelNoLease) {
   fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
   zx::event invalid1;
-  auto call_result =
-      fdf_power::AddElement(endpoints.client, df_config, {}, invalid1.borrow(), std::nullopt,
-                            std::move(element_control.server), element_control.client.borrow(),
-                            std::nullopt, std::nullopt, static_cast<uint8_t>(2));
+  auto call_result = fdf_power::AddElement(
+      endpoints.client, df_config, {}, invalid1.borrow(), std::move(element_control.server),
+      element_control.client.borrow(), std::nullopt, std::nullopt, static_cast<uint8_t>(2));
   ASSERT_TRUE(call_result.is_ok());
 
   RunLoopUntil([&schema_received] { return schema_received.load(std::memory_order_acquire); });
@@ -538,9 +537,9 @@ TEST_F(PowerLibTest, AddElementSingleDep) {
   zx::event invalid1;
   fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto call_result = fdf_power::AddElement(
-      endpoints.client, df_config, std::move(tokens), invalid1.borrow(), std::nullopt,
-      std::move(element_control.server), element_control.client.borrow(), std::nullopt);
+  auto call_result = fdf_power::AddElement(endpoints.client, df_config, std::move(tokens),
+                                           invalid1.borrow(), std::move(element_control.server),
+                                           element_control.client.borrow(), std::nullopt);
   ASSERT_TRUE(call_result.is_ok());
 
   RunLoopUntil([&fake_element_control] { return fake_element_control != nullptr; });
@@ -598,10 +597,9 @@ TEST_F(PowerLibTest, AddElementWithElementRunner) {
   zx::event invalid1;
   fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto call_result =
-      fdf_power::AddElement(endpoints.client, df_config, {}, invalid1.borrow(), std::nullopt,
-                            std::move(element_control.server), element_control.client.borrow(),
-                            std::move(element_runner.client));
+  auto call_result = fdf_power::AddElement(
+      endpoints.client, df_config, {}, invalid1.borrow(), std::move(element_control.server),
+      element_control.client.borrow(), std::move(element_runner.client));
   ASSERT_TRUE(call_result.is_ok());
 
   RunLoopUntil([&fake_element_control] { return fake_element_control != nullptr; });
@@ -727,9 +725,9 @@ TEST_F(PowerLibTest, AddElementDoubleDep) {
   zx::event invalid1;
   fidl::Endpoints<fuchsia_power_broker::ElementControl> element_control =
       fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto call_result = fdf_power::AddElement(
-      endpoints.client, df_config, std::move(tokens), invalid1.borrow(), std::nullopt,
-      std::move(element_control.server), element_control.client.borrow(), std::nullopt);
+  auto call_result = fdf_power::AddElement(endpoints.client, df_config, std::move(tokens),
+                                           invalid1.borrow(), std::move(element_control.server),
+                                           element_control.client.borrow(), std::nullopt);
   ASSERT_TRUE(call_result.is_ok());
 
   RunLoopUntil([&fake_element_control] { return fake_element_control != nullptr; });
