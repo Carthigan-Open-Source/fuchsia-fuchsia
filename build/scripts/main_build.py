@@ -1017,6 +1017,13 @@ class FuchsiaBuildContext(object):
             "BUILDBUCKET_ID",  # Propagated in infra environments to tag ResultStore/BES uploads
             "BUILDBUCKET_BUILDER",
             "SWARMING_TASK_ID",
+            # Forward LUCI authentication settings so build-time
+            # `jiri fetch-package -output-dir` actions (such as
+            # build/prebuilt/fetch_cipd_prebuilt.sh) can authenticate to private
+            # CIPD packages (e.g., via sso-cred-helper on workstations or
+            # LUCI_CONTEXT on bots).
+            "LUCI_AUTH_CREDENTIAL_HELPER",
+            "LUCI_CONTEXT",
             # @fuchsia_build_config re-runs, reloading every package that
             # loads from it, whenever this differs from the previous Bazel
             # command's value. Forward only the caller's value, even an empty
