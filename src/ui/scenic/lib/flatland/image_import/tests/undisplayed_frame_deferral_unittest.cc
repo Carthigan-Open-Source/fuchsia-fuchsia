@@ -13,6 +13,7 @@
 
 namespace flatland::test {
 
+using internal::UndisplayedFrameDeferral;
 using UndisplayedFrameDeferralTest = gtest::TestLoopFixture;
 
 TEST_F(UndisplayedFrameDeferralTest, BasicDeferralAndDisplay) {
@@ -137,7 +138,7 @@ TEST_F(UndisplayedFrameDeferralTest, ReplaceFrame) {
   EXPECT_TRUE(deferral.IsDeferred(Now()));
 }
 
-TEST_F(UndisplayedFrameDeferralTest, Stop) {
+TEST_F(UndisplayedFrameDeferralTest, Clear) {
   int timeout_count = 0;
   UndisplayedFrameDeferral deferral(dispatcher(), [&] { timeout_count++; });
 
@@ -145,7 +146,24 @@ TEST_F(UndisplayedFrameDeferralTest, Stop) {
   deferral.OnFrameCommitted({.value = 10}, deadline);
   deferral.ArmTimeout();
 
-  deferral.Stop();
+  deferral.Clear();
+  EXPECT_FALSE(deferral.IsDeferred(Now()));
+
+  RunLoopUntil(deadline);
+  EXPECT_EQ(timeout_count, 0);
+}
+
+TEST_F(UndisplayedFrameDeferralTest, InvalidStampClearsDeferral) {
+  int timeout_count = 0;
+  UndisplayedFrameDeferral deferral(dispatcher(), [&] { timeout_count++; });
+
+  zx::time_monotonic deadline = Now() + zx::sec(1);
+  deferral.OnFrameCommitted({.value = 10}, deadline);
+  deferral.ArmTimeout();
+  EXPECT_TRUE(deferral.IsDeferred(Now()));
+
+  deferral.OnFrameCommitted({.value = fuchsia_hardware_display::wire::kInvalidConfigStampValue},
+                            Now() + zx::sec(2));
   EXPECT_FALSE(deferral.IsDeferred(Now()));
 
   RunLoopUntil(deadline);

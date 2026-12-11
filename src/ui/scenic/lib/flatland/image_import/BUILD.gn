@@ -70,6 +70,7 @@ source_set("impl_testing") {
 
   public_deps = [
     ":impl",
+    "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
     "//zircon/system/ulib/zx",
   ]

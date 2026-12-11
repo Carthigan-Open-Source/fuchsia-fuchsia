@@ -2,20 +2,28 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+// Design: DESIGN.md in this directory. A change that contradicts a rule
+// there amends the rule in the same CL, with the reason (DESIGN.md#changing).
+
 #include "src/ui/scenic/lib/flatland/image_import/undisplayed_frame_deferral.h"
 
-namespace flatland {
+#include <lib/syslog/cpp/macros.h>
+
+namespace flatland::internal {
 
 UndisplayedFrameDeferral::UndisplayedFrameDeferral(async_dispatcher_t* main_dispatcher,
                                                    fit::closure on_deadline)
     : main_dispatcher_(main_dispatcher), on_deadline_(std::move(on_deadline)) {
+  FX_CHECK(main_dispatcher_ != nullptr);
   timeout_task_.set_handler([this] { OnDeadlineReached(); });
 }
 
 void UndisplayedFrameDeferral::OnFrameCommitted(display::WireConfigStamp stamp,
                                                 zx::time_monotonic deadline) {
-  // Replaces any existing deferral (DESIGN.md#dispatcher: new commit replaces the old one).
   Clear();
+  if (stamp.value == fuchsia_hardware_display::wire::kInvalidConfigStampValue) {
+    return;
+  }
   stamp_ = stamp;
   deadline_ = deadline;
 }
@@ -26,22 +34,17 @@ bool UndisplayedFrameDeferral::OnStampDisplayed(display::WireConfigStamp display
       displayed.value < stamp_->value) {
     return false;
   }
-  // Ends the deferral because the frame was displayed.
   Clear();
   return true;
 }
 
-void UndisplayedFrameDeferral::OnFrameSkipped() {
-  // Ends the deferral at once because the frame was skipped.
-  Clear();
-}
+void UndisplayedFrameDeferral::OnFrameSkipped() { Clear(); }
 
 bool UndisplayedFrameDeferral::IsDeferred(zx::time_monotonic now) {
   if (!stamp_.has_value()) {
     return false;
   }
   if (now >= deadline_) {
-    // Ends the deferral because the deadline passed, so a dark display cannot defer calls forever.
     Clear();
     return false;
   }
@@ -52,11 +55,6 @@ void UndisplayedFrameDeferral::ArmTimeout() {
   if (stamp_.has_value() && !timeout_task_.is_pending() && deadline_ > zx::time_monotonic{0}) {
     timeout_task_.PostForTime(main_dispatcher_, deadline_);
   }
-}
-
-void UndisplayedFrameDeferral::Stop() {
-  // Ends the deferral and cancels the timeout because the importer is stopping.
-  Clear();
 }
 
 void UndisplayedFrameDeferral::Clear() {
@@ -71,4 +69,4 @@ void UndisplayedFrameDeferral::OnDeadlineReached() {
   }
 }
 
-}  // namespace flatland
+}  // namespace flatland::internal

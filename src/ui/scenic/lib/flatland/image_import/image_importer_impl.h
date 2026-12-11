@@ -105,6 +105,10 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   };
   // LINT.ThenChange(/src/ui/scenic/bin/meta/config.shard.cml:image_import_policy)
 
+  // Main-thread callback returning the frame scheduler's next wakeup time, or
+  // `std::nullopt` when idle.
+  using NextWakeupFn = fit::function<std::optional<zx::time>()>;
+
   // Factory method guaranteeing `std::shared_ptr` ownership.
   // Main thread only. The `image_import_policy` keys that set `config` fields,
   // with their values and defaults, are listed in
@@ -128,8 +132,8 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   static std::shared_ptr<ImageImporterImpl> New(
       Config config, async_dispatcher_t* main_dispatcher,
       std::shared_ptr<display::CoordinatorProxy> coordinator, async::Loop& reply_loop,
-      std::shared_ptr<Renderer> renderer, fit::function<std::optional<zx::time>()> next_wakeup,
-      inspect::Node inspect_node, std::string_view raw_policy);
+      std::shared_ptr<Renderer> renderer, NextWakeupFn next_wakeup, inspect::Node inspect_node,
+      std::string_view raw_policy);
 
   // Safe from any thread after `StopOnMain()`. `FX_CHECK`s that `StopOnMain()` ran before
   // destruction.
@@ -143,8 +147,6 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   // imports, cleans up every live image, and tears down every collection so
   // nothing left alive touches the Vulkan device (DESIGN.md#cleanup-on-main).
   void StopOnMain();
-
-  const Config& config() const { return config_; }
 
   // `ImageImporter`:
   std::shared_ptr<ImportedImage> ImportImage(
@@ -178,7 +180,7 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
 
   // Main thread only, invoked after every rendered or skipped frame. Ends
   // `undisplayed_frame_deferral_` on a skipped frame and calls
-  // `ScheduleDispatcher()` when jobs are queued (DESIGN.md#dispatcher).
+  // `ScheduleDispatcher()` when eligible jobs are queued (DESIGN.md#dispatcher).
   void OnCpuWorkDone();
 
  private:
@@ -188,8 +190,7 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   // `weak_from_this()` in posted tasks and reply callbacks requires.
   ImageImporterImpl(Config config, async_dispatcher_t* main_dispatcher,
                     std::shared_ptr<display::CoordinatorProxy> coordinator, async::Loop& reply_loop,
-                    std::shared_ptr<Renderer> renderer,
-                    fit::function<std::optional<zx::time>()> next_wakeup,
+                    std::shared_ptr<Renderer> renderer, NextWakeupFn next_wakeup,
                     inspect::Node inspect_node, std::string_view raw_policy);
 
   enum class JobKind : uint8_t { kDisplay, kGpu };
@@ -293,6 +294,9 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   // `EnqueueLocked()`. Returns false, changing nothing, if `image` is already
   // released (DESIGN.md#gpu-readable).
   static bool MarkImageAllocated(ImportedImage& image, bool display_capable);
+  static void PostFailureCallback(FailureCallback on_failure,
+                                  const std::shared_ptr<utils::DispatcherHolder>& reply_dispatcher,
+                                  allocation::GlobalImageId id, ImportImageError code);
   void FailImage(ImportedImage& image, ImportImageError code);
   // Pushes `images` and returns `RefreshGpuCanStartLocked()`.
   bool EnqueueLocked(std::span<ImageToEnqueue> images) FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
@@ -330,9 +334,10 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
       FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
   // Whether `image` is still waiting in `kind`'s queue: not released, and not yet
   // claimed by another thread (still `kQueued` for `kind`). Queue readers skip
-  // entries that fail this; `EnqueueLocked()`, `RunDispatcher()`, and `CleanUp()`
-  // remove them via `PruneStaleQueueEntriesLocked()`.
+  // stale entries; callers erase them via `EraseStaleQueueEntriesLocked()` or
+  // `PruneStaleQueueEntriesLocked()`.
   static bool IsQueuedJob(JobKind kind, const ImportedImage& image);
+  size_t EraseStaleQueueEntriesLocked() FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
   void PruneStaleQueueEntriesLocked() FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
   size_t QueuedJobCountLocked(JobKind kind) const FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
   // Scans `kind`'s queue linearly for the best eligible job.
@@ -346,16 +351,24 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
       FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
   bool CanStartKindNextLocked(JobKind kind) const FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
   bool HasQueuedStampZeroJobLocked() const FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
-  // Updates `queued_jobs_` and emits the `ImageImporter::Queues` trace counter
-  // (queued display and GPU job counts, and `gpu_jobs_running_`). Call it right
-  // after changing any of those values, inside the helper that makes the change
-  // (pushing, popping, clearing, or counting a GPU worker job), so the helper's
-  // callers never need to.
-  void EmitQueueTraceCountersLocked() FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
+  // Lock-free check for whether any queued job is currently eligible to run
+  // (accounting for `never_shown_imports` and `idle_`). Pass `seq_cst` when
+  // forming a Dekker store-load barrier after writing a flag that gates
+  // eligibility; `acquire` suffices elsewhere.
+  bool HasEligibleQueuedJobs(std::memory_order order) const;
+  // Emits the `ImageImporter::Queues` trace counter lazily (no queue scan when
+  // `"gfx"` tracing is disabled).
+  void EmitQueueTraceCounterLocked() const FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
+  // Synchronizes `queued_jobs_` and `named_queued_jobs_` (with `seq_cst`
+  // ordering for Dekker barriers with `idle_` and `gpu_only_image_presented_`)
+  // and emits the `ImageImporter::Queues` trace counter. Call after mutating
+  // either queue or stamping already-queued images.
+  void SyncQueueCountsAndTraceLocked() FXL_EXCLUSIVE_LOCKS_REQUIRED(queue_mutex_);
 
-  // Safe from any thread. Posts one `RunDispatcher()` task to main unless no
-  // jobs are queued, one is already pending, or `StopOnMain()` has begun;
-  // callers use this instead of calling `RunDispatcher()` (DESIGN.md#dispatcher).
+  // Safe from any thread. Posts one `RunDispatcher()` task to main unless one is
+  // already pending, no queued job is currently eligible, or `StopOnMain()` has
+  // begun; callers use this instead of calling `RunDispatcher()`
+  // (DESIGN.md#dispatcher).
   void ScheduleDispatcher();
 
   // Main thread only, and runs only as the task `ScheduleDispatcher()` posts,
@@ -376,6 +389,10 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   // destroys `reaper_queue_` entries when no GPU job is eligible. Never touches
   // `display_queue_`.
   void GpuWorkerLoop(uint32_t worker_index);
+  // Attempts a non-blocking lock on `image.gpu_run_mutex_`, transitions GPU
+  // `kQueued -> kImporting`, and runs `ExecuteGpuImport()`. Returns true if
+  // this call claimed and executed the GPU import.
+  bool TryClaimAndExecuteGpuImport(ImportedImage& image);
   // `gpu_lock` must hold `image.gpu_run_mutex_` on entry and is unlocked before return.
   void ExecuteGpuImport(ImportedImage& image, std::unique_lock<std::mutex>& gpu_lock);
   // If `image` now satisfies readiness (including after `kReleased` in
@@ -460,14 +477,14 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   // (DESIGN.md#lock-order).
   const Config config_;
   async_dispatcher_t* const main_dispatcher_;
-  UndisplayedFrameDeferral undisplayed_frame_deferral_;
+  internal::UndisplayedFrameDeferral undisplayed_frame_deferral_;
 
   // Set at construction and cleared in `StopOnMain()` after workers join and
   // teardown completes (`renderer_` is read lock-free by GPU workers while they
   // run; `coordinator_` and `next_wakeup_` are main-thread-only).
   std::shared_ptr<display::CoordinatorProxy> coordinator_;
   std::shared_ptr<Renderer> renderer_;
-  fit::function<std::optional<zx::time>()> next_wakeup_;
+  NextWakeupFn next_wakeup_;
 
   async::Loop& reply_loop_;
   const std::shared_ptr<ChannelWatchState> watch_state_;
@@ -490,10 +507,17 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   std::function<void()> stop_drain_entered_hook_for_test_;
 
   // Group 1: cross-thread lock-free atomics (DESIGN.md#lock-order).
-  // Stored with `seq_cst` in `EmitQueueTraceCountersLocked()` to form Dekker
-  // store-load barriers with `idle_` (in `OnVsync()` / `ImportImage()`) and
-  // `gpu_only_image_presented_` (in `SignalWhenReady()` / `PredictedNextKind()`).
+  // Raw entry count (`display_queue_.size() + gpu_queue_.size()`), intentionally
+  // including stale entries so queue pruning still runs while vectors retain
+  // `shared_ptr`s. Stored with `seq_cst` to form Dekker store-load barriers with
+  // `idle_` and `gpu_only_image_presented_`.
   alignas(kCacheLineBytes) std::atomic<uint32_t> queued_jobs_{0};
+  // Number of queued jobs across `display_queue_` and `gpu_queue_` whose
+  // `frame_stamp_` is non-zero (Class 1 or Class 2). Updated with `seq_cst` in
+  // `SyncQueueCountsAndTraceLocked()` so active frames stay lock-free when only
+  // unpresented (`frame_stamp == 0`) images sit queued under `kWhenIdle` or
+  // `kNever`.
+  std::atomic<uint32_t> named_queued_jobs_{0};
   // Incremented on `SendDisplayImport()` and decremented at entry of `OnDisplayImportComplete()`
   // for cap and kind-switching checks.
   std::atomic<uint32_t> display_imports_in_flight_{0};
@@ -505,7 +529,8 @@ class alignas(kCacheLineBytes) ImageImporterImpl final
   std::atomic<FrameOutcome> last_outcome_{FrameOutcome::kDirect};
   // True if a present since the last committed frame named a GPU-only image and
   // finished waiting for its imports. Reset on main in `OnFrameCommitted()`.
-  // Synchronized with `queued_jobs_` via `seq_cst` store-load ordering on ARM64.
+  // Synchronized with `queued_jobs_` and `named_queued_jobs_` via `seq_cst`
+  // store-load ordering on ARM64.
   std::atomic<bool> gpu_only_image_presented_{false};
   std::atomic<bool> dispatch_posted_{false};
   // `collections_mutex_` fences `ImportImage()`'s registry insertion and `queue_mutex_` fences the

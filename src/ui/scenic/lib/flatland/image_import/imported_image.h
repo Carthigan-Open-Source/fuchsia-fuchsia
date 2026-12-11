@@ -62,8 +62,9 @@ constexpr bool IsTerminalImportState(ImportState state) {
 struct ImportWord {
   ImportState display = ImportState::kNotStarted;
   ImportState gpu = ImportState::kNotStarted;
-  // Set by `ReleaseImage()` from any thread to request teardown (distinct from
-  // `ImportState::kReleased`).
+  // Set by `ReleaseImage()` from any thread to request teardown, or during
+  // shutdown by post-stop `ImportImage()` / `CleanUp()` (`StopOnMain()`).
+  // Distinct from `ImportState::kReleased`.
   bool released = false;
   bool allocated = false;
 
@@ -184,7 +185,8 @@ class alignas(kCacheLineBytes) ImportedImage final
   std::optional<ImportImageError> gpu_error() const {
     return gpu_state() == ImportState::kFailed ? gpu_error_ : std::nullopt;
   }
-  // True once `ReleaseImage()` has been called (distinct from `ImportState::kReleased`).
+  // True once `ImportWord::released` is set by `ReleaseImage()` or shutdown
+  // (`StopOnMain()` / post-stop `ImportImage()`); distinct from `ImportState::kReleased`.
   bool released() const { return word().released; }
   uint64_t frame_stamp() const { return frame_stamp_.load(std::memory_order_relaxed); }
 
@@ -254,7 +256,7 @@ static_assert(alignof(ImportedImage) == kCacheLineBytes);
 // (`out` is cleared and reserved to `images.size()`, and `images` must not
 // overlap `out`'s buffer), switching from a linear scan to a
 // `std::pmr::unordered_set` above 32 unique images using a local stack arena
-// chained to `out.get_allocator().resource()` (DESIGN.md#readiness).
+// chained to `out.get_allocator().resource()`.
 void DeduplicateImages(std::span<ImportedImage* const> images,
                        std::pmr::vector<ImportedImage*>& out);
 

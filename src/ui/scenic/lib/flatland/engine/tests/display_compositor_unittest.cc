@@ -432,7 +432,7 @@ class DisplayCompositorTest : public gtest::RealLoopFixture {
         });
 
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> captured_display_token;
-    if (image_importer_->config().enable_direct_to_display) {
+    if (image_importer_->SupportsDirectToDisplay()) {
       const display::WireBufferCollectionId display_collection_id =
           display::ToDisplayFidlBufferCollectionId(collection_id);
       EXPECT_CALL(
