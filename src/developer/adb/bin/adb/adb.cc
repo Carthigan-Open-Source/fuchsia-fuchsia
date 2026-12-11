@@ -409,7 +409,7 @@ zx_status_t Adb::StartUsbAdbImplOnDispatcher() {
     return ends.status_value();
   }
 
-  auto result = fidl::WireCall(device_client_)->StartAdb(std::move(ends->server));
+  auto result = fidl::WireCall(device_client_)->StartAdb(std::move(ends->server), {}, {});
   if (!result.ok() || result->is_error()) {
     zx_status_t status = result.ok() ? result->error_value() : result.status();
     // Log at INFO because OnImplError() and OnDeviceFound() probe instances that may be

@@ -605,7 +605,7 @@ async fn connect_to_device(
 
         let timer =
             fasync::Timer::new(zx::MonotonicInstant::after(zx::Duration::from_seconds(5))).fuse();
-        let start_fut = device_proxy.start_adb(server_end).fuse();
+        let start_fut = device_proxy.start_adb(server_end, None, None).fuse();
         pin_mut!(timer, start_fut);
         let start_ok = futures::select! {
             res = start_fut => matches!(res, Ok(Ok(()))),

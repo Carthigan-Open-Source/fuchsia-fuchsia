@@ -61,6 +61,20 @@ bool IsPeerClosed(const zx::unowned_channel& channel) {
          (observed & ZX_CHANNEL_PEER_CLOSED) != 0;
 }
 
+bool HasClosedStartAdbPeer(
+    const fidl::ServerEnd<fadb::UsbAdbImpl>& interface,
+    const fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint>& bulk_out,
+    const fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint>& bulk_in) {
+  if (IsPeerClosed(interface.channel().borrow())) {
+    return true;
+  }
+  if (bulk_out.is_valid() &&
+      (IsPeerClosed(bulk_out.channel().borrow()) || IsPeerClosed(bulk_in.channel().borrow()))) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 void UsbAdbDevice::PurgeOfflineQueues() {
@@ -78,7 +92,7 @@ void UsbAdbDevice::PurgeOfflineQueues() {
     rx_requests_.pop();
   }
   while (!pending_replies_.empty()) {
-    if (pending_replies_.front().request().has_value()) {
+    if (!BulkOutHandedOff() && pending_replies_.front().request().has_value()) {
       bulk_out_ep_.PutRequest(
           usb::FidlRequest(std::move(pending_replies_.front().request().value())));
     }
@@ -99,12 +113,115 @@ void UsbAdbDevice::ResetAdbBinding() {
   adb_binding_.reset();
 }
 
-void UsbAdbDevice::OnAdbClientUnbound() {
-  ResetAdbBinding();
-  if (state_ == State::kAwaitingUsbConnection) {
-    PurgeOfflineQueues();
+void UsbAdbDevice::SetEndpointOwnership(EndpointOwnership& field, inspect::StringProperty& prop,
+                                        std::string_view ep_name, EndpointOwnership new_ownership) {
+  if (field == new_ownership) {
     return;
   }
+  field = new_ownership;
+  const std::string_view ownership_str = EndpointOwnershipToString(new_ownership);
+  if (component_inspector_.has_value()) {
+    prop.Set(std::string(ownership_str));
+    RecordEvent(std::string("endpoint_ownership_changed: ") + std::string(ep_name) + "=" +
+                std::string(ownership_str));
+  }
+}
+
+zx::result<> UsbAdbDevice::DisconnectEndpointSync(uint8_t ep_addr, const char* context) {
+  fidl::WireResult res = function_.wire_sync()->DisconnectEndpoint(ep_addr);
+  if (!res.ok()) {
+    zxlogf(WARNING, "Failed to disconnect endpoint 0x%x (%s): %s", ep_addr, context,
+           res.FormatDescription().c_str());
+    return zx::error(res.status());
+  }
+  if (res->is_error()) {
+    zxlogf(WARNING, "Failed to disconnect endpoint 0x%x (%s): %s", ep_addr, context,
+           zx_status_get_string(res->error_value()));
+    return zx::error(res->error_value());
+  }
+  return zx::ok();
+}
+
+void UsbAdbDevice::DisconnectExternalEndpoints() {
+  if (bulk_out_ownership_ == EndpointOwnership::kExternalConnected &&
+      DisconnectEndpointSync(bulk_out_addr(), "external teardown").is_ok()) {
+    SetEndpointOwnership(bulk_out_ownership_, bulk_out_ownership_prop_, "bulk_out",
+                         EndpointOwnership::kExternalDisconnected);
+  }
+  if (bulk_in_ownership_ == EndpointOwnership::kExternalConnected &&
+      DisconnectEndpointSync(bulk_in_addr(), "external teardown").is_ok()) {
+    SetEndpointOwnership(bulk_in_ownership_, bulk_in_ownership_prop_, "bulk_in",
+                         EndpointOwnership::kExternalDisconnected);
+  }
+}
+
+zx::result<> UsbAdbDevice::ConnectExternalEndpoints(
+    fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_out,
+    fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> bulk_in) {
+  auto prepare_endpoint = [this](uint8_t ep_addr, usb::EndpointClient<UsbAdbDevice>& ep,
+                                 EndpointOwnership& ownership, inspect::StringProperty& prop,
+                                 std::string_view ep_name, bool purge_queues) -> zx::result<> {
+    if (ownership == EndpointOwnership::kExternalDisconnected) {
+      return zx::ok();
+    }
+    const bool was_internal = (ownership == EndpointOwnership::kInternal);
+    zx::result<> res =
+        DisconnectEndpointSync(ep_addr, was_internal ? "internal handoff" : "stale external");
+    if (res.is_error()) {
+      return res;
+    }
+    if (was_internal) {
+      if (purge_queues) {
+        PurgeOfflineQueues();
+      }
+      ep.Close();
+    }
+    SetEndpointOwnership(ownership, prop, ep_name, EndpointOwnership::kExternalDisconnected);
+    return zx::ok();
+  };
+
+  if (zx::result<> res = prepare_endpoint(bulk_out_addr(), bulk_out_ep_, bulk_out_ownership_,
+                                          bulk_out_ownership_prop_, "bulk_out", true);
+      res.is_error()) {
+    return res;
+  }
+  if (zx::result<> res = prepare_endpoint(bulk_in_addr(), bulk_in_ep_, bulk_in_ownership_,
+                                          bulk_in_ownership_prop_, "bulk_in", false);
+      res.is_error()) {
+    return res;
+  }
+  ZX_DEBUG_ASSERT(bulk_out_ownership_ == EndpointOwnership::kExternalDisconnected);
+  ZX_DEBUG_ASSERT(bulk_in_ownership_ == EndpointOwnership::kExternalDisconnected);
+
+  auto connect_external =
+      [this](uint8_t ep_addr,
+             fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> ep) -> zx::result<> {
+    fidl::WireResult res = function_.wire_sync()->ConnectToEndpoint(ep_addr, std::move(ep));
+    if (!res.ok() || res->is_error()) {
+      return zx::error(res.ok() ? res->error_value() : res.status());
+    }
+    return zx::ok();
+  };
+
+  if (zx::result<> res = connect_external(bulk_out_addr(), std::move(bulk_out)); res.is_error()) {
+    return res;
+  }
+  SetEndpointOwnership(bulk_out_ownership_, bulk_out_ownership_prop_, "bulk_out",
+                       EndpointOwnership::kExternalConnected);
+
+  if (zx::result<> res = connect_external(bulk_in_addr(), std::move(bulk_in)); res.is_error()) {
+    if (DisconnectEndpointSync(bulk_out_addr(), "connect rollback").is_ok()) {
+      SetEndpointOwnership(bulk_out_ownership_, bulk_out_ownership_prop_, "bulk_out",
+                           EndpointOwnership::kExternalDisconnected);
+    }
+    return res;
+  }
+  SetEndpointOwnership(bulk_in_ownership_, bulk_in_ownership_prop_, "bulk_in",
+                       EndpointOwnership::kExternalConnected);
+  return zx::ok();
+}
+
+void UsbAdbDevice::ResetUsbAndStop() {
   if ((state_ == State::kOnline && !usb_disconnect_observed_) ||
       post_stop_action_ == PostStopAction::kReconfigure) {
     post_stop_action_ = PostStopAction::kResetUsb;
@@ -113,8 +230,19 @@ void UsbAdbDevice::OnAdbClientUnbound() {
   ResetOrStopUsb(State::kStoppingForReconnect);
 }
 
+void UsbAdbDevice::OnAdbClientUnbound() {
+  ResetAdbBinding();
+  if (state_ == State::kAwaitingUsbConnection) {
+    PurgeOfflineQueues();
+    DisconnectExternalEndpoints();
+    return;
+  }
+  ResetUsbAndStop();
+}
+
 void UsbAdbDevice::StartAdb(StartAdbRequestView request, StartAdbCompleter::Sync& completer) {
-  if (!request->interface.is_valid()) {
+  if (!request->interface.is_valid() ||
+      request->bulk_out.is_valid() != request->bulk_in.is_valid()) {
     completer.ReplyError(ZX_ERR_INVALID_ARGS);
     return;
   }
@@ -138,7 +266,8 @@ void UsbAdbDevice::StartAdb(StartAdbRequestView request, StartAdbCompleter::Sync
   }
 
   if (pending_start_adb_.has_value()) {
-    if (IsPeerClosed(pending_start_adb_->interface.channel().borrow())) {
+    if (HasClosedStartAdbPeer(pending_start_adb_->interface, pending_start_adb_->bulk_out,
+                              pending_start_adb_->bulk_in)) {
       pending_start_adb_->completer.ReplyError(ZX_ERR_CANCELED);
       pending_start_adb_.reset();
     } else {
@@ -148,8 +277,24 @@ void UsbAdbDevice::StartAdb(StartAdbRequestView request, StartAdbCompleter::Sync
     }
   }
 
+  if (!request->bulk_out.is_valid() && !IsInternalEndpoints()) {
+    completer.ReplyError(ZX_ERR_BAD_STATE);
+    return;
+  }
+
+  if (state_ == State::kOnline && request->bulk_out.is_valid() &&
+      (!BulkOutHandedOff() || !BulkInHandedOff())) {
+    if (HasClosedStartAdbPeer(request->interface, request->bulk_out, request->bulk_in)) {
+      completer.ReplyError(ZX_ERR_CANCELED);
+      return;
+    }
+    ResetUsbAndStop();
+  }
+
   PendingStartAdb pending{
       .interface = std::move(request->interface),
+      .bulk_out = std::move(request->bulk_out),
+      .bulk_in = std::move(request->bulk_in),
       .completer = completer.ToAsync(),
   };
   if (state_ == State::kStoppingForReconnect) {
@@ -162,9 +307,19 @@ void UsbAdbDevice::StartAdb(StartAdbRequestView request, StartAdbCompleter::Sync
 }
 
 void UsbAdbDevice::CompleteStartAdb(PendingStartAdb pending) {
-  if (IsPeerClosed(pending.interface.channel().borrow())) {
+  if (HasClosedStartAdbPeer(pending.interface, pending.bulk_out, pending.bulk_in)) {
     pending.completer.ReplyError(ZX_ERR_CANCELED);
     return;
+  }
+  if (pending.bulk_out.is_valid()) {
+    if (zx::result<> res =
+            ConnectExternalEndpoints(std::move(pending.bulk_out), std::move(pending.bulk_in));
+        res.is_error()) {
+      pending.completer.ReplyError(res.error_value());
+      return;
+    }
+  } else {
+    ZX_DEBUG_ASSERT(IsInternalEndpoints());
   }
   if (state_ == State::kOnline) {
     // We're already online, so send the status change immediately.
@@ -208,17 +363,13 @@ void UsbAdbDevice::StopAdb(StopAdbCompleter::Sync& completer) {
 
   if (state_ == State::kAwaitingUsbConnection) {
     PurgeOfflineQueues();
+    DisconnectExternalEndpoints();
     completer.ReplySuccess();
     return;
   }
 
   stop_completers_.push_back(completer.ToAsync());
-  if ((state_ == State::kOnline && !usb_disconnect_observed_) ||
-      post_stop_action_ == PostStopAction::kReconfigure) {
-    post_stop_action_ = PostStopAction::kResetUsb;
-    RecordEvent("reset_usb_on_stop");
-  }
-  ResetOrStopUsb(State::kStoppingForReconnect);
+  ResetUsbAndStop();
 }
 
 void UsbAdbDevice::SetState(State new_state) {
@@ -271,7 +422,7 @@ void UsbAdbDevice::ResetOrStopUsb(State stop_state) {
 
   // Cancel in-flight bulk endpoint requests.
   zxlogf(INFO, "Canceling all bulk endpoint requests");
-  if (bulk_in_ep_.client().is_valid()) {
+  if (!BulkInHandedOff() && bulk_in_ep_.client().is_valid()) {
     bulk_in_ep_->CancelAll().Then([this](auto& result) {
       bulk_in_cancelled_ = true;
       bulk_in_inspect_.OnCancelAllComplete();
@@ -293,7 +444,7 @@ void UsbAdbDevice::ResetOrStopUsb(State stop_state) {
     bulk_in_inspect_.SetCancelled(true);
   }
 
-  if (bulk_out_ep_.client().is_valid()) {
+  if (!BulkOutHandedOff() && bulk_out_ep_.client().is_valid()) {
     bulk_out_ep_->CancelAll().Then([this](auto& result) {
       bulk_out_cancelled_ = true;
       bulk_out_inspect_.OnCancelAllComplete();
@@ -535,6 +686,10 @@ void UsbAdbDevice::QueueTx(QueueTxRequest& request, QueueTxCompleter::Sync& comp
     completer.Reply(fit::error(ZX_ERR_INVALID_ARGS));
     return;
   }
+  if (!IsInternalEndpoints()) {
+    completer.Reply(fit::error(ZX_ERR_BAD_STATE));
+    return;
+  }
 
   switch (state_) {
     case State::kStoppingForUnbind:
@@ -611,6 +766,10 @@ bool UsbAdbDevice::IsStaleTx(const std::vector<uint8_t>& data) {
 }
 
 void UsbAdbDevice::Receive(ReceiveCompleter::Sync& completer) {
+  if (!IsInternalEndpoints()) {
+    completer.Reply(fit::error(ZX_ERR_BAD_STATE));
+    return;
+  }
   switch (state_) {
     case State::kStoppingForUnbind:
     case State::kStoppingForReconnect:
@@ -641,10 +800,15 @@ void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
         ZX_PANIC("Completion arrived before we sent any requests?");
       case State::kStoppingForUnbind:
       case State::kStoppingForReconnect:
-        bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(completion.request().value())));
+        if (!BulkOutHandedOff()) {
+          bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(completion.request().value())));
+        }
         CheckUsbStopComplete();
         break;
       case State::kOnline: {
+        if (BulkOutHandedOff()) {
+          break;
+        }
         const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
         if (status == ZX_ERR_IO_REFUSED) {
           usb::FidlRequest req(std::move(completion.request().value()));
@@ -710,12 +874,7 @@ void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
             // Only an explicit USB reset (Deconfigure() + StartUsb()) makes the host re-enumerate
             // and tears down the client's session. If a bus disconnect is already in progress, the
             // SetConfigured(false) that follows handles it instead.
-            if (!usb_disconnect_observed_) {
-              post_stop_action_ = PostStopAction::kResetUsb;
-              RecordEvent("reset_usb_on_stop");
-            }
-
-            ResetOrStopUsb(State::kStoppingForReconnect);
+            ResetUsbAndStop();
             break;
           }
         }
@@ -784,10 +943,15 @@ void UsbAdbDevice::TxComplete(std::vector<fendpoint::Completion> completions) {
         ZX_PANIC("Completion arrived before we sent any requests?");
       case State::kStoppingForUnbind:
       case State::kStoppingForReconnect:
-        bulk_in_ep_.PutRequest(usb::FidlRequest(std::move(completion.request().value())));
+        if (!BulkInHandedOff()) {
+          bulk_in_ep_.PutRequest(usb::FidlRequest(std::move(completion.request().value())));
+        }
         CheckUsbStopComplete();
         break;
       case State::kOnline: {
+        if (BulkInHandedOff()) {
+          break;
+        }
         zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
         if (status == ZX_ERR_IO_NOT_PRESENT) {
           if (!usb_disconnect_observed_) {
@@ -900,23 +1064,25 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
   bulk_in_inspect_.SnapshotTransferStats();
   function_inspect_.OnConfigured();
 
-  // queue RX requests
-  std::vector<usb::FidlRequest> requests;
-  while (auto req = bulk_out_ep_.GetRequest()) {
-    req->reset_buffers(bulk_out_ep_.GetMapped());
-    auto status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped());
-    if (status != ZX_OK) {
-      zxlogf(ERROR, "Cache flush and invalidate failed %s", zx_status_get_string(status));
-      bulk_out_ep_.PutRequest(std::move(req.value()));
-      continue;
+  if (!BulkOutHandedOff()) {
+    // queue RX requests
+    std::vector<usb::FidlRequest> requests;
+    while (auto req = bulk_out_ep_.GetRequest()) {
+      req->reset_buffers(bulk_out_ep_.GetMapped());
+      auto status = req->CacheFlushInvalidate(bulk_out_ep_.GetMapped());
+      if (status != ZX_OK) {
+        zxlogf(ERROR, "Cache flush and invalidate failed %s", zx_status_get_string(status));
+        bulk_out_ep_.PutRequest(std::move(req.value()));
+        continue;
+      }
+
+      requests.emplace_back(std::move(*req));
     }
 
-    requests.emplace_back(std::move(*req));
-  }
-
-  fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requests));
-  if (!result.ok()) {
-    zxlogf(ERROR, "Failed to QueueRequests %s", result.FormatDescription().c_str());
+    fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requests));
+    if (!result.ok()) {
+      zxlogf(ERROR, "Failed to QueueRequests %s", result.FormatDescription().c_str());
+    }
   }
 
   if (adb_binding_.has_value()) {
@@ -939,8 +1105,10 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
   awaiting_new_session_tx_ = false;
   SetState(State::kOnline);
 
-  SendQueued();
-  ReceiveQueued();
+  if (IsInternalEndpoints()) {
+    SendQueued();
+    ReceiveQueued();
+  }
   return zx::ok();
 }
 
@@ -1034,6 +1202,12 @@ void UsbAdbDevice::CheckUsbStopComplete() {
   const bool should_deconfigure_usb =
       (state_ == State::kStoppingForUnbind) || (post_stop_action == PostStopAction::kResetUsb);
 
+  if (adb_binding_.has_value() && IsPeerClosed(adb_channel_->borrow())) {
+    zxlogf(INFO, "Retiring peer-closed UsbAdbImpl binding on USB stop completion");
+    RecordEvent("adb_client_disconnected: unbind");
+    ResetAdbBinding();
+  }
+
   if (adb_binding_.has_value()) {
     auto result = fidl::WireSendEvent(*adb_binding_)->OnStatusChanged(fadb::StatusFlags(0));
     if (!result.ok()) {
@@ -1042,6 +1216,12 @@ void UsbAdbDevice::CheckUsbStopComplete() {
     if (should_deconfigure_usb) {
       ResetAdbBinding();
     }
+  }
+
+  // Disconnect caller-owned endpoints before replying to held `SetConfigured(false)` completers
+  // so `usb-peripheral` sees `DisconnectEndpoint` before tearing down endpoint allocations.
+  if (!adb_binding_.has_value()) {
+    DisconnectExternalEndpoints();
   }
 
   // Reply to held `SetConfigured(false)` completers BEFORE calling `Deconfigure()` and closing
@@ -1094,16 +1274,11 @@ void UsbAdbDevice::CheckUsbStopComplete() {
     }
   } else {
     SetState(State::kAwaitingUsbConnection);
-    if (post_stop_action == PostStopAction::kReconfigure) {
-      zxlogf(INFO, "Applying pending reconfiguration after stop complete");
-      if (zx::result<> result = EnableEndpoints(); result.is_error()) {
-        zxlogf(ERROR, "Failed to apply pending reconfiguration: %s", result.status_string());
-      }
-    }
   }
 
-  // Reply to `StopAdb()` and complete any queued `StartAdb()` only after `Deconfigure()` and
-  // `StartUsb()` have completed so the next session never connects while USB is resetting.
+  // Reply to `StopAdb()` and complete any queued `StartAdb()` before applying a pending
+  // reconfiguration so external endpoints are connected prior to `EnableEndpoints()` and the next
+  // session never connects while USB is resetting.
   while (!stop_completers_.empty()) {
     stop_completers_.back().Reply(zx::ok());
     stop_completers_.pop_back();
@@ -1112,6 +1287,13 @@ void UsbAdbDevice::CheckUsbStopComplete() {
     PendingStartAdb pending = std::move(*pending_start_adb_);
     pending_start_adb_.reset();
     CompleteStartAdb(std::move(pending));
+  }
+
+  if (!should_deconfigure_usb && post_stop_action == PostStopAction::kReconfigure) {
+    zxlogf(INFO, "Applying pending reconfiguration after stop complete");
+    if (zx::result<> result = EnableEndpoints(); result.is_error()) {
+      zxlogf(ERROR, "Failed to apply pending reconfiguration: %s", result.status_string());
+    }
   }
 }
 
@@ -1231,6 +1413,10 @@ zx::result<> UsbAdbDevice::Start(fdf::DriverContext context) {
     inspect_node_ = component_inspector_->root().CreateChild("usb-adb-function");
     constexpr size_t kEventCapacity = 64;
     function_inspect_.Init(inspect_node_, StateToString(state_), kEventCapacity);
+    bulk_out_ownership_prop_ = inspect_node_.CreateString(
+        "bulk_out_ownership", std::string(EndpointOwnershipToString(bulk_out_ownership_)));
+    bulk_in_ownership_prop_ = inspect_node_.CreateString(
+        "bulk_in_ownership", std::string(EndpointOwnershipToString(bulk_in_ownership_)));
     bulk_in_inspect_.Init(inspect_node_, "bulk_in", kEventCapacity);
     bulk_in_inspect_.SetPoolCountsCallback([this]() { return bulk_in_ep_.GetPoolCounts(); });
     bulk_out_inspect_.Init(inspect_node_, "bulk_out", kEventCapacity);
