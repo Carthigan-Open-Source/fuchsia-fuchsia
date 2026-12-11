@@ -5,33 +5,7 @@
 ###############################################################################
 # SOURCES
 ###############################################################################
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/crash_reports/info:info, //src/developer/forensics/feedback/annotations:annotations, //src/developer/forensics/feedback:constants migrate
-source_set("crash_register") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "crash_register.cc",
-    "crash_register.h",
-  ]
-
-  public_deps = [
-    ":annotation_map",
-    ":product",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//src/developer/forensics/crash_reports/info",
-    "//src/developer/forensics/feedback:constants",
-    "//src/developer/forensics/feedback/annotations",
-    "//src/developer/forensics/utils:errors",
-    "//third_party/rapidjson",
-  ]
-
-  deps = [
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/files",
-  ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //third_party/crashpad/src/util:net, //third_party/crashpad/src/util:util, //third_party/mini_chromium/src/base:base, //src/developer/forensics/crash_reports/info:info migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/crashpad/src/util:net, //src/developer/forensics/feedback_data:data_provider migrate
 source_set("crash_reporter") {
   visibility = [ "//src/developer/forensics/*" ]
 
@@ -76,7 +50,7 @@ source_set("crash_reporter") {
   ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //third_party/crashpad/src/util:net, //third_party/crashpad/src/util:util, //third_party/mini_chromium/src/base:base, //src/developer/forensics/feedback/annotations:annotations migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/crashpad/src/util:net migrate
 source_set("crash_server") {
   visibility = [ "//src/developer/forensics/*" ]
 
@@ -105,7 +79,7 @@ source_set("crash_server") {
   ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //third_party/crashpad/src/util:net, //third_party/crashpad/src/util:util, //third_party/mini_chromium/src/base:base, //src/developer/forensics/crash_reports/info:info migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/crashpad/src/util:net migrate
 source_set("queue") {
   visibility = [ "//src/developer/forensics/*" ]
 
@@ -135,106 +109,7 @@ source_set("queue") {
   ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/feedback/annotations:annotations, //src/developer/forensics/feedback_data:constants migrate
-source_set("report") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "report.cc",
-    "report.h",
-  ]
-
-  public_deps = [
-    ":annotation_map",
-    ":program_shortname",
-    ":report_id",
-    ":snapshot",
-    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/utils:sized_data",
-  ]
-
-  deps = [ "//src/developer/forensics/feedback_data:constants" ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/crash_reports/info:info, //src/developer/forensics/feedback/annotations:annotations, //src/developer/forensics/feedback:constants, //src/developer/forensics/feedback_data:constants migrate
-source_set("report_util") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "dart_module_parser.cc",
-    "dart_module_parser.h",
-    "report_util.cc",
-    "report_util.h",
-  ]
-
-  public_deps = [
-    ":crash_register",
-    ":product",
-    ":program_shortname",
-    ":report",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/lib/fit-promise",
-    "//src/developer/forensics/utils:errors",
-  ]
-
-  deps = [
-    ":annotation_map",
-    ":constants",
-    ":errors",
-    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/utils:regexp",
-    "//src/lib/files",
-    "//src/lib/fsl",
-    "//src/lib/fxl",
-    "//src/lib/uuid",
-    "//third_party/re2",
-  ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //third_party/crashpad/src/util:util, //third_party/mini_chromium/src/base:base migrate
-source_set("sized_data_reader") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "sized_data_reader.cc",
-    "sized_data_reader.h",
-  ]
-
-  public_deps = [
-    "//src/developer/forensics/utils:sized_data",
-    "//third_party/crashpad/src/util",
-    "//third_party/mini_chromium/src/base",
-  ]
-
-  deps = [ "//sdk/lib/syslog/cpp" ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/feedback/annotations:annotations, //src/developer/forensics/feedback_data:constants migrate
-source_set("snapshot") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "snapshot.cc",
-    "snapshot.h",
-  ]
-
-  public_deps = [
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//src/developer/forensics/feedback/annotations",
-    "//src/developer/forensics/utils:sized_data",
-  ]
-
-  deps = [
-    ":constants",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback_data:constants",
-  ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //third_party/crashpad/src/util:net, //third_party/crashpad/src/util:util, //third_party/mini_chromium/src/base:base, //src/developer/forensics/crash_reports/info:info migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //third_party/crashpad/src/util:net, //src/developer/forensics/feedback_data:data_provider migrate
 source_set("snapshot_collector") {
   visibility = [ "//src/developer/forensics/*" ]
 
@@ -263,46 +138,6 @@ source_set("snapshot_collector") {
     ":report_util",
     "//sdk/lib/syslog/cpp",
     "//src/lib/uuid",
-  ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/crash_reports/info:info, //src/developer/forensics/feedback/annotations:annotations, //src/developer/forensics/feedback:constants, //src/developer/forensics/feedback_data:constants migrate
-source_set("store") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "report_store.cc",
-    "report_store.h",
-    "report_store_metadata.cc",
-    "report_store_metadata.h",
-    "snapshot_persistence.cc",
-    "snapshot_persistence.h",
-    "snapshot_persistence_metadata.cc",
-    "snapshot_persistence_metadata.h",
-    "snapshot_store.cc",
-    "snapshot_store.h",
-  ]
-
-  public_deps = [
-    ":annotation_map",
-    ":item_location",
-    ":log_tags",
-    ":report",
-    ":report_id",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//src/developer/forensics/crash_reports/info",
-    "//src/developer/forensics/utils:storage_size",
-  ]
-
-  deps = [
-    ":constants",
-    ":report_util",
-    "//sdk/lib/fit",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback_data:constants",
-    "//src/lib/files",
-    "//src/lib/fxl",
-    "//third_party/rapidjson",
   ]
 }
 
@@ -355,6 +190,29 @@ source_set("constants") {
   public_deps = [
     "//src/developer/forensics/utils:storage_size",
     "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("crash_register") {
+  sources = [ "crash_register.cc" ]
+  public = [ "crash_register.h" ]
+  deps = [
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/files",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":annotation_map",
+    ":product",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//src/developer/forensics/crash_reports/info",
+    "//src/developer/forensics/feedback:constants",
+    "//src/developer/forensics/feedback/annotations",
+    "//src/developer/forensics/utils:errors",
+    "//third_party/rapidjson",
   ]
 }
 
@@ -438,8 +296,65 @@ source_set("program_shortname") {
   ]
 }
 
+source_set("report") {
+  sources = [ "report.cc" ]
+  public = [ "report.h" ]
+  deps = [ "//src/developer/forensics/feedback_data:constants" ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":annotation_map",
+    ":program_shortname",
+    ":report_id",
+    ":snapshot",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+    "//sdk/lib/fit-promise",
+    "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/utils:sized_data",
+  ]
+}
+
 source_set("report_id") {
   public = [ "report_id.h" ]
+}
+
+source_set("report_util") {
+  sources = [
+    "dart_module_parser.cc",
+    "report_util.cc",
+  ]
+  public = [
+    "dart_module_parser.h",
+    "report_util.h",
+  ]
+  deps = [
+    ":annotation_map",
+    ":constants",
+    ":errors",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/utils:regexp",
+    "//src/lib/files",
+    "//src/lib/fsl",
+    "//src/lib/fxl",
+    "//src/lib/uuid",
+    "//third_party/re2",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":crash_register",
+    ":product",
+    ":program_shortname",
+    ":report",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/lib/fit-promise",
+    "//src/developer/forensics/utils:errors",
+  ]
 }
 
 source_set("reporting_policy_watcher") {
@@ -457,5 +372,80 @@ source_set("reporting_policy_watcher") {
     "//sdk/lib/sys/cpp",
     "//src/lib/backoff",
     "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("sized_data_reader") {
+  sources = [ "sized_data_reader.cc" ]
+  public = [ "sized_data_reader.h" ]
+  deps = [ "//sdk/lib/syslog/cpp" ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    "//src/developer/forensics/utils:sized_data",
+    "//third_party/crashpad/src/util",
+    "//third_party/mini_chromium/src/base",
+  ]
+}
+
+source_set("snapshot") {
+  sources = [ "snapshot.cc" ]
+  public = [ "snapshot.h" ]
+  deps = [
+    ":constants",
+    "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/feedback_data:constants",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//src/developer/forensics/feedback/annotations",
+    "//src/developer/forensics/utils:sized_data",
+  ]
+}
+
+source_set("store") {
+  sources = [
+    "report_store.cc",
+    "report_store_metadata.cc",
+    "snapshot_persistence.cc",
+    "snapshot_persistence_metadata.cc",
+    "snapshot_store.cc",
+  ]
+  public = [
+    "report_store.h",
+    "report_store_metadata.h",
+    "snapshot_persistence.h",
+    "snapshot_persistence_metadata.h",
+    "snapshot_store.h",
+  ]
+  deps = [
+    ":constants",
+    ":report_util",
+    "//sdk/lib/fit",
+    "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/feedback_data:constants",
+    "//src/lib/files",
+    "//src/lib/fxl",
+    "//third_party/rapidjson",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":annotation_map",
+    ":item_location",
+    ":log_tags",
+    ":report",
+    ":report_id",
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//src/developer/forensics/crash_reports/info",
+    "//src/developer/forensics/utils:storage_size",
   ]
 }
