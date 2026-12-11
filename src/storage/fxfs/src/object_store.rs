@@ -162,7 +162,7 @@ pub struct StoreInfoV52 {
     /// then get committed in an arbitrary order (or not at all).
     last_object_id: LastObjectIdInfo,
 
-    /// Object ids for layers.  TODO(https://fxbug.dev/294067968): need a layer of indirection here
+    /// Object ids for layers.  TODO(https://fxbug.dev/294077471): need a layer of indirection here
     /// so we can support snapshots.
     pub layers: Vec<u64>,
 
