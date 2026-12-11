@@ -184,7 +184,9 @@ impl NetdeviceWorker {
             tcp_gso_enabled: _,
         } = &ctx.bindings_ctx().config;
         let watch_rx_leases = *suspend_enabled;
-        let enabled_gro_protocols = GroTransportProtocolConfig { tcp: *tcp_gro_enabled };
+        // TODO(https://fxbug.dev/555942793): Support configuring UDP GRO.
+        let enabled_gro_protocols =
+            GroTransportProtocolConfig { tcp: *tcp_gro_enabled, udp: false };
         let (session, task) = device
             .new_session_with_derivable_config(
                 "netstack3",

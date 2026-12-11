@@ -685,8 +685,12 @@ fn gro_then_gso_is_identity<I: GsoIpExt>() {
                     })
                     .collect();
 
-                let mut gro =
-                    storage.coalesce(items.into_iter(), GroTransportProtocolConfig { tcp: true }, &counters);
+                let mut gro = storage.coalesce(
+                    items.into_iter(),
+                    // TODO(https://fxbug.dev/555942793): Run this test against UDP as well.
+                    GroTransportProtocolConfig { tcp: true, udp: false },
+                    &counters,
+                );
                 while let Some(mut item) = gro.next() {
                     let frame = item.buffers.slice_mut().to_vec();
                     let packets = match item.gso_info {
