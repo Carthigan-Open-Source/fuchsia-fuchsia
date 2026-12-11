@@ -99,6 +99,13 @@
 //!    - Applies the batch to the current mutable layer, seals the layer, and calls
 //!      [`FifoReader::commit_batch`]. Entries committed after the linearization point observed
 //!      the incremented `layer_seq` and will be drained into the new layer.
+//!
+//! # Formal Model
+//!
+//! A best-effort standalone TLA+ design model of this protocol (honest safety/liveness and
+//! adversarial shared-VMO peer containment) lives in `formal/TransactionFifo.tla`. See
+//! `formal/README.md` for the Rust-to-TLA+ mapping table and optional instructions for running TLC
+//! locally.
 
 mod errors;
 mod header;
