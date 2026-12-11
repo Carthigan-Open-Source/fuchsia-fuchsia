@@ -160,6 +160,7 @@ source_set("fake_block_server_cc") {
     "//src/developer/adb/bin/adb-reboot:*",
     "//src/firmware/lib/fastboot/test:*",
     "//src/firmware/paver/test:*",
+    "//src/storage/bin/dd:*",
     "//src/storage/fvm:*",
     "//src/storage/lib/fs_management/cpp:*",
   ]
