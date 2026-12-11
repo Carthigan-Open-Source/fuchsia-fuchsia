@@ -94,6 +94,73 @@ std::string ReadBuildId(zxdump::Process& process, const zxdump::ElfIdentity& ide
   return BuildIdToHex(**bytes);
 }
 
+// TODO(https://fxbug.dev/595498138): Remove this loader-side filter once debug_agent and
+// zxdump_collector verify PT_LOAD segments against ZX_INFO_PROCESS_MAPS and exclude non-executable
+// raw ELF file mappings from live module lists and zxdump memory.
+//
+// Returns false when |phdrs_buffer| declares an executable PT_LOAD segment, yet no mapping in
+// |maps| covering that segment's loaded virtual address has ZX_VM_PERM_EXECUTE.
+//
+// This filters out raw read-only file mappings of an executable or shared library that happen to
+// start with an ELF header. In practice, this occurs in two common cases:
+//   1. Panicking Fuchsia Rust binaries: Rust's libstd panic backtrace handler (`library/backtrace`)
+//      calls `mmap(..., PROT_READ, ...)` on `std::env::current_exe()` to symbolize frames and keeps
+//      the mapping cached until `abort()`, leaving a second non-executable copy of the main ELF in
+//      the crash dump.
+//   2. Starnix/Android processes: processes such as `system_server` and `starnix_mlock_pins` map
+//      `.oat`/`.odex` ELF files read-only alongside their loaded executable copies.
+//
+// Reporting both mappings with the same build ID breaks symbol resolution in zxdb:
+// `ProcessSymbols::GetLoadedForModuleSymbols()` scans `modules_` in ascending base-address order
+// and returns the lowest-address match. Whenever ASLR places the raw read-only copy below the
+// loaded executable, zxdb resolves DWARF location lists against the wrong load address and reports
+// frame locals as `<Unavailable>`.
+bool HasExecutableLoadMapping(std::span<const zx_info_maps_t> maps, const zx_info_maps_t& elf_map,
+                              const zxdump::AnyElfPhdrsBuffer& phdrs_buffer, uint64_t page_size) {
+  const uint64_t page_mask =
+      (page_size > 1 && (page_size & (page_size - 1)) == 0) ? ~(page_size - 1) : ~uint64_t{0};
+  return std::visit(
+      [&](const auto& buffer) -> bool {
+        std::optional<uint64_t> first_load_vaddr;
+        bool has_exec_phdr = false;
+        for (const auto& phdr : *buffer) {
+          using Phdr = std::decay_t<decltype(phdr)>;
+          if (phdr.type != elfldltl::ElfPhdrType::kLoad) {
+            continue;
+          }
+          const uint64_t vaddr = phdr.vaddr;
+          if (!first_load_vaddr) {
+            first_load_vaddr = vaddr & page_mask;
+          }
+          if ((phdr.flags & Phdr::kExecute) == 0) {
+            continue;
+          }
+          has_exec_phdr = true;
+          if (vaddr < *first_load_vaddr) {
+            continue;
+          }
+          const uint64_t offset = vaddr - *first_load_vaddr;
+          if (offset > UINT64_MAX - elf_map.base) {
+            continue;
+          }
+          const uint64_t exec_addr = elf_map.base + offset;
+          for (const zx_info_maps_t& candidate : maps) {
+            if (candidate.type != ZX_INFO_MAPS_TYPE_MAPPING) {
+              continue;
+            }
+            if (exec_addr >= candidate.base && exec_addr - candidate.base < candidate.size) {
+              if ((candidate.u.mapping.mmu_flags & ZX_VM_PERM_EXECUTE) != 0) {
+                return true;
+              }
+              break;
+            }
+          }
+        }
+        return !has_exec_phdr;
+      },
+      phdrs_buffer);
+}
+
 std::vector<debug_ipc::Module> FindModules(zxdump::Process& process) {
   std::vector<debug_ipc::Module> modules;
   auto maps = process.get_info<ZX_INFO_PROCESS_MAPS>();
@@ -114,6 +181,9 @@ std::vector<debug_ipc::Module> FindModules(zxdump::Process& process) {
     }
     auto phdrs = zxdump::DetectElf(process, map);
     if (phdrs.is_error() || phdrs->empty()) {
+      continue;
+    }
+    if (!HasExecutableLoadMapping(*maps, map, *phdrs, process.dump_page_size())) {
       continue;
     }
     auto identity = zxdump::DetectElfIdentity(process, map, *phdrs);
