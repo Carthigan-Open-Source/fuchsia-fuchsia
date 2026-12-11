@@ -39,6 +39,7 @@ cc_test_executable("dma-buffer-test-bin") {
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
   ]
+  deps += [ "//src/sys/test_runners/gtest:death_test" ]
   testonly = true
   emit_tool_path = false
 }

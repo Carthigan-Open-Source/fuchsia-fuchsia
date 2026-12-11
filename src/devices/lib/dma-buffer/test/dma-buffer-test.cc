@@ -8,6 +8,7 @@
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -610,6 +611,89 @@ INSTANTIATE_TEST_SUITE_P(PhysIterTest, Parameterized, kCases,
                            test_name << info.index << "_" << info.param.test_desc;
                            return test_name.str();
                          });
+
+TEST(PhysIterTest, ExactMaxPaddrAndUnusedTrailingChunk) {
+  constexpr zx_paddr_t kMaxPaddr = std::numeric_limits<zx_paddr_t>::max();
+
+  {
+    const zx_paddr_t chunks[] = {kPageSize, kMaxPaddr - 100};
+    PhysIter phys_iter{chunks,        std::size(chunks), kPageSize, 0, kPageSize + 100, UINT64_MAX,
+                       /*merge=*/true};
+    auto itr = phys_iter.begin();
+    ASSERT_NE(itr, phys_iter.end());
+    EXPECT_EQ(*itr, std::make_pair(zx_paddr_t{kPageSize}, kPageSize));
+    ++itr;
+    ASSERT_NE(itr, phys_iter.end());
+    EXPECT_EQ(*itr, std::make_pair(kMaxPaddr - 100, size_t{100}));
+    ++itr;
+    EXPECT_EQ(itr, phys_iter.end());
+  }
+
+  {
+    const zx_paddr_t chunks[] = {kPageSize, kMaxPaddr};
+    PhysIter phys_iter{chunks,        std::size(chunks), kPageSize, 0, kPageSize, UINT64_MAX,
+                       /*merge=*/true};
+    auto itr = phys_iter.begin();
+    ASSERT_NE(itr, phys_iter.end());
+    EXPECT_EQ(*itr, std::make_pair(zx_paddr_t{kPageSize}, kPageSize));
+    ++itr;
+    EXPECT_EQ(itr, phys_iter.end());
+  }
+}
+
+TEST(PhysIterDeathTest, OutOfBoundsMultiChunkBufLength) {
+  const zx_paddr_t chunks[] = {kPageSize, 2 * kPageSize};
+  ASSERT_DEATH(
+      (PhysIter{chunks, std::size(chunks), kPageSize, 0, 2 * kPageSize + 1, UINT64_MAX, false}),
+      "buf_length exceeds chunk_list capacity");
+  ASSERT_DEATH(
+      (PhysIter{chunks, std::size(chunks), kPageSize, 0, 2 * kPageSize + 1, UINT64_MAX, true}),
+      "buf_length exceeds chunk_list capacity");
+}
+
+TEST(PhysIterDeathTest, OutOfBoundsMultiChunkWithOffset) {
+  const zx_paddr_t chunks[] = {kPageSize, 2 * kPageSize, 3 * kPageSize};
+  ASSERT_DEATH((PhysIter{chunks, std::size(chunks), kPageSize, kPageSize - 5, 2 * kPageSize + 6,
+                         UINT64_MAX, true}),
+               "buf_length exceeds chunk_list capacity");
+}
+
+TEST(PhysIterDeathTest, VmoOffsetPlusBufLengthOverflow) {
+  const zx_paddr_t chunks[] = {kPageSize};
+  ASSERT_DEATH((PhysIter{chunks, std::size(chunks), kPageSize, 16,
+                         std::numeric_limits<size_t>::max(), UINT64_MAX, false}),
+               "vmo_offset \\+ buf_length overflow");
+}
+
+TEST(PhysIterDeathTest, SingleChunkPaddrOverflow) {
+  constexpr zx_paddr_t kMaxPaddr = std::numeric_limits<zx_paddr_t>::max();
+  {
+    const zx_paddr_t chunks[] = {kMaxPaddr - 3};
+    ASSERT_DEATH((PhysIter{chunks, std::size(chunks), kPageSize, 8, 8, UINT64_MAX, false}),
+                 "physical address range overflow");
+  }
+  {
+    const zx_paddr_t chunks[] = {kMaxPaddr - 15};
+    ASSERT_DEATH((PhysIter{chunks, std::size(chunks), kPageSize, 0, 32, UINT64_MAX, false}),
+                 "physical address range overflow");
+  }
+}
+
+TEST(PhysIterDeathTest, MultiChunkPaddrOverflow) {
+  constexpr zx_paddr_t kMaxPaddr = std::numeric_limits<zx_paddr_t>::max();
+  {
+    const zx_paddr_t chunks[] = {kMaxPaddr - 100, kPageSize};
+    ASSERT_DEATH(
+        (PhysIter{chunks, std::size(chunks), kPageSize, 0, 2 * kPageSize, UINT64_MAX, true}),
+        "chunk physical address range overflow");
+  }
+  {
+    const zx_paddr_t chunks[] = {kPageSize, kMaxPaddr - 100};
+    ASSERT_DEATH(
+        (PhysIter{chunks, std::size(chunks), kPageSize, 0, kPageSize + 101, UINT64_MAX, true}),
+        "chunk physical address range overflow");
+  }
+}
 
 TEST(DmaBufferTests, ReadWriteAndCacheOperations) {
   std::unique_ptr<ContiguousBuffer> buffer;
