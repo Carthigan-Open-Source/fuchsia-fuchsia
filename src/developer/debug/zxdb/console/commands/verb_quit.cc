@@ -55,8 +55,9 @@ void RunVerbQuit(const Command& cmd, fxl::RefPtr<CommandContext> cmd_context) {
       running_processes++;
   }
 
-  if (running_processes == 0) {
-    // Nothing running, quit immediately.
+  if (running_processes == 0 || cmd_context->GetConsoleContext()->session()->is_dump()) {
+    // Nothing running, quit immediately. The processes of a dump never run, and quitting does not
+    // change the dump, so there is nothing to confirm.
     cmd_context->console()->Quit();
     return;
   }

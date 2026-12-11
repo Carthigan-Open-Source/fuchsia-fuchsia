@@ -54,6 +54,7 @@ class SessionConnected final : public AnalyticsEvent {
     kRemoteAgent,  // Connected to a remote DebugAgent.
     kLocalAgent,   // Connected to a local DebugAgent.
     kMinidump,     // Connected to MinidumpRemoteAPI.
+    kZxdump,       // Connected to ZxdumpRemoteAPI.
   };
 
   void SetRemoteType(RemoteType type);

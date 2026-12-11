@@ -62,6 +62,9 @@ void SessionConnected::SetRemoteType(SessionConnected::RemoteType type) {
     case RemoteType::kMinidump:
       remote_type_string = "minidump";
       break;
+    case RemoteType::kZxdump:
+      remote_type_string = "zxdump";
+      break;
   }
 
   SetParameter("remote_type", remote_type_string);

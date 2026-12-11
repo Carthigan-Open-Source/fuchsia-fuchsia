@@ -286,5 +286,29 @@ TEST_F(DapAnalyticsReporterTest, ReportDapEventSummarySkipsEmptyReports) {
   EXPECT_EQ(observed[0].TotalCount(), 3);
 }
 
+TEST_F(AnalyticsEventTest, SessionConnectedRemoteType) {
+  struct Case {
+    SessionConnected::RemoteType type;
+    const char* expected;
+  };
+  const Case kCases[] = {
+      {.type = SessionConnected::RemoteType::kRemoteAgent, .expected = "remote agent"},
+      {.type = SessionConnected::RemoteType::kLocalAgent, .expected = "local agent"},
+      {.type = SessionConnected::RemoteType::kMinidump, .expected = "minidump"},
+      {.type = SessionConnected::RemoteType::kZxdump, .expected = "zxdump"},
+  };
+
+  for (const auto& c : kCases) {
+    SessionConnected event("1234");
+    event.SetRemoteType(c.type);
+
+    ASSERT_TRUE(event.parameters_opt());
+    auto parameters = *event.parameters_opt();
+    auto found = parameters.find("remote_type");
+    ASSERT_NE(found, parameters.end());
+    EXPECT_EQ(std::get<std::string>(found->second), c.expected);
+  }
+}
+
 }  // namespace
 }  // namespace zxdb

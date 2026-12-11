@@ -43,7 +43,7 @@ class AnalyticsReporter {
 
   void ReportInvoked() const;
   void ReportSessionStarted() const;
-  void ReportSessionConnected(bool is_minidump, bool local_agent) const;
+  void ReportSessionConnected(SessionConnected::RemoteType remote_type) const;
   void ReportSessionEnded() const;
   void ReportCommand(const CommandReport& report) const;
   void ReportConsoleType(ConsoleType::Type type) const;

@@ -619,7 +619,7 @@ void ThreadImpl::UnwindWithRegisters(const unwinder::Registers& regs,
               bool should_fallback =
                   unwinder_frames.empty() ||
                   (!options.forced_unwinder && unwinder_frames.back().error.has_err()) ||
-                  (options.forced_unwinder && !weak_this->session()->is_minidump() &&
+                  (options.forced_unwinder && !weak_this->session()->is_dump() &&
                    unwinder_frames.size() == 1 && unwinder_frames.back().error.has_err());
               if (should_fallback) {
                 weak_this->SyncFramesFromTarget(options, std::move(cb));

@@ -56,7 +56,7 @@ Err MinidumpTest::TryOpen(const std::string& filename) {
   Err err;
   auto path = (data_dir / filename).string();
 
-  session().OpenMinidump(path, [&err](const Err& got) { err = got; });
+  session().OpenDump(path, [&err](const Err& got) { err = got; });
 
   loop().RunUntilNoTasks();
 
@@ -111,6 +111,7 @@ TEST_F(MinidumpTest, Load) {
   EXPECT_ZXDB_SUCCESS(TryOpen("test_example_minidump.dmp"));
 
   EXPECT_NE(nullptr, session().system().ProcessFromKoid(kTestExampleMinidumpKOID));
+  EXPECT_EQ(SessionConnected::RemoteType::kMinidump, session().GetAnalyticsRemoteType());
 }
 
 TEST_F(MinidumpTest, ProcessTreeRecord) {

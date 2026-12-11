@@ -46,6 +46,7 @@ class TargetObserver;
 class ThreadImpl;
 class ThreadObserver;
 class Tracepoint;
+class ZxdumpRemoteAPI;
 
 enum class SessionConnectionType : uint32_t {
   kNetwork = 1,
@@ -108,9 +109,15 @@ class Session : public SettingStoreObserver {
     process_observers_.RemoveObserver(observer);
   }
 
-  // Returns information about whether this session is connected to a minidump instead of a live
+  // Returns information about whether this session is connected to a dump file instead of a live
   // system.
-  bool is_minidump() const { return is_minidump_; }
+  bool is_dump() const { return dump_type_ != DumpType::kNone; }
+
+  // Returns true when the open dump is a Zircon core dump (zxdump), served by ZxdumpRemoteAPI.
+  bool is_zxdump() const { return dump_type_ == DumpType::kZxdump; }
+
+  // The remote type that the SessionConnected analytics event reports for this session.
+  SessionConnected::RemoteType GetAnalyticsRemoteType() const;
 
   // Notification about the stream.
   void OnStreamReadable();
@@ -126,7 +133,7 @@ class Session : public SettingStoreObserver {
   Err last_connection_error() const { return last_connection_error_; }
 
   // Information about the current connection.
-  const std::string minidump_path() const { return minidump_path_; }
+  std::string dump_path() const { return dump_path_; }
   const std::string connected_host() const { return connected_info_.host; }
   uint16_t connected_port() const { return connected_info_.port; }
 
@@ -142,9 +149,13 @@ class Session : public SettingStoreObserver {
   // callback will still be issued but will indicate failure.
   Err Disconnect();
 
-  // Open a minidump instead of connecting to a running system. The callback will be issued with an
+  // Open a dump file instead of connecting to a running system. The callback will be issued with an
   // error if the file cannot be opened or if there is already a connection.
-  void OpenMinidump(const std::string& path, fit::callback<void(const Err&)> callback);
+  //
+  // Zircon core dumps (zxdump process dumps and job archives, compressed with zstd or not) open
+  // with ZxdumpRemoteAPI. A single-process zxdump attaches its process. A job archive attaches
+  // none. Other files open with MinidumpRemoteAPI, which attaches the dumped process.
+  void OpenDump(const std::string& path, fit::callback<void(const Err&)> callback);
 
   // Frees all connection-related data. A helper for different modes of cleanup. Returns true if
   // there was a connection to clear.
@@ -277,6 +288,13 @@ class Session : public SettingStoreObserver {
   // known. Handles saving the relevant information on the reply, and then calls the callback.
   void SendLocalHello(fit::callback<void(const Err&)> cb);
 
+  // The zxdump part of OpenDump. The caller already checked ConnectCanProceed.
+  void OpenZxdump(const std::string& path, fit::callback<void(const Err&)> callback);
+
+  // Installs an opened zxdump backend and attaches the default process.
+  void FinishOpenZxdump(std::unique_ptr<ZxdumpRemoteAPI> zxdump_remote_api, const std::string& path,
+                        fit::callback<void(const Err&)> callback);
+
   // Saves any information from the "hello" reply.
   Err HandleHelloReply(const debug_ipc::HelloReply& reply);
 
@@ -294,8 +312,14 @@ class Session : public SettingStoreObserver {
   Err WriteCoreDataToFile(const std::filesystem::path& path,
                           const std::vector<uint8_t>& minidump_data);
 
-  // Whether we have opened a core dump. Makes much of the connection-related stuff obsolete.
-  bool is_minidump_ = false;
+  // The format of the opened dump file. A dump makes much of the connection-related stuff
+  // obsolete.
+  enum class DumpType : uint8_t {
+    kNone,      // No dump: a live connection or none.
+    kMinidump,  // A Crashpad minidump, served by MinidumpRemoteAPI.
+    kZxdump,    // A Zircon core dump, served by ZxdumpRemoteAPI.
+  };
+  DumpType dump_type_ = DumpType::kNone;
 
   // Whether to automatically attach to processes found in Process Limbo upon a
   // successful connection.
@@ -334,7 +358,7 @@ class Session : public SettingStoreObserver {
   std::unique_ptr<debug::BufferedFD> connection_storage_;
 
   // Stores what the session is currently connected to.
-  std::string minidump_path_;
+  std::string dump_path_;
   SessionConnectionInfo connected_info_;
 
   // When a connection has been requested but is being connected on the background thread, this will
