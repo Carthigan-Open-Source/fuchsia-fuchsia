@@ -37,7 +37,8 @@ follow these guidelines:
 
 Keep the body concise. Typically start with a brief summary of the resulting
 behavior and its purpose, optionally followed by short paragraphs for
-non-obvious rationale, trade-offs, or caveats.
+non-obvious rationale, trade-offs, or caveats (or a brief bulleted list when
+a change covers several distinct behaviors or edge cases).
 
 When writing the body:
 
