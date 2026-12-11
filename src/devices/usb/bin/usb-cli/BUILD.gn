@@ -48,18 +48,16 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 rustc_binary("bin") {
   sources = [
     "src/config.rs",
-    "src/health.rs",
     "src/inspect.rs",
     "src/main.rs",
   ]
   output_name = "usb-cli"
   edition = "2024"
   deps = [
-    "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust",
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_rust",
-    "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust",
     "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust",
     "//sdk/rust/zx",
+    "//src/devices/usb/lib/usb-diagnostics",
     "//src/devices/usb/lib/usb-peripheral-descriptors",
     "//src/lib/diagnostics/reader/rust:lib",
     "//src/lib/fidl/rust/fidl",
@@ -67,7 +65,6 @@ rustc_binary("bin") {
     "//src/lib/fuchsia-component",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:argh",
-    "//third_party/rust_crates:chrono",
     "//third_party/rust_crates:serde",
     "//third_party/rust_crates:serde_json",
   ]
@@ -76,17 +73,15 @@ if (is_fuchsia) {
   rustc_test("bin_test") {
     sources = [
       "src/config.rs",
-      "src/health.rs",
       "src/inspect.rs",
       "src/main.rs",
     ]
     edition = "2024"
     deps = [
-             "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust",
              "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_rust",
-             "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust",
              "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust",
              "//sdk/rust/zx",
+             "//src/devices/usb/lib/usb-diagnostics",
              "//src/devices/usb/lib/usb-peripheral-descriptors",
              "//src/lib/diagnostics/reader/rust:lib",
              "//src/lib/fidl/rust/fidl",
@@ -94,7 +89,6 @@ if (is_fuchsia) {
              "//src/lib/fuchsia-component",
              "//third_party/rust_crates:anyhow",
              "//third_party/rust_crates:argh",
-             "//third_party/rust_crates:chrono",
              "//third_party/rust_crates:serde",
              "//third_party/rust_crates:serde_json",
            ] +

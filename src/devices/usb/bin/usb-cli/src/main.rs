@@ -8,7 +8,6 @@ use fidl::endpoints::DiscoverableProtocolMarker;
 use fidl_fuchsia_usb_policy as usb_policy;
 
 mod config;
-mod health;
 mod inspect;
 
 #[derive(FromArgs, PartialEq, Debug)]
@@ -248,14 +247,19 @@ async fn get_health_report() -> Result<usb_policy::HealthReport, Error> {
         .map_err(|e| anyhow::format_err!("Failed to get report (zx status): {e:?}"))
 }
 
+fn format_health_report(report: &usb_policy::HealthReport, verbose: bool) -> String {
+    let report = usb_diagnostics::health_report_from_fidl(report);
+    if verbose {
+        usb_diagnostics::format_verbose(&report)
+    } else {
+        usb_diagnostics::format_dashboard(&report)
+    }
+}
+
 async fn run_health(args: HealthArgs) -> Result<(), Error> {
     match get_health_report().await {
         Ok(report) => {
-            if args.verbose {
-                println!("{}", health::format_verbose(&report));
-            } else {
-                println!("{}", health::format_dashboard(&report));
-            }
+            println!("{}", format_health_report(&report, args.verbose));
             Ok(())
         }
         Err(e) => {
@@ -273,11 +277,7 @@ async fn run_health(args: HealthArgs) -> Result<(), Error> {
 async fn run_diagnostics(verbose: bool) -> Result<(), Error> {
     match get_health_report().await {
         Ok(report) => {
-            if verbose {
-                println!("{}", health::format_verbose(&report));
-            } else {
-                println!("{}", health::format_dashboard(&report));
-            }
+            println!("{}", format_health_report(&report, verbose));
         }
         Err(_) => {
             println!("USB Policy Health service not available (skipping).");
@@ -867,5 +867,33 @@ mod tests {
                 subcommand: SubCommand::SetConfig(SetConfigArgs { config: json_input.to_string() }),
             }
         );
+    }
+
+    #[fuchsia::test]
+    fn test_format_health_report_from_native_fidl() {
+        let report = usb_policy::HealthReport {
+            ports: Some(vec![usb_policy::PortHealth {
+                cable_status: Some(usb_policy::CableStatus::Connected),
+                ..Default::default()
+            }]),
+            controllers: Some(vec![usb_policy::ControllerHealth {
+                details: Some(usb_policy::ControllerDetails::Xhci(usb_policy::XhciHealth {
+                    status: Some(usb_policy::FunctionStatus::Connected),
+                    hci_version: Some(0x0110),
+                    max_ports: Some(2),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+
+        let dash = format_health_report(&report, false);
+        assert!(dash.contains("  Cable:            Connected (VBUS present)\n"));
+        assert!(dash.contains("  xHCI Host:        xHCI 1.10, 2 ports\n"));
+
+        let verb = format_health_report(&report, true);
+        assert!(verb.contains("► xHCI Host Controller Subsystem"));
+        assert!(verb.contains("• HCI Version:       0x0110 (xHCI 1.10)"));
     }
 }
