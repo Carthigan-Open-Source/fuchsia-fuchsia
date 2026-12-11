@@ -11,7 +11,10 @@
 #include <lib/fit/function.h>
 #include <lib/fzl/vmo-mapper.h>
 
+#include <algorithm>
+#include <span>
 #include <thread>
+#include <utility>
 #include <variant>
 
 #include <fbl/array.h>
@@ -25,6 +28,10 @@ namespace {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 constexpr uint8_t kBlockSize = 5;
+constexpr uint8_t kBulkInAddr =
+    static_cast<uint8_t>(fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn) | 1u);
+constexpr uint8_t kBulkOutAddr =
+    static_cast<uint8_t>(fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut) | 2u);
 
 // Mock device based on code from ums-function.c
 
@@ -32,35 +39,69 @@ using usb_descriptor = std::variant<usb_interface_descriptor_t, usb_endpoint_des
 
 const usb_descriptor kDescriptors[] = {
     // Interface descriptor
-    usb_interface_descriptor_t{sizeof(usb_descriptor),
-                               fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface), 0, 0, 2,
-                               8, 7, 0x50, 0},
+    usb_interface_descriptor_t{
+        .b_length = sizeof(usb_descriptor),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 7,
+        .b_interface_protocol = 0x50,
+        .i_interface = 0,
+    },
     // IN endpoint
-    usb_endpoint_descriptor_t{sizeof(usb_descriptor),
-                              fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-                              fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
-                              fidl::ToUnderlying(fdescriptor::EndpointType::kBulk), 64, 0},
+    usb_endpoint_descriptor_t{
+        .b_length = sizeof(usb_descriptor),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = kBulkInAddr,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 64,
+        .b_interval = 0,
+    },
     // OUT endpoint
-    usb_endpoint_descriptor_t{sizeof(usb_descriptor),
-                              fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-                              fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),
-                              fidl::ToUnderlying(fdescriptor::EndpointType::kBulk), 64, 0}};
+    usb_endpoint_descriptor_t{
+        .b_length = sizeof(usb_descriptor),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = kBulkOutAddr,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 64,
+        .b_interval = 0,
+    },
+};
 
 const usb_descriptor kDescriptorsInterface1[] = {
     // Interface descriptor
-    usb_interface_descriptor_t{sizeof(usb_descriptor),
-                               fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface), 1, 0, 2,
-                               8, 7, 0x50, 0},
+    usb_interface_descriptor_t{
+        .b_length = sizeof(usb_descriptor),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 7,
+        .b_interface_protocol = 0x50,
+        .i_interface = 0,
+    },
     // IN endpoint
-    usb_endpoint_descriptor_t{sizeof(usb_descriptor),
-                              fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-                              fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn),
-                              fidl::ToUnderlying(fdescriptor::EndpointType::kBulk), 64, 0},
+    usb_endpoint_descriptor_t{
+        .b_length = sizeof(usb_descriptor),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = kBulkInAddr,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 64,
+        .b_interval = 0,
+    },
     // OUT endpoint
-    usb_endpoint_descriptor_t{sizeof(usb_descriptor),
-                              fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-                              fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut),
-                              fidl::ToUnderlying(fdescriptor::EndpointType::kBulk), 64, 0}};
+    usb_endpoint_descriptor_t{
+        .b_length = sizeof(usb_descriptor),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = kBulkOutAddr,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 64,
+        .b_interval = 0,
+    },
+};
 
 struct Packet;
 struct Packet : fbl::DoublyLinkedListable<fbl::RefPtr<Packet>>, fbl::RefCounted<Packet> {
@@ -108,6 +149,11 @@ enum ErrorInjection {
 
 constexpr auto kInitialTagValue = 8;
 
+struct TransferResult {
+  zx_status_t status = ZX_OK;
+  size_t actual = 0;
+};
+
 struct Context {
   fbl::DoublyLinkedList<fbl::RefPtr<Packet>> pending_packets;
   ums_csw_t csw;
@@ -121,10 +167,287 @@ struct Context {
   ErrorInjection failure_mode;
   fbl::RefPtr<Packet> last_transfer;
   uint32_t tag = kInitialTagValue;
-  fit::function<void(usb_request_t*)> on_request_queue;
+  fit::function<void()> on_request_queue;
   fit::function<void(const ums_cbw_t&)> on_cbw;
   std::optional<uint8_t> tur_csw_status;
   uint16_t last_get_max_lun_index = 0;
+
+  TransferResult HandleBulkIn(size_t max_len,
+                              fit::inline_function<void(const void*, size_t)> write_data) {
+    if (on_request_queue) {
+      on_request_queue();
+    }
+    if (pending_packets.is_empty()) {
+      return {.status = ZX_OK, .actual = 0};
+    }
+    auto packet = pending_packets.pop_front();
+    if (packet->stall) {
+      return {.status = ZX_ERR_IO_REFUSED, .actual = 0};
+    }
+    const size_t len = std::min(max_len, packet->data.size());
+    write_data(packet->data.data(), len);
+    return {.status = ZX_OK, .actual = len};
+  }
+
+  TransferResult HandleBulkOut(std::span<const uint8_t> in_data) {
+    if (on_request_queue) {
+      on_request_queue();
+    }
+    if (pending_write) {
+      ZX_ASSERT(in_data.size() >= pending_write);
+      memcpy(last_transfer->data.data(), in_data.data(), pending_write);
+      const size_t actual = pending_write;
+      pending_write = 0;
+      return {.status = ZX_OK, .actual = actual};
+    }
+    if (in_data.size() < sizeof(uint32_t)) {
+      csw.bmCSWStatus = CSW_FAILED;
+      return {.status = ZX_ERR_IO, .actual = 0};
+    }
+    uint32_t header;
+    memcpy(&header, in_data.data(), sizeof(header));
+    header = le32toh(header);
+    switch (header) {
+      case CBW_SIGNATURE: {
+        if (in_data.size() < sizeof(ums_cbw_t)) {
+          csw.bmCSWStatus = CSW_FAILED;
+          return {.status = ZX_ERR_IO, .actual = 0};
+        }
+        ums_cbw_t cbw;
+        memcpy(&cbw, in_data.data(), sizeof(cbw));
+        if (on_cbw) {
+          on_cbw(cbw);
+        }
+        if (cbw.bCBWLUN > 3) {
+          return {.status = ZX_OK, .actual = in_data.size()};
+        }
+        auto enqueue_csw = [&](uint8_t status) {
+          fbl::Array<unsigned char> csw_buf(new unsigned char[sizeof(ums_csw_t)],
+                                            sizeof(ums_csw_t));
+          csw.dCSWDataResidue = 0;
+          csw.dCSWTag = tag++;
+          csw.bmCSWStatus = status;
+          memcpy(csw_buf.data(), &csw, sizeof(csw));
+          pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw_buf)));
+        };
+        auto data_transfer = [&] {
+          if ((transfer_offset == cbw.bCBWLUN) &&
+              (transfer_blocks == (cbw.bCBWLUN + 1ULL) * 65534ULL)) {
+            auto opcode = static_cast<scsi::Opcode>(cbw.CBWCB[0]);
+            size_t transfer_length = transfer_blocks * kBlockSize;
+            fbl::Array<unsigned char> transfer(new unsigned char[transfer_length](),
+                                               transfer_length);
+            last_transfer = fbl::MakeRefCounted<Packet>(std::move(transfer));
+            transfer_lun = cbw.bCBWLUN;
+            if ((opcode == scsi::Opcode::READ_10) || (opcode == scsi::Opcode::READ_12) ||
+                (opcode == scsi::Opcode::READ_16)) {
+              // Push reply
+              pending_packets.push_back(last_transfer);
+            } else if ((opcode == scsi::Opcode::WRITE_10) || (opcode == scsi::Opcode::WRITE_12) ||
+                       (opcode == scsi::Opcode::WRITE_16)) {
+              pending_write = transfer_length;
+            }
+            enqueue_csw(CSW_SUCCESS);
+          }
+        };
+        auto opcode = static_cast<scsi::Opcode>(cbw.CBWCB[0]);
+        switch (opcode) {
+          case scsi::Opcode::WRITE_16:
+          case scsi::Opcode::READ_16: {
+            scsi::Read16CDB cmd;  // struct-wise equivalent to scsi::Write16CDB here.
+            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
+            transfer_blocks = be32toh(cmd.transfer_length);
+            transfer_offset = be64toh(cmd.logical_block_address);
+            transfer_type = opcode;
+            data_transfer();
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::WRITE_12:
+          case scsi::Opcode::READ_12: {
+            scsi::Read12CDB cmd;  // struct-wise equivalent to scsi::Write12CDB here.
+            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
+            transfer_blocks = be32toh(cmd.transfer_length);
+            transfer_offset = be32toh(cmd.logical_block_address);
+            transfer_type = opcode;
+            data_transfer();
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::WRITE_10:
+          case scsi::Opcode::READ_10: {
+            scsi::Read10CDB cmd;  // struct-wise equivalent to scsi::Write10CDB here.
+            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
+            transfer_blocks = be16toh(cmd.transfer_length);
+            transfer_offset = be32toh(cmd.logical_block_address);
+            transfer_type = opcode;
+            data_transfer();
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::SYNCHRONIZE_CACHE_10: {
+            transfer_lun = cbw.bCBWLUN;
+            transfer_type = opcode;
+            enqueue_csw(CSW_SUCCESS);
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::UNMAP: {
+            fbl::Array<unsigned char> transfer(new unsigned char[24], 24);
+            last_transfer = fbl::MakeRefCounted<Packet>(std::move(transfer));
+            pending_write = 24;
+            transfer_lun = cbw.bCBWLUN;
+            transfer_type = opcode;
+            enqueue_csw(CSW_SUCCESS);
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::INQUIRY: {
+            scsi::InquiryCDB cmd;
+            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
+
+            // Push reply
+            fbl::Array<unsigned char> reply;
+            if (!cmd.reserved_and_evpd) {
+              reply.reset(new unsigned char[UMS_INQUIRY_TRANSFER_LENGTH](),
+                          UMS_INQUIRY_TRANSFER_LENGTH);
+              reply[0] = 0;     // Peripheral Device Type: Direct access block device
+              reply[1] = 0x80;  // Removable
+              reply[2] = 6;     // Version SPC-4
+              reply[3] = 0x12;  // Response Data Format
+              memcpy(reply.data() + 8, "Google  ", 8);
+              memcpy(reply.data() + 16, "Zircon UMS      ", 16);
+              memcpy(reply.data() + 32, "1.00", 4);
+            } else if (cmd.page_code == scsi::InquiryCDB::kPageListVpdPageCode) {
+              scsi::VPDPageList vpd_page_list = {};
+              vpd_page_list.peripheral_qualifier_device_type = 0;
+              vpd_page_list.page_code = 0x00;
+              vpd_page_list.page_length = 2;
+              vpd_page_list.pages[0] = scsi::InquiryCDB::kBlockLimitsVpdPageCode;
+              vpd_page_list.pages[1] = scsi::InquiryCDB::kLogicalBlockProvisioningVpdPageCode;
+              reply.reset(new unsigned char[sizeof(vpd_page_list)], sizeof(vpd_page_list));
+              memcpy(reply.data(), &vpd_page_list, sizeof(vpd_page_list));
+            } else if (cmd.page_code == scsi::InquiryCDB::kBlockLimitsVpdPageCode) {
+              scsi::VPDBlockLimits block_limits = {};
+              block_limits.peripheral_qualifier_device_type = 0;
+              block_limits.page_code = scsi::InquiryCDB::kBlockLimitsVpdPageCode;
+              block_limits.maximum_unmap_lba_count = htobe32(UINT32_MAX);
+              reply.reset(new unsigned char[sizeof(block_limits)], sizeof(block_limits));
+              memcpy(reply.data(), &block_limits, sizeof(block_limits));
+            } else if (cmd.page_code == scsi::InquiryCDB::kLogicalBlockProvisioningVpdPageCode) {
+              scsi::VPDLogicalBlockProvisioning provisioning = {};
+              provisioning.peripheral_qualifier_device_type = 0;
+              provisioning.page_code = scsi::InquiryCDB::kLogicalBlockProvisioningVpdPageCode;
+              provisioning.set_lbpu(true);
+              provisioning.set_provisioning_type(0x02);  // The logical unit is thin provisioned
+              reply.reset(new unsigned char[sizeof(provisioning)], sizeof(provisioning));
+              memcpy(reply.data(), &provisioning, sizeof(provisioning));
+            } else {
+              return {.status = ZX_ERR_NOT_SUPPORTED, .actual = 0};
+            }
+            pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
+            enqueue_csw(CSW_SUCCESS);
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::TEST_UNIT_READY: {
+            enqueue_csw(tur_csw_status.value_or(CSW_SUCCESS));
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::READ_CAPACITY_16: {
+            if (cbw.bCBWLUN == 1) {
+              // Push reply
+              fbl::Array<unsigned char> reply(
+                  new unsigned char[sizeof(scsi::ReadCapacity16ParameterData)],
+                  sizeof(scsi::ReadCapacity16ParameterData));
+              scsi::ReadCapacity16ParameterData scsi = {};
+              scsi.block_length_in_bytes = htobe32(kBlockSize);
+              scsi.returned_logical_block_address =
+                  htobe64((976562L * (1 + cbw.bCBWLUN)) + UINT32_MAX);
+              memcpy(reply.data(), &scsi, sizeof(scsi));
+              pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
+              enqueue_csw(CSW_SUCCESS);
+            }
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::READ_CAPACITY_10: {
+            // Push reply
+            fbl::Array<unsigned char> reply(
+                new unsigned char[sizeof(scsi::ReadCapacity10ParameterData)],
+                sizeof(scsi::ReadCapacity10ParameterData));
+            scsi::ReadCapacity10ParameterData scsi = {};
+            scsi.block_length_in_bytes = htobe32(kBlockSize);
+            scsi.returned_logical_block_address = htobe32(976562 * (1 + cbw.bCBWLUN));
+            if (cbw.bCBWLUN == 1) {
+              scsi.returned_logical_block_address = -1;
+            }
+            memcpy(reply.data(), &scsi, sizeof(scsi));
+            pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
+            enqueue_csw(CSW_SUCCESS);
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          case scsi::Opcode::MODE_SENSE_6: {
+            scsi::ModeSense6CDB cmd;
+            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
+            // Push reply
+            switch (cmd.page_code()) {
+              case scsi::PageCode::kAllPageCode: {
+                fbl::Array<unsigned char> reply(
+                    new unsigned char[sizeof(scsi::Mode6ParameterHeader)],
+                    sizeof(scsi::Mode6ParameterHeader));
+                scsi::Mode6ParameterHeader mode_page = {};
+                mode_page.set_dpo_fua_available(true);
+                mode_page.set_write_protected(false);
+                memcpy(reply.data(), &mode_page, sizeof(mode_page));
+                pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
+                enqueue_csw(CSW_SUCCESS);
+                return {.status = ZX_OK, .actual = in_data.size()};
+              }
+              case scsi::PageCode::kCachingPageCode: {
+                if (failure_mode == RejectCacheCbw) {
+                  return {.status = ZX_ERR_IO_REFUSED, .actual = 0};
+                }
+                if (failure_mode == RejectCacheDataStage) {
+                  pending_packets.push_back(fbl::MakeRefCounted<Packet>());
+                  return {.status = ZX_OK, .actual = in_data.size()};
+                }
+                size_t mode_page_size =
+                    sizeof(scsi::Mode6ParameterHeader) + sizeof(scsi::CachingModePage);
+                fbl::Array<unsigned char> reply(new unsigned char[mode_page_size], mode_page_size);
+                scsi::CachingModePage mode_page = {};
+                mode_page.set_page_code(std::to_underlying(scsi::PageCode::kCachingPageCode));
+                mode_page.set_write_cache_enabled(true);
+                memset(reply.data(), 0, mode_page_size);
+                memcpy(reply.data() + sizeof(scsi::Mode6ParameterHeader), &mode_page,
+                       sizeof(mode_page));
+                pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
+                enqueue_csw(CSW_SUCCESS);
+                return {.status = ZX_OK, .actual = in_data.size()};
+              }
+              default:
+                return {.status = ZX_OK, .actual = in_data.size()};
+            }
+          }
+          case scsi::Opcode::REQUEST_SENSE: {
+            scsi::RequestSenseCDB cmd;
+            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
+            // Push reply
+            fbl::Array<unsigned char> reply(new unsigned char[cmd.allocation_length](),
+                                            cmd.allocation_length);
+            scsi::FixedFormatSenseDataHeader sense_data = {};
+            sense_data.set_response_code(scsi::SenseDataResponseCodes::kFixedCurrentInformation);
+            sense_data.set_valid(0);
+            sense_data.set_sense_key(scsi::SenseKey::NO_SENSE);
+            memcpy(reply.data(), &sense_data, sizeof(sense_data));
+            pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
+            enqueue_csw(CSW_SUCCESS);
+            return {.status = ZX_OK, .actual = in_data.size()};
+          }
+          default:
+            // Unexpected SCSI command
+            ADD_FAILURE();
+            return {.status = ZX_ERR_NOT_SUPPORTED, .actual = 0};
+        }
+      }
+      default:
+        csw.bmCSWStatus = CSW_FAILED;
+        return {.status = ZX_ERR_IO, .actual = 0};
+    }
+  }
 };
 
 class UsbBanjoServer : public ddk::UsbProtocol<UsbBanjoServer> {
@@ -165,12 +488,11 @@ class UsbBanjoServer : public ddk::UsbProtocol<UsbBanjoServer> {
 
   size_t UsbGetMaxTransferSize(uint8_t ep) {
     switch (ep) {
-      case fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut):
-        __FALLTHROUGH;
-      case fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn):
+      case kBulkOutAddr:
+      case kBulkInAddr:
         // 10MB transfer size (to test large transfers)
         // (is this even possible in real hardware?)
-        return 1000 * 1000 * 10;
+        return size_t{1000} * 1000 * 10;
       default:
         return 0;
     }
@@ -179,381 +501,26 @@ class UsbBanjoServer : public ddk::UsbProtocol<UsbBanjoServer> {
 
   void UsbRequestQueue(usb_request_t* usb_request,
                        const usb_request_complete_callback_t* complete_cb) {
-    if (context_->on_request_queue) {
-      context_->on_request_queue(usb_request);
-    }
-    if (context_->pending_write) {
+    TransferResult result;
+    if (usb_request->header.ep_address == kBulkInAddr) {
+      result = context_->HandleBulkIn(usb_request->header.length,
+                                      [usb_request](const void* src, size_t n) {
+                                        size_t copied = usb_request_copy_to(usb_request, src, n, 0);
+                                        ZX_ASSERT(copied == n);
+                                      });
+    } else if (usb_request->header.ep_address == kBulkOutAddr) {
       void* data;
-      usb_request_mmap(usb_request, &data);
-      memcpy(context_->last_transfer->data.data(), data, context_->pending_write);
-      usb_request->response.actual = context_->pending_write;
-      context_->pending_write = 0;
-      usb_request->response.status = ZX_OK;
-      complete_cb->callback(complete_cb->ctx, usb_request);
-      return;
+      ZX_ASSERT(usb_request_mmap(usb_request, &data) == ZX_OK);
+      result =
+          context_->HandleBulkOut({static_cast<const uint8_t*>(data), usb_request->header.length});
+    } else {
+      ADD_FAILURE() << "Unexpected endpoint address: "
+                    << static_cast<unsigned>(usb_request->header.ep_address);
+      result = {.status = ZX_ERR_INVALID_ARGS, .actual = 0};
     }
-    if ((usb_request->header.ep_address & fdescriptor::kEndpointDirectionMask) ==
-        fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn)) {
-      if (context_->pending_packets.begin() == context_->pending_packets.end()) {
-        usb_request->response.status = ZX_OK;
-        complete_cb->callback(complete_cb->ctx, usb_request);
-      } else {
-        auto packet = context_->pending_packets.pop_front();
-        if (packet->stall) {
-          usb_request->response.actual = 0;
-          usb_request->response.status = ZX_ERR_IO_REFUSED;
-          complete_cb->callback(complete_cb->ctx, usb_request);
-          return;
-        }
-        size_t len =
-            usb_request->size < packet->data.size() ? usb_request->size : packet->data.size();
-        size_t result = usb_request_copy_to(usb_request, packet->data.data(), len, 0);
-        ZX_ASSERT(result == len);
-        usb_request->response.actual = len;
-        usb_request->response.status = ZX_OK;
-        complete_cb->callback(complete_cb->ctx, usb_request);
-      }
-      return;
-    }
-    void* data;
-    usb_request_mmap(usb_request, &data);
-    uint32_t header;
-    memcpy(&header, data, sizeof(header));
-    header = le32toh(header);
-    switch (header) {
-      case CBW_SIGNATURE: {
-        ums_cbw_t cbw;
-        memcpy(&cbw, data, sizeof(cbw));
-        if (context_->on_cbw) {
-          context_->on_cbw(cbw);
-        }
-        if (cbw.bCBWLUN > 3) {
-          usb_request->response.status = ZX_OK;
-          complete_cb->callback(complete_cb->ctx, usb_request);
-          return;
-        }
-        auto DataTransfer = [&]() {
-          if ((context_->transfer_offset == cbw.bCBWLUN) &&
-              (context_->transfer_blocks == (cbw.bCBWLUN + 1U) * 65534U)) {
-            auto opcode = static_cast<scsi::Opcode>(cbw.CBWCB[0]);
-            size_t transfer_length = context_->transfer_blocks * kBlockSize;
-            fbl::Array<unsigned char> transfer(new unsigned char[transfer_length], transfer_length);
-            context_->last_transfer = fbl::MakeRefCounted<Packet>(std::move(transfer));
-            context_->transfer_lun = cbw.bCBWLUN;
-            if ((opcode == scsi::Opcode::READ_10) || (opcode == scsi::Opcode::READ_12) ||
-                (opcode == scsi::Opcode::READ_16)) {
-              // Push reply
-              context_->pending_packets.push_back(context_->last_transfer);
-            } else {
-              if ((opcode == scsi::Opcode::WRITE_10) || (opcode == scsi::Opcode::WRITE_12) ||
-                  (opcode == scsi::Opcode::WRITE_16)) {
-                context_->pending_write = transfer_length;
-              }
-            }
-            // Push CSW
-            fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)], sizeof(ums_csw_t));
-            context_->csw.dCSWDataResidue = 0;
-            context_->csw.dCSWTag = context_->tag++;
-            context_->csw.bmCSWStatus = CSW_SUCCESS;
-            memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-          }
-        };
-        auto opcode = static_cast<scsi::Opcode>(cbw.CBWCB[0]);
-        switch (opcode) {
-          case scsi::Opcode::WRITE_16:
-            __FALLTHROUGH;
-          case scsi::Opcode::READ_16: {
-            scsi::Read16CDB cmd;  // struct-wise equivalent to scsi::Write16CDB here.
-            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
-            context_->transfer_blocks = be32toh(cmd.transfer_length);
-            context_->transfer_offset = be64toh(cmd.logical_block_address);
-            context_->transfer_type = opcode;
-            DataTransfer();
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::WRITE_12:
-            __FALLTHROUGH;
-          case scsi::Opcode::READ_12: {
-            scsi::Read12CDB cmd;  // struct-wise equivalent to scsi::Write12CDB here.
-            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
-            context_->transfer_blocks = be32toh(cmd.transfer_length);
-            context_->transfer_offset = be32toh(cmd.logical_block_address);
-            context_->transfer_type = opcode;
-            DataTransfer();
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::WRITE_10:
-            __FALLTHROUGH;
-          case scsi::Opcode::READ_10: {
-            scsi::Read10CDB cmd;  // struct-wise equivalent to scsi::Write10CDB here.
-            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
-            context_->transfer_blocks = be16toh(cmd.transfer_length);
-            context_->transfer_offset = be32toh(cmd.logical_block_address);
-            context_->transfer_type = opcode;
-            DataTransfer();
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::SYNCHRONIZE_CACHE_10: {
-            // Push CSW
-            fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)], sizeof(ums_csw_t));
-            context_->csw.dCSWDataResidue = 0;
-            context_->csw.dCSWTag = context_->tag++;
-            context_->csw.bmCSWStatus = CSW_SUCCESS;
-            context_->transfer_lun = cbw.bCBWLUN;
-            context_->transfer_type = opcode;
-            memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::UNMAP: {
-            fbl::Array<unsigned char> transfer(new unsigned char[24], 24);
-            context_->last_transfer = fbl::MakeRefCounted<Packet>(std::move(transfer));
-            context_->pending_write = 24;
-            // Push CSW
-            fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)], sizeof(ums_csw_t));
-            context_->csw.dCSWDataResidue = 0;
-            context_->csw.dCSWTag = context_->tag++;
-            context_->csw.bmCSWStatus = CSW_SUCCESS;
-            context_->transfer_lun = cbw.bCBWLUN;
-            context_->transfer_type = opcode;
-            memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::INQUIRY: {
-            scsi::InquiryCDB cmd;
-            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
-
-            // Push reply
-            fbl::Array<unsigned char> reply(new unsigned char[UMS_INQUIRY_TRANSFER_LENGTH](),
-                                            UMS_INQUIRY_TRANSFER_LENGTH);
-            if (!cmd.reserved_and_evpd) {
-              reply[0] = 0;     // Peripheral Device Type: Direct access block device
-              reply[1] = 0x80;  // Removable
-              reply[2] = 6;     // Version SPC-4
-              reply[3] = 0x12;  // Response Data Format
-              memcpy(reply.data() + 8, "Google  ", 8);
-              memcpy(reply.data() + 16, "Zircon UMS      ", 16);
-              memcpy(reply.data() + 32, "1.00", 4);
-            } else {
-              if (cmd.page_code == scsi::InquiryCDB::kPageListVpdPageCode) {
-                auto vpd_page_list = reinterpret_cast<scsi::VPDPageList*>(reply.data());
-                vpd_page_list->peripheral_qualifier_device_type = 0;
-                vpd_page_list->page_code = 0x00;
-                vpd_page_list->page_length = 2;
-                vpd_page_list->pages[0] = scsi::InquiryCDB::kBlockLimitsVpdPageCode;
-                vpd_page_list->pages[1] = scsi::InquiryCDB::kLogicalBlockProvisioningVpdPageCode;
-              } else if (cmd.page_code == scsi::InquiryCDB::kBlockLimitsVpdPageCode) {
-                auto block_limits = reinterpret_cast<scsi::VPDBlockLimits*>(reply.data());
-                block_limits->peripheral_qualifier_device_type = 0;
-                block_limits->page_code = scsi::InquiryCDB::kBlockLimitsVpdPageCode;
-                block_limits->maximum_unmap_lba_count = htobe32(UINT32_MAX);
-              } else if (cmd.page_code == scsi::InquiryCDB::kLogicalBlockProvisioningVpdPageCode) {
-                auto provisioning =
-                    reinterpret_cast<scsi::VPDLogicalBlockProvisioning*>(reply.data());
-                provisioning->peripheral_qualifier_device_type = 0;
-                provisioning->page_code = scsi::InquiryCDB::kLogicalBlockProvisioningVpdPageCode;
-                provisioning->set_lbpu(true);
-                provisioning->set_provisioning_type(0x02);  // The logical unit is thin provisioned
-              } else {
-                usb_request->response.status = ZX_ERR_NOT_SUPPORTED;
-                usb_request->response.actual = 0;
-                complete_cb->callback(complete_cb->ctx, usb_request);
-                return;
-              }
-            }
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
-            // Push CSW
-            fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)], sizeof(ums_csw_t));
-            context_->csw.dCSWDataResidue = 0;
-            context_->csw.dCSWTag = context_->tag++;
-            context_->csw.bmCSWStatus = CSW_SUCCESS;
-            memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::TEST_UNIT_READY: {
-            // Push CSW
-            fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)], sizeof(ums_csw_t));
-            context_->csw.dCSWDataResidue = 0;
-            context_->csw.dCSWTag = context_->tag++;
-            if (context_->tur_csw_status.has_value()) {
-              context_->csw.bmCSWStatus = *context_->tur_csw_status;
-            } else {
-              context_->csw.bmCSWStatus = CSW_SUCCESS;
-            }
-            memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::READ_CAPACITY_16: {
-            if (cbw.bCBWLUN == 1) {
-              // Push reply
-              fbl::Array<unsigned char> reply(
-                  new unsigned char[sizeof(scsi::ReadCapacity16ParameterData)],
-                  sizeof(scsi::ReadCapacity16ParameterData));
-              scsi::ReadCapacity16ParameterData scsi;
-              scsi.block_length_in_bytes = htobe32(kBlockSize);
-              scsi.returned_logical_block_address =
-                  htobe64((976562L * (1 + cbw.bCBWLUN)) + UINT32_MAX);
-              memcpy(reply.data(), &scsi, sizeof(scsi));
-              context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
-              // Push CSW
-              fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)],
-                                            sizeof(ums_csw_t));
-              context_->csw.dCSWDataResidue = 0;
-              context_->csw.dCSWTag = context_->tag++;
-              context_->csw.bmCSWStatus = CSW_SUCCESS;
-              memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-              context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-            }
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::READ_CAPACITY_10: {
-            // Push reply
-            fbl::Array<unsigned char> reply(
-                new unsigned char[sizeof(scsi::ReadCapacity10ParameterData)],
-                sizeof(scsi::ReadCapacity10ParameterData));
-            scsi::ReadCapacity10ParameterData scsi;
-            scsi.block_length_in_bytes = htobe32(kBlockSize);
-            scsi.returned_logical_block_address = htobe32(976562 * (1 + cbw.bCBWLUN));
-            if (cbw.bCBWLUN == 1) {
-              scsi.returned_logical_block_address = -1;
-            }
-            memcpy(reply.data(), &scsi, sizeof(scsi));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
-            // Push CSW
-            fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)], sizeof(ums_csw_t));
-            context_->csw.dCSWDataResidue = 0;
-            context_->csw.dCSWTag = context_->tag++;
-            context_->csw.bmCSWStatus = CSW_SUCCESS;
-            memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          case scsi::Opcode::MODE_SENSE_6: {
-            scsi::ModeSense6CDB cmd;
-            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
-            // Push reply
-            switch (cmd.page_code()) {
-              case scsi::PageCode::kAllPageCode: {
-                fbl::Array<unsigned char> reply(
-                    new unsigned char[sizeof(scsi::Mode6ParameterHeader)],
-                    sizeof(scsi::Mode6ParameterHeader));
-                scsi::Mode6ParameterHeader mode_page = {};
-                mode_page.set_dpo_fua_available(true);
-                mode_page.set_write_protected(false);
-                memcpy(reply.data(), &mode_page, sizeof(mode_page));
-                context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
-                // Push CSW
-                fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)],
-                                              sizeof(ums_csw_t));
-                context_->csw.dCSWDataResidue = 0;
-                context_->csw.dCSWTag = context_->tag++;
-                context_->csw.bmCSWStatus = CSW_SUCCESS;
-                memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-                context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-                usb_request->response.status = ZX_OK;
-                complete_cb->callback(complete_cb->ctx, usb_request);
-                break;
-              }
-              case scsi::PageCode::kCachingPageCode: {
-                if (context_->failure_mode == RejectCacheCbw) {
-                  usb_request->response.status = ZX_ERR_IO_REFUSED;
-                  usb_request->response.actual = 0;
-                  complete_cb->callback(complete_cb->ctx, usb_request);
-                  return;
-                }
-                if (context_->failure_mode == RejectCacheDataStage) {
-                  complete_cb->callback(complete_cb->ctx, usb_request);
-                  context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>());
-                  return;
-                } else {
-                  size_t mode_page_size =
-                      sizeof(scsi::Mode6ParameterHeader) + sizeof(scsi::CachingModePage);
-                  fbl::Array<unsigned char> reply(new unsigned char[mode_page_size],
-                                                  mode_page_size);
-                  scsi::CachingModePage mode_page = {};
-                  mode_page.set_page_code(static_cast<uint8_t>(scsi::PageCode::kCachingPageCode));
-                  mode_page.set_write_cache_enabled(true);
-                  memset(reply.data(), 0, mode_page_size);
-                  memcpy(reply.data() + sizeof(scsi::Mode6ParameterHeader), &mode_page,
-                         sizeof(mode_page));
-                  context_->pending_packets.push_back(
-                      fbl::MakeRefCounted<Packet>(std::move(reply)));
-                }
-                // Push CSW
-                fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)],
-                                              sizeof(ums_csw_t));
-                context_->csw.dCSWDataResidue = 0;
-                context_->csw.dCSWTag = context_->tag++;
-                context_->csw.bmCSWStatus = CSW_SUCCESS;
-                memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-                context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-                usb_request->response.status = ZX_OK;
-                complete_cb->callback(complete_cb->ctx, usb_request);
-                break;
-              }
-              default:
-                usb_request->response.status = ZX_OK;
-                complete_cb->callback(complete_cb->ctx, usb_request);
-            }
-            break;
-          }
-          case scsi::Opcode::REQUEST_SENSE: {
-            scsi::RequestSenseCDB cmd;
-            memcpy(&cmd, cbw.CBWCB, sizeof(cmd));
-            // Push reply
-            fbl::Array<unsigned char> reply(new unsigned char[cmd.allocation_length],
-                                            cmd.allocation_length);
-            scsi::FixedFormatSenseDataHeader sense_data;
-            sense_data.set_response_code(scsi::SenseDataResponseCodes::kFixedCurrentInformation);
-            sense_data.set_valid(0);
-            sense_data.set_sense_key(scsi::SenseKey::NO_SENSE);
-            memcpy(reply.data(), &sense_data, sizeof(sense_data));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(reply)));
-            // Push CSW
-            fbl::Array<unsigned char> csw(new unsigned char[sizeof(ums_csw_t)], sizeof(ums_csw_t));
-            context_->csw.dCSWDataResidue = 0;
-            context_->csw.dCSWTag = context_->tag++;
-            context_->csw.bmCSWStatus = CSW_SUCCESS;
-            memcpy(csw.data(), &context_->csw, sizeof(context_->csw));
-            context_->pending_packets.push_back(fbl::MakeRefCounted<Packet>(std::move(csw)));
-            usb_request->response.status = ZX_OK;
-            complete_cb->callback(complete_cb->ctx, usb_request);
-            break;
-          }
-          default:
-            // Unexpected SCSI command
-            ADD_FAILURE();
-        }
-        break;
-      }
-      default:
-        context_->csw.bmCSWStatus = CSW_FAILED;
-        usb_request->response.status = ZX_ERR_IO;
-        complete_cb->callback(complete_cb->ctx, usb_request);
-    }
+    usb_request->response.actual = result.actual;
+    usb_request->response.status = result.status;
+    complete_cb->callback(complete_cb->ctx, usb_request);
   }
 
   // Unimplemented methods.
@@ -913,7 +880,7 @@ TEST_F(UmsTest, PendingTransactionsDrainedOnDriverShutdown) {
   std::atomic<bool> request_paused = false;
 
   driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
-    env.context().on_request_queue = [&](usb_request_t* req) {
+    env.context().on_request_queue = [&] {
       if (!request_paused.exchange(true)) {
         request_started.Signal();
         while (!allow_resume.load()) {
