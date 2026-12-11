@@ -1200,11 +1200,9 @@ def check_testonly_dropped_from_gn(
             f'Restore `testonly = True` on `{bt_rule}(name = "{bt_name}")` in '
             f"'{bazel_rel}' and re-run `fx bazel2gn -d {pkg}` so `{gn_rel}` "
             "preserves `testonly = true` from the change base. If `testonly` was "
-            "dropped for an `fx_package` assembly cutover that cannot proceed "
-            "(for example, because a packaged binary links a dual-built "
-            "`rustc_dylib` that would duplicate the shared library in BlobFS and "
-            "exceed release size creep budgets), keep the `fuchsia_package` in "
-            "`BUILD.gn` bridged via `//bundles/assembly/bazel_inputs/...`, keep "
+            "dropped for an `fx_package` assembly cutover that cannot proceed, "
+            "keep the `fuchsia_package` in `BUILD.gn` bridged via "
+            "`//bundles/assembly/bazel_inputs/...`, keep "
             f"`testonly = True` on `{bt_name}`, and set `disputed_findings: []`."
         ),
     }

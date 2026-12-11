@@ -262,9 +262,7 @@ emit findings to re-litigate rules owned by passing checks:
      `bazel_fuchsia_package` when non-assembly GN callers remain), and if
      `//bundles/assembly/bazel_inputs/<pkg>` bridged the package, `//bundles/assembly/BUILD.bazel`
      points directly to `//<pkg>:<fx_pkg>` and the `bazel_inputs` bridge is deleted -- EXCEPT when
-     `fx_package` assembly cutover is blocked by non-assembly GN callers, a packaged binary
-     linking a dual-built `rustc_dylib` in **bootfs** (BlobFS `base_packages`/`cache_packages`/
-     `flexible_packages` can cut over now that SWD ships Bazel `libvfs_rust.so` in BlobFS), or CQ
+     `fx_package` assembly cutover is blocked by non-assembly GN callers or CQ
      binary size creep budgets (`check size creep`), in
      which case retaining `fuchsia_package`/`fuchsia_driver_package` above `## BAZEL2GN SENTINEL` in `BUILD.gn` with its
      `//bundles/assembly/bazel_inputs/<pkg>` bridge intact and omitting the non-test `fx_package`

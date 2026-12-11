@@ -307,9 +307,7 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
   `fx_packaged_binary` from `BUILD.bazel` and `Bazel-Migration-Target:`, syncing
   binaries/drivers/components/tests via `fx bazel2gn -d <dir>`, listing `<pkg>-gn` in
   `group("tests")`, and explaining why in commit body) when non-assembly GN callers cannot use
-  `bazel_fuchsia_package`, it is a **bootfs** package linking dual-built `rustc_dylib` (BlobFS
-  `base_packages`/`cache_packages`/`flexible_packages` can cut over now that SWD ships Bazel
-  `libvfs_rust.so` in BlobFS), or CQ hits `check size creep`
+  `bazel_fuchsia_package` or CQ hits `check size creep`
   (do not request `Size-Review+1`); else delete it (keep `bazel_fuchsia_package` only for GN
   callers), wire `"//<dir>:<pkg>"` in `//bundles/assembly/BUILD.bazel`, delete `bazel_inputs`, and
   set `visibility = ["//bundles/assembly:__subpackages__"]`. Never mark `assembly_input_bundle`

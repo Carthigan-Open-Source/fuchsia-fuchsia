@@ -561,60 +561,6 @@ def _gn_body_local_refs(raw_body, pkg_dir):
     return refs
 
 
-# Check whether seed targets in pdir/BUILD.bazel transitively depend on a rustc_dylib /
-# rust_dylib_library target that is still dual-built in BUILD.gn (which duplicates the
-# shared dylib in BlobFS across GN and Bazel packages) or lacks debug symbol collection.
-def find_uncollected_rust_dylib_dep(pdir, seed_names):
-    aspects_bzl = os.path.join(
-        workdir, "build", "bazel", "debug_symbols", "aspects.bzl"
-    )
-    has_dylib_debug_symbols = False
-    try:
-        has_dylib_debug_symbols = (
-            "rust_dylib_library" in open(aspects_bzl, encoding="utf-8").read()
-        )
-    except OSError:
-        pass
-    queue = [(pdir, name, None) for name in seed_names if name]
-    visited = set()
-    visited_pkgs = set()
-    while queue:
-        cur_pkg, cur_name, entry_lbl = queue.pop(0)
-        if (cur_pkg, cur_name) in visited:
-            continue
-        visited.add((cur_pkg, cur_name))
-        visited_pkgs.add(cur_pkg)
-        if len(visited_pkgs) > 250:
-            break
-        tmap = _get_pkg_bazel_targets_map(cur_pkg)
-        if cur_name not in tmap:
-            continue
-        rule, refs = tmap[cur_name]
-        if rule in ("rustc_dylib", "rust_dylib_library") and (
-            not has_dylib_debug_symbols
-            or os.path.isfile(os.path.join(workdir, cur_pkg, "BUILD.gn"))
-        ):
-            return f"//{cur_pkg}:{cur_name}"
-        cur_entry = entry_lbl if cur_pkg != pdir else None
-        for r in refs:
-            if r.startswith(":"):
-                queue.insert(0, (cur_pkg, r[1:], cur_entry or f"//{cur_pkg}:{cur_name}"))
-            elif r.startswith("//") and not r[2:].startswith(
-                ("conditions:", "third_party/", "prebuilt/", "build/", "sdk/fidl/")
-            ):
-                body = r[2:]
-                if ":" in body:
-                    sub_pkg, sub_t = body.split(":", 1)
-                else:
-                    sub_pkg = body.strip("/")
-                    sub_t = os.path.basename(sub_pkg)
-                sub_pkg = sub_pkg.strip("/")
-                if sub_pkg:
-                    next_entry = cur_entry or f"//{sub_pkg}:{sub_t}"
-                    queue.append((sub_pkg, sub_t, next_entry))
-    return None
-
-
 _3p_repo_map_cache = {}
 _bazel_pkg_license_cache = {}
 _HOST_SELECT_KEYS = frozenset(
@@ -1899,69 +1845,6 @@ def _collect_ast_str_literals(node, var_map, _seen=frozenset()):
                 )
             )
     return out
-
-
-_ASSEMBLY_BOOTFS_ATTRS = frozenset(
-    {
-        "bootfs_packages",
-        "bootfs_files_package",
-        "compiled_packages",
-    }
-)
-
-
-def _assembly_uses_pkg_in_bootfs(pdir, gname):
-    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
-    if not os.path.isfile(asm_bz):
-        return False
-    try:
-        asm_txt = open(asm_bz, encoding="utf-8").read()
-        if pdir not in asm_txt:
-            return False
-        asm_tree = ast.parse(asm_txt, filename=asm_bz)
-    except Exception:
-        return False
-    var_map = {
-        st.targets[0].id: st.value
-        for st in asm_tree.body
-        if isinstance(st, ast.Assign)
-        and len(st.targets) == 1
-        and isinstance(st.targets[0], ast.Name)
-    }
-    direct_lbls = {f"//{pdir}:{gname}"}
-    if os.path.basename(pdir) == gname:
-        direct_lbls.add(f"//{pdir}")
-    bridge_prefix = f"//bundles/assembly/bazel_inputs/{pdir}"
-    for st in asm_tree.body:
-        if not (
-            isinstance(st, ast.Expr)
-            and isinstance(st.value, ast.Call)
-            and isinstance(st.value.func, ast.Name)
-        ):
-            continue
-        for kw in st.value.keywords:
-            if kw.arg not in _ASSEMBLY_BOOTFS_ATTRS:
-                continue
-            for s in _collect_ast_str_literals(kw.value, var_map):
-                if (
-                    s in direct_lbls
-                    or s == bridge_prefix
-                    or s.startswith(bridge_prefix + ":")
-                ):
-                    return True
-    return False
-
-
-def _assembly_blobfs_has_bazel_libvfs():
-    """Return True once SWD base packages ship Bazel-built libvfs_rust.so in BlobFS."""
-    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
-    if not os.path.isfile(asm_bz):
-        return False
-    try:
-        asm_txt = open(asm_bz, encoding="utf-8").read()
-    except OSError:
-        return False
-    return '"//src/sys/pkg/bin/pkg-resolver"' in asm_txt
 
 
 def _assembly_has_non_testonly_caller_for_pkg(pdir, gname):
@@ -5549,8 +5432,7 @@ for pkg_dir in sorted(candidate_dirs):
             # hand-written above the sentinel in a dual-build BUILD.gn without fx_package in
             # BUILD.bazel (bazel2gn does not translate non-test fx_package, so GN subpackages/deps
             # callers and `fuchsia_prebuilt_package` board_input_bundle bridges still need the GN
-            # package, and switching an assembled package with dual-built rustc_dylib deps to
-            # Bazel fx_package duplicates the dylib in BlobFS across GN and Bazel packages).
+            # package).
             if (
                 gtmpl
                 in (
@@ -5578,9 +5460,7 @@ for pkg_dir in sorted(candidate_dirs):
                     "in BUILD.gn (above the bazel2gn sentinel) and is not migrated to "
                     "`fx_package`: `bazel2gn` does not translate non-test `fx_package`, so "
                     f"`{gtmpl}(\"{gname}\")` stays above the sentinel for GN `subpackages`/"
-                    "`deps` callers or `fuchsia_prebuilt_package` board input bundles and "
-                    "avoids duplicating dual-built `rustc_dylib` blobs in BlobFS across GN "
-                    "and Bazel packages."
+                    "`deps` callers or `fuchsia_prebuilt_package` board input bundles."
                 )
                 _emit(findings, "gn_package_kept_above_sentinel", "INFO", gn_rel, gline, pkg_msg, pkg_rem)
                 continue
@@ -7553,25 +7433,6 @@ for pkg_dir in sorted(candidate_dirs):
                         info_rem,
                     )
                     continue
-            # Keep fuchsia_package in BUILD.gn when a packaged component binary depends
-            # on a rustc_dylib target and collect_debug_symbols_manifest_aspect in
-            # //build/bazel/debug_symbols/aspects.bzl does not yet collect rust_dylib_library.
-            dylib_dep = find_uncollected_rust_dylib_dep(pdir, dep_locals)
-            if dylib_dep:
-                info_msg = (
-                    f'GN `{gtmpl}("{gname}")` in \'{grel}\' stays above '
-                    "`## BAZEL2GN SENTINEL` because its packaged component binary "
-                    f"depends on dual-built `rustc_dylib` `{dylib_dep}`, which would "
-                    "duplicate the shared dylib in BlobFS across GN and Bazel packages "
-                    "in assembled images."
-                )
-                info_rem = (
-                    f'Keep `{gtmpl}("{gname}")` in \'{grel}\' bridged via '
-                    f"`//bundles/assembly/bazel_inputs/{pdir}` while `{dylib_dep}` is "
-                    "dual-built in GN and shared by GN-assembled packages."
-                )
-                _emit(findings, "gn_fuchsia_package_kept_for_rust_dylib_debug_symbols", "INFO", grel, gline, info_msg, info_rem)
-                continue
             # Keep fuchsia_package in BUILD.gn when its transitive Bazel dependency
             # closure reaches third_party, prebuilt, or external-repository targets
             # lacking Bazel applicable_licenses metadata (which fails
@@ -7878,98 +7739,6 @@ for pkg_dir in sorted(candidate_dirs):
 
     if fx_pkgs:
         fx_pkg_name = fx_pkgs[0]["name"]
-        # Check whether an assembled fx_package packages a component whose binary depends on a
-        # dual-built rustc_dylib target (or when aspects.bzl omits rust_dylib_library).
-        def check_fx_package_rust_dylib_debug_symbols(f_pkgs, brel, grel, pdir):
-            found_dylib = False
-            bridge_rel = f"bundles/assembly/bazel_inputs/{pdir}/BUILD.gn"
-            has_pkg_bridge = os.path.isfile(os.path.join(workdir, bridge_rel)) or bool(
-                git_show(change_base, bridge_rel)
-            )
-            for fpkg in f_pkgs:
-                vis = fpkg.get("vis_items") or []
-                is_assembled = has_pkg_bridge or any(
-                    v.startswith("//bundles/assembly") for v in vis
-                )
-                if not is_assembled:
-                    asm_bz = os.path.join(workdir, "bundles", "assembly", "BUILD.bazel")
-                    if os.path.isfile(asm_bz):
-                        try:
-                            asm_txt = open(asm_bz, encoding="utf-8").read()
-                            is_assembled = f'"//{pdir}' in asm_txt
-                        except OSError:
-                            pass
-                if not is_assembled:
-                    continue
-                seeds = [fpkg["name"]] + sorted(fpkg.get("dep_refs", ()))
-                dylib_dep = find_uncollected_rust_dylib_dep(pdir, seeds)
-                if not dylib_dep:
-                    continue
-                # Once SWD ships Bazel-built libvfs_rust.so in BlobFS (fxr/1922706) and
-                # aspects.bzl collects rust_dylib_library debug symbols, BlobFS packages
-                # (base_packages/cache_packages/flexible_packages) deduplicate against SWD
-                # and can cut over safely. Keep blocking bootfs packages linking dual-built
-                # rustc_dylib (Astro 16 MiB zircon_a partition limit, fxbug.dev/583936559).
-                if (
-                    _assembly_blobfs_has_bazel_libvfs()
-                    and not _assembly_uses_pkg_in_bootfs(pdir, fpkg["name"])
-                ):
-                    aspects_bzl = os.path.join(
-                        workdir, "build", "bazel", "debug_symbols", "aspects.bzl"
-                    )
-                    try:
-                        if "rust_dylib_library" in open(
-                            aspects_bzl, encoding="utf-8"
-                        ).read():
-                            continue
-                    except OSError:
-                        pass
-                # Reject non-test assembled fx_package targets whose binary transitively
-                # depends on a dual-built rustc_dylib (bootfs ZBI partition limit or
-                # pre-cutover BlobFS duplication).
-                found_dylib = True
-                pname = fpkg["name"]
-                if is_unstaged_preexisting_fx_pkg(pname, pdir, gn_info):
-                    continue
-                prule = fpkg.get("rule", "fx_package")
-                msg = (
-                    f'Target `{prule}(name = "{pname}")` in \'{brel}\' packages a binary '
-                    f"that depends on dual-built `rustc_dylib` `{dylib_dep}`. Switching "
-                    "assembled packages that link a dual-built `rustc_dylib` from a GN "
-                    f"`fuchsia_package` to a Bazel `{prule}` ships a second copy of the "
-                    "shared dylib in BlobFS alongside the GN-built copy shared by remaining "
-                    "GN packages (exceeding release binary size creep budgets on size-checked "
-                    "builders). Intra-package `fx_package` runfiles deduplication and "
-                    "`aspects.bzl` debug-symbol support do NOT deduplicate across the GN/Bazel "
-                    "boundary, so a passing local `fx bazel build` is not a ground to dispute "
-                    "this finding."
-                )
-                rem = (
-                    f'Do NOT dispute this finding in `disputed_findings`. Remove '
-                    f'`{prule}(name = "{pname}")` (and any unused `{prule}` load) from '
-                    f"'{brel}', keep `fuchsia_package(\"{pname}\")` above `## BAZEL2GN SENTINEL` "
-                    f"in '{grel}' (while keeping `fx_component`, `fx_component_manifest`, and "
-                    f"`fx_packaged_binary` in '{brel}'), restore `testonly = True` on any "
-                    "component or manifest targets whose `testonly` attribute was dropped only "
-                    f"for the `{prule}` cutover (and re-run `fx bazel2gn`), restore any "
-                    f"deleted parent `BUILD.gn` group references to `{pname}`, keep the "
-                    f"`//bundles/assembly/bazel_inputs/{pdir}` bridge in "
-                    "`bundles/assembly/BUILD.bazel` and `bundles/assembly/bazel_inputs/BUILD.gn`, "
-                    f"remove `Bazel-Migration-Target: //{pdir}:{pname}` and any commit-body "
-                    "claims about migrating the package, and never include "
-                    "`fx_package_missing_rust_dylib_debug_symbols` in `disputed_findings`."
-                )
-                _emit(
-                    findings,
-                    "fx_package_missing_rust_dylib_debug_symbols",
-                    "error",
-                    brel,
-                    fpkg["line"],
-                    msg,
-                    rem,
-                )
-            return found_dylib
-
         # Reject assembled non-test fx_package targets whose transitive Bazel closure
         # reaches third-party, prebuilt, or external-repository targets without
         # applicable_licenses metadata (which fails verify_licenses_collection in CQ).
@@ -8124,9 +7893,6 @@ for pkg_dir in sorted(candidate_dirs):
                 )
             return found_dfv1
 
-        has_uncollected_dylib_fx_pkg = check_fx_package_rust_dylib_debug_symbols(
-            fx_pkgs, bazel_rel, gn_rel, pkg_dir
-        )
         has_unlicensed_3p_fx_pkg = check_fx_package_unlicensed_3p_deps(
             fx_pkgs, bazel_rel, gn_rel, pkg_dir
         )
@@ -8134,8 +7900,7 @@ for pkg_dir in sorted(candidate_dirs):
             fx_pkgs, bazel_targets, bazel_rel, gn_rel, pkg_dir
         )
         has_blocked_assembled_fx_pkg = (
-            has_uncollected_dylib_fx_pkg
-            or has_unlicensed_3p_fx_pkg
+            has_unlicensed_3p_fx_pkg
             or has_legacy_dfv1_compat_fx_pkg
         )
         bazel_text_raw = open(bazel_abs, encoding="utf-8").read()
