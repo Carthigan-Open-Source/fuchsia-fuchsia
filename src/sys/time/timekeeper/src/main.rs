@@ -276,9 +276,8 @@ fn koid_of(c: &UtcClock) -> u64 {
     c.as_handle_ref().koid().expect("infallible").raw_koid()
 }
 
-#[fuchsia::main(logging_tags=["time", "timekeeper"])]
+#[fuchsia::main(logging_tags=["time", "timekeeper"], tracing = true)]
 async fn main() -> Result<()> {
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
     // The root inspect node in the inspect hierarchy.
     let inspector_root = diagnostics::INSPECTOR.root();
 
