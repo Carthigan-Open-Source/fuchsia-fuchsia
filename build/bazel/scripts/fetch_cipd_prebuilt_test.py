@@ -7,6 +7,8 @@
 
 import contextlib
 import os
+import pwd
+import shutil
 import signal
 import stat
 import subprocess
@@ -707,6 +709,128 @@ chmod 0555 "$target_dir"
         fake_proc.kill.assert_called_once()
         self.assertEqual(fake_proc.wait.call_count, 2)
         self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+
+    def test_build_jiri_env_restores_home_and_sso_cred_helper(self) -> None:
+        fake_pw = mock.Mock(pw_dir="/home/devuser")
+        with (
+            mock.patch.object(pwd, "getpwuid", return_value=fake_pw),
+            mock.patch.object(
+                shutil,
+                "which",
+                return_value="/usr/bin/sso-cred-helper",
+            ) as mock_which,
+        ):
+            jiri_env = fetch_cipd_prebuilt._build_jiri_env(
+                {"PATH": "/bin:/usr/bin:/usr/local/bin"}
+            )
+
+        self.assertEqual(jiri_env["HOME"], "/home/devuser")
+        self.assertEqual(
+            jiri_env["LUCI_AUTH_CREDENTIAL_HELPER"],
+            "/usr/bin/sso-cred-helper",
+        )
+        mock_which.assert_called_once_with(
+            "sso-cred-helper", path="/bin:/usr/bin:/usr/local/bin"
+        )
+
+    def test_build_jiri_env_preserves_existing_auth_and_home(self) -> None:
+        with (
+            mock.patch.object(pwd, "getpwuid") as mock_getpwuid,
+            mock.patch.object(shutil, "which") as mock_which,
+        ):
+            jiri_env = fetch_cipd_prebuilt._build_jiri_env(
+                {
+                    "HOME": "/custom/home",
+                    "LUCI_AUTH_CREDENTIAL_HELPER": "/custom/helper",
+                }
+            )
+
+        self.assertEqual(jiri_env["HOME"], "/custom/home")
+        self.assertEqual(
+            jiri_env["LUCI_AUTH_CREDENTIAL_HELPER"], "/custom/helper"
+        )
+        mock_getpwuid.assert_not_called()
+        mock_which.assert_not_called()
+
+    def test_build_jiri_env_skips_sso_when_luci_context_or_empty(
+        self,
+    ) -> None:
+        fake_pw = mock.Mock(pw_dir="/home/bot")
+        with (
+            mock.patch.object(pwd, "getpwuid", return_value=fake_pw),
+            mock.patch.object(shutil, "which") as mock_which,
+        ):
+            bot_env = fetch_cipd_prebuilt._build_jiri_env(
+                {"LUCI_CONTEXT": "/tmp/luci_context.json"}
+            )
+            disabled_env = fetch_cipd_prebuilt._build_jiri_env(
+                {"LUCI_AUTH_CREDENTIAL_HELPER": ""}
+            )
+
+        self.assertEqual(bot_env["HOME"], "/home/bot")
+        self.assertEqual(bot_env["LUCI_CONTEXT"], "/tmp/luci_context.json")
+        self.assertNotIn("LUCI_AUTH_CREDENTIAL_HELPER", bot_env)
+        self.assertEqual(disabled_env["LUCI_AUTH_CREDENTIAL_HELPER"], "")
+        mock_which.assert_not_called()
+
+    def test_build_jiri_env_handles_missing_passwd_and_sso_helper(self) -> None:
+        with (
+            mock.patch.object(pwd, "getpwuid", side_effect=KeyError("missing")),
+            mock.patch.object(shutil, "which", return_value=None),
+        ):
+            jiri_env = fetch_cipd_prebuilt._build_jiri_env(
+                {"PATH": "/empty/bin"}
+            )
+
+        self.assertEqual(jiri_env, {"PATH": "/empty/bin"})
+
+    def test_main_passes_resolved_auth_env_to_jiri(self) -> None:
+        fixture_root = self.root / "fixtures"
+        prebuilt_file = fixture_root / "prebuilt" / "foo" / "bar.bin"
+        prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
+        prebuilt_file.write_text("binary-content")
+        env_log = self.root / "jiri_env.txt"
+        self._write_fake_jiri(fixture_root=fixture_root)
+        # Prepend env recording right after the shebang in the fake jiri script.
+        orig_script = self.jiri_bin.read_text()
+        shebang, rest = orig_script.split("\n", 1)
+        self.jiri_bin.write_text(
+            f"{shebang}\n"
+            f'printf "HOME=%s\\nHELPER=%s\\n"'
+            f' "$HOME" "$LUCI_AUTH_CREDENTIAL_HELPER" > "{env_log}"\n'
+            f"{rest}"
+        )
+
+        out_file = self.root / "bazel-out" / "bar.bin"
+        fake_pw = mock.Mock(pw_dir="/home/workstation")
+        with (
+            mock.patch.object(pwd, "getpwuid", return_value=fake_pw),
+            mock.patch.object(
+                shutil,
+                "which",
+                return_value="/usr/bin/sso-cred-helper",
+            ),
+        ):
+            rc = fetch_cipd_prebuilt.main(
+                [
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    str(Path("prebuilt") / "foo" / "bar.bin"),
+                    "--output-file",
+                    str(out_file),
+                ],
+                {"PATH": "/bin:/usr/bin:/usr/local/bin"},
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            env_log.read_text().splitlines(),
+            [
+                "HOME=/home/workstation",
+                "HELPER=/usr/bin/sso-cred-helper",
+            ],
+        )
 
 
 if __name__ == "__main__":

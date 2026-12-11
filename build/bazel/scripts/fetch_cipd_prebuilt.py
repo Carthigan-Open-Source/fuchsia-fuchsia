@@ -7,6 +7,7 @@
 
 import argparse
 import os
+import pwd
 import shutil
 import signal
 import stat
@@ -23,13 +24,49 @@ _DEFAULT_FUCHSIA_DIR = _SCRIPT_DIR.parent.parent.parent
 _TERMINATE_GRACE_SECONDS = 5.0
 
 
+def _build_jiri_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Builds the subprocess environment for `jiri fetch-package`.
+
+    Bazel runs `CipdPrebuiltFetch` with `--incompatible_strict_action_env=true`,
+    which strips `HOME`, `LUCI_AUTH_CREDENTIAL_HELPER`, and `LUCI_CONTEXT`.
+    Because this action already runs locally and unsandboxed, restore `HOME`
+    from the host user database and auto-detect `sso-cred-helper` when no LUCI
+    auth env vars are present so private CIPD prebuilts can authenticate on
+    developer workstations without modifying Bazel's action cache keys.
+    """
+    jiri_env = dict(env)
+    if not jiri_env.get("HOME"):
+        try:
+            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:
+            pw_dir = ""
+        if pw_dir:
+            jiri_env["HOME"] = pw_dir
+
+    if "LUCI_AUTH_CREDENTIAL_HELPER" not in jiri_env and not jiri_env.get(
+        "LUCI_CONTEXT"
+    ):
+        sso_cred_helper = shutil.which(
+            "sso-cred-helper",
+            path=jiri_env.get("PATH") or os.defpath,
+        )
+        if sso_cred_helper:
+            jiri_env["LUCI_AUTH_CREDENTIAL_HELPER"] = sso_cred_helper
+
+    return jiri_env
+
+
 def _run_jiri(
-    cmd: Sequence[str], cwd: Path, has_sigterm_handler: bool
+    cmd: Sequence[str],
+    cwd: Path,
+    has_sigterm_handler: bool,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run `jiri`, terminating it gracefully before escalating to SIGKILL."""
     with subprocess.Popen(
         cmd,
         cwd=cwd,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -312,6 +349,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             cmd,
             cwd=fuchsia_dir,
             has_sigterm_handler=prev_sigterm is not None,
+            env=_build_jiri_env(env),
         )
         if result.returncode != 0:
             print(
