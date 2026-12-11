@@ -41,6 +41,14 @@ test_product_bundle("starnix_linux_vm_bundle") {
   board_config = default_board_for_emulator
   platform = {
     build_type = "eng"
+
+    # Disable background zero-page scanning so Machina guests do not incur
+    # spurious EPT TLB shootdowns on uncommitted/read-ahead guest RAM pages.
+    kernel = {
+      page_scanner = {
+        zero_page_scans_per_second = "no_scans"
+      }
+    }
     virtualization = {
       enabled = true
     }
