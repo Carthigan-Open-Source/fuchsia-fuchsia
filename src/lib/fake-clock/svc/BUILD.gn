@@ -2,13 +2,15 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 # Useful for subpackaging in tests.
-fuchsia_package("pkg") {
+# //src/diagnostics/detect/integration/realm_factory:pkg still uses this
+# package from GN.
+bazel_fuchsia_package("pkg") {
   testonly = true
+  bazel_config = "fuchsia_platform"
   package_name = "fake_clock"
-  deps = [ ":svc" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
