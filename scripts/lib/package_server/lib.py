@@ -784,7 +784,10 @@ async def get_arguments(
     # Intentionally ignore repository.server.default_port here and default to
     # ephemeral port 0 so concurrent build directories do not collide on 8083;
     # tools/devshell/serve retains repository.server.default_port unless -l 0 is passed.
-    # LINT.IfChange
+    # LINT.IfChange(server_args)
+    # Intentionally omit `--storage-type`, `--no-device`, and `--auto-publish`
+    # (which `tools/devshell/serve` passes only when incremental serving is
+    # enabled and `all_package_manifests.list` exists).
     return (
         "repository",
         "server",
@@ -803,7 +806,7 @@ async def get_arguments(
         "--alias",
         "chromium.org",
     )
-    # LINT.ThenChange(//tools/devshell/serve)
+    # LINT.ThenChange(//tools/devshell/serve:server_args)
 
 
 def _is_pgid_alive(pgid: int) -> bool:

@@ -195,7 +195,7 @@ fi
 # Start repository server in foreground, wait until it
 # voluntarily exits
 # TODO(b/360931702): Allow listening IP address to be set.
-# LINT.IfChange
+# LINT.IfChange(server_args)
 server_flags=( repository server start "${server_mode}"  --address "${address}:${port}" )
 server_flags+=( --repository "${source_name}" --repo-path "${repo_dir}" )
 server_flags+=( --trusted-root "${repo_dir}/repository/9.root.json" )
@@ -206,9 +206,13 @@ if [[ -n "$no_device" ]]; then
 fi
 
 if is_feature_enabled "incremental" || is_feature_enabled "incremental_new"; then
-  server_flags+=(  --auto-publish "${FUCHSIA_BUILD_DIR}/all_package_manifests.list" )
+  auto_publish_manifest="${FUCHSIA_BUILD_DIR}/all_package_manifests.list"
+  if [[ -f "${auto_publish_manifest}" ]]; then
+    server_flags+=( --auto-publish "${auto_publish_manifest}" )
+  else
+    fx-warn "Skipping incremental auto-publish because ${auto_publish_manifest} does not exist."
+  fi
 fi
-# LINT.ThenChange(//scripts/lib/package_server/lib.py:get_command)
+# LINT.ThenChange(//scripts/lib/package_server/lib.py:server_args)
 fx-command-run ffx "${ffx_flags[@]}" "${server_flags[@]}"
-
-exit 0
+exit $?

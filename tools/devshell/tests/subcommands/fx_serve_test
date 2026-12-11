@@ -124,4 +124,77 @@ TEST_serve_clean_prepares_repository() {
   BT_EXPECT btf::does-mock-args-not-contain "${build_state}" "build/images/updates:prepare_publish"
 }
 
+# Verifies that `fx serve` omits `--auto-publish` and warns when
+# `all_package_manifests.list` is absent (for example, after a targeted build).
+TEST_serve_omits_auto_publish_when_manifest_missing() {
+  local manifest_list="${BT_TEMP_DIR}/out/default/all_package_manifests.list"
+  rm -f "${manifest_list}"
+  local stderr_file="${BT_TEMP_DIR}/serve_missing_manifest.stderr"
+
+  BT_EXPECT ${fx} serve --no-device 2>"${stderr_file}"
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-not-contain "${state_file}" "--auto-publish"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${stderr_file}" "Skipping incremental auto-publish"
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${stderr_file}" "${manifest_list}"
+}
+
+# Verifies that `fx serve` passes `--auto-publish` without warning when
+# incremental serving is enabled and `all_package_manifests.list` exists.
+TEST_serve_passes_auto_publish_when_manifest_exists() {
+  local manifest_list="${BT_TEMP_DIR}/out/default/all_package_manifests.list"
+  touch "${manifest_list}"
+  local stderr_file="${BT_TEMP_DIR}/serve_with_manifest.stderr"
+
+  BT_EXPECT ${fx} serve --no-device 2>"${stderr_file}"
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-contain "${state_file}" "--auto-publish" "${manifest_list}"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${stderr_file}" "Skipping incremental auto-publish"
+}
+
+# Verifies that `fx --disable=incremental serve` does not pass `--auto-publish`
+# or warn whether `all_package_manifests.list` is present or absent.
+TEST_serve_omits_auto_publish_when_incremental_disabled() {
+  local manifest_list="${BT_TEMP_DIR}/out/default/all_package_manifests.list"
+  touch "${manifest_list}"
+  local stderr_file="${BT_TEMP_DIR}/serve_no_incremental.stderr"
+
+  BT_EXPECT ${fx} --disable=incremental serve --no-device 2>"${stderr_file}"
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-not-contain "${state_file}" "--auto-publish"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${stderr_file}" "Skipping incremental auto-publish"
+
+  rm -f "${manifest_list}" "${ffx}".mock_state*
+  stderr_file="${BT_TEMP_DIR}/serve_no_incremental_missing.stderr"
+  BT_EXPECT ${fx} --disable=incremental serve --no-device 2>"${stderr_file}"
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+  BT_EXPECT btf::does-mock-args-not-contain "${state_file}" "--auto-publish"
+  BT_EXPECT_FILE_DOES_NOT_CONTAIN_SUBSTRING "${stderr_file}" "Skipping incremental auto-publish"
+}
+
+# Verifies that `fx serve` propagates the non-zero exit code from
+# `ffx repository server start` instead of exiting 0.
+TEST_serve_propagates_ffx_failure_exit_code() {
+  cat > "${ffx}.mock_side_effects" <<'EOF'
+if [[ "$*" == *"repository server start"* ]]; then
+  return 42
+fi
+return 0
+EOF
+
+  local rc=0
+  ${fx} serve --no-device || rc=$?
+  BT_EXPECT_EQ "${rc}" 42
+
+  local state_file
+  state_file="$(get_server_start_state_file)"
+  BT_ASSERT_FILE_EXISTS "${state_file}"
+}
+
 BT_RUN_TESTS "$@"
