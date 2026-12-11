@@ -61,18 +61,9 @@ func UnpackFrom(t *testing.T, path string, distroParams emulator.DistributionPar
 	return &Distribution{d, t}
 }
 
-// NewInstanceWithAuthorizedKeys reimplements emulator.Distribution.
-func (d *Distribution) NewInstanceWithAuthorizedKeys(ctx context.Context, fvd *fvdpb.VirtualDevice, hostPathZbiBinary, hostPathAuthorizedKeys string) *Instance {
-	i, err := d.d.NewInstanceWithAuthorizedKeys(ctx, fvd, hostPathZbiBinary, hostPathAuthorizedKeys)
-	if err != nil {
-		d.t.Fatal(err)
-	}
-	return &Instance{i, d.t}
-}
-
 // NewInstance reimplements emulator.Distribution.
-func (d *Distribution) NewInstance(ctx context.Context, fvd *fvdpb.VirtualDevice) *Instance {
-	i, err := d.d.NewInstance(ctx, fvd)
+func (d *Distribution) NewInstance(ctx context.Context, fvd *fvdpb.VirtualDevice, opts ...emulator.InstanceOption) *Instance {
+	i, err := d.d.NewInstance(ctx, fvd, opts...)
 	if err != nil {
 		d.t.Fatal(err)
 	}

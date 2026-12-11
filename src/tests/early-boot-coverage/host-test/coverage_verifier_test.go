@@ -116,7 +116,7 @@ func GetCoverageDataFromTest(t *testing.T, outDir string, config *Config) []stri
 	}
 
 	hostPathAuthorizedKeys := ffxInstance.GetSshAuthorizedKeys()
-	i := distro.NewInstanceWithAuthorizedKeys(ctx, device, config.Bin.ZbiHostTool, hostPathAuthorizedKeys)
+	i := distro.NewInstance(ctx, device, emulator.WithAuthorizedKeys(config.Bin.ZbiHostTool, hostPathAuthorizedKeys))
 	i.Start()
 	// Wait for sshd-host to come up.
 	t.Log("Waiting for sshd-host on target")

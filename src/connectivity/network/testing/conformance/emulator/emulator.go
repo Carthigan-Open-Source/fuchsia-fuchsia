@@ -80,11 +80,10 @@ func NewQemuInstance(
 		SourceRootRelativeDir,
 	)
 
-	i, err := distro.NewInstanceWithAuthorizedKeys(
+	i, err := distro.NewInstance(
 		ctx,
 		device,
-		filepath.Join(hostTestDataDir, "zbi"),
-		authorizedKeysPath,
+		emulator.WithAuthorizedKeys(filepath.Join(hostTestDataDir, "zbi"), authorizedKeysPath),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't create emulator instance: %w", err)
