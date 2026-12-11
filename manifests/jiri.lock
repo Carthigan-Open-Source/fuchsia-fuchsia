@@ -176,13 +176,13 @@
     },
     {
         "package": "fuchsia/shac/linux-amd64",
-        "version": "git_revision:ae6bc5700b70613f2574b9c35327a61804709fae",
-        "instance_id": "Ndi0pKOvP5YYnuNJDY8XnL16t7PgDHsM7-PSOaLvGesC"
+        "version": "git_revision:8e198affeb0b187f78323aa66ec4157a4b8938b2",
+        "instance_id": "xQxEuv68gi-3QVdcR6MyRRWwUIO4OxWa-AwYxL_JuJMC"
     },
     {
         "package": "fuchsia/shac/linux-arm64",
-        "version": "git_revision:ae6bc5700b70613f2574b9c35327a61804709fae",
-        "instance_id": "6bNmPbVCQNH-hs-j5KfST-GXxa2li56sxQ1KdSPO-dIC"
+        "version": "git_revision:8e198affeb0b187f78323aa66ec4157a4b8938b2",
+        "instance_id": "Pt4Zp-HjBjllNN-RIrmsYsxRj92D2YmWC3rJ9kPurA4C"
     },
     {
         "package": "fuchsia/starnix/alpine-image-amd64",
