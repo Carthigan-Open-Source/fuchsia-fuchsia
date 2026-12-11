@@ -708,6 +708,128 @@ Change-Id: I1234567890
                 res_bad,
             )
 
+    def test_intent_trailer_exempt_from_wrapping_and_footer_separation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {".gitignore": "/vendor/\n", "src/root/BUILD.gn": ""},
+                "root base",
+            )
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "foo/BUILD.gn": 'source_set("demo") {}\n',
+                    "foo/demo.cc": "int demo() { return 0; }\n",
+                },
+                "sub base",
+            )
+            with open(
+                os.path.join(sub_repo, "foo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write(
+                    'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                    'fx_cc_library(name = "demo", srcs = ["demo.cc"])\n'
+                )
+            _git(sub_repo, "rm", "-q", "foo/BUILD.gn")
+            _git(sub_repo, "add", "foo/BUILD.bazel")
+            pkg_rel = "vendor/acme/foo"
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": pkg_rel,
+                    "PLANTER_CHANGE_BASE": sub_base,
+                }
+            )
+
+            # 1. Long Intent: trailer (non-URL, >72 chars) above footers with a blank line.
+            long_opaque_intent = (
+                "Intent: intent-identifier-without-scheme-" + "a" * 50
+            )
+            msg_above_blank = (
+                f"[bazel_migration] //{pkg_rel}\n\n"
+                f"{long_opaque_intent}\n\n"
+                "Bug: 590557444\n"
+                f"Bazel-Migration-Target: //{pkg_rel}:demo\n"
+                f"Test: fx bazel build --config=fuchsia_platform @//{pkg_rel}:demo\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(sub_repo, "commit", "-q", "-m", msg_above_blank)
+            res_above = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in res_above
+                    if f["severity"].upper() in ("ERROR", "WARNING")
+                ],
+                [],
+                res_above,
+            )
+
+            # 2. Long Intent: URL trailer inside the contiguous footer block.
+            long_url_intent = (
+                "Intent: https://example.invalid/tracker/" + "b" * 50
+            )
+            msg_in_footer = (
+                f"[bazel_migration] //{pkg_rel}\n\n"
+                f"{long_url_intent}\n"
+                "Bug: 590557444\n"
+                f"Bazel-Migration-Target: //{pkg_rel}:demo\n"
+                f"Test: fx bazel build --config=fuchsia_platform @//{pkg_rel}:demo\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(sub_repo, "commit", "-q", "--amend", "-m", msg_in_footer)
+            res_in_footer = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in res_in_footer
+                    if f["severity"].upper() in ("ERROR", "WARNING")
+                ],
+                [],
+                res_in_footer,
+            )
+
+            # 3. Long opaque Intent: trailer inside the contiguous footer block.
+            msg_opaque_in_footer = (
+                f"[bazel_migration] //{pkg_rel}\n\n"
+                "Bug: 590557444\n"
+                f"{long_opaque_intent}\n"
+                f"Bazel-Migration-Target: //{pkg_rel}:demo\n"
+                f"Test: fx bazel build --config=fuchsia_platform @//{pkg_rel}:demo\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(
+                sub_repo, "commit", "-q", "--amend", "-m", msg_opaque_in_footer
+            )
+            res_opaque_in_footer = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in res_opaque_in_footer
+                    if f["severity"].upper() in ("ERROR", "WARNING")
+                ],
+                [],
+                res_opaque_in_footer,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

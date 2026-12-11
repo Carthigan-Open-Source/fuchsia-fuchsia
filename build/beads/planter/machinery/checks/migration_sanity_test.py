@@ -1808,6 +1808,67 @@ class MigrationSanitySameFileGroupWrapperTest(unittest.TestCase):
                 str(dup_hits[0].get("remediation", "")),
             )
 
+    def test_nested_repo_migration_sanity_resolves_git_root_and_paths(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(tmpdir, {".gitignore": "/vendor/\n"})
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "parent/BUILD.gn": HEADER
+                    + 'group("parent") {\n  deps = [ "sub" ]\n}\n',
+                    "parent/sub/BUILD.gn": HEADER
+                    + 'group("sub") {\n  deps = [ ":pkg" ]\n}\n\n'
+                    + 'fuchsia_package("pkg") {\n'
+                    + '  package_name = "pkg"\n'
+                    + "}\n",
+                },
+            )
+            _write_file(
+                sub_repo,
+                "parent/sub/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules:defs.bzl", "fx_package")\n\n'
+                + 'fx_package(\n    name = "pkg",\n)\n',
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": "vendor/acme/parent/sub",
+                    "PLANTER_TARGET_DIRS": "vendor/acme/parent/sub",
+                    "PLANTER_CHANGE_BASE": sub_base,
+                }
+            )
+            out = subprocess.run(
+                ["bash", SCRIPT],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            findings = json.loads(out.stdout)
+            dup_hits = [
+                f
+                for f in findings
+                if f.get("category") == "duplicate_gn_fuchsia_package"
+            ]
+            self.assertEqual(len(dup_hits), 1, findings)
+            self.assertEqual(
+                dup_hits[0].get("file"), "vendor/acme/parent/sub/BUILD.gn"
+            )
+            self.assertIn(
+                'bazel_fuchsia_package("pkg")',
+                str(dup_hits[0].get("remediation", "")),
+            )
+
 
 class MigrationSanityDisconnectedPkgTest(unittest.TestCase):
     def test_grandparent_relative_caller_not_flagged_disconnected(self) -> None:

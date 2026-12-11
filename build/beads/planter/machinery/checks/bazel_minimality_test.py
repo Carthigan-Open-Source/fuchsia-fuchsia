@@ -3980,6 +3980,17 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                     + 'rustc_library(name = "my_plug_args")\n'
                     + 'json_merge(name = "my_plug_config")\n'
                 )
+
+            def _ms_git_show(ref, ws_path, default=""):
+                try:
+                    return subprocess.check_output(
+                        ["git", "-C", tmpdir, "show", f"{ref}:{ws_path}"],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                    )
+                except Exception:
+                    return default
+
             ms_ns = {
                 "ast": ast,
                 "json": json,
@@ -3987,6 +3998,7 @@ class MachineryExtraSquashedLessonsTest(unittest.TestCase):
                 "subprocess": subprocess,
                 "workdir": tmpdir,
                 "change_base": "HEAD",
+                "git_show": _ms_git_show,
                 "findings": [],
                 "_emit": lambda findings, cat, sev, file, line, msg, rem="": findings.append(
                     {"category": cat, "file": file, "message": msg}

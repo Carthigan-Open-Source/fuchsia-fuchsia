@@ -226,6 +226,56 @@ class EmptyGnTargetsTest(unittest.TestCase):
             )
             self.assertEqual(_run(repo, base, [rel]), [])
 
+    def test_nested_repo_emptied_group_and_rename(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            _init_repo(workdir, {".gitignore": "/vendor/\n"})
+            sub_repo = os.path.join(workdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "foo/BUILD.gn": HEADER
+                    + 'source_set("demo") {\n  sources = [ "demo.cc" ]\n}\n\n'
+                    + 'group("tests") {\n  testonly = true\n  deps = [ ":demo" ]\n}\n',
+                    "old_pkg/BUILD.gn": HEADER
+                    + 'source_set("keep") {\n  sources = [ "keep.cc" ]\n}\n\n'
+                    + 'group("boot_tests") {\n  testonly = true\n}\n',
+                },
+            )
+            _write_file(
+                sub_repo,
+                "foo/BUILD.gn",
+                HEADER
+                + 'source_set("demo") {\n  sources = [ "demo.cc" ]\n}\n\n'
+                + 'group("tests") {\n  testonly = true\n}\n',
+            )
+            _git(sub_repo, "mv", "old_pkg", "new_pkg")
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": workdir,
+                    "PLANTER_TARGET_DIR": "vendor/acme/foo",
+                    "PLANTER_CHANGE_BASE": sub_base,
+                }
+            )
+            out = subprocess.run(
+                ["bash", SCRIPT],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            findings = json.loads(out.stdout)
+            self.assertEqual(
+                [(f["category"], f["file"]) for f in findings],
+                [("empty_gn_group", "vendor/acme/foo/BUILD.gn")],
+                findings,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4683,6 +4683,813 @@ class BazelTestPatternTest(unittest.TestCase):
             )
             self.assertIn("COMMIT_MSG", standalone_files, standalone_out)
 
+    def test_nested_repo_git_helpers(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root, rel, content):
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            write(
+                tmpdir,
+                "src/shared/BUILD.gn",
+                'group("shared") { deps = [ ":marker_token" ] }\n',
+            )
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                'group("foo") { deps = [ ":marker_token" ] }\n',
+            )
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                'group("foo") { deps = [ ":updated_token" ] }\n',
+            )
+            git(sub_repo, "add", "foo/BUILD.gn")
+            git(sub_repo, "commit", "-q", "-m", "sub update")
+            sub_head = git(sub_repo, "rev-parse", "HEAD")
+            write(sub_repo, "foo/BUILD.bazel", 'filegroup(name = "new")\n')
+
+            groot, pref = pcl.resolve_git_context(
+                tmpdir, target_dirs=["vendor/acme/foo"]
+            )
+            self.assertEqual(
+                os.path.realpath(groot), os.path.realpath(sub_repo)
+            )
+            self.assertEqual(pref, "vendor/acme")
+
+            self.assertEqual(
+                pcl.to_repo_pathspecs(
+                    [
+                        "vendor/acme/foo",
+                        "vendor/acme",
+                        "src/shared",
+                        "vendor/acme/foo",
+                        "",
+                        "   ",
+                    ],
+                    pref,
+                ),
+                ["foo", "."],
+            )
+            self.assertEqual(
+                pcl.to_repo_pathspecs(["", "   ", "src/a", "src/a"], ""),
+                ["src/a"],
+            )
+            self.assertEqual(
+                pcl.normalize_workspace_paths(
+                    ["foo/BUILD.gn", "vendor/acme/foo/BUILD.bazel", ""],
+                    tmpdir,
+                    git_root=groot,
+                    repo_prefix=pref,
+                ),
+                ["vendor/acme/foo/BUILD.gn", "vendor/acme/foo/BUILD.bazel"],
+            )
+            self.assertEqual(
+                pcl.git_output(groot, ["rev-parse", "HEAD"], strip=True),
+                sub_head,
+            )
+            self.assertIsNone(
+                pcl.git_output(
+                    groot, ["show", "HEAD:missing.txt"], default=None
+                )
+            )
+            self.assertTrue(pcl.git_is_ancestor(groot, sub_base, sub_head))
+            self.assertFalse(pcl.git_is_ancestor(groot, sub_head, sub_base))
+            self.assertEqual(
+                pcl.git_ws_lines(
+                    groot, ["diff", "--name-only", sub_base, sub_head], pref
+                ),
+                ["vendor/acme/foo/BUILD.gn"],
+            )
+            self.assertIn(
+                ":marker_token",
+                pcl.git_show(groot, sub_base, "vendor/acme/foo/BUILD.gn", pref),
+            )
+            self.assertIsNone(
+                pcl.git_show(
+                    groot,
+                    sub_base,
+                    "src/shared/BUILD.gn",
+                    pref,
+                    default=None,
+                )
+            )
+            self.assertTrue(
+                pcl.git_cat_file_exists(
+                    groot, sub_base, "vendor/acme/foo/BUILD.gn", pref
+                )
+            )
+            self.assertFalse(
+                pcl.git_cat_file_exists(
+                    groot, sub_base, "vendor/acme/foo/BUILD.bazel", pref
+                )
+            )
+            self.assertFalse(
+                pcl.git_cat_file_exists(
+                    groot, sub_base, "src/shared/BUILD.gn", pref
+                )
+            )
+            grep_hits = pcl.git_grep_ws_files(
+                tmpdir,
+                ["-l", "--fixed-strings", "marker_token", "--", "*BUILD.gn"],
+                git_root=groot,
+                repo_prefix=pref,
+            )
+            self.assertEqual(grep_hits, ["src/shared/BUILD.gn"])
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                'group("foo") { deps = [ ":marker_token" ] }\n',
+            )
+            grep_both = pcl.git_grep_ws_files(
+                tmpdir,
+                ["-l", "--fixed-strings", "marker_token", "--", "*BUILD.gn"],
+                git_root=groot,
+            )
+            self.assertEqual(
+                sorted(grep_both),
+                ["src/shared/BUILD.gn", "vendor/acme/foo/BUILD.gn"],
+            )
+            non_utf8_path = os.path.join(sub_repo, "foo", "non_utf8.bin")
+            with open(non_utf8_path, "wb") as bf:
+                bf.write(b"raw\xff\xfe\n")
+            git(sub_repo, "add", "foo/non_utf8.bin")
+            git(sub_repo, "commit", "-q", "-m", "add non-utf8 blob")
+            self.assertEqual(
+                pcl.git_show(
+                    groot, "HEAD", "vendor/acme/foo/non_utf8.bin", pref
+                ),
+                "raw\ufffd\ufffd\n",
+            )
+
+    def test_nested_repo_batch1_gn_parity_and_format_checks(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root, rel, content, executable=False):
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                if executable:
+                    os.chmod(full, 0o755)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n/prebuilt/\n/.jiri_root/\n")
+            write(
+                tmpdir,
+                os.path.join(".jiri_root", "bin", "cipd"),
+                "#!/usr/bin/env bash\nexit 1\n",
+                executable=True,
+            )
+            write(
+                tmpdir,
+                "manifests/jiri.lock",
+                json.dumps(
+                    [
+                        {
+                            "package": "gn/gn/linux-amd64",
+                            "version": "git_revision:abcdef1234567890",
+                        }
+                    ]
+                )
+                + "\n",
+            )
+            write(
+                tmpdir,
+                os.path.join(
+                    "prebuilt", "third_party", "gn", "linux-x64", "gn"
+                ),
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "if '--version' in sys.argv:\n"
+                    "    print('2614 (111111111111)')\n"
+                    "    sys.exit(0)\n"
+                    "if 'format' in sys.argv and '--dry-run' in sys.argv:\n"
+                    "    sys.exit(2)\n"
+                    "sys.exit(0)\n"
+                ),
+                executable=True,
+            )
+            write(
+                tmpdir,
+                "src/dep_a/BUILD.gn",
+                (
+                    'source_set("helper") { sources = [ "a.cc" ] }\n'
+                    'source_set("alt") { sources = [ "b.cc" ] }\n'
+                ),
+            )
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(sub_repo, "foo/foo.cc", "int foo() { return 0; }\n")
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                (
+                    'source_set("demo") {\n'
+                    '  sources = [ "foo.cc" ]\n'
+                    '  deps = [ "//src/dep_a:helper" ]\n'
+                    '  exclude_toolchain_tags = [ "instrumented" ]\n'
+                    "}\n"
+                ),
+            )
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # Introduce sibling dep substitution, dropped exclude_toolchain_tags,
+            # source_set -> static_library change, and formatting drift.
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                (
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'static_library("demo") {\n'
+                    '  sources = [ "foo.cc" ]\n'
+                    '  deps = [ "//src/dep_a:alt" ]\n'
+                    "}\n"
+                ),
+            )
+            write(
+                sub_repo,
+                "foo/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                    "fx_cc_library(\n"
+                    '    name = "demo",\n'
+                    '    srcs = ["foo.cc"],\n'
+                    '    deps = ["//src/dep_a:alt"],\n'
+                    ")\n"
+                ),
+            )
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            pkg_rel = "vendor/acme/foo"
+            gn_rel = f"{pkg_rel}/BUILD.gn"
+            env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR=pkg_rel,
+                PLANTER_TARGET_DIRS=pkg_rel,
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+
+            dep_out = json.loads(
+                subprocess.check_output(
+                    ["bash", os.path.join(checks_dir, "gn_dep_parity.sh")],
+                    env=env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "dep_label_substituted"
+                    and f["file"] == f"{pkg_rel}/BUILD.bazel"
+                    for f in dep_out
+                ),
+                dep_out,
+            )
+
+            attr_out = json.loads(
+                subprocess.check_output(
+                    ["bash", os.path.join(checks_dir, "gn_attr_parity.sh")],
+                    env=env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "gn_only_attr_dropped"
+                    and f["file"] == gn_rel
+                    for f in attr_out
+                ),
+                attr_out,
+            )
+
+            type_out = json.loads(
+                subprocess.check_output(
+                    [
+                        "bash",
+                        os.path.join(checks_dir, "gn_target_type_parity.sh"),
+                    ],
+                    env=env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "source_set_became_static_library"
+                    and f["file"] == gn_rel
+                    for f in type_out
+                ),
+                type_out,
+            )
+
+            fmt_out = json.loads(
+                subprocess.check_output(
+                    ["bash", os.path.join(checks_dir, "gn_format.sh")],
+                    env=env,
+                    text=True,
+                )
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "stale_gn_prebuilt" and f["file"] == gn_rel
+                    for f in fmt_out
+                ),
+                fmt_out,
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "gn_format" and f["file"] == gn_rel
+                    for f in fmt_out
+                ),
+                fmt_out,
+            )
+
+    def test_nested_repo_host_test_lost_from_outer_caller(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        type_sh = os.path.join(checks_dir, "gn_target_type_parity.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root, rel, content):
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            pkg_rel = "vendor/acme/foo"
+            gn_rel = f"{pkg_rel}/BUILD.gn"
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            write(
+                tmpdir,
+                "bundles/tests/BUILD.gn",
+                (
+                    'group("host_tests") {\n'
+                    "  testonly = true\n"
+                    f'  deps = [ "//{pkg_rel}:my_unit_test($host_toolchain)" ]\n'
+                    "}\n"
+                ),
+            )
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(sub_repo, "foo/foo_test.cc", "int main() { return 0; }\n")
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                (
+                    'test("my_unit_test") {\n'
+                    '  sources = [ "foo_test.cc" ]\n'
+                    "}\n"
+                ),
+            )
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # Migrate test() -> cc_test_executable() without keeping host_test().
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                (
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("my_unit_test") {\n'
+                    '  sources = [ "foo_test.cc" ]\n'
+                    "}\n"
+                ),
+            )
+            write(
+                sub_repo,
+                "foo/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")\n'
+                    "fx_cc_test_binary(\n"
+                    '    name = "my_unit_test",\n'
+                    '    srcs = ["foo_test.cc"],\n'
+                    ")\n"
+                ),
+            )
+
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": pkg_rel,
+                    "PLANTER_TARGET_DIRS": pkg_rel,
+                    "PLANTER_CHANGE_BASE": sub_base,
+                }
+            )
+            out = json.loads(
+                subprocess.check_output(["bash", type_sh], env=env, text=True)
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "host_test_lost" and f["file"] == gn_rel
+                    for f in out
+                ),
+                out,
+            )
+
+            # Adding a hand-written host_test() wiring :my_unit_test clears the error.
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                (
+                    'host_test("my_unit_test_host") {\n'
+                    '  binary_path = "$root_out_dir/my_unit_test"\n'
+                    '  deps = [ ":my_unit_test" ]\n'
+                    "}\n"
+                    "## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##\n"
+                    'cc_test_executable("my_unit_test") {\n'
+                    '  sources = [ "foo_test.cc" ]\n'
+                    "}\n"
+                ),
+            )
+            out_fixed = json.loads(
+                subprocess.check_output(["bash", type_sh], env=env, text=True)
+            )
+            self.assertFalse(
+                any(f["category"] == "host_test_lost" for f in out_fixed),
+                out_fixed,
+            )
+
+    def test_nested_repo_cq_drop_obsolete_ancestors_and_outer_ancestors(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        cq_sh = os.path.join(checks_dir, "cq_reachability.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root, rel, content):
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/acme/\n")
+            write(
+                tmpdir,
+                "src/lib/fxl/BUILD.bazel",
+                'fx_cc_library(name = "fxl", srcs = ["fxl.cc"])\n',
+            )
+            # Pre-existing duplicate list assignment in outer-repo ancestor
+            # vendor/BUILD.gn must not be falsely flagged when checking vendor/acme/foo.
+            write(
+                tmpdir,
+                "vendor/BUILD.gn",
+                (
+                    'group("outer_root") {\n'
+                    '  deps = [ ":a" ]\n'
+                    '  deps = [ ":b" ]\n'
+                    "}\n"
+                ),
+            )
+            write(tmpdir, "build/bazel/rules/cc/BUILD.bazel", "")
+            write(
+                tmpdir,
+                "build/bazel/rules/cc/fx_cc_library.bzl",
+                "def fx_cc_library(**kwargs):\n    pass\n",
+            )
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                'source_set("demo") {\n  sources = [ "a.cc" ]\n}\n',
+            )
+            write(
+                sub_repo,
+                "other/BUILD.gn",
+                'source_set("other") {\n  sources = [ "x.cc" ]\n}\n',
+            )
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # Advance nested origin/main with a conflicting edit to other/BUILD.gn.
+            git(sub_repo, "checkout", "-q", "-b", "upstream-main")
+            write(
+                sub_repo,
+                "other/BUILD.gn",
+                'source_set("other") {\n  sources = [ "upstream.cc" ]\n}\n',
+            )
+            git(sub_repo, "add", "other/BUILD.gn")
+            git(sub_repo, "commit", "-q", "-m", "upstream other edit")
+            upstream_sha = git(sub_repo, "rev-parse", "HEAD")
+            git(
+                sub_repo,
+                "update-ref",
+                "refs/remotes/origin/main",
+                upstream_sha,
+            )
+
+            # Build a branch with an obsolete stacked ancestor touching other/BUILD.gn,
+            # followed by the task commit depending only on outer-repo //src/lib/fxl:fxl.
+            git(sub_repo, "checkout", "-q", "-b", "work", sub_base)
+            write(
+                sub_repo,
+                "other/BUILD.gn",
+                'source_set("other") {\n  sources = [ "obsolete.cc" ]\n}\n',
+            )
+            git(sub_repo, "add", "other/BUILD.gn")
+            git(sub_repo, "commit", "-q", "-m", "obsolete ancestor")
+            anc_sha = git(sub_repo, "rev-parse", "HEAD")
+
+            pkg_rel = "vendor/acme/foo"
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                'source_set("demo") {\n  sources = [ "a.cc" ]\n  deps = [ "//src/lib/fxl" ]\n}\n',
+            )
+            write(
+                sub_repo,
+                "foo/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                    "fx_cc_library(\n"
+                    '    name = "demo",\n'
+                    '    srcs = ["a.cc"],\n'
+                    '    deps = ["//src/lib/fxl:fxl"],\n'
+                    ")\n"
+                ),
+            )
+            git(sub_repo, "add", "foo/BUILD.gn", "foo/BUILD.bazel")
+            git(
+                sub_repo,
+                "commit",
+                "-q",
+                "-m",
+                (
+                    f"[bazel_migration] //{pkg_rel}\n\n"
+                    f"Bazel-Migration-Target: //{pkg_rel}:demo\n"
+                    "Test: fx lint\n"
+                    "TAG: planter\n"
+                ),
+            )
+
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": pkg_rel,
+                    "PLANTER_TARGET_DIRS": pkg_rel,
+                    "PLANTER_CHANGE_BASE": anc_sha,
+                    "PLANTER_SKIP_FETCH": "1",
+                }
+            )
+            cq_out = json.loads(
+                subprocess.check_output(["bash", cq_sh], env=env, text=True)
+            )
+            self.assertFalse(
+                any(
+                    f["category"] == "duplicate_gn_list_assignment"
+                    and f["file"] == "vendor/BUILD.gn"
+                    for f in cq_out
+                ),
+                cq_out,
+            )
+            conflict_findings = [
+                f for f in cq_out if f["category"] == "upstream_rebase_conflict"
+            ]
+            self.assertTrue(conflict_findings, cq_out)
+            self.assertTrue(
+                any(
+                    "git rebase --onto origin/main HEAD~1"
+                    in f.get("remediation", "")
+                    for f in conflict_findings
+                ),
+                conflict_findings,
+            )
+
+    def test_nested_repo_cq_reachability_checks(self):
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        cq_sh = os.path.join(checks_dir, "cq_reachability.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root, rel, content):
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            write(
+                tmpdir,
+                "src/lib/fxl/BUILD.bazel",
+                'fx_cc_library(name = "fxl", srcs = ["fxl.cc"])\n',
+            )
+            write(tmpdir, "build/bazel/rules/cc/BUILD.bazel", "")
+            write(
+                tmpdir,
+                "build/bazel/rules/cc/fx_cc_library.bzl",
+                "def fx_cc_library(**kwargs):\n    pass\n",
+            )
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                'source_set("demo") {\n  sources = [ "a.cc" ]\n}\n',
+            )
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # Advance nested origin/main with a conflicting edit to foo/BUILD.gn.
+            git(sub_repo, "checkout", "-q", "-b", "upstream-main")
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                'source_set("demo") {\n  sources = [ "upstream.cc" ]\n}\n',
+            )
+            git(sub_repo, "add", "foo/BUILD.gn")
+            git(sub_repo, "commit", "-q", "-m", "upstream edit")
+            upstream_sha = git(sub_repo, "rev-parse", "HEAD")
+            git(
+                sub_repo,
+                "update-ref",
+                "refs/remotes/origin/main",
+                upstream_sha,
+            )
+
+            # Switch back to sub_base and commit a migration depending on:
+            # 1) outer-repo //src/lib/fxl:fxl (valid, in outer repo)
+            # 2) unlanded nested-repo package vendor/acme/unlanded:lib
+            git(sub_repo, "checkout", "-q", "-b", "work", sub_base)
+            pkg_rel = "vendor/acme/foo"
+            unlanded_rel = "vendor/acme/unlanded"
+            write(
+                sub_repo,
+                "unlanded/BUILD.bazel",
+                'fx_cc_library(name = "lib", srcs = ["u.cc"])\n',
+            )
+            write(
+                sub_repo,
+                "foo/BUILD.gn",
+                'source_set("demo") {\n  sources = [ "local.cc" ]\n}\n',
+            )
+            write(
+                sub_repo,
+                "foo/BUILD.bazel",
+                (
+                    'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                    "fx_cc_library(\n"
+                    '    name = "demo",\n'
+                    '    srcs = ["local.cc"],\n'
+                    "    deps = [\n"
+                    '        "//src/lib/fxl:fxl",\n'
+                    f'        "//{unlanded_rel}:lib",\n'
+                    "    ],\n"
+                    ")\n"
+                ),
+            )
+            git(sub_repo, "add", "foo/BUILD.gn", "foo/BUILD.bazel")
+            git(
+                sub_repo,
+                "commit",
+                "-q",
+                "-m",
+                (
+                    f"[bazel_migration] //{pkg_rel}\n\n"
+                    f"Bazel-Migration-Target: //{pkg_rel}:demo\n"
+                    "Test: fx lint\n"
+                    "TAG: planter\n"
+                ),
+            )
+
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": pkg_rel,
+                    "PLANTER_TARGET_DIRS": pkg_rel,
+                    "PLANTER_CHANGE_BASE": sub_base,
+                    "PLANTER_SKIP_FETCH": "1",
+                }
+            )
+            cq_out = json.loads(
+                subprocess.check_output(["bash", cq_sh], env=env, text=True)
+            )
+            # Outer-repo //src/lib/fxl must NOT be falsely flagged.
+            self.assertFalse(
+                any("src/lib/fxl" in f.get("message", "") for f in cq_out),
+                cq_out,
+            )
+            # Unlanded nested-repo dependency IS detected with workspace-relative file path.
+            self.assertTrue(
+                any(
+                    f["category"] == "unlanded_bazel_dependency_package"
+                    and f["file"] == f"{pkg_rel}/BUILD.bazel"
+                    and unlanded_rel in f.get("message", "")
+                    for f in cq_out
+                ),
+                cq_out,
+            )
+            # Merge conflict with nested origin/main IS detected with workspace-relative path.
+            self.assertTrue(
+                any(
+                    f["category"] == "upstream_rebase_conflict"
+                    and f["file"] == f"{pkg_rel}/BUILD.gn"
+                    for f in cq_out
+                ),
+                cq_out,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

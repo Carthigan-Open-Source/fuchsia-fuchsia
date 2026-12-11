@@ -67,7 +67,10 @@ if len(sys.argv) > 4 and sys.argv[4]:
 import planter_check_lib as pcl
 import rdeps_lib as rl
 target_dirs = pcl.with_overlaid_target_dirs(
-    [d.strip().strip("/") for d in re.split(r"[\s,]+", raw_dirs) if d.strip().strip("/")]
+    pcl.parse_target_dirs(raw_dirs, workdir)
+)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
 )
 
 TEST_RULES = {
@@ -578,12 +581,15 @@ def test_selection_hint(td, ignore_gn_file=None):
 
 def has_child_bazel_package(pkg):
     """Whether any directory below pkg has a BUILD.bazel (tracked or new)."""
+    if pkg:
+        repo_pkg = pcl.to_repo_path(pkg, repo_prefix)
+        if repo_pkg is None:
+            return False
+        pat = f"{repo_pkg}/*/BUILD.bazel" if repo_pkg else "*/BUILD.bazel"
+    else:
+        pat = "*/BUILD.bazel"
     return bool(
-        git_lines(
-            ["ls-files", "-co", "--exclude-standard", "--", f"{pkg}/*/BUILD.bazel"]
-            if pkg
-            else ["ls-files", "-co", "--exclude-standard", "--", "*/BUILD.bazel"]
-        )
+        git_lines(["ls-files", "-co", "--exclude-standard", "--", pat])
     )
 
 
@@ -807,15 +813,12 @@ def base_bazel_src_of(pkg):
             refs = [eff_base]
         content = ""
         for r in refs:
-            try:
-                content = subprocess.check_output(
-                    ["git", "-C", workdir, "show", f"{r}:{rel}"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                )
+            cand = pcl.git_show(
+                git_root, r, rel, repo_prefix=repo_prefix, default=None
+            )
+            if cand is not None:
+                content = cand
                 break
-            except Exception:
-                pass
         _base_bazel_src_cache[pkg] = content
     return _base_bazel_src_cache[pkg]
 
@@ -893,12 +896,7 @@ def git_out(args):
     key = tuple(args)
     if key in _GIT_OUT_CACHE:
         return _GIT_OUT_CACHE[key]
-    try:
-        res = subprocess.check_output(
-            ["git", "-C", workdir] + list(key), stderr=subprocess.DEVNULL, text=True
-        ).strip()
-    except Exception:
-        res = ""
+    res = pcl.git_output(git_root, key, default="", strip=True)
     _GIT_OUT_CACHE[key] = res
     return res
 
@@ -908,21 +906,35 @@ def git_lines(args):
     return [l.strip() for l in out.splitlines() if l.strip()]
 
 
+def git_ws_lines(args):
+    return pcl.translate_repo_paths(git_lines(args), repo_prefix)
+
+
+def git_show(ref, ws_path):
+    if not ref:
+        return ""
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return ""
+    return git_out(["show", f"{ref}:{repo_rel}"])
+
+
+def git_cat_file_exists(ref, ws_path):
+    if not ref:
+        return False
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return False
+    return git_success(["cat-file", "-e", f"{ref}:{repo_rel}"])
+
+
 def is_ancestor(anc, desc):
     if not anc or not desc:
         return False
     key = (anc, desc)
     if key in _IS_ANCESTOR_CACHE:
         return _IS_ANCESTOR_CACHE[key]
-    res = (
-        subprocess.run(
-            ["git", "-C", workdir, "merge-base", "--is-ancestor", anc, desc],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        ).returncode
-        == 0
-    )
+    res = pcl.git_is_ancestor(git_root, anc, desc)
     _IS_ANCESTOR_CACHE[key] = res
     return res
 
@@ -939,7 +951,7 @@ def git_success(args):
     try:
         res = (
             subprocess.run(
-                ["git", "-C", workdir] + list(key),
+                ["git", "-C", git_root] + list(key),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -965,7 +977,7 @@ _cat_file_batch = {}
 def _git_obj_type_uncached(spec):
     try:
         out = subprocess.run(
-            ["git", "-C", workdir, "cat-file", "-t", spec],
+            ["git", "-C", git_root, "cat-file", "-t", spec],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -986,7 +998,7 @@ def git_obj_type(spec):
             proc = _cat_file_batch.get("proc")
             if proc is None:
                 proc = subprocess.Popen(
-                    ["git", "-C", workdir, "cat-file", "--batch-check"],
+                    ["git", "-C", git_root, "cat-file", "--batch-check"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -1025,7 +1037,7 @@ def maybe_refresh_origin_main(parent_sha):
     origin_sha = git_out(["rev-parse", "--verify", "--quiet", "origin/main^{commit}"])
     stamp_name = (
         "planter-origin-main-fetch-"
-        + hashlib.sha256(workdir.encode("utf-8")).hexdigest()[:16]
+        + hashlib.sha256(git_root.encode("utf-8")).hexdigest()[:16]
         + ".stamp"
     )
     stamp_path = os.path.join(tempfile.gettempdir(), stamp_name)
@@ -1048,7 +1060,7 @@ def maybe_refresh_origin_main(parent_sha):
         for ref_rel in ("logs/refs/remotes/origin/main", "refs/remotes/origin/main"):
             gp = git_out(["rev-parse", "--git-path", ref_rel])
             if gp:
-                abs_gp = gp if os.path.isabs(gp) else os.path.join(workdir, gp)
+                abs_gp = gp if os.path.isabs(gp) else os.path.join(git_root, gp)
                 try:
                     if now - os.path.getmtime(abs_gp) < FETCH_TTL_SECS:
                         fresh_ref = True
@@ -1064,13 +1076,13 @@ def maybe_refresh_origin_main(parent_sha):
     if origin_sha and not force_fetch and (fresh_stamp or fresh_ref) and not behind_parent:
         return
     # Fast-path: check remote refs/heads/main SHA first to avoid a full fetch when unchanged.
-    cfg_args = rl.sso_https_git_config_args(workdir)
+    cfg_args = rl.sso_https_git_config_args(git_root)
     remote_sha = ""
     git_env = os.environ.copy()
     git_env["GIT_TERMINAL_PROMPT"] = "0"
     try:
         ls_proc = subprocess.run(
-            ["git", "-C", workdir]
+            ["git", "-C", git_root]
             + cfg_args
             + ["ls-remote", "--exit-code", "origin", "refs/heads/main"],
             stdin=subprocess.DEVNULL,
@@ -1095,7 +1107,7 @@ def maybe_refresh_origin_main(parent_sha):
     fetch_ok = False
     try:
         fetch_proc = subprocess.run(
-            ["git", "-C", workdir]
+            ["git", "-C", git_root]
             + cfg_args
             + [
                 "fetch",
@@ -1130,11 +1142,11 @@ active_rebase_or_merge = None
 for state_name in ("rebase-merge", "rebase-apply", "MERGE_HEAD"):
     git_path = git_out(["rev-parse", "--git-path", state_name])
     if git_path:
-        abs_git_path = git_path if os.path.isabs(git_path) else os.path.join(workdir, git_path)
+        abs_git_path = git_path if os.path.isabs(git_path) else os.path.join(git_root, git_path)
         if os.path.exists(abs_git_path):
             active_rebase_or_merge = state_name
             break
-unmerged = git_lines(["diff", "--name-only", "--diff-filter=U"])
+unmerged = git_ws_lines(["diff", "--name-only", "--diff-filter=U"])
 if active_rebase_or_merge or unmerged:
     state_desc = active_rebase_or_merge or "unmerged index entries"
     findings.append({
@@ -1182,7 +1194,7 @@ def list_untracked_worktree_files(extra_args=None):
         cmd.extend(extra_args)
     return [
         f
-        for f in git_lines(cmd)
+        for f in git_ws_lines(cmd)
         if not f.startswith("third_party/bazel_vendor/")
         and "/__pycache__/" not in f
         and not f.startswith("__pycache__/")
@@ -1238,7 +1250,7 @@ def infer_target_dirs_from_commit_and_files(msg, files):
 
 head_msg_early = git_out(["log", "-1", "--format=%B", "HEAD"]) if head_sha else ""
 wt_changed_files = (
-    git_lines(["diff", "--name-only", "HEAD"])
+    git_ws_lines(["diff", "--name-only", "HEAD"])
     + list_untracked_worktree_files()
 )
 wt_dirty = bool(wt_changed_files)
@@ -1248,7 +1260,7 @@ wt_touches_target = (
     else wt_dirty
 )
 head_commit_files = (
-    git_lines(["diff", "--name-only", "HEAD~1", "HEAD"]) if parent_sha else []
+    git_ws_lines(["diff", "--name-only", "HEAD~1", "HEAD"]) if parent_sha else []
 )
 head_touches_target = (
     any(any(p.startswith(td + "/") for td in target_dirs) for p in head_commit_files)
@@ -1287,10 +1299,17 @@ head_is_task_commit = bool(
 # 2. Check changed and target files for leftover conflict markers.
 env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
 if env_changed:
-    changed_files = {l.strip() for l in env_changed.splitlines() if l.strip()}
+    changed_files = set(
+        pcl.normalize_workspace_paths(
+            env_changed.splitlines(),
+            workdir,
+            git_root=git_root,
+            repo_prefix=repo_prefix,
+        )
+    )
 else:
-    changed_files = set(git_lines(["diff", "--name-only", effective_diff_base]))
-    changed_files.update(git_lines(["diff", "--name-only", "HEAD"]))
+    changed_files = set(git_ws_lines(["diff", "--name-only", effective_diff_base]))
+    changed_files.update(git_ws_lines(["diff", "--name-only", "HEAD"]))
     changed_files.update(list_untracked_worktree_files())
 if not target_dirs:
     target_dirs = infer_target_dirs_from_commit_and_files(
@@ -1307,10 +1326,18 @@ audit_build_files = set(changed_files)
 for td in target_dirs:
     cur_anc = os.path.dirname(td)
     while cur_anc:
+        if (
+            repo_prefix
+            and cur_anc != repo_prefix
+            and not cur_anc.startswith(repo_prefix + "/")
+        ):
+            break
         for bname in ("BUILD.bazel", "BUILD.gn"):
             anc_rel = os.path.join(cur_anc, bname)
             if os.path.isfile(os.path.join(workdir, anc_rel)):
                 audit_build_files.add(anc_rel)
+        if repo_prefix and cur_anc == repo_prefix:
+            break
         cur_anc = os.path.dirname(cur_anc)
 
 worktree_gn_dups = {}
@@ -1321,10 +1348,17 @@ pre_task_base_ref = "HEAD~1" if (head_is_task_commit and parent_sha) else "HEAD"
 # Collect pre-existing duplicate-list variable names from upstream/parent revisions of a GN file.
 def collect_preexisting_gn_dup_vars(rel_path):
     dup_vars = set()
+    if repo_prefix and pcl.to_repo_path(rel_path, repo_prefix) is None:
+        base_txt = pcl.git_show(workdir, "HEAD", rel_path, default="")
+        if base_txt:
+            dup_vars.update(
+                v for v, _, _ in find_gn_duplicate_list_assignments(base_txt)
+            )
+        return dup_vars
     for base_ref in (origin_main, effective_diff_base, pre_task_base_ref):
         if not base_ref:
             continue
-        base_txt = git_out(["show", f"{base_ref}:{rel_path}"])
+        base_txt = git_show(base_ref, rel_path)
         if base_txt:
             dup_vars.update(
                 v for v, _, _ in find_gn_duplicate_list_assignments(base_txt)
@@ -1429,9 +1463,12 @@ def parse_merge_tree_conflicts(stdout_text):
         if not line:
             in_files = False
             continue
-        if in_files and not line.startswith(("Auto-merging ", "CONFLICT ")):
-            if line not in conflicted_files:
-                conflicted_files.append(line)
+        if in_files and not line.startswith(
+            ("Auto-merging ", "CONFLICT ", "error: ", "fatal: ", "merge-tree: ")
+        ):
+            ws_line = pcl.to_workspace_path(line, repo_prefix)
+            if ws_line and ws_line not in conflicted_files:
+                conflicted_files.append(ws_line)
         elif line.startswith("CONFLICT "):
             conflict_msgs.append(line)
     return conflicted_files, conflict_msgs
@@ -1715,7 +1752,7 @@ def _bazel_dep_target_exists_on_ref(ref_name, dep_pkg, dep_tgt=""):
         return False
     bz_txt = ""
     for bfile in ("BUILD.bazel", "BUILD"):
-        txt = git_out(["show", f"{ref_name}:{dep_pkg}/{bfile}"])
+        txt = git_show(ref_name, f"{dep_pkg}/{bfile}")
         if txt:
             bz_txt += "\n" + txt
     if not bz_txt:
@@ -1723,7 +1760,7 @@ def _bazel_dep_target_exists_on_ref(ref_name, dep_pkg, dep_tgt=""):
     if not dep_tgt:
         return True
     if dep_tgt.endswith(".bzl"):
-        return git_success(["cat-file", "-e", f"{ref_name}:{dep_pkg}/{dep_tgt}"])
+        return git_cat_file_exists(ref_name, f"{dep_pkg}/{dep_tgt}")
     defined_tgts = extract_bazel_target_names(bz_txt, f"{dep_pkg}/BUILD.bazel")
     if dep_tgt in defined_tgts or any(
         dep_tgt.startswith((t + "_", t + "-")) for t in defined_tgts
@@ -1737,8 +1774,8 @@ def _bazel_dep_target_exists_on_ref(ref_name, dep_pkg, dep_tgt=""):
         )
     ):
         return True
-    if f'"{dep_tgt}"' in bz_txt and git_success(
-        ["cat-file", "-e", f"{ref_name}:{dep_pkg}/{dep_tgt}"]
+    if f'"{dep_tgt}"' in bz_txt and git_cat_file_exists(
+        ref_name, f"{dep_pkg}/{dep_tgt}"
     ):
         return True
     return False
@@ -1777,6 +1814,41 @@ def _iter_bazel_dep_pairs_from_src(bz_src, td):
             yield parts[0], (parts[1] if len(parts) > 1 else "")
 
 
+_REAL_GIT_ROOT = os.path.realpath(git_root)
+_NESTED_REPO_PKG_CACHE = {}
+
+
+# Check whether a package directory resides in a different git repository or submodule
+# outside the active `git_root` repository (so `git -C <git_root> cat-file -e origin/main:...`
+# does not resolve files inside that other repository).
+def is_nested_git_repo_pkg(pkg):
+    clean_pkg = (pkg or "").strip("/")
+    if not clean_pkg:
+        return False
+    if clean_pkg in _NESTED_REPO_PKG_CACHE:
+        return _NESTED_REPO_PKG_CACHE[clean_pkg]
+    probe = os.path.join(workdir, clean_pkg)
+    while probe and not os.path.isdir(probe):
+        nxt = os.path.dirname(probe)
+        if nxt == probe:
+            break
+        probe = nxt
+    if not os.path.isdir(probe):
+        _NESTED_REPO_PKG_CACHE[clean_pkg] = False
+        return False
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", probe, "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        is_nested = bool(top and os.path.realpath(top) != _REAL_GIT_ROOT)
+    except Exception:
+        is_nested = False
+    _NESTED_REPO_PKG_CACHE[clean_pkg] = is_nested
+    return is_nested
+
+
 # Check whether all in-tree Bazel dependency packages and targets referenced by
 # target_dirs already exist on origin/main (so HEAD needs no unmerged parent commits).
 def all_target_bazel_deps_exist_on_origin_main():
@@ -1803,6 +1875,7 @@ def all_target_bazel_deps_exist_on_origin_main():
                 or dep_pkg in target_set
                 or dep_pkg in ("conditions", "visibility", "command_line_option")
                 or dep_pkg.startswith(("build/", "tools/", "third_party/"))
+                or is_nested_git_repo_pkg(dep_pkg)
             ):
                 continue
             if (
@@ -1915,7 +1988,7 @@ def build_rebase_command_hint(
 
 # Snapshot the current working tree (or HEAD tree when clean) as a git tree SHA.
 def compute_worktree_tree_sha():
-    dirty_tracked = git_lines(
+    dirty_tracked = git_ws_lines(
         ["diff", "--name-only", "--ignore-submodules=all", "HEAD"]
     )
     untracked_build = [
@@ -1925,12 +1998,15 @@ def compute_worktree_tree_sha():
         or f.endswith((".bzl", ".gni", ".cml"))
     ]
     for td in target_dirs:
-        if os.path.isdir(os.path.join(workdir, td)):
-            for f in list_untracked_worktree_files(["--", td]):
+        td_spec = pcl.to_repo_pathspec(td, repo_prefix)
+        if td_spec is not None and os.path.isdir(os.path.join(workdir, td)):
+            for f in list_untracked_worktree_files(["--", td_spec]):
                 if f not in untracked_build:
                     untracked_build.append(f)
     if not dirty_tracked and not untracked_build:
-        return git_out(["rev-parse", "--verify", "--quiet", "HEAD^{tree}"])
+        return git_out(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) or git_out(
+            ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]
+        )
     git_dir = git_out(["rev-parse", "--absolute-git-dir"])
     if not (git_dir and os.path.isdir(git_dir)):
         return ""
@@ -1945,24 +2021,46 @@ def compute_worktree_tree_sha():
         else:
             os.unlink(tmp_idx)
         env = dict(os.environ, GIT_INDEX_FILE=tmp_idx)
-        to_stage = list(dict.fromkeys(dirty_tracked + untracked_build))
+        to_stage = pcl.to_repo_pathspecs(
+            dirty_tracked + untracked_build, repo_prefix
+        )
         if to_stage:
             subprocess.run(
-                ["git", "-C", workdir, "add", "-A", "--"] + to_stage,
+                ["git", "-C", git_root, "add", "-A", "--"] + to_stage,
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
         wt_proc = subprocess.run(
-            ["git", "-C", workdir, "write-tree"],
+            ["git", "-C", git_root, "write-tree"],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
             check=False,
         )
-        return wt_proc.stdout.strip() if wt_proc.returncode == 0 else ""
+        tree_sha = wt_proc.stdout.strip() if wt_proc.returncode == 0 else ""
+        if not tree_sha:
+            return ""
+        # Wrap the tree in an ephemeral commit so `git merge-tree --write-tree --merge-base=...`
+        # works on Git <= 2.43 (which requires commit objects rather than raw tree SHAs).
+        ct_env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME="planter",
+            GIT_AUTHOR_EMAIL="planter",
+            GIT_COMMITTER_NAME="planter",
+            GIT_COMMITTER_EMAIL="planter",
+        )
+        ct_proc = subprocess.run(
+            ["git", "-C", git_root, "commit-tree", tree_sha, "-m", "planter-wip"],
+            env=ct_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        return ct_proc.stdout.strip() if ct_proc.returncode == 0 and ct_proc.stdout.strip() else tree_sha
     finally:
         try:
             os.unlink(tmp_idx)
@@ -1978,7 +2076,7 @@ def check_composite_stack_alignment(composite_ref, comp_sha, wt_tree):
         return
     comp_base = git_out(["merge-base", comp_sha, head_sha])
     target_tree = wt_tree or git_out(
-        ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]
+        ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
     )
     conflicted_files = []
     conflict_msgs = []
@@ -1986,7 +2084,7 @@ def check_composite_stack_alignment(composite_ref, comp_sha, wt_tree):
         mt_cmd = [
             "git",
             "-C",
-            workdir,
+            git_root,
             "merge-tree",
             "--write-tree",
             "--name-only",
@@ -2069,12 +2167,12 @@ def _extract_cand_migrated_pkgs(cand_parent, cand_sha, cand_msg):
         )
         if m.group(1).strip("/")
     }
-    for f in git_lines(
+    for f in git_ws_lines(
         ["diff", "--diff-filter=A", "--name-only", cand_parent, cand_sha]
     ):
         if os.path.basename(f) in ("BUILD.bazel", "BUILD") and os.path.dirname(f):
             pkgs.add(os.path.dirname(f))
-    for f in git_lines(
+    for f in git_ws_lines(
         ["diff", "--diff-filter=D", "--name-only", cand_parent, cand_sha]
     ):
         if os.path.basename(f) == "BUILD.gn" and os.path.dirname(f):
@@ -2172,7 +2270,7 @@ def _find_squashed_prerequisite_commit(composite_ref, comp_sha, head_msg_text):
         cand_subj = cand_msg.splitlines()[0].strip() if cand_msg.splitlines() else ""
         if not cand_cids and cand_subj and cand_subj in parent_anc_subjs:
             continue
-        cand_files = git_lines(["diff", "--name-only", cand_parent, cand_sha])
+        cand_files = git_ws_lines(["diff", "--name-only", cand_parent, cand_sha])
         if not pcl.is_stacked_prerequisite_head(
             cand_subj, cand_msg, cand_files, target_dirs
         ):
@@ -2188,9 +2286,9 @@ def _find_squashed_prerequisite_commit(composite_ref, comp_sha, head_msg_text):
             already_in_parent_pkgs = set()
             for f_rel in subst_overlap:
                 if os.path.basename(f_rel) in ("BUILD.bazel", "BUILD"):
-                    cand_bz = git_out(["show", f"{cand_sha}:{f_rel}"])
-                    cand_p_bz = git_out(["show", f"{cand_parent}:{f_rel}"])
-                    parent_bz = git_out(["show", f"{parent_sha}:{f_rel}"])
+                    cand_bz = git_show(cand_sha, f_rel)
+                    cand_p_bz = git_show(cand_parent, f_rel)
+                    parent_bz = git_show(parent_sha, f_rel)
                     cand_added_tgts = extract_bazel_target_names(
                         cand_bz, f_rel
                     ) - extract_bazel_target_names(cand_p_bz, f_rel)
@@ -2296,7 +2394,7 @@ def _stack_has_active_prerequisite_deps(stack_top_ref):
     if re.search(r"(?im)^Depends[- ]on:", stack_msgs):
         return True
     stack_touched = set(
-        git_lines(
+        git_ws_lines(
             ["diff", "--name-only", f"{merge_base_with_origin}..{stack_top_ref}"]
         )
     )
@@ -2315,8 +2413,9 @@ def _stack_has_active_prerequisite_deps(stack_top_ref):
                 continue
             for bfile in ("BUILD.bazel", "BUILD"):
                 rel_b = f"{dep_pkg}/{bfile}"
-                if rel_b in stack_touched and not git_success(
-                    ["diff", "--quiet", origin_main, stack_top_ref, "--", rel_b]
+                repo_b = pcl.to_repo_path(rel_b, repo_prefix)
+                if rel_b in stack_touched and repo_b and not git_success(
+                    ["diff", "--quiet", origin_main, stack_top_ref, "--", repo_b]
                 ):
                     return True
     return False
@@ -2462,8 +2561,12 @@ if origin_main and head_sha and head_sha != origin_main:
         # Check whether upstream origin/main updated `build/tools/bazel2gn` rule mappings
         # relative to merge_base (adding support for skipped rules, or removing/renaming
         # or changing the GN template of an unskipped rule used in BUILD.bazel).
-        b2gn_upstream_diff = git_lines(
-            ["diff", "--name-only", merge_base, origin_main, "--", "build/tools/bazel2gn"]
+        b2gn_upstream_diff = (
+            git_lines(
+                ["diff", "--name-only", merge_base, origin_main, "--", "build/tools/bazel2gn"]
+            )
+            if not repo_prefix
+            else []
         )
         if b2gn_upstream_diff:
             base_known = git_out(
@@ -2571,7 +2674,7 @@ if origin_main and head_sha and head_sha != origin_main:
                 [
                     "git",
                     "-C",
-                    workdir,
+                    git_root,
                     "merge-tree",
                     "--write-tree",
                     "--name-only",
@@ -2601,7 +2704,7 @@ if origin_main and head_sha and head_sha != origin_main:
                 stack_note = ""
                 if has_stacked_ancestors and conflicted_files:
                     anc_files = set(
-                        git_lines(["diff", "--name-only", f"{merge_base}..HEAD"])
+                        git_ws_lines(["diff", "--name-only", f"{merge_base}..HEAD"])
                     )
                     anc_conf = [f for f in conflicted_files if f in anc_files]
                     if anc_conf:
@@ -2640,7 +2743,7 @@ if origin_main and head_sha and head_sha != origin_main:
                 )
                 if merged_tree:
                     upstream_touched = set(
-                        git_lines(["diff", "--name-only", merge_base, origin_main])
+                        git_ws_lines(["diff", "--name-only", merge_base, origin_main])
                     )
                     for rel_p in sorted(changed_files & upstream_touched):
                         if not (
@@ -2648,7 +2751,7 @@ if origin_main and head_sha and head_sha != origin_main:
                             or os.path.basename(rel_p) in ("BUILD.bazel", "BUILD")
                         ):
                             continue
-                        merged_txt = git_out(["show", f"{merged_tree}:{rel_p}"])
+                        merged_txt = git_show(merged_tree, rel_p)
                         if not merged_txt:
                             continue
                         if rel_p.endswith((".gn", ".gni")):
@@ -2708,15 +2811,20 @@ if origin_main and head_sha and head_sha != origin_main:
                         )
                         if not td_upstream:
                             continue
-                        td_merged_diff = git_lines(
-                            [
-                                "diff",
-                                "--name-only",
-                                worktree_tree,
-                                merged_tree,
-                                "--",
-                                td,
-                            ]
+                        td_spec = pcl.to_repo_pathspec(td, repo_prefix)
+                        td_merged_diff = (
+                            git_ws_lines(
+                                [
+                                    "diff",
+                                    "--name-only",
+                                    worktree_tree,
+                                    merged_tree,
+                                    "--",
+                                    td_spec,
+                                ]
+                            )
+                            if td_spec is not None
+                            else []
                         )
                         if not td_merged_diff:
                             continue
@@ -2775,7 +2883,7 @@ def _ancestor_targets_landed_on_main(anc, anc_msg, merge_base, origin_main, up_f
     ]
     anc_bz_files = [
         f
-        for f in git_lines(["diff-tree", "--no-commit-id", "--name-only", "-r", anc])
+        for f in git_ws_lines(["diff-tree", "--no-commit-id", "--name-only", "-r", anc])
         if os.path.basename(f) in ("BUILD.bazel", "BUILD")
     ]
     if not mig_pairs and not anc_bz_files:
@@ -2784,9 +2892,9 @@ def _ancestor_targets_landed_on_main(anc, anc_msg, merge_base, origin_main, up_f
     for rel_bz in anc_bz_files:
         if rel_bz not in up_files:
             return False
-        anc_bz = git_out(["show", f"{anc}:{rel_bz}"])
-        parent_anc_bz = git_out(["show", f"{anc}~1:{rel_bz}"])
-        main_bz = git_out(["show", f"{origin_main}:{rel_bz}"])
+        anc_bz = git_show(anc, rel_bz)
+        parent_anc_bz = git_show(f"{anc}~1", rel_bz)
+        main_bz = git_show(origin_main, rel_bz)
         anc_tgts = extract_bazel_target_names(anc_bz, rel_bz)
         parent_anc_tgts = extract_bazel_target_names(parent_anc_bz, rel_bz)
         main_tgts = extract_bazel_target_names(main_bz, rel_bz)
@@ -2801,11 +2909,11 @@ def _ancestor_targets_landed_on_main(anc, anc_msg, merge_base, origin_main, up_f
             return False
         if not _bazel_dep_target_exists_on_ref(merge_base, pkg, tgt):
             added_any_target = True
-        anc_bz = git_out(["show", f"{anc}:{pkg}/BUILD.bazel"]) or git_out(
-            ["show", f"{anc}:{pkg}/BUILD"]
+        anc_bz = git_show(anc, f"{pkg}/BUILD.bazel") or git_show(
+            anc, f"{pkg}/BUILD"
         )
-        main_bz = git_out(["show", f"{origin_main}:{pkg}/BUILD.bazel"]) or git_out(
-            ["show", f"{origin_main}:{pkg}/BUILD"]
+        main_bz = git_show(origin_main, f"{pkg}/BUILD.bazel") or git_show(
+            origin_main, f"{pkg}/BUILD"
         )
         anc_tgts = extract_bazel_target_names(anc_bz, f"{pkg}/BUILD.bazel")
         main_tgts = extract_bazel_target_names(main_bz, f"{pkg}/BUILD.bazel")
@@ -2888,7 +2996,7 @@ def _collect_commit_bazel_pkgs(commit_sha):
     if not commit_sha:
         return set()
     pkgs = set()
-    for path in git_lines(
+    for path in git_ws_lines(
         ["diff-tree", "--no-commit-id", "--name-only", "-r", commit_sha]
     ):
         if os.path.basename(path) in ("BUILD.bazel", "BUILD"):
@@ -2922,7 +3030,7 @@ def check_landed_ancestor_commits(merge_base, origin_main, parent_sha, head_sha)
         upstream_cids = set(
             re.findall(r"^Change-Id:\s*(I[0-9a-f]{40})\b", upstream_log, re.M)
         )
-        upstream_files = set(git_lines(["diff", "--name-only", merge_base, origin_main]))
+        upstream_files = set(git_ws_lines(["diff", "--name-only", merge_base, origin_main]))
         cherry_lines = git_lines(["cherry", origin_main, parent_sha, merge_base])
         cherry_landed = {
             line[2:].strip() for line in cherry_lines if line.startswith("- ")
@@ -3317,41 +3425,6 @@ def _is_exports_only_bazel_file(bazel_text, filename_hint="<BUILD.bazel>"):
     return True
 
 
-_REAL_WORKDIR = os.path.realpath(workdir)
-_NESTED_REPO_PKG_CACHE = {}
-
-
-# Check whether a package directory resides in a nested jiri git repository or submodule
-# outside the root checkout repository (so root-repo `git cat-file -e origin/main:<pkg>/...`
-# does not resolve files inside that sub-repository).
-def is_nested_git_repo_pkg(pkg):
-    clean_pkg = (pkg or "").strip("/")
-    if not clean_pkg:
-        return False
-    if clean_pkg in _NESTED_REPO_PKG_CACHE:
-        return _NESTED_REPO_PKG_CACHE[clean_pkg]
-    probe = os.path.join(workdir, clean_pkg)
-    while probe and not os.path.isdir(probe):
-        nxt = os.path.dirname(probe)
-        if nxt == probe:
-            break
-        probe = nxt
-    if not os.path.isdir(probe):
-        _NESTED_REPO_PKG_CACHE[clean_pkg] = False
-        return False
-    try:
-        top = subprocess.check_output(
-            ["git", "-C", probe, "rev-parse", "--show-toplevel"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        is_nested = bool(top and os.path.realpath(top) != _REAL_WORKDIR)
-    except Exception:
-        is_nested = False
-    _NESTED_REPO_PKG_CACHE[clean_pkg] = is_nested
-    return is_nested
-
-
 def check_unlanded_bazel_dependencies(origin_main, parent_sha):
     if not origin_main or not head_is_task_commit:
         return
@@ -3431,8 +3504,8 @@ def check_unlanded_bazel_dependencies(origin_main, parent_sha):
                 or (
                     not is_standalone_on_origin
                     and (
-                        git_success(["cat-file", "-e", f"{head_sha}:{dep_bazel_rel}"])
-                        or git_success(["cat-file", "-e", f"{head_sha}:{dep_build_rel}"])
+                        git_cat_file_exists(head_sha, dep_bazel_rel)
+                        or git_cat_file_exists(head_sha, dep_build_rel)
                     )
                 )
             )
@@ -3451,15 +3524,13 @@ def check_unlanded_bazel_dependencies(origin_main, parent_sha):
             if dep_on_origin:
                 continue
 
-            pkg_on_origin = git_success(
-                ["cat-file", "-e", f"{origin_main}:{dep_bazel_rel}"]
-            ) or git_success(
-                ["cat-file", "-e", f"{origin_main}:{dep_build_rel}"]
-            )
+            pkg_on_origin = git_cat_file_exists(
+                origin_main, dep_bazel_rel
+            ) or git_cat_file_exists(origin_main, dep_build_rel)
             if pkg_on_origin:
-                origin_bz = git_out(
-                    ["show", f"{origin_main}:{dep_bazel_rel}"]
-                ) or git_out(["show", f"{origin_main}:{dep_build_rel}"])
+                origin_bz = git_show(origin_main, dep_bazel_rel) or git_show(
+                    origin_main, dep_build_rel
+                )
                 wt_modified = (
                     dep_bazel_rel in changed_files or dep_build_rel in changed_files
                 )
@@ -3556,7 +3627,7 @@ task_changed_files = (
 )
 wt_changed_set = set(wt_changed_files)
 stacked_parent_files = (
-    set(git_lines(["diff", "--name-only", f"{origin_main}...{task_parent_ref}"]))
+    set(git_ws_lines(["diff", "--name-only", f"{origin_main}...{task_parent_ref}"]))
     if has_stacked_ancestors_for_task
     else set()
 )
@@ -3578,7 +3649,7 @@ def check_prerequisite_bazel_target_loss(parent_ref):
         pkg_dir = os.path.dirname(rel_p).strip("/")
         if pkg_dir in target_set:
             continue
-        parent_txt = git_out(["show", f"{parent_ref}:{rel_p}"])
+        parent_txt = git_show(parent_ref, rel_p)
         if not parent_txt:
             continue
         abs_p = os.path.join(workdir, rel_p)
@@ -3689,7 +3760,7 @@ def has_bazel_pkg_at_ref(pkg, ref):
         return _PKG_AT_REF_CACHE[key]
     res = False
     for bfile in ("BUILD.bazel", "BUILD"):
-        if git_success(["cat-file", "-e", f"{ref}:{pkg}/{bfile}"]):
+        if git_cat_file_exists(ref, f"{pkg}/{bfile}"):
             res = True
             break
     _PKG_AT_REF_CACHE[key] = res
@@ -3761,8 +3832,8 @@ def get_preexisting_non_target_dep_pkgs(pkg_d):
     if pkg_d in _PREEXISTING_NON_TARGET_DEPS:
         return _PREEXISTING_NON_TARGET_DEPS[pkg_d]
     if origin_main:
-        ref_src = git_out(["show", f"{origin_main}:{pkg_d}/BUILD.bazel"]) or git_out(
-            ["show", f"{origin_main}:{pkg_d}/BUILD"]
+        ref_src = git_show(origin_main, f"{pkg_d}/BUILD.bazel") or git_show(
+            origin_main, f"{pkg_d}/BUILD"
         )
     else:
         ref_src = base_bazel_src_of(pkg_d)
@@ -3799,7 +3870,7 @@ def is_preexisting_stacked_parent_bzl_load(cur_rel, raw_label):
         return False
     in_parent = cur_rel in stacked_parent_files or (
         has_stacked_ancestors_for_task
-        and not git_success(["cat-file", "-e", f"{origin_main}:{cur_rel}"])
+        and not git_cat_file_exists(origin_main, cur_rel)
     )
     if not in_parent:
         return False
@@ -3807,7 +3878,7 @@ def is_preexisting_stacked_parent_bzl_load(cur_rel, raw_label):
     if base_src and raw_label in base_src:
         return True
     parent_src = (
-        git_out(["show", f"{task_parent_ref}:{cur_rel}"]) if task_parent_ref else ""
+        git_show(task_parent_ref, cur_rel) if task_parent_ref else ""
     )
     return bool(parent_src and raw_label in parent_src)
 
@@ -3875,8 +3946,8 @@ def check_bzl_load_target(
         and merge_base_with_origin != origin_main
         and bzl_rel not in task_changed_files
         and bzl_rel not in stacked_parent_files
-        and git_success(["cat-file", "-e", f"{merge_base_with_origin}:{bzl_rel}"])
-        and not git_success(["cat-file", "-e", f"{origin_main}:{bzl_rel}"])
+        and git_cat_file_exists(merge_base_with_origin, bzl_rel)
+        and not git_cat_file_exists(origin_main, bzl_rel)
     ):
         reported_bzl.add(bzl_rel)
         findings.append({
@@ -3901,7 +3972,7 @@ def check_bzl_load_target(
         return
     in_stacked_bzl = bzl_rel in stacked_parent_files or (
         has_stacked_ancestors_for_task
-        and not git_success(["cat-file", "-e", f"{origin_main}:{bzl_rel}"])
+        and not git_cat_file_exists(origin_main, bzl_rel)
     )
     if origin_main and bzl_rel not in task_changed_files and in_stacked_bzl:
         reported_bzl.add(bzl_rel)
@@ -3930,6 +4001,11 @@ def check_bzl_load_target(
 def find_reflog_commit_for_pkg(pkg):
     if not pkg or is_nested_git_repo_pkg(pkg):
         return ""
+    specs = pcl.to_repo_pathspecs(
+        [f"{pkg}/BUILD.bazel", f"{pkg}/BUILD"], repo_prefix
+    )
+    if not specs:
+        return ""
     return git_out(
         [
             "log",
@@ -3938,9 +4014,8 @@ def find_reflog_commit_for_pkg(pkg):
             "1",
             "--format=%h",
             "--",
-            f"{pkg}/BUILD.bazel",
-            f"{pkg}/BUILD",
         ]
+        + specs
     )
 
 
@@ -4106,7 +4181,7 @@ def _dep_pkg_in_landed_depends_on_cls(dep_pkg, msg_text):
         )
         if landed_sha:
             touched = set(
-                git_lines(
+                git_ws_lines(
                     ["diff-tree", "--no-commit-id", "--name-only", "-r", landed_sha]
                 )
             )
@@ -4199,17 +4274,23 @@ def _dep_pkg_landed_since_prior_patchset(dep_pkg):
                 return True
     if head_is_task_commit and head_sha:
         at_ct = git_out(["log", "-1", "--format=%at %ct", head_sha]).split()
-        add_ct_raw = git_out(
-            [
-                "log",
-                "-1",
-                "--diff-filter=A",
-                "--format=%ct",
-                origin_main,
-                "--",
-                f"{dep_pkg}/BUILD.bazel",
-                f"{dep_pkg}/BUILD",
-            ]
+        dep_specs = pcl.to_repo_pathspecs(
+            [f"{dep_pkg}/BUILD.bazel", f"{dep_pkg}/BUILD"], repo_prefix
+        )
+        add_ct_raw = (
+            git_out(
+                [
+                    "log",
+                    "-1",
+                    "--diff-filter=A",
+                    "--format=%ct",
+                    origin_main,
+                    "--",
+                ]
+                + dep_specs
+            )
+            if dep_specs
+            else ""
         )
         if (
             len(at_ct) == 2
@@ -4418,8 +4499,11 @@ _gn_mention_cache = {}  # pkg -> .gn/.gni paths mentioning //pkg
 def _gn_files_mentioning(pkg):
     # `git grep` scans the whole worktree, so run it once per package rather than once per call.
     if pkg not in _gn_mention_cache:
-        _gn_mention_cache[pkg] = git_lines(
-            ["grep", "-l", "--fixed-strings", f"//{pkg}", "--", "*.gn", "*.gni"]
+        _gn_mention_cache[pkg] = pcl.git_grep_ws_files(
+            workdir,
+            ["-l", "--fixed-strings", f"//{pkg}", "--", "*.gn", "*.gni"],
+            git_root=git_root,
+            repo_prefix=repo_prefix,
         )
     return _gn_mention_cache[pkg]
 
@@ -5450,7 +5534,7 @@ for td in effective_target_dirs:
         for n in ast.walk(tree)
     )
     base_gn_ref = change_base if change_base != "HEAD" else "HEAD~1"
-    base_gn_src = git_out(["show", f"{base_gn_ref}:{gn_rel}"]) if gn_rel else ""
+    base_gn_src = git_show(base_gn_ref, gn_rel) if gn_rel else ""
 
     test_targets = []
     for node in ast.walk(tree):
@@ -6683,7 +6767,7 @@ for td in effective_target_dirs:
     for ref in [effective_diff_base] if effective_diff_base != "HEAD" else (
         ["HEAD~1"] if head_is_task_commit else ["HEAD", "HEAD~1"]
     ):
-        src = git_out(["show", f"{ref}:{gn_rel}"]) if gn_rel else ""
+        src = git_show(ref, gn_rel) if gn_rel else ""
         if src and not td_base_gn_src:
             td_base_gn_src = src
         if src and not SENTINEL_RE.search(src):

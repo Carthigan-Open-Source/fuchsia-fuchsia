@@ -1512,6 +1512,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         "[DO NOT SUBMIT/REVIEW] waiting on uploader acknowledgement of planter findings"
     )
     no_ifttt_re = re.compile(r"^NO_IFTTT\s*[:=]", re.I)
+    intent_line_re = re.compile(r"^Intent:\s+\S+", re.I)
     body = "\n".join(
         l
         for l in lines[1:]
@@ -1519,16 +1520,17 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         and not re.match(
             r"^(Test|Bug|Fixed|Bazel-Migration-Target|Build-Only|Deleted-Tests|"
             r"Renamed-Tests|Skipped-Dual-Tests|Skip-Readme-Check|TAG|CONV|"
-            r"Change-Id|Multiply|Cq-[\w-]+):",
+            r"Change-Id|Intent|Multiply|Cq-[\w-]+):",
             l,
         )
         and not no_ifttt_re.match(l.strip())
+        and not intent_line_re.match(l.strip())
     )
     # Check that the commit body does not restate the [bazel_migration] //<dir> subject line,
     # including when wrapped across multiple lines or when the subject abbreviates with //.../
     footer_line_re = re.compile(
         r"^(Test|Bug|Fixed|Bazel-Migration-Target|Build-Only|Deleted-Tests|Renamed-Tests|"
-        r"Skipped-Dual-Tests|Skip-Readme-Check|TAG|CONV|Change-Id|"
+        r"Skipped-Dual-Tests|Skip-Readme-Check|TAG|CONV|Change-Id|Intent|"
         r"Multiply|Cq-[\w-]+|Reviewed-on|Reviewed-by|Commit-Queue|Fuchsia-Auto-Submit|"
         r"Presubmit-Verified|API-Review):"
     )
@@ -1549,14 +1551,18 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         paragraphs = []
         cur_start, cur_end, cur_parts = None, None, []
         for idx, raw in enumerate(msg_lines[1:], start=2):
-            if footer_line_re.match(raw):
-                break
             stripped = raw.strip()
-            if not stripped or no_ifttt_re.match(stripped):
+            if (
+                not stripped
+                or no_ifttt_re.match(stripped)
+                or intent_line_re.match(stripped)
+            ):
                 if cur_parts:
                     paragraphs.append((cur_start, cur_end, " ".join(cur_parts)))
                     cur_start, cur_end, cur_parts = None, None, []
                 continue
+            if footer_line_re.match(raw):
+                break
             if cur_start is None:
                 cur_start = idx
             cur_end = idx
@@ -2370,7 +2376,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     exempt_subject_re = re.compile(r"^(?:Revert(?:\^\d+)?|Reland|fixup!|squash!|amend!) ")
     exempt_footer_re = re.compile(
         r"^(Bug|Fixed|Test|Bazel-Migration-Target|Build-Only|Deleted-Tests|Renamed-Tests|"
-        r"Skipped-Dual-Tests|Skip-Readme-Check|Change-Id|"
+        r"Skipped-Dual-Tests|Skip-Readme-Check|Change-Id|Intent|"
         r"Cq-Include-Trybots|Fuchsia-Auto-Submit|Multiply|Depends-on|Run-All-Tests|"
         r"Exempt|No-Tree-Checks|No-Presubmit|No-Try|NO_IFTTT|TAG|CONV|Reviewed-on|Reviewed-by|"
         r"Commit-Queue|Presubmit-Verified|API-Review)[:=]",
@@ -2412,7 +2418,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             if re.search(r"https?://[^\s]+", raw):
                 continue
             stripped = raw.strip()
-            if no_ifttt_re.match(stripped):
+            if no_ifttt_re.match(stripped) or intent_line_re.match(stripped):
                 continue
             if idx - 1 >= trailer_start and (
                 exempt_footer_re.match(stripped)
@@ -2563,6 +2569,8 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     def find_body_token_line(msg_lines, token):
         tok_re = re.compile(r"(?<![\w.:/-])" + re.escape(token) + r"(?![\w.{-])")
         for idx, raw in enumerate(msg_lines[1:], start=2):
+            if intent_line_re.match(raw.strip()):
+                continue
             if footer_line_re.match(raw):
                 break
             if tok_re.search(raw):

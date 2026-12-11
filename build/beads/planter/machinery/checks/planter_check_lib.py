@@ -457,6 +457,18 @@ def to_repo_pathspec(ws_path, repo_prefix):
     return rel or "."
 
 
+def to_repo_pathspecs(ws_paths, repo_prefix):
+    """Translates workspace-relative paths/dirs to deduplicated repo-relative git pathspecs."""
+    out = []
+    for p in ws_paths or ():
+        if not (p or "").strip():
+            continue
+        spec = to_repo_pathspec(p, repo_prefix)
+        if spec is not None and spec not in out:
+            out.append(spec)
+    return out
+
+
 def translate_repo_paths(paths, repo_prefix):
     """Translates a sequence of repo-relative paths to workspace-relative paths."""
     out = []
@@ -494,19 +506,105 @@ def normalize_workspace_path(path, workdir, git_root=None, repo_prefix=None):
     return norm
 
 
-def _git_out(workdir, args):
+def normalize_workspace_paths(paths, workdir, git_root=None, repo_prefix=None):
+    """Normalizes a sequence of workspace- or repo-relative paths to workspace-relative paths."""
+    pref = (
+        repo_prefix
+        if repo_prefix is not None
+        else git_repo_rel_prefix(workdir, git_root=git_root)
+    )
+    out = []
+    for p in paths or ():
+        norm = normalize_workspace_path(
+            p, workdir, git_root=git_root, repo_prefix=pref
+        )
+        if norm:
+            out.append(norm)
+    return out
+
+
+def git_output(git_root, args, default="", strip=False, timeout=None):
+    """Runs `git -C <git_root> <args...>` and returns stdout, or `default` on failure."""
+    if not git_root:
+        return default
     try:
-        return subprocess.check_output(
-            ["git", "-C", workdir] + list(args),
+        proc = subprocess.run(
+            ["git", "-C", git_root] + list(args),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-    except Exception:
-        return ""
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return default
+    if proc.returncode != 0:
+        return default
+    return proc.stdout.strip() if strip else proc.stdout
 
 
-def _is_ancestor(workdir, anc, desc):
-    if not anc or not desc:
+def git_lines(git_root, args, timeout=None):
+    """Runs `git -C <git_root> <args...>` and returns stripped non-empty output lines."""
+    out = git_output(git_root, args, default="", strip=False, timeout=timeout)
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def git_ws_lines(git_root, args, repo_prefix="", timeout=None):
+    """Runs a path-returning `git` command in `git_root` and returns workspace-relative paths."""
+    return translate_repo_paths(
+        git_lines(git_root, args, timeout=timeout), repo_prefix
+    )
+
+
+def git_show(git_root, ref, ws_path, repo_prefix="", default="", timeout=None):
+    """Reads `ws_path` at `ref` from `git_root`, translating `ws_path` via `repo_prefix`."""
+    if not git_root or not ref:
+        return default
+    repo_rel = to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return default
+    return git_output(
+        git_root,
+        ["show", f"{ref}:{repo_rel}"],
+        default=default,
+        strip=False,
+        timeout=timeout,
+    )
+
+
+def git_cat_file_exists(
+    git_root,
+    ref,
+    ws_path,
+    repo_prefix="",
+    default_on_error=False,
+    timeout=None,
+):
+    """Returns True when `ws_path` exists at `ref` in `git_root`."""
+    if not git_root or not ref:
+        return False
+    repo_rel = to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", git_root, "cat-file", "-e", f"{ref}:{repo_rel}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return default_on_error
+
+
+def git_is_ancestor(git_root, anc, desc, timeout=None):
+    """Returns True when `anc` is a Git ancestor of `desc` in `git_root`."""
+    if not git_root or not anc or not desc:
         return False
     try:
         return (
@@ -514,20 +612,69 @@ def _is_ancestor(workdir, anc, desc):
                 [
                     "git",
                     "-C",
-                    workdir,
+                    git_root,
                     "merge-base",
                     "--is-ancestor",
                     anc,
                     desc,
                 ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=timeout,
                 check=False,
             ).returncode
             == 0
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
+
+
+def git_grep_ws_files(
+    workdir,
+    grep_args,
+    git_root=None,
+    repo_prefix=None,
+    include_workdir=True,
+    timeout=None,
+):
+    """Runs `git grep` (with `-l`) across outer `workdir` and/or nested `git_root`."""
+    scan_repos = []
+    seen_real = set()
+    if include_workdir and workdir:
+        abs_w = os.path.abspath(workdir)
+        seen_real.add(os.path.realpath(abs_w))
+        scan_repos.append((abs_w, ""))
+    if git_root:
+        abs_g = os.path.abspath(git_root)
+        real_g = os.path.realpath(abs_g)
+        if real_g not in seen_real:
+            seen_real.add(real_g)
+            pref = (
+                repo_prefix
+                if repo_prefix is not None
+                else git_repo_rel_prefix(workdir, git_root=abs_g)
+            )
+            scan_repos.append((abs_g, pref))
+    out = []
+    seen_paths = set()
+    cmd = ["grep"] + list(grep_args)
+    for scan_root, scan_pref in scan_repos:
+        for ws_p in git_ws_lines(
+            scan_root, cmd, repo_prefix=scan_pref, timeout=timeout
+        ):
+            if ws_p and ws_p not in seen_paths:
+                seen_paths.add(ws_p)
+                out.append(ws_p)
+    return out
+
+
+def _git_out(workdir, args):
+    return git_output(workdir, args, default="", strip=True)
+
+
+def _is_ancestor(workdir, anc, desc):
+    return git_is_ancestor(workdir, anc, desc)
 
 
 def with_overlaid_target_dirs(tdirs):
