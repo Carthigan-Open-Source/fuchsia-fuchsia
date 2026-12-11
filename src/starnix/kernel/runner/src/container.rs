@@ -36,7 +36,6 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use serde::de::Error as _;
 use starnix_container_structured_config::Config as ContainerStructuredConfig;
-use starnix_core::device::remote_block_device::remote_block_device_init;
 use starnix_core::execution::{
     create_init_process, create_system_task, execute_task_with_prerun_result,
 };
@@ -53,8 +52,8 @@ use starnix_logging::{
     CATEGORY_STARNIX, NAME_CREATE_CONTAINER, log_debug, log_error, log_info, log_warn,
 };
 use starnix_modules::{
-    LayeredFsBuilder, ModuleRegistry, OverlayStack, init_common_devices,
-    register_common_file_systems, register_common_syscalls,
+    LayeredFsBuilder, ModuleRegistry, OverlayStack, RemoteBlockDeviceRegistry, init_common_devices,
+    register_common_file_systems, register_common_syscalls, remote_block_device_init,
 };
 
 use starnix_task_command::TaskCommand;
@@ -1376,7 +1375,8 @@ fn init_remote_block_devices(kernel: &Kernel) -> Result<(), Error> {
         let name = entry.file_name();
         let name_str = name.to_str().unwrap();
         match kernel
-            .remote_block_device_registry
+            .expando
+            .get::<RemoteBlockDeviceRegistry>()
             .create_remote_block_device(kernel, &name_str, client_end)
         {
             Ok(()) => (),
@@ -2137,7 +2137,7 @@ mod test {
                 init_remote_block_devices(kernel)
                     .expect("init_remote_block_devices should skip grouping subdirectories");
 
-                let registry = &kernel.remote_block_device_registry;
+                let registry = kernel.expando.get::<starnix_modules::RemoteBlockDeviceRegistry>();
                 let mut registered_sizes: Vec<usize> = (0..8)
                     .filter_map(|minor| registry.open(minor).ok())
                     .map(|dev| dev.size().expect("device size"))

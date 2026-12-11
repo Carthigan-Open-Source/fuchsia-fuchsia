@@ -13,7 +13,7 @@ alias(
     actual = ":vmo_backed_block_server",
     visibility = [
         "//src/recovery/integration/android:__pkg__",
-        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/remote_block_device:__pkg__",
         "//src/storage/benchmarks/fuchsia:__pkg__",
         "//src/storage/fshost:__pkg__",
         "//src/storage/gpt/component:__pkg__",
@@ -42,7 +42,7 @@ rustc_library(
     edition = "2024",
     visibility = [
         "//src/recovery/integration/android:__pkg__",
-        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/remote_block_device:__pkg__",
         "//src/storage/benchmarks/fuchsia:__pkg__",
         "//src/storage/fshost:__pkg__",
         "//src/storage/gpt/component:__pkg__",

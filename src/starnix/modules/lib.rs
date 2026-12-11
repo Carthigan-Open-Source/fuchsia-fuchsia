@@ -64,6 +64,9 @@ use starnix_modules_overlayfs::new_overlay_fs;
 use starnix_modules_power_residency::init_power_residency_device;
 use starnix_modules_procfs::proc_fs;
 use starnix_modules_pstore::pstore_fs;
+pub use starnix_modules_remote_block_device::{
+    RemoteBlockDeviceRegistry, remote_block_device_init,
+};
 use starnix_modules_rtc::rtc_device_init;
 use starnix_modules_selinuxfs::selinux_fs;
 use starnix_modules_system_mode::init_system_mode;

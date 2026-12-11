@@ -2,20 +2,22 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::device::DeviceMode;
-use crate::device::kobject::DeviceMetadata;
-use crate::fs::sysfs::{BlockDeviceInfo, build_block_device_directory};
-use crate::mm::MemoryAccessorExt;
-use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
-use crate::task::{CurrentTask, Kernel, KernelThreads};
-use crate::vfs::buffers::{InputBuffer, OutputBuffer};
-use crate::vfs::{FileObject, FileOps, FsString, NamespaceNode, SeekTarget, default_seek};
+#![recursion_limit = "256"]
+
 use anyhow::{Context as _, Error};
 use block_client::{BlockClient, BufferSlice, MutableBufferSlice, RemoteBlockClient};
 use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_storage_block::BlockMarker;
 use futures::channel::oneshot;
 use futures::executor::block_on;
+use starnix_core::device::DeviceMode;
+use starnix_core::device::kobject::DeviceMetadata;
+use starnix_core::fs::sysfs::{BlockDeviceInfo, build_block_device_directory};
+use starnix_core::mm::MemoryAccessorExt;
+use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
+use starnix_core::task::{CurrentTask, Kernel, KernelThreads};
+use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
+use starnix_core::vfs::{FileObject, FileOps, FsString, NamespaceNode, SeekTarget, default_seek};
 use starnix_sync::{LockDepMutex, RemoteBlockDeviceRegistryDevicesLock};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_uapi::device_id::{BLOCK_EXTENDED_MAJOR, DeviceId};
@@ -371,7 +373,12 @@ fn open_remote_block_device(
     _node: &NamespaceNode,
     _flags: OpenFlags,
 ) -> Result<Box<dyn FileOps>, Errno> {
-    Ok(current_task.kernel().remote_block_device_registry.open(id.minor())?.create_file_ops())
+    Ok(current_task
+        .kernel()
+        .expando
+        .get::<RemoteBlockDeviceRegistry>()
+        .open(id.minor())?
+        .create_file_ops())
 }
 
 pub fn remote_block_device_init(kernel: &Kernel) {
@@ -415,8 +422,8 @@ impl RemoteBlockDeviceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{anon_test_file, map_object_anywhere, spawn_kernel_and_run};
-    use crate::vfs::{SeekTarget, VecInputBuffer, VecOutputBuffer};
+    use starnix_core::testing::{anon_test_file, map_object_anywhere, spawn_kernel_and_run};
+    use starnix_core::vfs::{SeekTarget, VecInputBuffer, VecOutputBuffer};
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::{BLKGETSIZE, BLKGETSIZE64};
     use vmo_backed_block_server::VmoBackedServer;
@@ -427,7 +434,7 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             remote_block_device_init(kernel);
-            let registry = kernel.remote_block_device_registry.clone();
+            let registry = kernel.expando.get::<RemoteBlockDeviceRegistry>();
             let server =
                 VmoBackedServer::new(2, 512, &[]).expect("Failed to create VmoBackedServer");
             let (client, server_end) = fidl::endpoints::create_endpoints::<BlockMarker>();
@@ -480,7 +487,7 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             remote_block_device_init(kernel);
-            let registry = kernel.remote_block_device_registry.clone();
+            let registry = kernel.expando.get::<RemoteBlockDeviceRegistry>();
             let server =
                 VmoBackedServer::new(2, 512, &[]).expect("Failed to create VmoBackedServer");
             let (client, server_end) = fidl::endpoints::create_endpoints::<BlockMarker>();
@@ -514,7 +521,7 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             remote_block_device_init(kernel);
-            let registry = kernel.remote_block_device_registry.clone();
+            let registry = kernel.expando.get::<RemoteBlockDeviceRegistry>();
             // 3 blocks of 512 bytes = 1536 bytes
             let server =
                 VmoBackedServer::new(3, 512, &[]).expect("Failed to create VmoBackedServer");
@@ -566,7 +573,7 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             remote_block_device_init(kernel);
-            let registry = kernel.remote_block_device_registry.clone();
+            let registry = kernel.expando.get::<RemoteBlockDeviceRegistry>();
             // 2 blocks of 512 bytes = 1024 bytes
             let server =
                 VmoBackedServer::new(2, 512, &[]).expect("Failed to create VmoBackedServer");
@@ -612,7 +619,7 @@ mod tests {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             remote_block_device_init(kernel);
-            let registry = kernel.remote_block_device_registry.clone();
+            let registry = kernel.expando.get::<RemoteBlockDeviceRegistry>();
             // 3 blocks of 512 bytes = 1536 bytes
             // Initialize with a known pattern (0xFF)
             let server = VmoBackedServer::new(3, 512, &[0xFFu8; 1536])

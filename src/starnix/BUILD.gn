@@ -71,6 +71,7 @@ bazel_test_suite("bazel_tests") {
       "//src/starnix/modules/perf/...",
       "//src/starnix/modules/power_residency/...",
       "//src/starnix/modules/procfs/...",
+      "//src/starnix/modules/remote_block_device/...",
       "//src/starnix/modules/selinuxfs/...",
       "//src/starnix/modules/syscalls/...",
       "//src/starnix/modules/system_mode/...",

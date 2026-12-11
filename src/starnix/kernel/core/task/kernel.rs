@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use crate::bpf::EbpfState;
-use crate::device::remote_block_device::RemoteBlockDeviceRegistry;
 use crate::device::{DeviceMode, DeviceRegistry};
 use crate::execution::CrashReporter;
 use crate::mm::{FutexTable, MappingSummary, MlockPinFlavor};
@@ -366,9 +365,6 @@ pub struct Kernel {
     /// throughout the `namespace` module to statically enforce exclusive write access.
     pub mounts_lock: RwSeqLock<LockDepMutex<MountsWriteToken, MountsLevel>>,
 
-    /// The registry of block devices backed by a remote fuchsia.io file.
-    pub remote_block_device_registry: Arc<RemoteBlockDeviceRegistry>,
-
     /// The iptables used for filtering network packets.
     iptables: OnceLock<IpTables>,
 
@@ -622,7 +618,6 @@ impl Kernel {
             device_registry: Default::default(),
             container_namespace,
             mounts_lock: RwSeqLock::new(MountsWriteToken::new().into()),
-            remote_block_device_registry: Default::default(),
             iptables: OnceLock::new(),
             shared_futexes: FutexTable::default(),
             root_uts_ns: Arc::new(UtsNamespace::default().into()),
