@@ -4,53 +4,53 @@
 
 use anyhow::Error;
 use diagnostics_reader::{ArchiveReader, DiagnosticsHierarchy, Property};
+use std::borrow::Cow;
 
-fn parse_numeric_suffix(name: &str) -> Option<u32> {
+fn split_indexed_name(name: &str) -> Option<(&'static str, u32)> {
     if let Some(hex_part) = name.strip_prefix("endpoint-0x") {
-        u32::from_str_radix(hex_part, 16).ok()
-    } else if let Some(dec_part) = name.strip_prefix("interface-") {
-        dec_part.parse::<u32>().ok()
-    } else if let Some(dec_part) = name.strip_prefix("function-") {
-        dec_part.parse::<u32>().ok()
+        (!hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(hex_part, 16).ok())
+            .flatten()
+            .map(|n| ("endpoint-0x", n))
     } else {
+        for prefix in ["interface-", "function-", "Device ", "Interrupter "] {
+            if let Some(dec_part) = name.strip_prefix(prefix) {
+                return (!dec_part.is_empty() && dec_part.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| dec_part.parse::<u32>().ok())
+                    .flatten()
+                    .map(|n| (prefix, n));
+            }
+        }
         None
     }
 }
 
+#[cfg(test)]
+fn parse_numeric_suffix(name: &str) -> Option<u32> {
+    split_indexed_name(name).map(|(_, n)| n)
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum HierarchyNameKey<'a> {
+    Numeric(u64, &'a str),
+    Text(&'a str, u8, u32, &'a str),
+}
+
+fn hierarchy_name_key(name: &str) -> HierarchyNameKey<'_> {
+    if !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(num) = name.parse::<u64>()
+    {
+        return HierarchyNameKey::Numeric(num, name);
+    }
+    if let Some((prefix, num)) = split_indexed_name(name) {
+        return HierarchyNameKey::Text(prefix, 0, num, name);
+    }
+    HierarchyNameKey::Text(name, 1, 0, name)
+}
+
 fn compare_hierarchy_names(a: &str, b: &str) -> std::cmp::Ordering {
-    if let (Ok(num_a), Ok(num_b)) = (a.parse::<u64>(), b.parse::<u64>()) {
-        return num_a.cmp(&num_b);
-    }
-
-    let prefix_a = if a.starts_with("endpoint-") {
-        "endpoint"
-    } else if a.starts_with("interface-") {
-        "interface"
-    } else if a.starts_with("function-") {
-        "function"
-    } else {
-        ""
-    };
-
-    let prefix_b = if b.starts_with("endpoint-") {
-        "endpoint"
-    } else if b.starts_with("interface-") {
-        "interface"
-    } else if b.starts_with("function-") {
-        "function"
-    } else {
-        ""
-    };
-
-    if prefix_a == prefix_b && !prefix_a.is_empty() {
-        let num_a = parse_numeric_suffix(a);
-        let num_b = parse_numeric_suffix(b);
-        if let (Some(na), Some(nb)) = (num_a, num_b) {
-            return na.cmp(&nb);
-        }
-    }
-
-    a.cmp(b)
+    hierarchy_name_key(a).cmp(&hierarchy_name_key(b))
 }
 
 fn format_endpoint_address(addr: u64) -> String {
@@ -101,6 +101,10 @@ fn format_interface_protocol(class: u64, subclass: u64, protocol: u64) -> String
     } else {
         format!("{}", protocol)
     }
+}
+
+fn format_hci_version(version: u16) -> String {
+    crate::health::format_hci_version_full(version)
 }
 
 fn format_endpoint_attributes(attrs: u64) -> String {
@@ -426,6 +430,18 @@ fn print_properties_with_decoders(hierarchy: &DiagnosticsHierarchy, child_indent
             }
         }
 
+        if name == "hci_version" {
+            let val_u16 = match prop {
+                Property::Int(_, v) => u16::try_from(*v).ok(),
+                Property::Uint(_, v) => u16::try_from(*v).ok(),
+                _ => None,
+            };
+            if let Some(version) = val_u16 {
+                println!("{}{}: {}", prop_spaces, name, format_hci_version(version));
+                continue;
+            }
+        }
+
         // Fallback to standard printing
         match prop {
             Property::String(name, val) => {
@@ -547,6 +563,63 @@ fn find_child_by_name<'a>(
     hierarchy.children.iter().find_map(|child| find_child_by_name(child, name))
 }
 
+fn is_driver_collection_moniker(moniker: &str) -> bool {
+    ["bootstrap/boot-drivers:", "bootstrap/base-drivers:", "bootstrap/full-drivers:"]
+        .iter()
+        .find_map(|prefix| moniker.strip_prefix(prefix))
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+fn classify_inspect_section<'a>(
+    moniker: &str,
+    payload: &'a DiagnosticsHierarchy,
+) -> Option<(Cow<'static, str>, &'a DiagnosticsHierarchy)> {
+    let lower = moniker.to_ascii_lowercase();
+    let is_usb_moniker = lower.contains("usb")
+        || lower.contains("dwc")
+        || lower.contains("xhci")
+        || lower.contains("policy")
+        || lower.contains("peripheral")
+        || lower.contains("functionfs");
+
+    let has_usb_xhci = is_driver_collection_moniker(moniker)
+        && payload.children.iter().any(|c| c.name == "usb-xhci");
+
+    let is_functionfs_candidate = moniker.contains("starnix")
+        || moniker.contains("kernel")
+        || moniker.contains("container")
+        || moniker.contains("functionfs");
+
+    let ffs_node_opt =
+        if is_functionfs_candidate { find_child_by_name(payload, "usb-functionfs") } else { None };
+
+    if !(is_usb_moniker || has_usb_xhci || ffs_node_opt.is_some()) {
+        return None;
+    }
+
+    let has_usb_peripheral = payload.children.iter().any(|c| c.name == "usb-peripheral");
+    let has_dwc3 = payload.children.iter().any(|c| c.name == "dwc3");
+
+    if moniker.contains("usb-policy") {
+        Some((Cow::Borrowed("=== USB Policy State History ==="), payload))
+    } else if has_usb_peripheral {
+        Some((Cow::Borrowed("=== USB-Peripheral Driver Diagnostics ==="), payload))
+    } else if has_dwc3 {
+        Some((Cow::Borrowed("=== Synopsys DWC3 Controller Diagnostics ==="), payload))
+    } else if has_usb_xhci {
+        Some((
+            Cow::Owned(format!("=== USB xHCI Host Controller Diagnostics ({moniker}) ===")),
+            payload,
+        ))
+    } else if let Some(ffs_node) = ffs_node_opt {
+        Some((Cow::Borrowed("=== Starnix FunctionFS Diagnostics ==="), ffs_node))
+    } else if moniker.contains("functionfs") {
+        Some((Cow::Borrowed("=== Starnix FunctionFS Diagnostics ==="), payload))
+    } else {
+        Some((Cow::Owned(format!("=== Inspect: {} ===", moniker)), payload))
+    }
+}
+
 pub async fn print_usb_inspect_diagnostics() -> Result<(), Error> {
     println!("\n=== Device-Side USB Inspect Diagnostics ===");
     let reader = ArchiveReader::inspect();
@@ -581,48 +654,9 @@ pub async fn print_usb_inspect_diagnostics() -> Result<(), Error> {
             continue;
         };
 
-        let is_usb_moniker = moniker.contains("usb")
-            || moniker.contains("dwc")
-            || moniker.contains("policy")
-            || moniker.contains("peripheral")
-            || moniker.contains("functionfs");
-
-        let is_functionfs_candidate = moniker.contains("starnix")
-            || moniker.contains("kernel")
-            || moniker.contains("container")
-            || moniker.contains("functionfs");
-
-        let ffs_node_opt = if is_functionfs_candidate {
-            find_child_by_name(payload, "usb-functionfs")
-        } else {
-            None
-        };
-
-        // Dynamic filter for USB / DWC / Policy / Peripheral / FunctionFS
-        if is_usb_moniker || ffs_node_opt.is_some() {
-            let has_usb_peripheral = payload.children.iter().any(|c| c.name == "usb-peripheral");
-            let has_dwc3 = payload.children.iter().any(|c| c.name == "dwc3");
-
-            if moniker.contains("usb-policy") {
-                println!("\n=== USB Policy State History ===");
-                print_custom_hierarchy(payload, 1);
-            } else if has_usb_peripheral {
-                println!("\n=== USB-Peripheral Driver Diagnostics ===");
-                print_custom_hierarchy(payload, 1);
-            } else if has_dwc3 {
-                println!("\n=== Synopsys DWC3 Controller Diagnostics ===");
-                print_custom_hierarchy(payload, 1);
-            } else if let Some(ffs_node) = ffs_node_opt {
-                println!("\n=== Starnix FunctionFS Diagnostics ===");
-                print_custom_hierarchy(ffs_node, 1);
-            } else if moniker.contains("functionfs") {
-                println!("\n=== Starnix FunctionFS Diagnostics ===");
-                print_custom_hierarchy(payload, 1);
-            } else {
-                println!("\n=== Inspect: {} ===", moniker);
-                print_custom_hierarchy(payload, 1);
-            }
-
+        if let Some((banner, node)) = classify_inspect_section(&moniker, payload) {
+            println!("\n{banner}");
+            print_custom_hierarchy(node, 1);
             printed_monikers.insert(moniker);
             found = true;
         }
@@ -784,5 +818,101 @@ mod tests {
         assert!(lines[1].starts_with("    [") && lines[1].ends_with("] Event: CONTROL_OPENED"));
         assert!(lines[2].starts_with("    [") && lines[2].ends_with("] Event: BIND"));
         assert!(lines[3].starts_with("    [") && lines[3].ends_with("] Event: ENABLE"));
+    }
+
+    #[test]
+    fn test_format_hci_version() {
+        assert_eq!(format_hci_version(0x0110), "0x0110 (xHCI 1.10)");
+        assert_eq!(format_hci_version(0x0096), "0x0096 (xHCI 0.96)");
+        assert_eq!(format_hci_version(0xffff), "0xffff (invalid BCD)");
+    }
+
+    #[test]
+    fn test_compare_hierarchy_names_xhci_children() {
+        assert_eq!(compare_hierarchy_names("Device 2", "Device 10"), std::cmp::Ordering::Less);
+        assert_eq!(
+            compare_hierarchy_names("Interrupter 2", "Interrupter 10"),
+            std::cmp::Ordering::Less
+        );
+        // Verify strict total order across mixed numeric and non-numeric siblings so sorting
+        // cannot hit a non-transitive ordering cycle (e.g. "Device 2" < "Device 10" < "Device 1a").
+        let mut names = vec![
+            "Device 1a",
+            "Device 10",
+            "Device 2",
+            "Device +1",
+            "Device 01",
+            "Device 1",
+            "Device",
+            "Interrupter 1a",
+            "Interrupter 10",
+            "Interrupter 2",
+            "10",
+            "2",
+            "1a",
+            "Device 9",
+            "Device 3",
+            "Device 4",
+            "Device 5",
+            "Device 6",
+            "Device 7",
+            "Device 8",
+            "Device 11",
+            "Device 12",
+        ];
+        names.sort_by(|a, b| compare_hierarchy_names(a, b));
+        assert_eq!(names[0], "2");
+        assert_eq!(names[1], "10");
+        assert!(
+            names.iter().position(|n| *n == "Device 2")
+                < names.iter().position(|n| *n == "Device 10")
+        );
+        assert!(
+            names.iter().position(|n| *n == "Device 10")
+                < names.iter().position(|n| *n == "Device 1a")
+        );
+    }
+
+    #[test]
+    fn test_classify_inspect_section_xhci() {
+        let xhci_root = DiagnosticsHierarchy::new(
+            "root",
+            vec![],
+            vec![DiagnosticsHierarchy::new("usb-xhci", vec![], vec![])],
+        );
+        // Matched even on a generic platform moniker via the `usb-xhci` child node.
+        let (banner, node) =
+            classify_inspect_section("bootstrap/boot-drivers:dev.sys.platform.00_00", &xhci_root)
+                .expect("usb-xhci child under driver collection should match");
+        assert_eq!(
+            banner,
+            "=== USB xHCI Host Controller Diagnostics (bootstrap/boot-drivers:dev.sys.platform.00_00) ==="
+        );
+        assert_eq!(node, &xhci_root);
+
+        // Non-driver components and nested driver children publishing a synthetic `usb-xhci` node
+        // must not be matched, nor should driver-collection prefixes with an empty instance suffix.
+        assert_eq!(classify_inspect_section("core/untrusted-app", &xhci_root), None);
+        assert_eq!(
+            classify_inspect_section("bootstrap/boot-drivers:dev/untrusted-child", &xhci_root),
+            None
+        );
+        assert_eq!(classify_inspect_section("bootstrap/boot-drivers:", &xhci_root), None);
+
+        let empty_root = DiagnosticsHierarchy::new_root();
+        let (xhci_moniker_banner, _) =
+            classify_inspect_section("bootstrap/boot-drivers:dev.xhci", &empty_root)
+                .expect("xhci moniker should match");
+        assert_eq!(xhci_moniker_banner, "=== Inspect: bootstrap/boot-drivers:dev.xhci ===");
+
+        let (upper_xhci_banner, _) =
+            classify_inspect_section("bootstrap/boot-drivers:dev.XHCI", &empty_root)
+                .expect("uppercase xhci moniker should match case-insensitively");
+        assert_eq!(upper_xhci_banner, "=== Inspect: bootstrap/boot-drivers:dev.XHCI ===");
+
+        assert_eq!(
+            classify_inspect_section("bootstrap/boot-drivers:dev.sys.platform.audio", &empty_root),
+            None
+        );
     }
 }

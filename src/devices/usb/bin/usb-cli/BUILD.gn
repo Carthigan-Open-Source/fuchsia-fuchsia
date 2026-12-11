@@ -55,6 +55,7 @@ rustc_binary("bin") {
   output_name = "usb-cli"
   edition = "2024"
   deps = [
+    "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust",
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_rust",
     "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust",
     "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust",
@@ -81,6 +82,7 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
+             "//sdk/fidl/fuchsia.hardware.usb.connector:fuchsia.hardware.usb.connector_rust",
              "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_rust",
              "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust",
              "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust",

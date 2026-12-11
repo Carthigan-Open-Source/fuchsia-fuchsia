@@ -192,6 +192,102 @@ class FindDiagProblemsTest(unittest.TestCase):
         )
         self.assertEqual(find_diag_problems(output), [])
 
+    def test_tag_free_healthy_dashboard(self) -> None:
+        inspect_section = _DIAG_OUTPUT.split(
+            "=== Device-Side USB Inspect Diagnostics ==="
+        )[1]
+        healthy = (
+            "=========================== USB HEALTH DASHBOARD ===========================\n"
+            "  Cable:            Connected (VBUS present)\n"
+            "  Data Role:        Device\n"
+            "  USB Peripheral:   Configured (Address: 1)\n"
+            "    ADB:            Active and connected\n"
+            "    CDC Ethernet:   Not configured\n"
+            "    VSOCK:          Active and connected\n"
+            "============================================================================\n"
+            "=== Device-Side USB Inspect Diagnostics ===" + inspect_section
+        )
+        self.assertEqual(find_diag_problems(healthy), [])
+
+    def test_tag_free_multi_port_fixed_host_healthy_dashboard(self) -> None:
+        inspect_section = _DIAG_OUTPUT.split(
+            "=== Device-Side USB Inspect Diagnostics ==="
+        )[1]
+        healthy = (
+            "=========================== USB HEALTH DASHBOARD ===========================\n"
+            "Port usb-a:\n"
+            "  Data Role:        Host\n"
+            "  xHCI Host:        xHCI 1.10, 3 ports, 64 slots, 1 device(s) [xhci]\n"
+            "    Attached USB Devices:\n"
+            "      Slot 1: 1a40:0801\n"
+            "\n"
+            "Port usb-c:\n"
+            "  Cable:            Connected (VBUS present)\n"
+            "  Data Role:        Device\n"
+            "  USB Peripheral:   Configured (Address: 39) [peripheral]\n"
+            "    ADB:            Not configured\n"
+            "    CDC Ethernet:   Active and connected\n"
+            "    VSOCK:          Active and connected\n"
+            "============================================================================\n"
+            "=== Device-Side USB Inspect Diagnostics ===" + inspect_section
+        )
+        self.assertEqual(find_diag_problems(healthy), [])
+
+    def test_tag_free_dashboard_reports_errors_and_disconnects(self) -> None:
+        inspect_section = _DIAG_OUTPUT.split(
+            "=== Device-Side USB Inspect Diagnostics ==="
+        )[1]
+        unhealthy = (
+            "=========================== USB HEALTH DASHBOARD ===========================\n"
+            "  Cable:            Disconnected\n"
+            "  Data Role:        None\n"
+            "  USB Peripheral:   Not Attached (Address: 0)\n"
+            "    ADB:            Cable disconnected\n"
+            "    CDC Ethernet:   Not configured\n"
+            "    VSOCK:          Error: Endpoint error\n"
+            "  xHCI Host:        Not bound (or Inspect unavailable)\n"
+            "============================================================================\n"
+            "=== Device-Side USB Inspect Diagnostics ===" + inspect_section
+        )
+        self.assertEqual(
+            find_diag_problems(unhealthy),
+            [
+                "Cable:            Disconnected",
+                "Data Role:        None",
+                "USB Peripheral:   Not Attached (Address: 0)",
+                "ADB:            Cable disconnected",
+                "VSOCK:          Error: Endpoint error",
+                "xHCI Host:        Not bound (or Inspect unavailable)",
+            ],
+        )
+
+    def test_tag_free_dashboard_reports_unknown_and_suffixed_xhci_errors(
+        self,
+    ) -> None:
+        inspect_section = _DIAG_OUTPUT.split(
+            "=== Device-Side USB Inspect Diagnostics ==="
+        )[1]
+        unhealthy = (
+            "=========================== USB HEALTH DASHBOARD ===========================\n"
+            "  Cable:            Unknown\n"
+            "  Data Role:        Unknown\n"
+            "  USB Controller:   No active controller\n"
+            "  xHCI Host:        Disconnected [xhci-0]\n"
+            "  xHCI Host:        Unknown [xhci-1] (IRQs: 0)\n"
+            "============================================================================\n"
+            "=== Device-Side USB Inspect Diagnostics ===" + inspect_section
+        )
+        self.assertEqual(
+            find_diag_problems(unhealthy),
+            [
+                "Cable:            Unknown",
+                "Data Role:        Unknown",
+                "USB Controller:   No active controller",
+                "xHCI Host:        Disconnected [xhci-0]",
+                "xHCI Host:        Unknown [xhci-1] (IRQs: 0)",
+            ],
+        )
+
 
 class EndpointSummaryTest(unittest.TestCase):
     """Tests `get_endpoint_types` and `get_endpoint_bytes`."""
