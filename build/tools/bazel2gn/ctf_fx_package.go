@@ -31,7 +31,7 @@ const ctfFxPackageRule = "ctf_fx_package"
 // hand-written GN copy.
 func ctfFxPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName string
-	var components, testComponents, subpackages, testComponentNames, visArg *syntax.BinaryExpr
+	var components, testComponents, subpackages, renamedSubpackages, testComponentNames, visArg *syntax.BinaryExpr
 
 	for _, arg := range call.Args {
 		binaryExpr, ok := arg.(*syntax.BinaryExpr)
@@ -67,6 +67,8 @@ func ctfFxPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			testComponents = binaryExpr
 		case "subpackages":
 			subpackages = binaryExpr
+		case "renamed_subpackages":
+			renamedSubpackages = binaryExpr
 		case "test_component_names":
 			testComponentNames = binaryExpr
 		case "visibility":
@@ -104,7 +106,6 @@ func ctfFxPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		{"deps", components, []transformer{bazelDepToGN}},
 		{"deps", testComponents, []transformer{bazelDepToGN}},
 		{"subpackages", subpackages, []transformer{bazelDepToGN}},
-		{"test_component_names", testComponentNames, nil},
 	} {
 		if attr.arg == nil {
 			continue
@@ -124,6 +125,26 @@ func ctfFxPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			hasDeps = true
 		}
 		lines[0] = attr.gnName + op + lines[0]
+		body = append(body, lines...)
+	}
+
+	if renamedSubpackages != nil {
+		lines, err := renamedSubpackagesToGN(renamedSubpackages.Y)
+		if err != nil {
+			return nil, fmt.Errorf("converting %s %q renamed_subpackages: %v", ctfFxPackageRule, name, err)
+		}
+		body = append(body, lines...)
+	}
+
+	if testComponentNames != nil {
+		lines, err := exprToGN(testComponentNames.Y, nil)
+		if err != nil {
+			return nil, fmt.Errorf("converting %s %q test_component_names: %v", ctfFxPackageRule, name, err)
+		}
+		if len(lines) == 0 {
+			return nil, errors.New("unexpected empty GN expression")
+		}
+		lines[0] = "test_component_names = " + lines[0]
 		body = append(body, lines...)
 	}
 

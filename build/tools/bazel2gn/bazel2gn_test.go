@@ -1087,6 +1087,9 @@ icu_fuchsia_package(
 	components = [":extra_component"],
 	icu_components = [":component"],
 	icu_resources = [":extra_icu_res"],
+	renamed_subpackages = {
+		"tzdata": "//src/lib/icu/tzdata:icu_tzdata_renamed_package",
+	},
 	resources = [":config_values"],
 	subpackages = ["//src/lib/icu/tzdata:icu_tzdata_package"],
 	validate_elf_binaries = False,
@@ -1179,6 +1182,12 @@ icu_fuchsia_package("pkg") {
 	]
 	subpackages = [
 		"//src/lib/icu/tzdata:icu_tzdata_package",
+	]
+	renameable_subpackages = [
+		{
+			name = "tzdata"
+			package = "//src/lib/icu/tzdata:icu_tzdata_renamed_package"
+		},
 	]
 	disable_elf_binaries_checks = true
 	validate_structured_config = true

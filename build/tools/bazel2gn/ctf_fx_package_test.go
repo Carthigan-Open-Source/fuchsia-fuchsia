@@ -67,6 +67,9 @@ ctf_fuchsia_package("pkg") {
 		":component",
 		"//src/foo:other_component",
 	],
+	renamed_subpackages = {
+		"renamed-pkg": "//src/baz:pkg",
+	},
 	subpackages = ["//src/bar:pkg"],
 	tags = ["manual"],
 	test_component_names = ["test_root"],
@@ -81,6 +84,12 @@ ctf_fuchsia_package("pkg") {
 	]
 	subpackages = [
 		"//src/bar:pkg",
+	]
+	renameable_subpackages = [
+		{
+			name = "renamed-pkg"
+			package = "//src/baz:pkg"
+		},
 	]
 	test_component_names = [
 		"test_root",
@@ -284,6 +293,17 @@ ctf_fx_package(
 	package_name = "foo-tests",
 )`,
 			wantErr: "raw_attribute annotation is not supported on ctf_fx_package",
+		},
+		{
+			name: "invalid renamed_subpackages empty key",
+			bazel: `ctf_fx_package(
+	name = "pkg",
+	package_name = "foo-tests",
+	renamed_subpackages = {
+		"": "//src/baz:pkg",
+	},
+)`,
+			wantErr: "renamed_subpackages key must not be empty",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

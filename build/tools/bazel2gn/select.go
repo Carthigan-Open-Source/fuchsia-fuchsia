@@ -208,7 +208,8 @@ func isSelectCall(expr syntax.Expr) bool {
 	if !ok {
 		return false
 	}
-	return fn.Fn.(*syntax.Ident).Name == "select"
+	ident, ok := fn.Fn.(*syntax.Ident)
+	return ok && ident.Name == "select"
 }
 
 // Adds additional statements needed for `sdk_headers_for_internal_use`.
@@ -290,18 +291,31 @@ func listConcatWithSelectToGN(attrName string, expr syntax.Expr, transformers []
 
 // Convert select nodes (which are syntax.CallExpr) to GN fragments.
 func selectToGN(attrName string, op string, expr *syntax.CallExpr, transformers []transformer) ([]string, error) {
-	fn := expr.Fn.(*syntax.Ident)
-	if fn.Name != "select" {
-		return nil, fmt.Errorf("want select call, got %s", fn.Name)
+	return selectWithConverterToGN(attrName, op, expr, func(e syntax.Expr) ([]string, error) {
+		return exprToGN(e, transformers)
+	})
+}
+
+// selectWithConverterToGN converts a Bazel `select()` call to GN
+// `if`/`else if`/`else` blocks, converting each branch's value with
+// `convertValue`.
+func selectWithConverterToGN(attrName string, op string, expr *syntax.CallExpr, convertValue func(syntax.Expr) ([]string, error)) ([]string, error) {
+	fn, ok := expr.Fn.(*syntax.Ident)
+	if !ok || fn.Name != "select" {
+		return nil, fmt.Errorf("want select call, got %v", expr.Fn)
 	}
 	if len(expr.Args) == 0 {
 		return nil, fmt.Errorf("no args found for select, expect at least one arg")
+	}
+	dictArg, ok := unwrapParenExpr(expr.Args[0]).(*syntax.DictExpr)
+	if !ok {
+		return nil, fmt.Errorf("expected dictionary literal as first arg to select, got %T", expr.Args[0])
 	}
 
 	var ret []string
 	hasIfBlock := false
 	hasDefault := false
-	for i, entry := range expr.Args[0].(*syntax.DictExpr).List {
+	for i, entry := range dictArg.List {
 		e := entry.(*syntax.DictEntry)
 		key, ok := e.Key.(*syntax.Literal)
 		if !ok {
@@ -326,7 +340,7 @@ func selectToGN(attrName string, op string, expr *syntax.CallExpr, transformers 
 			}
 		}
 
-		valueInGN, err := exprToGN(e.Value, transformers)
+		valueInGN, err := convertValue(e.Value)
 		if err != nil {
 			return nil, fmt.Errorf("converting dictionary value in select to GN: %v", err)
 		}

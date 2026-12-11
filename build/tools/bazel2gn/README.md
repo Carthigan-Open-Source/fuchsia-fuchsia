@@ -645,7 +645,9 @@ ICU flavor-aware rules (`icu_source_set()`, `icu_executable()`,
     (`icu_fuchsia_component()` also translates `manifest` / `compiled_manifest`
     and omits `includes`).
 *   `icu_fuchsia_package()` merges `components` and `resources` into `deps`,
-    `icu_components` and `icu_resources` into `icu_deps`, and translates
+    `icu_components` and `icu_resources` into `icu_deps`, converts
+    `renamed_subpackages` dicts (or `select()`s of dicts) to GN's
+    `renameable_subpackages` list of `{ name, package }` scopes, and translates
     `validate_elf_binaries` into `disable_elf_binaries_checks`.
 *   `third_party_icu_headers()` passes `headers` and `icu_assembly` through.
 *   `intl_strings()` converts `source` to a GN file path and passes
@@ -781,7 +783,10 @@ so `bazel2gn` translates test rules too:
 *   An `fx_package()` with un-skipped `test_components` maps to
     `fuchsia_test_package()`, with the same `-gn` suffix on the package name.
     `test_components` (which must be a list literal) and `subpackages` are
-    passed through, and `components` and `resources` map to `deps`. For package
+    passed through, `renamed_subpackages` (a dictionary literal or `select()`
+    of dictionary literals mapping subpackage name overrides to package labels)
+    converts to GN's `renameable_subpackages` list of `{ name, package }`
+    scopes, and `components` and `resources` map to `deps`. For package
     validations, `validate_elf_binaries` (`True` or `False`) maps to GN
     `disable_elf_binaries_checks` with the value inverted, and
     `validate_structured_config` (`True` or `False`) is passed through. Any
@@ -813,12 +818,13 @@ so `bazel2gn` translates test rules too:
     a `-gn` suffix, because CTF releases and the tests that subpackage a CTF
     package identify it by name; only the GN copy is published or released
     until the CTF release is built with Bazel. `package_name` defaults to
-    `name`, `components` and `test_components` map to `deps`, and
-    `subpackages`, `test_component_names`, and `visibility` are passed
-    through. Same-package test components listed in `test_components` are
-    converted like those of an `fx_package()` with `test_components` (see
-    below), except that no `test_type` is added from an `fx_test()`. Any other attribute (such as
-    `resources`) is an error.
+    `name`, `components` and `test_components` map to `deps`,
+    `renamed_subpackages` converts to GN's `renameable_subpackages` list of
+    `{ name, package }` scopes, and `subpackages`, `test_component_names`, and
+    `visibility` are passed through. Same-package test components listed in
+    `test_components` are converted like those of an `fx_package()` with
+    `test_components` (see below), except that no `test_type` is added from an
+    `fx_test()`. Any other attribute (such as `resources`) is an error.
 *   `fx_component_manifest_with_expectations()` and `fx_expectations()` map to
     `fuchsia_component_manifest_with_expectations()` and
     `fuchsia_expectations()` in

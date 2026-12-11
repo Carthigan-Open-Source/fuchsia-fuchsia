@@ -1449,7 +1449,7 @@ func mergeDepExprsToGN(gnName string, first, second *syntax.BinaryExpr) ([]strin
 // icuFuchsiaPackageToGN converts an `icu_fuchsia_package()` target to GN.
 func icuFuchsiaPackageToGN(call *syntax.CallExpr) ([]string, error) {
 	var name, packageName string
-	var components, resources, icuComponents, icuResources, subpackages, testonly, visArg *syntax.BinaryExpr
+	var components, resources, icuComponents, icuResources, subpackages, renamedSubpackages, testonly, visArg *syntax.BinaryExpr
 	var validateElfBinaries, validateStructuredConfig *syntax.BinaryExpr
 	var wrappingConditions []string
 
@@ -1491,6 +1491,8 @@ func icuFuchsiaPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			icuResources = binaryExpr
 		case "subpackages":
 			subpackages = binaryExpr
+		case "renamed_subpackages":
+			renamedSubpackages = binaryExpr
 		case "validate_elf_binaries":
 			validateElfBinaries = binaryExpr
 		case "validate_structured_config":
@@ -1529,6 +1531,13 @@ func icuFuchsiaPackageToGN(call *syntax.CallExpr) ([]string, error) {
 		lines, err := mergeDepExprsToGN(pair.gnName, pair.first, pair.second)
 		if err != nil {
 			return nil, fmt.Errorf("converting icu_fuchsia_package %q %s: %v", name, pair.gnName, err)
+		}
+		body = append(body, lines...)
+	}
+	if renamedSubpackages != nil {
+		lines, err := renamedSubpackagesToGN(renamedSubpackages.Y)
+		if err != nil {
+			return nil, fmt.Errorf("converting icu_fuchsia_package %q renamed_subpackages: %v", name, err)
 		}
 		body = append(body, lines...)
 	}
