@@ -2,12 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load(
-    "@fuchsia_rules_common//packages:resources.bzl",
-    "fuchsia_package_resource_group",
-    "resource",
-)
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -21,7 +17,7 @@ fx_cc_binary(
     build_flags = ["//build/config/lto:no-fat-lto-objects-linking"],
 )
 
-# Also defined by hand in BUILD.gn, which GN uses.
+# Used by //src/storage/blobfs/* tests in GN.
 resource(
     name = "test_binary_resource",
     testonly = True,
@@ -30,14 +26,13 @@ resource(
     visibility = ["//src/storage/blobfs:__subpackages__"],
 )
 
-fuchsia_package_resource_group(
+resource(
     name = "blobfs_images",
     testonly = True,
     srcs = [
         "blobfs.8.4.img.zstd",
         "blobfs.9.4.img.zstd",
     ],
-    basename_only = True,
-    dest = "data",
+    outputs = ["data/{{source_file_part}}"],
     visibility = ["//src/storage/blobfs:__subpackages__"],
 )
