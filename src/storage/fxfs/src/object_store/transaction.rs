@@ -114,6 +114,15 @@ pub struct Options<'a> {
     /// might alleviate journal space (i.e. compaction).
     pub skip_journal_checks: bool,
 
+    /// If true, skip per-object and project-limit `txn_locks` assertions in
+    /// `Transaction::verify_locks`. Callers must pass `LockKeys::None` (asserted in
+    /// `Transaction::new`), and safety depends on either commutativity with or a server-side
+    /// barrier against concurrent `LockManager` holders (such as a `RemoteVolume` transaction FIFO
+    /// where the client holds metadata locks and the server drains conflicting operations).
+    /// Structural invariants (requiring `Operation::Merge` for quota usage deltas) and
+    /// `DeleteVolume` flush-lock checks remain checked via `debug_assert!` + `error!`.
+    pub skip_lock_checks: bool,
+
     /// How metadata and allocator reservations should be handled for the transaction.
     pub reservation: ReservationOptions<'a>,
 
@@ -1272,6 +1281,9 @@ pub struct Transaction<'a> {
     /// If true, don't check for low journal space.
     pub skip_journal_checks: bool,
 
+    /// If true, skip `txn_locks` assertions in `verify_locks`.
+    skip_lock_checks: bool,
+
     /// If set, indicates that this transaction is nested within `parent_transaction` and shares
     /// its in-flight transaction slot.
     pub(crate) parent_transaction: Option<&'a Transaction<'a>>,
@@ -1293,6 +1305,10 @@ impl<'a> Transaction<'a> {
         options: Options<'a>,
         txn_locks: LockKeys,
     ) -> Result<Transaction<'a>, Error> {
+        assert!(
+            !options.skip_lock_checks || matches!(txn_locks, LockKeys::None),
+            "skip_lock_checks requires LockKeys::None"
+        );
         if options.parent_transaction.is_none() {
             sink.transaction_limiter().add(options.skip_journal_checks).await;
         }
@@ -1331,6 +1347,7 @@ impl<'a> Transaction<'a> {
             checksums: Vec::new(),
             includes_write: false,
             skip_journal_checks: options.skip_journal_checks,
+            skip_lock_checks: options.skip_lock_checks,
             parent_transaction: options.parent_transaction,
             on_abort: None,
             committed: false,
@@ -1551,12 +1568,32 @@ impl<'a> Transaction<'a> {
         match mutation {
             TxnMutation {
                 mutation:
-                    Mutation::ObjectStore {
-                        0: ObjectStoreMutation { item: ObjectItem { key, .. }, op },
-                    },
+                    Mutation::ObjectStore(ObjectStoreMutation { item: ObjectItem { key, .. }, op }),
                 object_id: store_object_id,
                 ..
             } => {
+                if matches!(
+                    key.data,
+                    ObjectKeyData::Project { property: ProjectProperty::Usage, .. }
+                        | ObjectKeyData::PosixOwner { .. }
+                ) {
+                    // Merges are all handled like atomic +/- and serialized by the tree locks.
+                    if !matches!(op, Operation::Merge) {
+                        debug_assert!(
+                            false,
+                            "Usage is all handled by merging deltas, no inserts or replacements \
+                            should be used"
+                        );
+                        error!(
+                            "Usage is all handled by merging deltas, no inserts or replacements \
+                            should be used"
+                        );
+                    }
+                    return;
+                }
+                if self.skip_lock_checks {
+                    return;
+                }
                 match &key.data {
                     ObjectKeyData::Attribute(..) => {
                         // TODO(https://fxbug.dev/42073914): Check lock requirements.
@@ -1597,8 +1634,8 @@ impl<'a> Transaction<'a> {
                         {
                             debug_assert!(
                                 false,
-                                "Not holding required lock for object {id} \
-                                in store {store_object_id}"
+                                "Not holding required lock for object {id} in store \
+                                {store_object_id}"
                             );
                             error!(
                                 "Not holding required lock for object {id} in store \
@@ -1618,8 +1655,8 @@ impl<'a> Transaction<'a> {
                             {
                                 debug_assert!(
                                     false,
-                                    "Not holding required lock for object {id} \
-                                    in store {store_object_id}"
+                                    "Not holding required lock for object {id} in store \
+                                    {store_object_id}"
                                 );
                                 error!(
                                     "Not holding required lock for object {id} in store \
@@ -1645,16 +1682,9 @@ impl<'a> Transaction<'a> {
                         }
                     }
                     ObjectKeyData::Project { property: ProjectProperty::Usage, .. }
-                    | ObjectKeyData::PosixOwner { .. } => match op {
-                        Operation::Insert | Operation::ReplaceOrInsert => {
-                            panic!(
-                                "Usage is all handled by merging deltas, no inserts or \
-                                replacements should be used"
-                            );
-                        }
-                        // Merges are all handled like atomic +/- and serialized by the tree locks.
-                        Operation::Merge => {}
-                    },
+                    | ObjectKeyData::PosixOwner { .. } => {
+                        unreachable!("handled above");
+                    }
                     ObjectKeyData::ExtendedAttribute { .. } => {
                         let id = key.object_id;
                         if !self.txn_locks.contains(&LockKey::object(*store_object_id, id))
@@ -2767,10 +2797,12 @@ mod tests {
     };
     use crate::filesystem::FxFilesystem;
     use crate::object_store::allocator::{Reservation, ReservationOwner};
-    use crate::object_store::object_record::ObjectAttributes;
+    use crate::object_store::directory::Directory;
+    use crate::object_store::object_record::{ObjectAttributes, ObjectDescriptor};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        AttributeKey, BytesAndNodes, NewChildStoreOptions, ObjectKey, ObjectKind, ObjectValue,
+        AttributeKey, BytesAndNodes, ChildValue, DirType, EncryptionKeys, NewChildStoreOptions,
+        ObjectKey, ObjectKind, ObjectValue, ProjectId,
     };
     use anyhow::Error;
     use async_trait::async_trait;
@@ -5125,5 +5157,142 @@ mod tests {
             )
             .accept_from_remote_volume()
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_skip_lock_checks_allows_valid_mutations_without_locks() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume("test", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
+        let store_id = store.store_object_id();
+        let root_dir_id = store.root_directory_object_id();
+
+        let file_id = {
+            let mut t = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir_id)],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let root_dir = Directory::open(&store, root_dir_id).await.unwrap();
+            let file = root_dir.create_child_file(&mut t, "f").await.unwrap();
+            t.commit().await.unwrap();
+            file.object_id()
+        };
+
+        let mut t = store
+            .new_transaction(
+                LockKeys::None,
+                Options { skip_lock_checks: true, ..Default::default() },
+            )
+            .await
+            .expect("new_transaction failed");
+        t.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::object(file_id),
+                ObjectValue::Object {
+                    kind: ObjectKind::File { refs: 1 },
+                    attributes: ObjectAttributes::default(),
+                    legacy_allocated_size: 0,
+                },
+            ),
+        );
+        t.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::child(root_dir_id, "alias", DirType::Normal),
+                ObjectValue::Child(ChildValue {
+                    object_id: file_id,
+                    object_descriptor: ObjectDescriptor::File,
+                }),
+            ),
+        );
+        t.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::keys(file_id),
+                ObjectValue::Keys(EncryptionKeys::default()),
+            ),
+        );
+        t.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(file_id, b"user.a".to_vec()),
+                ObjectValue::inline_extended_attribute(b"val".to_vec()),
+            ),
+        );
+        t.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::project_limit(root_dir_id, ProjectId::new(1).unwrap()),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 1024, nodes: 10 }),
+            ),
+        );
+        t.merge_bytes_and_nodes(
+            store_id,
+            ObjectKey::project_usage(root_dir_id, ProjectId::new(1).unwrap()),
+            BytesAndNodes { bytes: 4096, nodes: 1 },
+        );
+        t.commit().await.expect("commit with skip_lock_checks failed");
+
+        drop(store);
+        drop(root_vol);
+        fs.close().await.expect("close failed");
+    }
+
+    #[cfg(debug_assertions)]
+    #[fuchsia::test]
+    #[should_panic(expected = "Usage is all handled by merging deltas")]
+    async fn test_skip_lock_checks_enforces_merge_only_project_usage() {
+        let sink = Arc::new(MockSink::default());
+        let mut t = Transaction::new(
+            sink,
+            Options { skip_lock_checks: true, ..Default::default() },
+            LockKeys::None,
+        )
+        .await
+        .expect("new_transaction failed");
+        t.add_with_object_internal(
+            1,
+            Mutation::replace_or_insert_object(
+                ObjectKey::project_usage(1, ProjectId::new(1).unwrap()),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 100, nodes: 1 }),
+            ),
+            AssocObj::None,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[fuchsia::test]
+    #[should_panic(expected = "Not holding required lock for DeleteVolume")]
+    async fn test_skip_lock_checks_enforces_delete_volume_flush_lock() {
+        let sink = Arc::new(MockSink::default());
+        let mut t = Transaction::new(
+            sink,
+            Options { skip_lock_checks: true, ..Default::default() },
+            LockKeys::None,
+        )
+        .await
+        .expect("new_transaction failed");
+        t.add(1, Mutation::DeleteVolume);
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "skip_lock_checks requires LockKeys::None")]
+    async fn test_skip_lock_checks_rejects_non_empty_lock_keys() {
+        let sink = Arc::new(MockSink::default());
+        let _t = Transaction::new(
+            sink,
+            Options { skip_lock_checks: true, ..Default::default() },
+            lock_keys![LockKey::object(1, 1)],
+        )
+        .await
+        .expect("new_transaction failed");
     }
 }
