@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <unordered_set>
+#include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -728,6 +729,161 @@ TEST(FinalShutdownInfoTest, ZirconCrashReasonTrumpsGracefulShutdownInfoAndFdr) {
       /*uptime=*/std::nullopt, /*runtime=*/std::nullopt, /*critical_process=*/std::nullopt);
 
   EXPECT_EQ(final_shutdown_info.ToRebootReasonString(), "KERNEL PANIC");
+}
+
+// Verifies a brownout after graceful poweroff without a Zircon crashlog uses the graceful reason.
+TEST(FinalShutdownInfoTest, BrownoutAfterGracefulPoweroffWithNoZirconReason) {
+  const GracefulShutdownInfo graceful_info = {
+      .action = GracefulShutdownAction::kPoweroff,
+      .reasons = {GracefulShutdownReason::kBatteryDrained},
+  };
+  const FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
+      HwShutdownReason::kBrownout, ZirconShutdownReason::kNotSet, graceful_info,
+      /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/true,
+      /*uptime=*/zx::msec(5000), /*runtime=*/zx::msec(4000), /*critical_process=*/std::nullopt);
+
+  EXPECT_FALSE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.OptionallyGraceful(), true);
+  EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(), GracefulShutdownAction::kPoweroff);
+  EXPECT_EQ(final_shutdown_info.ToRebootReasonString(), "BATTERY DRAINED");
+  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(),
+            cobalt::LastRebootReason::kBatteryDrained);
+  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(),
+            fuchsia_feedback::RebootReason::kBatteryDrained);
+  EXPECT_EQ(final_shutdown_info.Uptime(), zx::msec(5000));
+  EXPECT_EQ(final_shutdown_info.Runtime(), zx::msec(4000));
+}
+
+// Verifies a brownout after graceful poweroff with Zircon NO CRASH uses the graceful reason.
+TEST(FinalShutdownInfoTest, BrownoutAfterGracefulPoweroffWithNoCrash) {
+  const GracefulShutdownInfo graceful_info = {
+      .action = GracefulShutdownAction::kPoweroff,
+      .reasons = {GracefulShutdownReason::kUserRequest},
+  };
+  const FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
+      HwShutdownReason::kBrownout, ZirconShutdownReason::kNoCrash, graceful_info,
+      /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/true, /*uptime=*/std::nullopt,
+      /*runtime=*/std::nullopt, /*critical_process=*/std::nullopt);
+
+  EXPECT_FALSE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(), GracefulShutdownAction::kPoweroff);
+  EXPECT_EQ(final_shutdown_info.ToRebootReasonString(), "USER REQUEST");
+  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), cobalt::LastRebootReason::kUserRequest);
+  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), fuchsia_feedback::RebootReason::kUserRequest);
+}
+
+// Verifies a brownout after graceful poweroff with inferred FDR resolves to factory data reset.
+TEST(FinalShutdownInfoTest, BrownoutAfterGracefulPoweroffWithFdr) {
+  const GracefulShutdownInfo graceful_info = {
+      .action = GracefulShutdownAction::kPoweroff,
+      .reasons = {GracefulShutdownReason::kUserRequest},
+  };
+  const FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
+      HwShutdownReason::kBrownout, ZirconShutdownReason::kNotSet, graceful_info,
+      /*not_a_fdr=*/false, /*supports_user_initiated_poweroffs=*/true, /*uptime=*/std::nullopt,
+      /*runtime=*/std::nullopt, /*critical_process=*/std::nullopt);
+
+  EXPECT_FALSE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(), std::nullopt);
+  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(),
+            cobalt::LastRebootReason::kFactoryDataReset);
+  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(),
+            fuchsia_feedback::RebootReason::kFactoryDataReset);
+}
+
+// Verifies a brownout during graceful poweroff with Zircon UNKNOWN still resolves to brownout.
+TEST(FinalShutdownInfoTest, BrownoutDuringGracefulPoweroffWithZirconUnknown) {
+  const GracefulShutdownInfo graceful_info = {
+      .action = GracefulShutdownAction::kPoweroff,
+      .reasons = {GracefulShutdownReason::kBatteryDrained},
+  };
+  const FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
+      HwShutdownReason::kBrownout, ZirconShutdownReason::kUnknown, graceful_info,
+      /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/true, /*uptime=*/std::nullopt,
+      /*runtime=*/std::nullopt, /*critical_process=*/std::nullopt);
+
+  EXPECT_TRUE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(), std::nullopt);
+  EXPECT_EQ(final_shutdown_info.ToRebootReasonString(), "BROWNOUT");
+  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), cobalt::LastRebootReason::kBrownout);
+  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), fuchsia_feedback::RebootReason::kBrownout);
+}
+
+// Verifies a brownout with graceful poweroff and a Zircon crash or bad log stays brownout.
+TEST(FinalShutdownInfoTest, BrownoutWithGracefulPoweroffAndZirconCrash) {
+  const GracefulShutdownInfo graceful_info = {
+      .action = GracefulShutdownAction::kPoweroff,
+      .reasons = {GracefulShutdownReason::kUserRequest},
+  };
+  for (const ZirconShutdownReason zircon_reason : {
+           ZirconShutdownReason::kKernelPanic,
+           ZirconShutdownReason::kOOM,
+           ZirconShutdownReason::kSwWatchdog,
+           ZirconShutdownReason::kRootJobTermination,
+           ZirconShutdownReason::kNotParseable,
+       }) {
+    SCOPED_TRACE(int{std::to_underlying(zircon_reason)});
+    const FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
+        HwShutdownReason::kBrownout, zircon_reason, graceful_info, /*not_a_fdr=*/true,
+        /*supports_user_initiated_poweroffs=*/true, /*uptime=*/std::nullopt,
+        /*runtime=*/std::nullopt, /*critical_process=*/std::nullopt);
+
+    EXPECT_TRUE(final_shutdown_info.IsCrash());
+    EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(), std::nullopt);
+    EXPECT_EQ(final_shutdown_info.ToRebootReasonString(), "BROWNOUT");
+    EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), cobalt::LastRebootReason::kBrownout);
+    EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), fuchsia_feedback::RebootReason::kBrownout);
+  }
+}
+
+// Verifies a brownout with non-poweroff graceful actions still resolves to a brownout crash.
+TEST(FinalShutdownInfoTest, BrownoutWithNonPoweroffGracefulActions) {
+  for (const GracefulShutdownAction action : {
+           GracefulShutdownAction::kReboot,
+           GracefulShutdownAction::kRebootToRecovery,
+           GracefulShutdownAction::kRebootToBootloader,
+           GracefulShutdownAction::kNotSupported,
+           GracefulShutdownAction::kNotParseable,
+       }) {
+    for (const ZirconShutdownReason zircon_reason : {
+             ZirconShutdownReason::kNoCrash,
+             ZirconShutdownReason::kNotSet,
+         }) {
+      SCOPED_TRACE(ToString(action));
+      SCOPED_TRACE(int{std::to_underlying(zircon_reason)});
+      const GracefulShutdownInfo graceful_info = {
+          .action = action,
+          .reasons = {GracefulShutdownReason::kUserRequest},
+      };
+      const FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
+          HwShutdownReason::kBrownout, zircon_reason, graceful_info, /*not_a_fdr=*/true,
+          /*supports_user_initiated_poweroffs=*/true, /*uptime=*/std::nullopt,
+          /*runtime=*/std::nullopt, /*critical_process=*/std::nullopt);
+
+      EXPECT_TRUE(final_shutdown_info.IsCrash());
+      EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(), std::nullopt);
+      EXPECT_EQ(final_shutdown_info.ToRebootReasonString(), "BROWNOUT");
+      EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(),
+                cobalt::LastRebootReason::kBrownout);
+      EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(),
+                fuchsia_feedback::RebootReason::kBrownout);
+    }
+  }
+}
+
+// Verifies a brownout without graceful shutdown info still resolves to a brownout crash.
+TEST(FinalShutdownInfoTest, BrownoutWithoutGracefulShutdownInfo) {
+  const FinalShutdownInfo final_shutdown_info = FinalShutdownInfo::MakeFinalShutdownInfo(
+      HwShutdownReason::kBrownout, ZirconShutdownReason::kNotSet,
+      /*graceful_shutdown_info=*/std::nullopt, /*not_a_fdr=*/true,
+      /*supports_user_initiated_poweroffs=*/true, /*uptime=*/std::nullopt, /*runtime=*/std::nullopt,
+      /*critical_process=*/std::nullopt);
+
+  EXPECT_TRUE(final_shutdown_info.IsCrash());
+  EXPECT_EQ(final_shutdown_info.ToGracefulShutdownAction(), std::nullopt);
+  EXPECT_EQ(final_shutdown_info.ToRebootReasonString(), "BROWNOUT");
+  EXPECT_EQ(final_shutdown_info.ToCobaltLastRebootReason(), cobalt::LastRebootReason::kBrownout);
+  EXPECT_EQ(final_shutdown_info.ToFidlRebootReason(), fuchsia_feedback::RebootReason::kBrownout);
 }
 
 TEST(FinalShutdownInfoTest, LastRebootReasonAnnotationSpontaneous) {
