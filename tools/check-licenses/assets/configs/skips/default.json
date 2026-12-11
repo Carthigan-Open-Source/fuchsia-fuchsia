@@ -11,7 +11,6 @@
         {
             "paths": [
                 "build/secondary/third_party/alacritty",
-                "build/secondary/third_party/glog",
                 "build/secondary/third_party/mesa",
                 "build/secondary/third_party/ogg"
             ],
@@ -274,6 +273,8 @@
             "paths": [
                 "third_party/acpica/src/README.fuchsia",
                 "third_party/freetype2/src/README.fuchsia",
+                "third_party/gflags/src/README.fuchsia",
+                "third_party/glog/src/README.fuchsia",
                 "third_party/pyyaml/src/README.fuchsia"
             ],
             "description": "Skip redundant nested README.fuchsia in submodules so outer project README governs the repository."

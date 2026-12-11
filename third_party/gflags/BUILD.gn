@@ -27,28 +27,20 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-config("glog_config") {
+# LINT.IfChange
+config("gflags_config") {
   visibility = [ ":*" ]
-  include_dirs = [ "src/src" ]
-  cflags = [ "-Wno-conversion" ]
+  include_dirs = [ "src/include" ]
+  cflags = [ "-Wno-implicit-fallthrough" ]
 }
 
-static_library("glog") {
+static_library("gflags") {
   sources = [
-    "src/src/demangle.cc",
-    "src/src/logging.cc",
-    "src/src/raw_logging.cc",
-    "src/src/signalhandler.cc",
-    "src/src/symbolize.cc",
-    "src/src/utilities.cc",
-    "src/src/vlog_is_on.cc",
+    "src/src/gflags.cc",
+    "src/src/gflags_completions.cc",
+    "src/src/gflags_reporting.cc",
   ]
-  configs += [ "//build/config:Wno-extra-semi" ]
-  public_configs = [ ":glog_config" ]
-  deps = [ "//third_party/gflags" ]
-
-  if (current_os == "linux") {
-    defines = [ "HAVE_SYSCALL_H" ]
-    cflags_cc = [ "-Wno-sign-compare" ]
-  }
+  cflags = [ "-Wno-conversion" ]
+  public_configs = [ ":gflags_config" ]
 }
+# LINT.ThenChange(BUILD.bazel)

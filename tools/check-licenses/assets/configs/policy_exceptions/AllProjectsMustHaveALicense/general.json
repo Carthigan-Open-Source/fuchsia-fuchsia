@@ -6,7 +6,6 @@
                 "description": "Secondary build stubs and parent wrapper directories whose licenses live in child or primary repositories",
                 "paths": [
                     "build/secondary/third_party/alacritty",
-                    "build/secondary/third_party/gflags",
                     "build/secondary/third_party/ogg",
                     "third_party",
                     "third_party/network-conformance/vendor"

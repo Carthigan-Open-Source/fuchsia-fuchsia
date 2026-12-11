@@ -1,10 +1,11 @@
 Name: gflags
 URL: https://github.com/gflags/gflags
+Upstream Git: https://github.com/gflags/gflags
 Revision: 82db04bce8cc07e0e2da70b0d6175e537c6e88ae
 Security Critical: yes
 
-License: BSD
-License File: ../../../../third_party/gflags/src/COPYING.txt
+License: BSD-3-Clause
+License File: src/COPYING.txt
 
 Description:
   The gflags package contains a C++ library that implements commandline
