@@ -84,6 +84,7 @@ deadlock without extra dispatcher threads.
 | `src/uic.rs` | UniPro DME command builders and register polling helpers. |
 | `src/device_manager.rs` | `fDeviceInit`, gear switch, descriptors, features. |
 | `src/power.rs` | `PowerControl`, `PowerGuard`, and `PowerState` transitions. |
+| `src/power_stats.rs` | `fuchsia.hardware.power.stats` residency server. |
 | `src/power_worker.rs` | Serialized `PowerWorker` for runtime idle and suspend/resume. |
 | `src/quirks.rs` | Host controller and device UniPro timing quirks. |
 | `src/inspect.rs` | Inspect tree (`DeviceInspect`, `DeviceFlags`, I/O stats). |

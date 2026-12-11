@@ -123,6 +123,7 @@ mod device_manager;
 mod dma_buffer;
 mod inspect;
 mod power;
+mod power_stats;
 mod power_worker;
 mod quirks;
 mod request_list;
@@ -143,6 +144,7 @@ use crate::constants::{
 use crate::controller::{RegisterAccess, UfsController};
 use crate::device_manager::{DeviceManager, DiscoveredUnit};
 use crate::power::{PowerControl, PowerGuard, PowerHooks, PowerStep};
+use crate::power_stats::UfsPowerStatsServer;
 use crate::power_worker::{PowerWorker, PowerWorkerParams};
 use crate::query::Attribute;
 use crate::quirks::HostQuirks;
@@ -161,6 +163,7 @@ use fidl_fuchsia_hardware_bootslot as fbootslot;
 use fidl_fuchsia_hardware_interconnect as finterconnect;
 use fidl_fuchsia_hardware_pci as fpci;
 use fidl_fuchsia_hardware_platform_device as fpdev;
+use fidl_fuchsia_hardware_power_stats as fpowerstats;
 use fidl_fuchsia_hardware_rpmb as frpmb;
 use fidl_fuchsia_hardware_ufs as fufs;
 use fidl_fuchsia_hardware_ufs_phy::{self as fufs_phy, UfshciRequest};
@@ -197,6 +200,8 @@ pub enum OutgoingService {
     Ufs(fufs::ServiceRequest),
     /// Hardware boot-slot selection (`fuchsia.hardware.bootslot.Service`) protocol.
     BootSlot(fbootslot::ServiceRequest),
+    /// Software Hibern8 residency (`fuchsia.hardware.power.stats.Service`) protocol.
+    PowerStats(fpowerstats::ServiceRequest),
     /// Per-LUN `fuchsia.hardware.block.volume.Service` protocol indexed by LUN.
     Volume(u8, fvolume::ServiceRequest),
     /// Replay Protected Memory Block (`fuchsia.hardware.rpmb.Service`) protocol.
@@ -853,8 +858,8 @@ impl UfsDriver {
     }
 
     /// Builds the optional `BootSlot` server when `boot_enable` is `BOOT_ENABLE` (`0x01`) or
-    /// `BOOT_ENABLE_PERMANENT` (`0x02`) and registers the controller-level `svc` entries (`Ufs`
-    /// and, when enabled, `BootSlot`) on `service_fs`.
+    /// `BOOT_ENABLE_PERMANENT` (`0x02`) and registers the controller-level `svc` entries (`Ufs`,
+    /// `PowerStats`, and, when enabled, `BootSlot`) on `service_fs`.
     fn add_controller_outgoing_services<M: Mmio>(
         service_fs: &mut ServiceFs<ServiceObj<'static, OutgoingService>>,
         boot_enable: u8,
@@ -863,7 +868,10 @@ impl UfsDriver {
         write_lock: Arc<futures::lock::Mutex<()>>,
         units: &[DiscoveredUnit],
     ) -> Option<Arc<UfsBootSlotServer<M>>> {
-        service_fs.dir("svc").add_fidl_service_instance("default", OutgoingService::Ufs);
+        service_fs
+            .dir("svc")
+            .add_fidl_service_instance("default", OutgoingService::Ufs)
+            .add_fidl_service_instance("default", OutgoingService::PowerStats);
         let bootslot_server =
             matches!(boot_enable, BOOT_ENABLE | BOOT_ENABLE_PERMANENT).then(|| {
                 let mask = enabled_boot_lun_mask(units);
@@ -897,13 +905,15 @@ impl UfsDriver {
         bootslot_server
     }
 
-    /// Publishes the outgoing directory and serves the `ufs`, optional `bootslot`, per-LUN
-    /// `volume`, `rpmb`, and devfs `block` connector services on `scope`.
+    /// Publishes the outgoing directory and serves the `ufs`, `power_stats`, optional `bootslot`,
+    /// per-LUN `volume`, `rpmb`, and devfs `block` connector services on `scope`.
+    #[expect(clippy::too_many_arguments)]
     fn serve_outgoing_services(
         context: &mut DriverContext,
         scope: &fasync::Scope,
         mut service_fs: ServiceFs<ServiceObj<'static, OutgoingService>>,
         ufs_server: Arc<UfsServer>,
+        power_stats_server: UfsPowerStatsServer,
         bootslot_server: Option<Arc<UfsBootSlotServer>>,
         rpmb_server: Option<Arc<UfsRpmbServer>>,
         block_servers: Arc<HashMap<u8, Arc<DriverBlockServer>>>,
@@ -933,6 +943,7 @@ impl UfsDriver {
             service_fs
                 .for_each_concurrent(None, move |request| {
                     let ufs_server = Arc::clone(&ufs_server);
+                    let power_stats_server = power_stats_server.clone();
                     let bootslot_server = bootslot_server.clone();
                     let block_servers = Arc::clone(&block_servers);
                     let rpmb_server = rpmb_server.clone();
@@ -940,6 +951,11 @@ impl UfsDriver {
                         match request {
                             OutgoingService::Ufs(fufs::ServiceRequest::Device(stream)) => {
                                 let _ = ufs_server.serve(stream).await;
+                            }
+                            OutgoingService::PowerStats(fpowerstats::ServiceRequest::Device(
+                                stream,
+                            )) => {
+                                power_stats_server.serve(stream).await;
                             }
                             OutgoingService::BootSlot(fbootslot::ServiceRequest::Device(
                                 stream,
@@ -1352,6 +1368,8 @@ impl UfsDriver {
         }
         power.bound_luns = bound_luns;
         let ufs_server = Arc::new(UfsServer::new(Arc::clone(processor), Arc::clone(power.flags())));
+        let power_stats_server =
+            UfsPowerStatsServer::new(Arc::clone(processor.controller().hibernate_stats()));
         let bootslot_server = Self::add_controller_outgoing_services(
             &mut service_fs,
             power.device_descriptor().boot_enable,
@@ -1365,6 +1383,7 @@ impl UfsDriver {
             scope,
             service_fs,
             ufs_server,
+            power_stats_server,
             bootslot_server,
             rpmb_server,
             Arc::clone(&block_servers),
@@ -4371,5 +4390,63 @@ mod tests {
         for reader in readers {
             assert!(reader.join().unwrap().is_err());
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_controller_outgoing_services_serves_power_stats() {
+        let (_mmio_vmo, processor) = create_test_processor();
+        let flags = Arc::new(crate::inspect::DeviceFlags::new());
+        let write_lock = Arc::new(futures::lock::Mutex::new(()));
+        let mut service_fs = ServiceFs::new();
+        let bootslot_server = UfsDriver::add_controller_outgoing_services(
+            &mut service_fs,
+            0,
+            &processor,
+            &flags,
+            write_lock,
+            &[],
+        );
+        assert!(bootslot_server.is_none());
+
+        let (dir_client, dir_server) = create_endpoints::<fidl_fuchsia_io::DirectoryMarker>();
+        service_fs.serve_connection(dir_server).unwrap();
+
+        let power_stats_server =
+            UfsPowerStatsServer::new(Arc::clone(processor.controller().hibernate_stats()));
+        let scope = fasync::Scope::new();
+        scope.spawn(async move {
+            service_fs
+                .for_each_concurrent(None, move |request| {
+                    let power_stats_server = power_stats_server.clone();
+                    async move {
+                        if let OutgoingService::PowerStats(fpowerstats::ServiceRequest::Device(
+                            stream,
+                        )) = request
+                        {
+                            power_stats_server.serve(stream).await;
+                        }
+                    }
+                })
+                .await;
+        });
+
+        let proxy =
+            fuchsia_component::client::connect_to_named_protocol_at_dir_root::<
+                fpowerstats::DeviceMarker,
+            >(&dir_client, "svc/fuchsia.hardware.power.stats.Service/default/device")
+            .unwrap();
+        let entities = proxy.get_entities().await.unwrap();
+        assert_eq!(
+            entities,
+            vec![fpowerstats::Entity {
+                name: crate::power_stats::ENTITY_NAME.to_string(),
+                states: vec![fpowerstats::State {
+                    id: crate::power_stats::HIBERNATE_STATE_ID,
+                    name: crate::power_stats::HIBERNATE_STATE_NAME.to_string(),
+                }],
+            }]
+        );
+        drop(proxy);
+        scope.cancel().await;
     }
 }

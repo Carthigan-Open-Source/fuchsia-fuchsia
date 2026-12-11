@@ -20,6 +20,7 @@
     capabilities: [
         { service: "fuchsia.hardware.block.volume.Service" },
         { service: "fuchsia.hardware.bootslot.Service" },
+        { service: "fuchsia.hardware.power.stats.Service" },
         { service: "fuchsia.hardware.rpmb.Service" },
         { service: "fuchsia.hardware.ufs.Service" },
     ],
@@ -77,6 +78,10 @@
         },
         {
             service: "fuchsia.hardware.bootslot.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.power.stats.Service",
             from: "self",
         },
         {

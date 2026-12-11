@@ -7635,4 +7635,282 @@ pub mod tests {
         drop(client);
         let _: Result<(), UfsError> = p.quiesce().await;
     }
+
+    async fn expect_hibernate_period_in_progress(
+        proxy: &fidl_fuchsia_hardware_power_stats::DeviceProxy,
+        in_progress: bool,
+    ) -> fidl_fuchsia_hardware_power_stats::StateResidency {
+        let before = proxy.get_stats().await.unwrap().into_iter().next().unwrap();
+        assert_eq!(before.entity, crate::power_stats::ENTITY_NAME);
+        let before_res = before.state_residency_data.into_iter().next().unwrap();
+        assert_eq!(before_res.id, crate::power_stats::HIBERNATE_STATE_ID);
+        assert_eq!(before_res.name, crate::power_stats::HIBERNATE_STATE_NAME);
+
+        fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(5)))
+            .await;
+
+        let after = proxy.get_stats().await.unwrap().into_iter().next().unwrap();
+        let after_res = after.state_residency_data.into_iter().next().unwrap();
+        assert_eq!(after_res.entry_count, before_res.entry_count);
+        assert_eq!(after_res.last_entry_timestamp_ms, before_res.last_entry_timestamp_ms);
+        if in_progress {
+            assert!(
+                after_res.total_time_ms > before_res.total_time_ms,
+                "expected total_time_ms to grow while in Hibern8: before={}, after={}",
+                before_res.total_time_ms,
+                after_res.total_time_ms
+            );
+        } else {
+            assert_eq!(after_res.total_time_ms, before_res.total_time_ms);
+        }
+        after_res
+    }
+
+    #[fuchsia::test]
+    async fn test_software_hibernate_residency_across_power_transitions() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(UtrListRunStopReg::OFFSET, 1);
+            mmio.store32(HostControllerStatusReg::OFFSET, HCS_UIC_COMMAND_READY);
+        });
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = false;
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+
+        let stats_server = crate::power_stats::UfsPowerStatsServer::new(Arc::clone(
+            processor.controller().hibernate_stats(),
+        ));
+        let (stats_proxy, stats_stream) = fidl::endpoints::create_proxy_and_stream::<
+            fidl_fuchsia_hardware_power_stats::DeviceMarker,
+        >();
+        let scope = fasync::Scope::new();
+        scope.spawn(async move {
+            stats_server.serve(stats_stream).await;
+        });
+
+        // `LinkIdle` uses autonomous AH8 (`HCS.UCRDY == 1`) + PHY `LinkIdle`, not software Hibern8.
+        {
+            let mut p = power.lock().await;
+            assert_eq!(p.enter_link_idle().await, Ok(()));
+            assert_eq!(p.power().mode, PowerState::LinkIdle);
+            p.resume().await;
+            assert_eq!(p.power().mode, PowerState::Active);
+        }
+        let initial = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(initial.entry_count, 0);
+        assert_eq!(initial.total_time_ms, 0);
+        assert_eq!(initial.last_entry_timestamp_ms, 0);
+
+        // Disable AH8 so subsequent software Hibern8 transitions run without AH8 wake handshakes.
+        processor.controller().configure_auto_hibernate(0);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs_local = HCS_UIC_COMMAND_READY
+            | HCS_DEVICE_PRESENT
+            | hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs_local);
+
+        let (pd_wake_fail_tx, pd_wake_fail_rx) = sync_mpsc::channel::<()>();
+        let (reinit_tx, reinit_rx) = sync_mpsc::channel::<()>();
+        let (ssu_failed_tx, ssu_failed_rx) = sync_mpsc::channel::<()>();
+        let (ssu_reinit_tx, ssu_reinit_rx) = sync_mpsc::channel::<()>();
+        let hardware = thread::spawn(move || {
+            // SystemSleep suspend -> resume (period #1).
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+            answer_sleep_resume(&mut utp, &mut uic_regs);
+
+            // RuntimeSleep -> resume (period #2).
+            answer_runtime_sleep_entry(&mut utp, &mut uic_regs);
+            answer_sleep_resume(&mut utp, &mut uic_regs);
+
+            // RuntimeSleep adopted by SystemSleep -> resume (period #3).
+            answer_runtime_sleep_entry(&mut utp, &mut uic_regs);
+            answer_sleep_resume(&mut utp, &mut uic_regs);
+
+            // PowerDown suspend -> resume (period #4, ends at HCE = 0).
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+
+            // RuntimeSleep (period #5) -> PowerDown (normal wake, period #6) -> resume.
+            answer_runtime_sleep_entry(&mut utp, &mut uic_regs);
+            answer_uic(&mut uic_regs, UicCommandOpcode::DmeHibernateExit, |is| {
+                is.set_uic_hibernate_exit_status(true);
+            });
+            answer_start_stop_unit(&mut utp, StartStopPowerCondition::Active);
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+
+            // RuntimeSleep (period #7) -> PowerDown when DmeHibernateExit fails:
+            // `stop_after_failed_suspend` closes period #7 without counting another entry.
+            answer_runtime_sleep_entry(&mut utp, &mut uic_regs);
+            assert!(wait_until(|| {
+                uic_opcode(&uic_regs) == UicCommandOpcode::DmeHibernateExit as u32
+            }));
+            uic_regs.store32(
+                HostControllerStatusReg::OFFSET,
+                HCS_DEVICE_PRESENT
+                    | HCS_UIC_COMMAND_READY
+                    | hcs_power_mode_status(PowerModeStatus::PowerFatalError),
+            );
+            complete_uic_command(&mut uic_regs, 0, 0, |is| {
+                is.set_uic_hibernate_exit_status(true);
+            });
+            pd_wake_fail_tx.send(()).unwrap();
+            reinit_rx.recv().unwrap();
+            uic_regs.store32(HostControllerStatusReg::OFFSET, hcs_local);
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+
+            // SystemSleep (period #8) resume where DmeHibernateExit succeeds and
+            // START STOP UNIT(Active) fails: period ends at DmeHibernateExit and hardware reset
+            // recovery neither closes again nor counts another entry.
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::Sleep);
+            answer_uic(&mut uic_regs, UicCommandOpcode::DmeHibernateExit, |is| {
+                is.set_uic_hibernate_exit_status(true);
+            });
+            answer_start_stop_unit_with(
+                &mut utp,
+                StartStopPowerCondition::Active,
+                check_condition(ADMIN_SLOT, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
+            ssu_failed_tx.send(()).unwrap();
+            ssu_reinit_rx.recv().unwrap();
+            complete_power_down_reinit(&mut utp, &mut uic_regs);
+        });
+
+        let mut p = power.lock().await;
+
+        // SystemSleep suspend counts entry #1 and grows while suspended; resume closes it.
+        let before_suspend_ms =
+            u64::try_from((zx::BootInstant::get() - zx::BootInstant::ZERO).into_millis()).unwrap();
+        assert_eq!(p.suspend().await, Ok(()));
+        let after_suspend_ms =
+            u64::try_from((zx::BootInstant::get() - zx::BootInstant::ZERO).into_millis()).unwrap();
+        let while_suspended = expect_hibernate_period_in_progress(&stats_proxy, true).await;
+        assert_eq!(while_suspended.entry_count, 1);
+        assert!(while_suspended.last_entry_timestamp_ms >= before_suspend_ms);
+        assert!(while_suspended.last_entry_timestamp_ms <= after_suspend_ms);
+
+        fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(5)))
+            .await;
+        p.resume().await;
+        let after_sleep = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_sleep.entry_count, 1);
+        assert!(after_sleep.total_time_ms >= 5);
+        assert_eq!(after_sleep.last_entry_timestamp_ms, while_suspended.last_entry_timestamp_ms);
+
+        // RuntimeSleep counts entry #2 and grows while sleeping; resume closes it.
+        assert_eq!(p.enter_runtime_sleep().await, Ok(()));
+        let while_runtime_sleep = expect_hibernate_period_in_progress(&stats_proxy, true).await;
+        assert_eq!(while_runtime_sleep.entry_count, 2);
+        assert!(
+            while_runtime_sleep.last_entry_timestamp_ms >= while_suspended.last_entry_timestamp_ms
+        );
+        p.resume().await;
+        let after_runtime_wake = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_runtime_wake.entry_count, 2);
+
+        // RuntimeSleep adopted by SystemSleep keeps entry #3 and grows until resume.
+        assert_eq!(p.enter_runtime_sleep().await, Ok(()));
+        let before_adopt = expect_hibernate_period_in_progress(&stats_proxy, true).await;
+        assert_eq!(before_adopt.entry_count, 3);
+        assert_eq!(p.suspend().await, Ok(()));
+        assert_eq!(p.power().mode, PowerState::SystemSleep);
+        let while_adopted = expect_hibernate_period_in_progress(&stats_proxy, true).await;
+        assert_eq!(while_adopted.entry_count, 3);
+        assert_eq!(while_adopted.last_entry_timestamp_ms, before_adopt.last_entry_timestamp_ms);
+        p.resume().await;
+        let after_adopted = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_adopted.entry_count, 3);
+        assert_eq!(after_adopted.last_entry_timestamp_ms, before_adopt.last_entry_timestamp_ms);
+        assert!(after_adopted.total_time_ms > before_adopt.total_time_ms);
+
+        // PowerDown suspend counts entry #4 and closes it when `HCE = 0` stops the controller;
+        // resume leaves residency unchanged.
+        p.inner.manager.power_down_supported = true;
+        assert_eq!(p.suspend().await, Ok(()));
+        assert_eq!(p.power().mode, PowerState::PowerDown);
+        let after_pd = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_pd.entry_count, 4);
+        assert!(after_pd.last_entry_timestamp_ms >= before_adopt.last_entry_timestamp_ms);
+        p.resume().await;
+        let after_pd_resume = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_pd_resume, after_pd);
+
+        // RuntimeSleep (#5) -> PowerDown (#6) wakes first, then enters and closes PowerDown.
+        assert_eq!(p.enter_runtime_sleep().await, Ok(()));
+        let rt_before_pd = expect_hibernate_period_in_progress(&stats_proxy, true).await;
+        assert_eq!(rt_before_pd.entry_count, 5);
+        assert_eq!(p.suspend().await, Ok(()));
+        assert_eq!(p.power().mode, PowerState::PowerDown);
+        let after_rt_to_pd = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_rt_to_pd.entry_count, 6);
+        assert!(after_rt_to_pd.last_entry_timestamp_ms >= rt_before_pd.last_entry_timestamp_ms);
+        p.resume().await;
+        let after_rt_to_pd_resume = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_rt_to_pd_resume, after_rt_to_pd);
+
+        // RuntimeSleep (#7) -> PowerDown with failed `DmeHibernateExit` closes #7 via
+        // `stop_after_failed_suspend` without counting another entry.
+        assert_eq!(p.enter_runtime_sleep().await, Ok(()));
+        let rt_before_fail = expect_hibernate_period_in_progress(&stats_proxy, true).await;
+        assert_eq!(rt_before_fail.entry_count, 7);
+        assert!(p.suspend().await.is_err());
+        pd_wake_fail_rx.recv().unwrap();
+        assert_eq!(p.power().mode, PowerState::PowerDown);
+        let after_fail_suspend = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_fail_suspend.entry_count, 7);
+        assert_eq!(
+            after_fail_suspend.last_entry_timestamp_ms,
+            rt_before_fail.last_entry_timestamp_ms
+        );
+        reinit_tx.send(()).unwrap();
+        p.resume().await;
+        let after_fail_resume = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+        assert_eq!(after_fail_resume, after_fail_suspend);
+
+        // SystemSleep (#8) resume where `DmeHibernateExit` succeeds and `START STOP UNIT` fails:
+        // period closes at `DmeHibernateExit`, and reset recovery keeps entry_count at 8.
+        p.inner.manager.power_down_supported = false;
+        assert_eq!(p.suspend().await, Ok(()));
+        let before_ssu_fail = expect_hibernate_period_in_progress(&stats_proxy, true).await;
+        assert_eq!(before_ssu_fail.entry_count, 8);
+        {
+            let mut resume_fut = pin!(p.resume());
+            while ssu_failed_rx.try_recv().is_err() {
+                assert!(poll!(resume_fut.as_mut()).is_pending());
+                fasync::Timer::new(zx::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            let mid_recovery = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+            assert_eq!(mid_recovery.entry_count, 8);
+            assert_eq!(
+                mid_recovery.last_entry_timestamp_ms,
+                before_ssu_fail.last_entry_timestamp_ms
+            );
+            ssu_reinit_tx.send(()).unwrap();
+            resume_fut.await;
+            let after_ssu_recovery = expect_hibernate_period_in_progress(&stats_proxy, false).await;
+            assert_eq!(after_ssu_recovery, mid_recovery);
+        }
+
+        hardware.join().unwrap();
+        let _: Result<(), UfsError> = p.quiesce().await;
+        drop(p);
+        drop(power);
+        drop(stats_proxy);
+        scope.cancel().await;
+        phy_task.await;
+    }
 }
