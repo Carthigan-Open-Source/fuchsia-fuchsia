@@ -17,10 +17,8 @@ rustc_binary(
     testonly = True,
     srcs = ["src/main.rs"],
     edition = "2024",
-    tags = [
-        "exclude_toolchain_tags=instrumented",
-        "manual",
-    ],
+    exclude_toolchain_tags = ["instrumented"],
+    tags = ["manual"],
     deps = ["//third_party/rust_crates/vendor:argh"],
 )
 

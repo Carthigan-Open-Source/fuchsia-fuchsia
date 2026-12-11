@@ -83,11 +83,11 @@ rustc_test("perf_test") {
            "//third_party/rust_crates:zerocopy",
          ] + [ "//src/lib/fuchsia" ]
   output_name = "starnix_modules_perf_lib_test"
-  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
     "asan",
     "hwasan",
   ]
+  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
 }
 
 fuchsia_component_manifest("starnix-perf-tests-manifest") {
