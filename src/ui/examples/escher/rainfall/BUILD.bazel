@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//src/lib/vulkan/build:vulkan_targets.bzl", "vulkan_executable")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Escher cannot run without prebuilt Vulkan runtime on host for now.
+# Since we may include Escher host tests in the default build,
+# we substitute in a dummy executable in the case of a mac build.
+# TODO(https://fxbug.dev/570694755): In GN, this was gated on
+# `is_linux && !has_prebuilt_vulkan_runtime`.
+fx_cc_binary(
+    name = "rainfall",
+    srcs = ["//src/ui/examples/escher/common:null_executable.cc"],
+)
+
+vulkan_executable(
+    name = "rainfall_on_fb",
+    srcs = ["rainfall_main.cc"],
+    include_dirs = [
+        "//lib",
+        "//src/ui/lib/escher",
+    ],
+    # Depends on Fuchsia-only //src/ui/examples/escher/common:common_on_fb;
+    # keep GN unguarded until :demo_harness_glfw migrates.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/examples/escher:__pkg__"],
+    deps = [
+        ":rainfall_base",
+        "//src/ui/examples/escher/common:common_on_fb",
+    ],
+)
+
+vulkan_executable(
+    name = "rainfall_on_scenic",
+    srcs = ["rainfall_main.cc"],
+    include_dirs = [
+        "//lib",
+        "//src/ui/lib/escher",
+    ],
+    # Depends on Fuchsia-only //src/ui/examples/escher/common:common_on_scenic;
+    # keep GN unguarded until :demo_harness_glfw migrates.
+    # @bazel2gn:skip
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/examples/escher:__pkg__"],
+    deps = [
+        ":rainfall_base",
+        "//src/ui/examples/escher/common:common_on_scenic",
+    ],
+)
+
+fx_cc_library(
+    name = "rainfall_base",
+    deps = [
+        ":rainfall_demo",
+        "//:glm",
+    ] + select({
+        "@platforms//os:fuchsia": ["//zircon/system/ulib/trace"],
+        "//conditions:default": [],
+    }),
+)
+
+fx_cc_library(
+    name = "rainfall_demo",
+    srcs = ["rainfall_demo.cc"],
+    implementation_deps = [
+        "//src/lib/vulkan",
+        "//src/ui/lib/escher:static_config",
+    ],
+    visibility = ["//src/ui/examples/escher/test:__pkg__"],
+    deps = [
+        ":rainfall_scenes",
+        "//src/ui/examples/escher/common:demo_base",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "rainfall_scenes",
+    srcs = [
+        "scenes/flatland_demo_scene1.cc",
+        "scenes/flatland_demo_scene2.cc",
+    ],
+    hdrs = [
+        "rainfall_demo.h",
+        "scenes/flatland_demo_scene1.h",
+        "scenes/flatland_demo_scene2.h",
+        "scenes/scene.h",
+    ],
+    deps = ["//src/ui/examples/escher/common:demo_base"],
+    alwayslink = True,
+)

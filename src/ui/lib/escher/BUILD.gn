@@ -464,6 +464,7 @@ source_set("static_config") {
   ]
   visibility = [
     ":*",
+    "//src/ui/examples/escher/rainfall:*",
     "//src/ui/lib/escher/*",
     "//src/ui/tools/paper_shader_compiler:*",
   ]
