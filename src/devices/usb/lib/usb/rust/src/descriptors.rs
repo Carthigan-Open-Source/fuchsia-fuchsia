@@ -18,7 +18,7 @@ use crate::{
     AlternateSetting, EndpointAddress, InterfaceNumber, InvalidEndpointAddress,
     InvalidMaxPacketSize, MaxPacketSize, PollingInterval, StringDescriptorIndex,
 };
-use fidl_fuchsia_hardware_usb_descriptor as fusb_descriptor;
+use fidl_fuchsia_hardware_usb_descriptor_common as fusb_descriptor;
 use zerocopy::byteorder::little_endian::U16;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
