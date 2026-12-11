@@ -1,0 +1,78 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "component_lookup.cc",
+        "crash_reporter.cc",
+        "minidump.cc",
+        "report_builder.cc",
+        "wake_lease.cc",
+    ],
+    hdrs = [
+        "component_lookup.h",
+        "crash_reporter.h",
+        "minidump.h",
+        "report_builder.h",
+        "wake_lease.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/exceptions:constants",
+        "//src/developer/forensics/utils:promise_timeout",
+        "//src/lib/fidl/contrib/fpromise",
+    ],
+    visibility = [
+        "//src/developer/forensics/exceptions/tests:__pkg__",
+        "//src/developer/forensics/testing/stubs:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_cpp",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/exceptions/fidl:fuchsia.exception.internal_cpp",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:fidl_event_handler",
+        "//src/lib/fsl",
+        "//src/lib/fxl",
+        "//third_party/crashpad:minidump",
+        "//third_party/crashpad:snapshot",
+        "//third_party/crashpad:util",
+        "//third_party/mini_chromium:base",
+        "//zircon/system/ulib/inspector:gwp-asan",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "main",
+    srcs = ["main.cc"],
+    hdrs = ["main.h"],
+    implementation_deps = [
+        ":lib",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/exceptions:constants",
+    ],
+    visibility = ["//src/developer/forensics:__pkg__"],
+    alwayslink = True,
+)
