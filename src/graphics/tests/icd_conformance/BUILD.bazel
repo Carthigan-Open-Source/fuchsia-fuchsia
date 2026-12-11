@@ -1,0 +1,121 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Matches `current_cpu == "x64" && !is_fuchsia_coverage` in
+# //src/lib/vulkan/vulkan.gni (`vulkan_lavapipe_envs`).
+selects.config_setting_group(
+    name = "x64_non_coverage",
+    match_all = [
+        "@platforms//cpu:x86_64",
+        "//build/bazel/config/select/is_coverage:false",
+    ],
+)
+
+fx_cc_library(
+    name = "src",
+    testonly = True,
+    srcs = ["icd_conformance.cc"],
+    # Uses Zircon, fdio, and FIDL headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.vulkan.loader:fuchsia.vulkan.loader_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//src/lib/elflib",
+        "//src/lib/files",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/fxl/test:test_settings",
+        "//src/lib/json_parser",
+        "//src/lib/vulkan",
+        "//zircon/system/ulib/fzl",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)
+
+resource(
+    name = "magma_allowlist",
+    srcs = ["//src/graphics/lib/magma:gnbuild/imported_symbols.allowlist"],
+    outputs = ["data/imported_symbols.allowlist"],
+)
+
+fx_cc_binary(
+    name = "icd_conformance_bin",
+    testonly = True,
+    # Depends on :src, which uses Zircon, fdio, and FIDL headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [":src"],
+)
+
+fx_packaged_binary(
+    name = "icd_conformance_bin_packaged",
+    testonly = True,
+    binary = ":icd_conformance_bin",
+    binary_name = "icd_conformance",
+)
+
+fx_component_manifest(
+    name = "icd_conformance_manifest",
+    testonly = True,
+    component_name = "icd_conformance",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/vulkan:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/icd_conformance.cml",
+)
+
+fx_test_component(
+    name = "icd_conformance_cmp",
+    compiled_manifest = ":icd_conformance_manifest",
+    test_type = "vulkan",
+    deps = [
+        ":icd_conformance_bin_packaged",
+        ":magma_allowlist",
+    ],
+)
+
+fx_package(
+    name = "icd_conformance",
+    testonly = True,
+    test_components = [":icd_conformance_cmp"],
+)
+
+fx_test(
+    name = "icd_conformance_test",
+    # Mirrors `vulkan_envs` in //src/lib/vulkan/vulkan.gni.
+    environments = [
+        "//build/testing/environments:aemu_env",
+        "//build/testing/environments:astro_env",
+        "//build/testing/environments:nelson_env",
+        "//build/testing/environments:sherlock_env",
+        "//build/testing/environments:sorrel_env",
+        "//build/testing/environments:vim3_env",
+    ] + select({
+        ":x64_non_coverage": ["//build/testing/environments:qemu_env"],
+        "//conditions:default": [],
+    }),
+    package = ":icd_conformance",
+)
