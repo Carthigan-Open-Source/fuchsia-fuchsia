@@ -7,16 +7,21 @@
 
 #include <fidl/fuchsia.debugger/cpp/fidl.h>
 
+#include <memory>
+#include <vector>
+
 #include "src/lib/fxl/memory/weak_ptr.h"
 
 namespace debug_agent {
 
 class DebugAgent;
-class DebuggedProcess;
+class ProcessHandle;
 
 class MinidumpIterator : public fidl::Server<fuchsia_debugger::MinidumpIterator> {
  public:
-  MinidumpIterator(fxl::WeakPtr<DebugAgent> debug_agent, std::vector<DebuggedProcess*> processes);
+  MinidumpIterator(fxl::WeakPtr<DebugAgent> debug_agent,
+                   std::vector<std::unique_ptr<ProcessHandle>> processes);
+  ~MinidumpIterator() override;
 
   // fidl::Server<MinidumpIterator> implementation.
   void GetNext(GetNextCompleter::Sync& completer) override;
@@ -28,9 +33,9 @@ class MinidumpIterator : public fidl::Server<fuchsia_debugger::MinidumpIterator>
  private:
   friend class MinidumpIteratorTest;
 
-  std::vector<DebuggedProcess*> processes_;
+  std::vector<std::unique_ptr<ProcessHandle>> processes_;
   size_t index_ = 0;
-  DebuggedProcess* current_process_ = nullptr;
+  ProcessHandle* current_process_ = nullptr;
   fxl::WeakPtr<DebugAgent> debug_agent_;
 };
 }  // namespace debug_agent

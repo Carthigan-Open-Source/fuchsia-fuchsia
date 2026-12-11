@@ -4,6 +4,9 @@
 
 #include "src/developer/debug/debug_agent/debug_agent_server.h"
 
+#include <lib/async/default.h>
+#include <lib/zx/vmo.h>
+
 #include <algorithm>
 #include <memory>
 #include <optional>
@@ -11,7 +14,6 @@
 
 #include <gtest/gtest.h>
 
-#include "lib/async/default.h"
 #include "src/developer/debug/debug_agent/mock_component_manager.h"
 #include "src/developer/debug/debug_agent/mock_debug_agent_harness.h"
 #include "src/developer/debug/debug_agent/mock_exception_handle.h"
@@ -95,6 +97,8 @@ class DebugAgentServerTest : public debug::TestWithLoop {
   MockDebugAgentHarness harness_;
   DebugAgentServer server_;
 };
+
+namespace {
 
 TEST_F(DebugAgentServerTest, AddNewFilter) {
   DebugAgent* agent = GetDebugAgent();
@@ -346,7 +350,28 @@ TEST_F(DebugAgentServerTest, GetMatchingProcesses) {
   result = GetMatchingProcesses(std::nullopt);
   EXPECT_TRUE(result.ok());
   EXPECT_EQ(result.value().size(), 1u);
-  EXPECT_EQ(result.value()[0]->koid(), kProcessKoid);
+  EXPECT_EQ(result.value()[0]->GetKoid(), kProcessKoid);
+}
+
+TEST_F(DebugAgentServerTest, GetMatchingProcessesSkipsSelfProcess) {
+  constexpr zx_koid_t kJob5Koid = 35;
+  constexpr zx_koid_t kSelfProcessKoid = 36;
+  constexpr zx_koid_t kOtherProcessKoid = 39;
+
+  harness()->system_interface()->set_current_process_koid(kSelfProcessKoid);
+
+  debug_ipc::AttachRequest attach_request;
+  attach_request.koid = kJob5Koid;
+  attach_request.config.target = debug_ipc::TaskType::kJob;
+
+  debug_ipc::AttachReply attach_reply;
+  GetDebugAgent()->OnAttach(attach_request, &attach_reply);
+  ASSERT_TRUE(attach_reply.status.ok()) << attach_reply.status.message();
+
+  auto result = GetMatchingProcesses(std::nullopt);
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result.value().size(), 1u);
+  EXPECT_EQ(result.value()[0]->GetKoid(), kOtherProcessKoid);
 }
 
 TEST_F(DebugAgentServerTest, AttachToJobOnComponentStarting) {
@@ -402,6 +427,40 @@ class ProcessInfoCollector {
   std::vector<fuchsia_debugger::ProcessInfo> collected_infos_;
 };
 
+// A client of MinidumpIterator that collects all non-empty minidump VMOs returned by the iterator
+// until the terminal empty VMO is received.
+class MinidumpCollector {
+ public:
+  MinidumpCollector(fidl::ClientEnd<fuchsia_debugger::MinidumpIterator> client_end,
+                    async_dispatcher_t* dispatcher)
+      : client_(std::move(client_end), dispatcher) {}
+
+  void Collect(fit::callback<void(std::vector<zx::vmo>)> on_done) {
+    client_->GetNext().Then(
+        [this, on_done = std::move(on_done)](
+            fidl::Result<fuchsia_debugger::MinidumpIterator::GetNext>& result) mutable {
+          ASSERT_TRUE(result.is_ok());
+
+          uint64_t size = 0;
+          ASSERT_EQ(result->minidump().get_size(&size), ZX_OK);
+          if (size == 0) {
+            on_done(std::move(collected_vmos_));
+            return;
+          }
+
+          collected_vmos_.push_back(std::move(result->minidump()));
+
+          debug::MessageLoop::Current()->PostTask(
+              FROM_HERE,
+              [this, on_done = std::move(on_done)] mutable { Collect(std::move(on_done)); });
+        });
+  }
+
+ private:
+  fidl::Client<fuchsia_debugger::MinidumpIterator> client_;
+  std::vector<zx::vmo> collected_vmos_;
+};
+
 class FakeFidlClient : public fidl::AsyncEventHandler<fuchsia_debugger::DebugAgent> {
  public:
   explicit FakeFidlClient(fidl::ClientEnd<fuchsia_debugger::DebugAgent> client_end,
@@ -445,6 +504,21 @@ class FakeFidlClient : public fidl::AsyncEventHandler<fuchsia_debugger::DebugAge
               ASSERT_TRUE(cb);
               cb(reply);
             });
+  }
+
+  MinidumpCollector MakeMinidumpCollector(std::optional<const fuchsia_debugger::Filter> filter) {
+    auto [client_end, server_end] = *fidl::CreateEndpoints<fuchsia_debugger::MinidumpIterator>();
+
+    fuchsia_debugger::MinidumpOptions options({.filter = std::move(filter)});
+
+    client_
+        ->GetMinidumps(fuchsia_debugger::DebugAgentGetMinidumpsRequest(std::move(options),
+                                                                       std::move(server_end)))
+        .Then([](fidl::Result<fuchsia_debugger::DebugAgent::GetMinidumps>& reply) {
+          ASSERT_TRUE(reply.is_ok());
+        });
+
+    return MinidumpCollector(std::move(client_end), dispatcher_);
   }
 
   void OnFatalException(
@@ -855,8 +929,6 @@ TEST_F(DebugAgentServerTest, ResolveDumpTargetKoid) {
   EXPECT_EQ(recursive_result.status_value(), ZX_ERR_OUT_OF_RANGE);
 }
 
-namespace {
-
 fuchsia_debugger::DumpTarget MonikerDumpTarget(const std::string& moniker) {
   fuchsia_debugger::Filter filter;
   filter.pattern(moniker);
@@ -864,8 +936,6 @@ fuchsia_debugger::DumpTarget MonikerDumpTarget(const std::string& moniker) {
   filter.options().job_only(true);
   return fuchsia_debugger::DumpTarget::WithFilter(std::move(filter));
 }
-
-}  // namespace
 
 TEST_F(DebugAgentServerTestWithClient, DumpMissingFilterTargetReturnsImmediatelyWhenReady) {
   std::optional<fuchsia_debugger::DumpError> error =
@@ -1001,5 +1071,87 @@ TEST_F(DebugAgentServerTestWithClient, DumpAmbiguousFilterWaitsForComponentTable
   ASSERT_TRUE(dump_error.has_value());
   EXPECT_EQ(*dump_error, fuchsia_debugger::DumpError::kAmbiguousTarget);
 }
+
+using DebugAgentServerLoopTest = debug::TestWithLoop;
+
+TEST_F(DebugAgentServerLoopTest, JobOnlyWithoutRootJobMonitoring) {
+  DebugAgent local_agent(MockSystemInterface::CreateWithData(),
+                         DebugAgentOptions{.monitor_root_job = false});
+
+  {
+    auto endpoints = fidl::CreateEndpoints<fuchsia_debugger::DebugAgent>();
+    ASSERT_TRUE(endpoints.is_ok());
+    FakeFidlClient local_client(std::move(endpoints->client), async_get_default_dispatcher());
+    DebugAgentServer::BindServer(async_get_default_dispatcher(), std::move(endpoints->server),
+                                 local_agent.GetWeakPtr());
+
+    fuchsia_debugger::Filter filter;
+    filter.pattern("/some/moniker");
+    filter.type(fuchsia_debugger::FilterType::kMoniker);
+    filter.options().job_only(true);
+
+    local_client.AttachTo(filter,
+                          [this](fidl::Result<fuchsia_debugger::DebugAgent::AttachTo>& result) {
+                            ASSERT_TRUE(result.is_ok());
+                            loop().QuitNow();
+                          });
+
+    loop().Run();
+
+    constexpr zx_koid_t kJob5Koid = 35;
+    EXPECT_NE(local_agent.GetDebuggedJob(kJob5Koid), nullptr);
+    EXPECT_TRUE(local_agent.GetAllProcesses().empty());
+
+    auto info_collector = local_client.MakeProcessInfoCollector(std::nullopt, std::nullopt);
+    std::vector<fuchsia_debugger::ProcessInfo> infos;
+    info_collector.Collect([&, this](std::vector<fuchsia_debugger::ProcessInfo> new_infos) {
+      infos = std::move(new_infos);
+      loop().QuitNow();
+    });
+
+    loop().Run();
+
+    constexpr std::array<zx_koid_t, 2> kExpectedProcessIds = {36, 39};
+    constexpr std::array<zx_koid_t, 2> kExpectedThreadIds = {37, 40};
+    constexpr std::array<std::string_view, 2> kExpectedMonikers = {
+        "/some/moniker",
+        "/some/other/moniker",
+    };
+
+    ASSERT_EQ(infos.size(), 2u);
+    std::vector<zx_koid_t> seen_process_ids;
+    for (const auto& info : infos) {
+      EXPECT_NE(std::ranges::find(kExpectedProcessIds, info.process()), kExpectedProcessIds.end());
+      EXPECT_NE(std::ranges::find(kExpectedThreadIds, info.thread()), kExpectedThreadIds.end());
+      EXPECT_NE(std::ranges::find(kExpectedMonikers, info.moniker()), kExpectedMonikers.end());
+      seen_process_ids.push_back(info.process());
+    }
+    std::ranges::sort(seen_process_ids);
+    EXPECT_EQ(seen_process_ids, (std::vector<zx_koid_t>{36, 39}));
+
+    // Collecting process info must not attach DebugAgent to the processes under the attached job.
+    EXPECT_TRUE(local_agent.GetAllProcesses().empty());
+
+    auto minidump_collector = local_client.MakeMinidumpCollector(std::nullopt);
+    std::vector<zx::vmo> vmos;
+    minidump_collector.Collect([&, this](std::vector<zx::vmo> new_vmos) {
+      vmos = std::move(new_vmos);
+      loop().QuitNow();
+    });
+
+    loop().Run();
+
+    // Expect 2 non-empty process minidump VMOs before the terminal empty VMO.
+    ASSERT_EQ(vmos.size(), 2u);
+    for (const auto& vmo : vmos) {
+      EXPECT_TRUE(vmo.is_valid());
+    }
+    EXPECT_TRUE(local_agent.GetAllProcesses().empty());
+  }
+
+  loop().RunUntilNoTasks();
+}
+
+}  // namespace
 
 }  // namespace debug_agent

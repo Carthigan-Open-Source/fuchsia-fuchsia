@@ -35,6 +35,9 @@ Public headers expose these core classes and helpers:
 - `debug_agent::DebugAgentServer`: `fuchsia.debugger.DebugAgent` FIDL server
   that bridges FIDL requests and `FilterIterator` attachment into `DebugAgent`
   (`debug_agent_server.h`).
+- `debug_agent::ProcessInfoIterator` / `debug_agent::MinidumpIterator`: FIDL
+  iterator servers inspecting owned `ProcessHandle` snapshots
+  (`process_info_iterator.h`, `minidump_iterator.h`).
 - `debug_agent::DebuggedJob` / `debug_agent::DebuggedJobCreateInfo`: Job
   exception channel observer that intercepts newly starting processes
   (`debugged_job.h`).
@@ -117,6 +120,10 @@ Callers and implementations must preserve these invariants:
   for moniker patterns not already present in `DebugAgent::filters_`.
 - `DebugAgent` owns the system root job in `root_job_` separately from `jobs_`
   so `jobs_` holds only client-attached jobs.
+- `DebugAgentServer::GetMatchingProcesses` collects owned, unattached
+  `ProcessHandle` instances across `procs_` and `jobs_` subtrees (skipping
+  `debug_agent`'s own process via `GetCurrentProcessKoid()`) for
+  `ProcessInfoIterator` and `MinidumpIterator` without mutating `procs_`.
 - `DebuggedJob` and `AttachConfig` distinguish the exclusive `"job"` exception
   channel (kept on `JobHandle` for low-level use) from the non-exclusive
   `"job debugger"` channel (`ZX_EXCEPTION_CHANNEL_DEBUGGER`), which

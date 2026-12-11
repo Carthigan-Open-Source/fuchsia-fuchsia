@@ -19,6 +19,7 @@ class ZirconProcessHandle final : public ProcessHandle, private debug::ZirconExc
   // ProcessHandle implementation.
   const zx::process& GetNativeHandle() const override { return process_; }
   zx::process& GetNativeHandle() override { return process_; }
+  std::unique_ptr<ProcessHandle> Duplicate() const override;
   zx_koid_t GetKoid() const override { return process_koid_; }
   std::string GetName() const override;
   std::vector<std::unique_ptr<ThreadHandle>> GetChildThreads() const override;

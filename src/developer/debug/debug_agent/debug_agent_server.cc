@@ -17,7 +17,9 @@
 #include "src/developer/debug/debug_agent/debugged_process.h"
 #include "src/developer/debug/debug_agent/debugged_thread.h"
 #include "src/developer/debug/debug_agent/filter.h"
+#include "src/developer/debug/debug_agent/job_handle.h"
 #include "src/developer/debug/debug_agent/minidump_iterator.h"
+#include "src/developer/debug/debug_agent/process_handle.h"
 #include "src/developer/debug/debug_agent/process_info_iterator.h"
 #include "src/developer/debug/debug_agent/system_interface.h"
 #include "src/developer/debug/debug_agent/zxdump_collector.h"
@@ -121,31 +123,60 @@ debug::Result<debug_ipc::Filter, fuchsia_debugger::FilterError> ToDebugIpcFilter
   return filter;
 }
 
-std::vector<fuchsia_debugger::Filter> ExpandRecursiveFilter(
-    const fuchsia_debugger::Filter& filter, const ComponentManager& component_manager) {
-  std::vector<fuchsia_debugger::Filter> filters;
-  switch (filter.type()) {
-    case fuchsia_debugger::FilterType::kUrl: {
-      const auto& matches = component_manager.FindComponentInfoByUrl(filter.pattern());
-
-      // Create a moniker prefix filter for each matching component.
-      for (const auto& match : matches) {
-        auto& moniker_filter = filters.emplace_back();
-        moniker_filter.pattern(match.moniker);
-        moniker_filter.type(fuchsia_debugger::FilterType::kMonikerPrefix);
-        moniker_filter.options(filter.options());
-      }
-      break;
-    }
-    // TODO(https://fxbug.dev/454686467): Handle MonikerSuffix filter type here too.
-    default: {
-      // All other filter types are not modified.
-      filters = {filter};
-    }
+debug::Result<std::vector<debug_ipc::Filter>, fuchsia_debugger::FilterError>
+ToExpandedDebugIpcFilters(const fuchsia_debugger::Filter& filter,
+                          const ComponentManager& component_manager) {
+  auto result = ToDebugIpcFilter(filter, std::nullopt);
+  if (result.has_error()) {
+    return result.err();
   }
 
-  return filters;
+  debug_ipc::Filter base = result.take_value();
+  // TODO(https://fxbug.dev/454686467): Handle MonikerSuffix filter type here too.
+  if (!base.config.recursive || base.type != debug_ipc::Filter::Type::kComponentUrl) {
+    std::vector<debug_ipc::Filter> filters;
+    filters.push_back(std::move(base));
+    return filters;
+  }
+
+  std::vector<debug_ipc::Filter> expanded;
+  for (const auto& match : component_manager.FindComponentInfoByUrl(base.pattern)) {
+    if (match.moniker.empty()) {
+      return fuchsia_debugger::FilterError::kNoPattern;
+    }
+    expanded.push_back({
+        .type = debug_ipc::Filter::Type::kComponentMonikerPrefix,
+        .pattern = match.moniker,
+        .config = base.config,
+    });
+  }
+  return expanded;
 }
+
+void CollectJobProcesses(const JobHandle& root, zx_koid_t current_process_koid,
+                         std::map<zx_koid_t, std::unique_ptr<ProcessHandle>>& processes) {
+  auto collect_direct = [&](const JobHandle& job) {
+    for (auto& process : job.GetChildProcesses()) {
+      zx_koid_t koid = process->GetKoid();
+      if (current_process_koid != ZX_KOID_INVALID && koid == current_process_koid) {
+        continue;
+      }
+      processes.try_emplace(koid, std::move(process));
+    }
+  };
+
+  collect_direct(root);
+  std::vector<std::unique_ptr<JobHandle>> stack = root.GetChildJobs();
+  while (!stack.empty()) {
+    auto job = std::move(stack.back());
+    stack.pop_back();
+    collect_direct(*job);
+    for (auto& child : job->GetChildJobs()) {
+      stack.push_back(std::move(child));
+    }
+  }
+}
+
 }  // namespace
 
 // Static.
@@ -415,41 +446,49 @@ DebugAgentServer::GetMatchingProcessesResult DebugAgentServer::GetMatchingProces
     std::optional<fuchsia_debugger::Filter> filter) const {
   FX_DCHECK(debug_agent_);
 
-  std::vector<DebuggedProcess*> processes;
-  const auto& attached_processes = debug_agent_->GetAllProcesses();
-
-  std::vector<fuchsia_debugger::Filter> filters;
+  std::vector<debug_ipc::Filter> ipc_filters;
   if (filter) {
-    if (filter->options().recursive()) {
-      filters =
-          ExpandRecursiveFilter(*filter, debug_agent_->system_interface().GetComponentManager());
-    } else {
-      filters = {*filter};
-    }
-  } else {
-    for (const auto& [_koid, process] : attached_processes) {
-      processes.push_back(process.get());
-    }
-
-    return processes;
-  }
-
-  for (const auto& filter : filters) {
-    // We're not installing this filter, so don't need to provide a filter id.
-    auto result = ToDebugIpcFilter(filter, std::nullopt);
+    auto result =
+        ToExpandedDebugIpcFilters(*filter, debug_agent_->system_interface().GetComponentManager());
     if (result.has_error()) {
       return result.err();
     }
+    ipc_filters = result.take_value();
+    if (ipc_filters.empty()) {
+      return std::vector<std::unique_ptr<ProcessHandle>>{};
+    }
+  }
 
-    const auto& component_manager = debug_agent_->system_interface().GetComponentManager();
+  const zx_koid_t current_process_koid = debug_agent_->system_interface().GetCurrentProcessKoid();
+  std::map<zx_koid_t, std::unique_ptr<ProcessHandle>> candidates;
+  for (const auto& [koid, proc] : debug_agent_->GetAllProcesses()) {
+    if (current_process_koid != ZX_KOID_INVALID && koid == current_process_koid) {
+      continue;
+    }
+    if (auto dup = proc->process_handle().Duplicate()) {
+      candidates.try_emplace(koid, std::move(dup));
+    }
+  }
+  for (const auto& [koid, job] : debug_agent_->GetAllJobs()) {
+    CollectJobProcesses(job->job_handle(), current_process_koid, candidates);
+  }
 
-    for (const auto& [_koid, process] : attached_processes) {
-      const auto& components = component_manager.FindComponentInfo(process->process_handle());
+  std::vector<std::unique_ptr<ProcessHandle>> processes;
+  if (!filter) {
+    processes.reserve(candidates.size());
+    for (auto& [koid, process] : candidates) {
+      processes.push_back(std::move(process));
+    }
+    return processes;
+  }
 
-      if (debug_ipc::FilterMatches(result.value(), process->process_handle().GetName(),
-                                   components)) {
-        processes.push_back(process.get());
-      }
+  const auto& component_manager = debug_agent_->system_interface().GetComponentManager();
+  for (auto& [koid, process] : candidates) {
+    const auto& components = component_manager.FindComponentInfo(*process);
+    if (std::ranges::any_of(ipc_filters, [&](const debug_ipc::Filter& ipc_filter) {
+          return debug_ipc::FilterMatches(ipc_filter, process->GetName(), components);
+        })) {
+      processes.push_back(std::move(process));
     }
   }
 
@@ -506,29 +545,19 @@ zx::result<zx_koid_t> DebugAgentServer::ResolveDumpTargetKoid(
       return zx::ok(koid);
     }
     case fuchsia_debugger::DumpTarget::Tag::kFilter: {
-      const fuchsia_debugger::Filter& fidl_filter = target.filter().value();
-      // Validate the input filter upfront before optional recursive expansion.
-      if (ToDebugIpcFilter(fidl_filter, std::nullopt).has_error()) {
+      SystemInterface& system = debug_agent_->system_interface();
+      auto ipc_filters =
+          ToExpandedDebugIpcFilters(target.filter().value(), system.GetComponentManager());
+      if (ipc_filters.has_error()) {
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      SystemInterface& system = debug_agent_->system_interface();
       std::unique_ptr<JobHandle> root_job = system.GetRootJob();
       if (!root_job) {
         return zx::error(ZX_ERR_INTERNAL);
       }
-      std::vector<fuchsia_debugger::Filter> fidl_filters;
-      if (fidl_filter.options().recursive().value_or(false)) {
-        fidl_filters = ExpandRecursiveFilter(fidl_filter, system.GetComponentManager());
-      } else {
-        fidl_filters = {fidl_filter};
-      }
       std::set<zx_koid_t> matched_koids;
-      for (const auto& expanded : fidl_filters) {
-        auto ipc_filter = ToDebugIpcFilter(expanded, std::nullopt);
-        if (ipc_filter.has_error()) {
-          return zx::error(ZX_ERR_INVALID_ARGS);
-        }
-        Filter filter(ipc_filter.take_value());
+      for (debug_ipc::Filter& ipc_filter : ipc_filters.take_value()) {
+        Filter filter(std::move(ipc_filter));
         for (const debug_ipc::MatchedTask& match : filter.ApplyToJob(*root_job, system)) {
           matched_koids.insert(match.koid);
         }

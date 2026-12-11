@@ -63,6 +63,14 @@ debug_ipc::AddressRegion MapToAddressRegion(const zx_info_maps& map) {
 ZirconProcessHandle::ZirconProcessHandle(zx::process p)
     : process_koid_(zircon::KoidForObject(p)), process_(std::move(p)) {}
 
+std::unique_ptr<ProcessHandle> ZirconProcessHandle::Duplicate() const {
+  zx::process dup;
+  if (process_.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup) != ZX_OK) {
+    return nullptr;
+  }
+  return std::make_unique<ZirconProcessHandle>(std::move(dup));
+}
+
 std::string ZirconProcessHandle::GetName() const { return zircon::NameForObject(process_); }
 
 std::vector<std::unique_ptr<ThreadHandle>> ZirconProcessHandle::GetChildThreads() const {

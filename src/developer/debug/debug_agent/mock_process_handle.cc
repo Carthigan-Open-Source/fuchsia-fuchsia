@@ -31,6 +31,12 @@ void MockProcessHandle::set_threads(std::vector<MockThreadHandle> threads) {
   threads_ = std::move(threads);
 }
 
+std::unique_ptr<ProcessHandle> MockProcessHandle::Duplicate() const {
+  auto dup = std::make_unique<MockProcessHandle>(*this);
+  dup->is_attached_ = false;
+  dup->observer_ = nullptr;
+  return dup;
+}
 void MockProcessHandle::AddThreadAndSendEvent(MockThreadHandle thread) {
   thread.set_process_suspend_count(suspend_count_);
   auto mock_exception = std::make_unique<MockExceptionHandle>(GetKoid(), thread);
@@ -161,7 +167,10 @@ std::vector<debug_ipc::MemoryBlock> MockProcessHandle::ReadMemoryBlocks(uint64_t
 
 debug::Status MockProcessHandle::SaveMinidump(const std::vector<DebuggedThread*>& threads,
                                               std::vector<uint8_t>* core_data) {
-  // Not currently implemented.
+  if (*on_save_minidump_) {
+    (*on_save_minidump_)(threads);
+  }
+  *core_data = {'M', 'D', 'M', 'P'};
   return debug::Status();
 }
 

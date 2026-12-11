@@ -98,6 +98,10 @@ class ProcessHandle {
   virtual const NativeProcessHandle& GetNativeHandle() const = 0;
   virtual NativeProcessHandle& GetNativeHandle() = 0;
 
+  // Creates a duplicate unattached handle referring to the same process, or returns null if
+  // duplication fails.
+  virtual std::unique_ptr<ProcessHandle> Duplicate() const = 0;
+
   virtual zx_koid_t GetKoid() const = 0;
   virtual std::string GetName() const = 0;
 
