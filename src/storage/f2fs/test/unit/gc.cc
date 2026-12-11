@@ -302,6 +302,108 @@ TEST_F(GcTest, OrphanFileGc) {
   ASSERT_EQ(root()->Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
 }
 
+// It gets the summary block of |segno|. The block stays in the cache of meta pages as long as the
+// returned page is alive, so that GC reads what a test writes to the page.
+fbl::RefPtr<Page> GetSummaryPage(F2fs &fs, uint32_t segno) {
+  LockedPage page;
+  ZX_ASSERT(fs.GetSegmentManager().GetSumPage(segno, &page) == ZX_OK);
+  return page.CopyRefPtr();
+}
+
+TEST_F(GcTest, InvalidSummaryOfDataBlock) {
+  SegmentManager &segment_manager = fs().GetSegmentManager();
+  TestFile file = root().CreateFile("test");
+  ASSERT_TRUE(file);
+
+  // Write two blocks to different segments.
+  constexpr size_t kBlocks = 2;
+  uint8_t buffer[kBlockSize] = {
+      0xAA,
+  };
+  for (size_t i = 0; i < kBlocks; ++i) {
+    file.Append(buffer, kBlockSize);
+    file->Writeback(true, true);
+    segment_manager.AllocateNewSegments();
+  }
+  fs().SyncFs();
+
+  zx::result addrs = file->FindAddresses(0, kBlocks);
+  ASSERT_TRUE(addrs.is_ok());
+  const uint32_t segno = segment_manager.GetSegmentNumber(addrs->front());
+  ASSERT_NE(segno, segment_manager.GetSegmentNumber(addrs->back()));
+
+  // The summary entry of the first block.
+  fbl::RefPtr<Page> summary_page = GetSummaryPage(fs(), segno);
+  Summary &summary = summary_page->GetAddress<SummaryBlock>()
+                         ->entries[addrs->front() - segment_manager.StartBlock(segno)];
+  const Summary valid_summary = summary;
+
+  // GC does not move a block when the node of its summary entry has a different version, or
+  // points to another block at the offset of the entry.
+  Summary invalid_version = valid_summary;
+  ++invalid_version.version;
+  Summary invalid_offset = valid_summary;
+  invalid_offset.ofs_in_node = CpuToLe(uint16_t{1});
+  for (const Summary &invalid_summary : {invalid_version, invalid_offset}) {
+    summary = invalid_summary;
+    EXPECT_EQ(GcTester::DoGarbageCollect(segment_manager, segno, GcType::kFgGc), ZX_ERR_BAD_STATE);
+    summary = valid_summary;
+
+    zx::result addrs_after_gc = file->FindAddresses(0, kBlocks);
+    ASSERT_TRUE(addrs_after_gc.is_ok());
+    ASSERT_EQ(*addrs_after_gc, *addrs);
+  }
+
+  // GC moves the block with the valid summary entry.
+  ASSERT_EQ(GcTester::DoGarbageCollect(segment_manager, segno, GcType::kFgGc), ZX_OK);
+  zx::result addrs_after_gc = file->FindAddresses(0, kBlocks);
+  ASSERT_TRUE(addrs_after_gc.is_ok());
+  ASSERT_NE(addrs_after_gc->front(), addrs->front());
+  ASSERT_EQ(addrs_after_gc->back(), addrs->back());
+}
+
+TEST_F(GcTest, InvalidSummaryOfNodeBlock) {
+  SegmentManager &segment_manager = fs().GetSegmentManager();
+  NodeManager &node_manager = fs().GetNodeManager();
+  TestFile file = root().CreateFile("test");
+  ASSERT_TRUE(file);
+  // Write node blocks until the segment that has the inode block of |file| is full, so that f2fs
+  // writes its summary block to SSA.
+  for (uint32_t i = 0; i < kDefaultBlocksPerSegment; ++i) {
+    root().CreateChild(S_IFREG, std::to_string(i));
+  }
+  fs().SyncFs();
+
+  NodeInfo file_node, root_node;
+  ASSERT_EQ(node_manager.GetNodeInfo(file->Ino(), file_node), ZX_OK);
+  ASSERT_EQ(node_manager.GetNodeInfo(root()->Ino(), root_node), ZX_OK);
+  const uint32_t segno = segment_manager.GetSegmentNumber(file_node.blk_addr);
+  ASSERT_NE(segno, segment_manager.GetSegmentNumber(root_node.blk_addr));
+
+  // The summary entry of the inode block of |file|.
+  fbl::RefPtr<Page> summary_page = GetSummaryPage(fs(), segno);
+  Summary &summary = summary_page->GetAddress<SummaryBlock>()
+                         ->entries[file_node.blk_addr - segment_manager.StartBlock(segno)];
+  const Summary valid_summary = summary;
+
+  // GC does not move a node when a summary entry has its nid, but the block of the entry is not
+  // that of the node.
+  summary.nid = CpuToLe(safemath::checked_cast<nid_t>(root()->Ino()));
+  EXPECT_EQ(GcTester::DoGarbageCollect(segment_manager, segno, GcType::kFgGc), ZX_OK);
+  summary = valid_summary;
+
+  NodeInfo file_node_after_gc, root_node_after_gc;
+  ASSERT_EQ(node_manager.GetNodeInfo(file->Ino(), file_node_after_gc), ZX_OK);
+  ASSERT_EQ(node_manager.GetNodeInfo(root()->Ino(), root_node_after_gc), ZX_OK);
+  ASSERT_EQ(file_node_after_gc.blk_addr, file_node.blk_addr);
+  ASSERT_EQ(root_node_after_gc.blk_addr, root_node.blk_addr);
+
+  // GC moves the inode block with the valid summary entry.
+  ASSERT_EQ(GcTester::DoGarbageCollect(segment_manager, segno, GcType::kFgGc), ZX_OK);
+  ASSERT_EQ(node_manager.GetNodeInfo(file->Ino(), file_node_after_gc), ZX_OK);
+  ASSERT_NE(file_node_after_gc.blk_addr, file_node.blk_addr);
+}
+
 TEST_F(GcTest, ReadVmoDuringGc) {
   DirtySeglistInfo *dirty_info = &fs().GetSegmentManager().GetDirtySegmentInfo();
   FreeSegmapInfo *free_info = &fs().GetSegmentManager().GetFreeSegmentInfo();
