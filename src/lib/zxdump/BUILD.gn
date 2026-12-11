@@ -383,8 +383,8 @@ zx_library("zxdump") {
   includes = [ "include" ]
   visibility = [
     ":*",
-    "//src/developer/debug/debug_agent:*",
     "//src/developer/debug/zxdb/client:*",
+    "//src/developer/debug/zxdump_collector/*",
     "//src/performance/cpu_profiler:*",
   ]
   public_deps = [

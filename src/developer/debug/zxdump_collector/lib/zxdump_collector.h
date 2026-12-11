@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZXDUMP_COLLECTOR_H_
-#define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZXDUMP_COLLECTOR_H_
+#ifndef SRC_DEVELOPER_DEBUG_ZXDUMP_COLLECTOR_LIB_ZXDUMP_COLLECTOR_H_
+#define SRC_DEVELOPER_DEBUG_ZXDUMP_COLLECTOR_LIB_ZXDUMP_COLLECTOR_H_
 
 #include <lib/zx/handle.h>
 #include <lib/zx/result.h>
@@ -20,7 +20,7 @@
 #include <span>
 #include <unordered_map>
 
-namespace debug_agent {
+namespace zxdump_collector {
 
 // How a process takes part in a shared address space, derived from the
 // ZX_INFO_MAPS_TYPE_ASPACE entries of its ZX_INFO_PROCESS_MAPS.
@@ -111,6 +111,6 @@ zx::result<std::optional<size_t>> FindSharedOwner(std::span<const AspaceLayout> 
 // single-process dumps do not suspend the shared owner or sibling processes.
 zx_status_t StreamZxdump(zx::handle task, zx::socket destination);
 
-}  // namespace debug_agent
+}  // namespace zxdump_collector
 
-#endif  // SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZXDUMP_COLLECTOR_H_
+#endif  // SRC_DEVELOPER_DEBUG_ZXDUMP_COLLECTOR_LIB_ZXDUMP_COLLECTOR_H_

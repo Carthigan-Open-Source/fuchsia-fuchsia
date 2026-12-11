@@ -100,8 +100,6 @@ fx_cc_library(
             "zircon_suspend_handle.cc",
             "zircon_system_interface.cc",
             "zircon_thread_handle.cc",
-            "zxdump_collector.cc",
-            "zxdump_suspender.cc",
         ],
         "@platforms//os:linux": [
             "aligned_chunk.cc",
@@ -183,8 +181,6 @@ fx_cc_library(
             "zircon_suspend_handle.h",
             "zircon_system_interface.h",
             "zircon_thread_handle.h",
-            "zxdump_collector.h",
-            "zxdump_suspender.h",
         ],
         "@platforms//os:linux": [
             "aligned_chunk.h",
@@ -214,10 +210,9 @@ fx_cc_library(
             "//sdk/lib/async:async-cpp",
             "//sdk/lib/component/incoming/cpp",
             "//sdk/lib/stdcompat",
+            "//src/developer/debug/zxdump_collector/lib",
             "//src/lib/debug:backtrace-request-utils",
             "//src/lib/diagnostics/fidl_log_message_parser",
-            "//src/lib/zxdump",
-            "//third_party/zstd",
             "//zircon/system/ulib/sync:sync-cpp",
         ],
         "//conditions:default": [],
@@ -501,7 +496,6 @@ fx_cc_test_binary(
             "zircon_system_interface_unittest.cc",
             "zircon_thread_handle_unittest.cc",
             "zircon_utils_unittest.cc",
-            "zxdump_collector_unittest.cc",
         ],
         "@platforms//os:linux": [
             "aligned_chunk_unittest.cc",
@@ -549,12 +543,9 @@ fx_cc_test_binary(
             "//src/developer/debug/shared:tests",
             "//src/developer/debug/shared/logging",
             "//src/lib/debug:backtrace-request",
-            "//src/lib/fsl",
             "//src/lib/fxl",
             "//src/lib/unwinder:headers",
-            "//src/lib/zxdump",
             "//src/storage/lib/vfs/cpp",
-            "//third_party/zstd",
             "//zircon/system/ulib/fbl",
             "//zircon/system/ulib/sync:sync-cpp",
         ],
@@ -581,13 +572,6 @@ fx_packaged_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
-fx_packaged_binary(
-    name = "zxdump_test_child_packaged",
-    testonly = True,
-    binary = "//src/developer/debug/debug_agent/test_data:zxdump_test_child",
-    binary_name = "zxdump_test_child",
-)
-
 fx_component_manifest(
     name = "debug_agent_unit_tests_manifest",
     testonly = True,
@@ -602,11 +586,7 @@ fx_component_manifest(
 fx_test_component(
     name = "debug_agent_unit_tests_component",
     compiled_manifest = ":debug_agent_unit_tests_manifest",
-    # bazel2gn only unwraps fx_packaged_binary targets defined for a binary in the same package.
-    deps = [
-        ":unit_tests_packaged",
-        ":zxdump_test_child_packaged",  # @bazel2gn:path_overwrite://src/developer/debug/debug_agent/test_data:zxdump_test_child
-    ],
+    deps = [":unit_tests_packaged"],
 )
 
 fx_package(

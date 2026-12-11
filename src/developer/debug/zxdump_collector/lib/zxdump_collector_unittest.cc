@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "src/developer/debug/debug_agent/zxdump_collector.h"
+#include "src/developer/debug/zxdump_collector/lib/zxdump_collector.h"
 
 #include <elf.h>
 #include <lib/fdio/spawn.h>
@@ -34,10 +34,10 @@
 #include <zstd/zstd.h>
 
 #include "src/developer/debug/debug_agent/zircon_utils.h"
-#include "src/developer/debug/debug_agent/zxdump_suspender.h"
+#include "src/developer/debug/zxdump_collector/lib/zxdump_suspender.h"
 #include "src/lib/fsl/socket/strings.h"
 
-namespace debug_agent {
+namespace zxdump_collector {
 
 namespace {
 
@@ -192,6 +192,8 @@ struct ScopedTestChild {
     }
   }
 };
+
+}  // namespace
 
 TEST(ZxdumpCollector, RejectsInvalidAndUnsupportedHandles) {
   zx::socket local, remote;
@@ -454,6 +456,8 @@ TEST(ZxdumpCollector, DumpsJobInSinglePass) {
   EXPECT_TRUE(has_build_id(*dumped2));
 }
 
+namespace {
+
 // The shared address space starts above every restricted address space.
 constexpr uint64_t kTestUserBase = 0x200000;
 constexpr uint64_t kTestSharedBase = 0x400000000000;
@@ -482,6 +486,8 @@ zx_info_vmo_t VmoWithFlags(uint32_t flags, uint32_t cache_policy = ZX_CACHE_POLI
   vmo.cache_policy = cache_policy;
   return vmo;
 }
+
+}  // namespace
 
 TEST(ZxdumpCollector, ClassifiesNormalProcess) {
   // This is also the layout of a Starnix ShadowProcess helper.
@@ -730,6 +736,31 @@ TEST(ZxdumpCollector, FindsSharedOwner) {
   EXPECT_EQ(ZX_ERR_NOT_FOUND, result.status_value());
 }
 
+TEST(ZxdumpCollector, SuspenderRejectsInvalidAndTerminatedHandles) {
+  auto invalid_proc = ZxdumpSuspender::SuspendProcess(zx::process());
+  ASSERT_TRUE(invalid_proc.is_error());
+  EXPECT_EQ(ZX_ERR_BAD_HANDLE, invalid_proc.status_value());
+
+  auto invalid_job = ZxdumpSuspender::SuspendJob(zx::job());
+  ASSERT_TRUE(invalid_job.is_error());
+  EXPECT_EQ(ZX_ERR_BAD_HANDLE, invalid_job.status_value());
+
+  zx::job child_job;
+  ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));
+
+  ScopedTestChild target;
+  ASSERT_TRUE(target.Start(child_job));
+  ASSERT_EQ(ZX_OK, target.process.kill());
+  ASSERT_EQ(ZX_OK, target.process.wait_one(ZX_PROCESS_TERMINATED, zx::deadline_after(zx::sec(5)),
+                                           nullptr));
+
+  zx::process dup;
+  ASSERT_EQ(ZX_OK, target.process.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup));
+  auto terminated = ZxdumpSuspender::SuspendProcess(std::move(dup));
+  ASSERT_TRUE(terminated.is_error());
+  EXPECT_EQ(ZX_ERR_BAD_STATE, terminated.status_value());
+}
+
 TEST(ZxdumpCollector, SuspendsAndResumesJobProcesses) {
   zx::job child_job;
   ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));
@@ -745,7 +776,7 @@ TEST(ZxdumpCollector, SuspendsAndResumesJobProcesses) {
     ASSERT_EQ(2u, suspended->processes().size());
     for (const SuspendedProcess& proc : suspended->processes()) {
       EXPECT_EQ(AspaceKind::kNormal, proc.layout.kind);
-      const zx_koid_t koid = zircon::KoidForObject(proc.handle);
+      const zx_koid_t koid = debug_agent::zircon::KoidForObject(proc.handle);
       EXPECT_TRUE(koid == proc1.koid || koid == proc2.koid);
     }
   }
@@ -772,6 +803,4 @@ TEST(ZxdumpCollector, PeerClosedSocketReturnsPeerClosed) {
   EXPECT_EQ(ZX_ERR_PEER_CLOSED, StreamZxdump(zx::handle(dup.release()), std::move(remote)));
 }
 
-}  // namespace
-
-}  // namespace debug_agent
+}  // namespace zxdump_collector

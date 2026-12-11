@@ -2,21 +2,20 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZXDUMP_SUSPENDER_H_
-#define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZXDUMP_SUSPENDER_H_
+#ifndef SRC_DEVELOPER_DEBUG_ZXDUMP_COLLECTOR_LIB_ZXDUMP_SUSPENDER_H_
+#define SRC_DEVELOPER_DEBUG_ZXDUMP_COLLECTOR_LIB_ZXDUMP_SUSPENDER_H_
 
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
 #include <lib/zx/result.h>
+#include <lib/zx/suspend_token.h>
 
 #include <cstdint>
-#include <memory>
 #include <vector>
 
-#include "src/developer/debug/debug_agent/suspend_handle.h"
-#include "src/developer/debug/debug_agent/zxdump_collector.h"
+#include "src/developer/debug/zxdump_collector/lib/zxdump_collector.h"
 
-namespace debug_agent {
+namespace zxdump_collector {
 
 struct SuspendedProcess {
   zx::process handle;
@@ -49,16 +48,16 @@ class ZxdumpSuspender {
  private:
   struct TokenEntry {
     uint8_t priority = 0;
-    std::unique_ptr<SuspendHandle> token;
+    zx::suspend_token token;
   };
 
-  void AddToken(uint8_t priority, std::unique_ptr<SuspendHandle> token);
+  void AddToken(uint8_t priority, zx::suspend_token token);
   void ReleaseAll();
 
   std::vector<TokenEntry> tokens_;
   std::vector<SuspendedProcess> processes_;
 };
 
-}  // namespace debug_agent
+}  // namespace zxdump_collector
 
-#endif  // SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZXDUMP_SUSPENDER_H_
+#endif  // SRC_DEVELOPER_DEBUG_ZXDUMP_COLLECTOR_LIB_ZXDUMP_SUSPENDER_H_

@@ -22,12 +22,12 @@
 #include "src/developer/debug/debug_agent/process_handle.h"
 #include "src/developer/debug/debug_agent/process_info_iterator.h"
 #include "src/developer/debug/debug_agent/system_interface.h"
-#include "src/developer/debug/debug_agent/zxdump_collector.h"
 #include "src/developer/debug/ipc/filter_utils.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/ipc/records.h"
 #include "src/developer/debug/shared/logging/logging.h"
 #include "src/developer/debug/shared/message_loop.h"
+#include "src/developer/debug/zxdump_collector/lib/zxdump_collector.h"
 
 namespace debug_agent {
 
@@ -664,7 +664,7 @@ void DebugAgentServer::StartDumpForKoid(zx_koid_t koid, zx::socket socket,
   dump_worker_.emplace(DumpWorker{
       .thread = std::thread([done, task = std::move(task), socket = std::move(socket),
                              completer = std::move(completer)] mutable {
-        zx_status_t status = StreamZxdump(std::move(task), std::move(socket));
+        zx_status_t status = zxdump_collector::StreamZxdump(std::move(task), std::move(socket));
         done->store(true, std::memory_order_release);
         // DumpCompleter::Async::Reply is thread-safe and safely returns ZX_ERR_CANCELED if the
         // binding was already torn down.

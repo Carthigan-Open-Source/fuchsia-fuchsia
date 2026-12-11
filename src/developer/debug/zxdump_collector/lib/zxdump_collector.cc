@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "src/developer/debug/debug_agent/zxdump_collector.h"
+#include "src/developer/debug/zxdump_collector/lib/zxdump_collector.h"
 
 #include <lib/fit/result.h>
 #include <lib/syslog/cpp/macros.h>
@@ -38,12 +38,12 @@
 #include <zstd/zstd.h>
 
 #include "src/developer/debug/debug_agent/zircon_utils.h"
-#include "src/developer/debug/debug_agent/zxdump_suspender.h"
-#include "src/developer/debug/shared/logging/logging.h"
-namespace debug_agent {
+#include "src/developer/debug/zxdump_collector/lib/zxdump_suspender.h"
+
+namespace zxdump_collector {
 
 AspaceLayout ClassifyAspaces(std::span<const zx_info_maps_t> maps) {
-  auto info = zircon::FindSharedAspace(maps);
+  auto info = debug_agent::zircon::FindSharedAspace(maps);
   if (!info.shared_map) {
     return {};
   }
@@ -79,7 +79,7 @@ std::unordered_map<zx_koid_t, uint64_t> ExtractRestrictedStateAddrs(
     if (ec == std::errc{} && ptr == end) {
       addrs[tid] = map.base;
     } else {
-      DEBUG_LOG(Agent) << "Failed to parse tid from restricted state VMO name: " << name;
+      FX_LOGS(WARNING) << "Failed to parse tid from restricted state VMO name: " << name;
     }
   }
   return addrs;
@@ -120,6 +120,7 @@ bool IsRelroMapping(const zx_info_maps_t& mapping) {
   const std::string_view name(mapping.name, strnlen(mapping.name, sizeof(mapping.name)));
   return name.starts_with("relro:");
 }
+
 namespace {
 
 // Maximum unpopulated byte count (filesz - populated_bytes) allowed for a non-pager-backed sparse
@@ -132,6 +133,7 @@ bool HoldsAnyPointer(const std::set<uint64_t>& pointers, const zx_info_maps_t& m
 }
 
 }  // namespace
+
 bool ShouldDumpWritableMapping(const zx_info_maps_t& mapping, const zx_info_vmo_t& vmo,
                                const AspaceLayout& layout, const ThreadPointers& pointers,
                                std::optional<uint64_t> segment_filesz) {
@@ -189,6 +191,7 @@ template <typename ZxdumpError>
 zx_status_t ErrorStatus(const ZxdumpError& error) {
   return error.status_ != ZX_OK ? error.status_ : ZX_ERR_INTERNAL;
 }
+
 template <typename DumpError>
 zx_status_t DumpErrorStatus(const DumpError& error) {
   if (error.dump_error_) {
@@ -262,7 +265,7 @@ class ZstdSocketWriter {
       compress_result = ZSTD_compressStream2(ctx_, &out, &in, ZSTD_e_end);
       buffer_pos_ = out.pos;
       if (ZSTD_isError(compress_result)) {
-        LOGS(Error) << "Zstd Finish failed: " << ZSTD_getErrorName(compress_result);
+        FX_LOGS(ERROR) << "Zstd Finish failed: " << ZSTD_getErrorName(compress_result);
         return fit::error(ZX_ERR_IO);
       }
       if (auto flush = Flush(); flush.is_error()) {
@@ -293,7 +296,7 @@ class ZstdSocketWriter {
       size_t result = ZSTD_compressStream2(ctx_, &out, &in, ZSTD_e_continue);
       buffer_pos_ = out.pos;
       if (ZSTD_isError(result)) {
-        LOGS(Error) << "Zstd Write failed: " << ZSTD_getErrorName(result);
+        FX_LOGS(ERROR) << "Zstd Write failed: " << ZSTD_getErrorName(result);
         return fit::error(ZX_ERR_IO);
       }
       if (in.pos < in.size) {
@@ -329,6 +332,7 @@ class ZstdSocketWriter {
   size_t offset_ = 0;
   zx::socket destination_;
 };
+
 // Appends stack pointers (and arm64 shadow call stack pointers x18) of every thread in |process|.
 // When |restricted_state_addrs| is provided, also reads each thread's Starnix restricted-state VMO
 // so restricted-mode stacks are retained even while the thread is suspended in normal mode.
@@ -336,7 +340,7 @@ void AppendThreadPointers(
     const zx::process& process, const AspaceLayout& layout, std::set<uint64_t>* sp_out,
     std::set<uint64_t>* scs_out,
     const std::unordered_map<zx_koid_t, uint64_t>* restricted_state_addrs = nullptr) {
-  auto koids = zircon::GetInfoVector<zx_koid_t>(process, ZX_INFO_PROCESS_THREADS);
+  auto koids = debug_agent::zircon::GetInfoVector<zx_koid_t>(process, ZX_INFO_PROCESS_THREADS);
   if (koids.is_error()) {
     return;
   }
@@ -423,7 +427,7 @@ zx::result<std::optional<size_t>> ValidateSharedOwner(
   }
   auto owner = FindSharedOwner(layouts);
   if (owner.is_error()) {
-    LOGS(Error) << "A job has processes in a shared address space but not its owner";
+    FX_LOGS(ERROR) << "A job has processes in a shared address space but not its owner";
     return owner.take_error();
   }
   return owner;
@@ -473,14 +477,14 @@ zx_status_t CollectAndWriteProcess(const SuspendedProcess& proc, uint64_t page_s
   zxdump::ProcessDump dump(process);
   dump.set_date(now);
   if (auto threads = dump.SuspendAndCollectThreads(); threads.is_error()) {
-    LOGS(Error) << "Cannot collect threads of process " << process.koid() << ": "
-                << threads.error_value().op_;
+    FX_LOGS(ERROR) << "Cannot collect threads of process " << process.koid() << ": "
+                   << threads.error_value().op_;
     return ErrorStatus(threads.error_value());
   }
   auto size =
       dump.CollectProcess(MakeSegmentPruner(dump, page_size, proc.layout, std::move(pointers)));
   if (size.is_error()) {
-    LOGS(Error) << "Cannot collect process " << process.koid() << ": " << size.error_value().op_;
+    FX_LOGS(ERROR) << "Cannot collect process " << process.koid() << ": " << size.error_value().op_;
     return ErrorStatus(size.error_value());
   }
   if (write_member_header) {
@@ -495,7 +499,8 @@ zx_status_t CollectAndWriteProcess(const SuspendedProcess& proc, uint64_t page_s
 // Scans |proc|'s shared address space for Starnix "restricted_state_vmo:<tid>" mappings.
 std::unordered_map<zx_koid_t, uint64_t> ReadRestrictedStateAddrs(const SuspendedProcess& proc) {
   FX_CHECK(proc.layout.kind != AspaceKind::kNormal);
-  if (auto maps = zircon::GetInfoVector<zx_info_maps_t>(proc.handle, ZX_INFO_PROCESS_MAPS);
+  if (auto maps =
+          debug_agent::zircon::GetInfoVector<zx_info_maps_t>(proc.handle, ZX_INFO_PROCESS_MAPS);
       maps.is_ok()) {
     return ExtractRestrictedStateAddrs(*maps);
   }
@@ -571,9 +576,9 @@ zx_status_t DumpJobArchive(zx::job root_job, uint64_t page_size, ZstdSocketWrite
       }
     }
   }
-  LOGS(Info) << "Found " << shared_pointers.stack_pointers.size() << " stack pointers, "
-             << shared_pointers.scs_pointers.size() << " shadow call stack pointers, and "
-             << restricted_vmo_count << " restricted state VMOs across shared-aspace processes";
+  FX_LOGS(INFO) << "Found " << shared_pointers.stack_pointers.size() << " stack pointers, "
+                << shared_pointers.scs_pointers.size() << " shadow call stack pointers, and "
+                << restricted_vmo_count << " restricted state VMOs across shared-aspace processes";
   if (const std::optional<size_t> owner_idx = *shared_owner_idx; owner_idx.has_value()) {
     process_pointers[*owner_idx] = std::move(shared_pointers);
   }
@@ -592,7 +597,7 @@ zx_status_t DumpJobArchive(zx::job root_job, uint64_t page_size, ZstdSocketWrite
     auto& job = static_cast<zxdump::Job&>(inserted->get());
     zxdump::JobDump root_dump(job);
     if (auto stub_size = root_dump.CollectJob(); stub_size.is_error()) {
-      LOGS(Error) << "Cannot collect job " << job.koid() << ": " << stub_size.error_value().op_;
+      FX_LOGS(ERROR) << "Cannot collect job " << job.koid() << ": " << stub_size.error_value().op_;
       return ErrorStatus(stub_size.error_value());
     }
     writer.ResetOffset();
@@ -628,7 +633,7 @@ zx_status_t StreamZxdump(zx::handle task, zx::socket destination) {
   if (basic.type != ZX_OBJ_TYPE_PROCESS && basic.type != ZX_OBJ_TYPE_JOB) {
     return ZX_ERR_WRONG_TYPE;
   }
-  const zx_koid_t self_koid = zircon::KoidForObject(*zx::process::self());
+  const zx_koid_t self_koid = debug_agent::zircon::KoidForObject(*zx::process::self());
   if (basic.koid == self_koid) {
     return ZX_ERR_NOT_SUPPORTED;
   }
@@ -646,4 +651,4 @@ zx_status_t StreamZxdump(zx::handle task, zx::socket destination) {
   return status;
 }
 
-}  // namespace debug_agent
+}  // namespace zxdump_collector

@@ -233,22 +233,9 @@ Callers and implementations must preserve these invariants:
   events, pass `exception_thread_koid` to `PopulateCurrentThreads` so that
   thread reports `State::kRunning` with `StackAmount::kNone` while other threads
   keep their live state.
-- `StreamZxdump` stores a shared address space (Starnix) once per job archive,
-  in the core of the process that owns it (`AspaceKind::kSharedOwner`), and the
-  dump fails when that process is absent. Every `AspaceKind::kSharedChild` core
-  leaves out the writable memory of the shared address space, including when
-  dumping a standalone `kSharedChild` process handle (which does not suspend
-  the shared owner or sibling processes, so only private restricted-mode memory
-  is captured).
-- `StreamZxdump` suspends every process of a job before it reads memory. It
-  reads the process list again until a round finds no new process. The threads
-  of one process get `kThreadSuspendTimeout` to become quiescent.
-- `StreamZxdump` leaves out a process that exits before it is suspended. Every
-  later failure to suspend or collect a process or job fails the whole dump.
-  Every suspend token stays open until `StreamZxdump` returns.
-- `ShouldDumpWritableMapping` decides which writable mappings a core holds. It
-  uses `populated_bytes`, which also counts modified pages that fork relatives
-  still share. It does not use `committed_private_bytes`.
+- `DebugAgentServer::Dump` streams process cores and job archives through
+  `zxdump_collector::StreamZxdump`
+  ([zxdump_collector/lib](../zxdump_collector/lib/README.md)).
 
 ## Side Effects
 
