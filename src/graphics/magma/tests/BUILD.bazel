@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_packaged_binary(
+    name = "unit_tests_packaged",
+    testonly = True,
+    binary = "//src/graphics/magma/tests/unit_tests:unit_tests",
+    binary_name = "magma_unit_tests",
+)
+
+fx_component_manifest(
+    name = "magma_nonhardware_tests_manifest",
+    testonly = True,
+    component_name = "magma_nonhardware_tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/magma_nonhardware_tests.cml",
+)
+
+fx_test_component(
+    name = "magma_nonhardware_tests_component",
+    compiled_manifest = ":magma_nonhardware_tests_manifest",
+    test_type = "system",
+    deps = [
+        # TODO(https://fxbug.dev/570694755): bazel2gn requires a packaged binary from the same package, so point
+        # GN at the binary target directly.
+        ":unit_tests_packaged",  # @bazel2gn:path_overwrite://src/graphics/magma/tests/unit_tests
+    ],
+)
+
+fx_package(
+    name = "magma_nonhardware_tests",
+    test_components = [":magma_nonhardware_tests_component"],
+)
+
+fx_test(
+    name = "magma_nonhardware_tests_test",
+    max_log_severity = "ERROR",
+    package = ":magma_nonhardware_tests",
+)
