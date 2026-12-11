@@ -6091,4 +6091,99 @@ mod tests {
         })
         .await;
     }
+
+    #[::fuchsia::test]
+    async fn check_access_partial_grant_capability_semantics() {
+        spawn_kernel_and_run(async |current_task| {
+            const OWNER_UID: uid_t = 1000;
+            const OWNER_GID: gid_t = 1000;
+
+            let create_owned_node = |name: &str, mode: FileMode| {
+                let node = current_task
+                    .fs()
+                    .root()
+                    .create_node(&current_task, name.into(), mode, DeviceId::NONE)
+                    .expect("create test node");
+                node.entry.node.update_info(|info| {
+                    info.uid = OWNER_UID;
+                    info.gid = OWNER_GID;
+                    info.mode = mode;
+                });
+                node
+            };
+
+            let write_only_file =
+                ("write_only_file", create_owned_node("write_only", mode!(IFREG, 0o200)));
+            let exec_only_file =
+                ("exec_only_file", create_owned_node("exec_only", mode!(IFREG, 0o100)));
+            let other_exec_file =
+                ("other_exec_file", create_owned_node("other_exec", mode!(IFREG, 0o001)));
+            let write_only_dir =
+                ("write_only_dir", create_owned_node("write_only_dir", mode!(IFDIR, 0o200)));
+
+            let check = |node: &NamespaceNode, access: Access| {
+                node.entry.node.check_access(
+                    &current_task,
+                    &node.mount,
+                    access,
+                    CheckAccessReason::InternalPermissionChecks,
+                    node,
+                )
+            };
+
+            // Owner with only CAP_DAC_READ_SEARCH: partial mode grants do not let
+            // CAP_DAC_READ_SEARCH bypass combined masks containing missing bits.
+            let mut read_search_creds = Credentials::with_ids(OWNER_UID, OWNER_GID);
+            read_search_creds.cap_effective = CAP_DAC_READ_SEARCH;
+            current_task.set_creds(read_search_creds);
+
+            let read_search_cases = [
+                (&write_only_file, Access::READ, Ok(())),
+                (&write_only_file, Access::WRITE, Ok(())),
+                (&write_only_file, Access::READ | Access::WRITE, error!(EACCES)),
+                (&write_only_file, Access::WRITE | Access::EXEC, error!(EACCES)),
+                (&exec_only_file, Access::READ, Ok(())),
+                (&exec_only_file, Access::EXEC, Ok(())),
+                (&exec_only_file, Access::READ | Access::EXEC, error!(EACCES)),
+                (&write_only_dir, Access::READ | Access::EXEC, Ok(())),
+                (&write_only_dir, Access::WRITE, Ok(())),
+                (&write_only_dir, Access::READ | Access::WRITE, error!(EACCES)),
+                (&write_only_dir, Access::WRITE | Access::EXEC, error!(EACCES)),
+            ];
+            for ((name, node), access, expected) in read_search_cases {
+                assert_eq!(
+                    check(node, access),
+                    expected,
+                    "CAP_DAC_READ_SEARCH node={name} mode={:?} access={access:?}",
+                    node.entry.node.info().mode,
+                );
+            }
+
+            // Owner with only CAP_DAC_OVERRIDE bypasses RW on regular files, RX/X on files with
+            // any execute bit set (including non-owner `0o001`), and RWX on directories, while
+            // still denying EXEC (alone or combined) on non-executable regular files.
+            let mut override_creds = Credentials::with_ids(OWNER_UID, OWNER_GID);
+            override_creds.cap_effective = CAP_DAC_OVERRIDE;
+            current_task.set_creds(override_creds);
+
+            let override_cases = [
+                (&write_only_file, Access::READ | Access::WRITE, Ok(())),
+                (&write_only_file, Access::EXEC, error!(EACCES)),
+                (&write_only_file, Access::WRITE | Access::EXEC, error!(EACCES)),
+                (&exec_only_file, Access::READ | Access::EXEC, Ok(())),
+                (&other_exec_file, Access::EXEC, Ok(())),
+                (&other_exec_file, Access::READ | Access::EXEC, Ok(())),
+                (&write_only_dir, Access::READ | Access::WRITE | Access::EXEC, Ok(())),
+            ];
+            for ((name, node), access, expected) in override_cases {
+                assert_eq!(
+                    check(node, access),
+                    expected,
+                    "CAP_DAC_OVERRIDE node={name} mode={:?} access={access:?}",
+                    node.entry.node.info().mode,
+                );
+            }
+        })
+        .await;
+    }
 }
