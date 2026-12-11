@@ -12,10 +12,11 @@
 # failures surface in seconds even when the full shac run in build_verification
 # is skipped. Prints a JSON array of findings on stdout.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
 CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
 
-python3 - "$WORKDIR" "$CHANGE_BASE" <<'PYEOF'
+python3 - "$WORKDIR" "$CHANGE_BASE" "$SCRIPT_DIR" <<'PYEOF'
 import ast
 import json
 import os
@@ -25,9 +26,20 @@ import sys
 
 workdir = os.path.abspath(sys.argv[1])
 change_base = sys.argv[2].strip() or "HEAD"
+sys.path.insert(0, os.path.abspath(sys.argv[3]))
+import planter_check_lib as pcl
+
+git_root, repo_prefix = pcl.resolve_git_context(workdir)
+change_base = pcl.resolve_change_base(workdir, change_base)
 lint_dir = os.path.join(workdir, "scripts", "shac", "bazel_lint")
 main_py = os.path.join(lint_dir, "main.py")
 bazel_star = os.path.join(workdir, "scripts", "shac", "bazel.star")
+vendored_py = os.path.join(workdir, "scripts", "fuchsia-vendored-python")
+lint_python = (
+    vendored_py
+    if os.path.isfile(vendored_py) and os.access(vendored_py, os.X_OK)
+    else sys.executable
+)
 
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
@@ -76,7 +88,7 @@ PREEXISTING_WARNING_REMEDIATION = (
 def git_lines(args):
     try:
         out = subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
         )
     except Exception:
         return []
@@ -86,7 +98,7 @@ def git_lines(args):
 def git_ok(args):
     try:
         res = subprocess.run(
-            ["git", "-C", workdir] + args,
+            ["git", "-C", git_root] + args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -153,7 +165,7 @@ def get_top_level_starlark_spans(rel_path):
     if rel_path in starlark_spans_cache:
         return starlark_spans_cache[rel_path]
     spans = []
-    full = os.path.join(workdir, rel_path)
+    full = os.path.join(git_root, rel_path)
     try:
         with open(full, encoding="utf-8", errors="replace") as f:
             tree = ast.parse(f.read())
@@ -202,7 +214,7 @@ def should_downgrade_to_info(rule, level, filepath, raw_line, end_line):
 # Read ignored directory prefixes from shac.textproto so bazel_shac_lint matches shac.
 def load_shac_ignored_prefixes():
     prefixes = ["third_party/bazel_vendor/", "third_party/rust_crates/vendor/"]
-    shac_cfg = os.path.join(workdir, "shac.textproto")
+    shac_cfg = os.path.join(git_root, "shac.textproto")
     if os.path.isfile(shac_cfg):
         try:
             with open(shac_cfg, encoding="utf-8") as cf:
@@ -222,13 +234,16 @@ SHAC_IGNORED_PREFIXES = load_shac_ignored_prefixes()
 
 def is_bazel_file(path):
     base = os.path.basename(path)
+    ws_path = pcl.to_workspace_path(path, repo_prefix)
     # shac skips paths listed in shac.textproto ignore entries, vendored Bazel
     # repositories, upstream third-party source trees, and symlinks.
-    if path.startswith(SHAC_IGNORED_PREFIXES):
+    if path.startswith(SHAC_IGNORED_PREFIXES) or ws_path.startswith(
+        SHAC_IGNORED_PREFIXES
+    ):
         return False
-    if path.startswith("third_party/") and "/src/" in path:
+    if ws_path.startswith("third_party/") and "/src/" in ws_path:
         return False
-    full = os.path.join(workdir, path)
+    full = os.path.join(git_root, path)
     if os.path.islink(full):
         return False
     return base in ("BUILD.bazel", "BUILD") or base.endswith(".bzl") or base.endswith(".bazel")
@@ -238,7 +253,7 @@ def changed_bazel_files():
     changed = set(git_lines(["diff", "--name-only", "--diff-filter=AMR", change_base]))
     changed.update(git_lines(["ls-files", "--others", "--exclude-standard"]))
     return sorted(
-        p for p in changed if is_bazel_file(p) and os.path.isfile(os.path.join(workdir, p))
+        p for p in changed if is_bazel_file(p) and os.path.isfile(os.path.join(git_root, p))
     )
 
 
@@ -260,8 +275,24 @@ def registered_rules():
 def run_rule(rule, files):
     try:
         res = subprocess.run(
-            [sys.executable, main_py, "--check", rule, "--root", workdir, "--json"] + files,
-            cwd=workdir, capture_output=True, text=True, timeout=120,
+            [
+                lint_python,
+                main_py,
+                "--check",
+                rule,
+                "--root",
+                git_root,
+                "--fuchsia-dir",
+                workdir,
+                "--subrepo-prefix",
+                repo_prefix,
+                "--json",
+            ]
+            + files,
+            cwd=git_root,
+            capture_output=True,
+            text=True,
+            timeout=120,
         )
     except Exception:
         return []
@@ -319,7 +350,7 @@ if files and os.path.isfile(main_py):
                 "source": "bazel_shac_lint",
                 "category": rule,
                 "severity": level,
-                "file": filepath,
+                "file": pcl.to_workspace_path(filepath, repo_prefix),
                 "line": raw_line or 1,
                 "message": f"[shac {rule}] {message}",
                 "remediation": remediation,

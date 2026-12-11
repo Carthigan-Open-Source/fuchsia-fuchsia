@@ -73,11 +73,12 @@ set -euo pipefail
 # migration_sanity (redundant_bazel2gn_skip on a noGNEquivalent rule) asks to
 # remove is not also flagged by check 1.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
 TARGET_DIR="${PLANTER_TARGET_DIR:-${PLANTER_TARGET_DIRS:-}}"
 CHANGE_BASE="${PLANTER_CHANGE_BASE:-}"
 
-python3 - "$WORKDIR" "$TARGET_DIR" "$CHANGE_BASE" <<'PYEOF'
+python3 - "$WORKDIR" "$TARGET_DIR" "$CHANGE_BASE" "$SCRIPT_DIR" <<'PYEOF'
 import ast
 import json
 import os
@@ -86,20 +87,33 @@ import subprocess
 import sys
 
 workdir = os.path.abspath(sys.argv[1])
-target_dirs = [d.strip().strip("/") for d in re.split(r"[,\s]+", sys.argv[2]) if d.strip()]
-change_base = (os.environ.get("PLANTER_RESOLVED_CHANGE_BASE") or sys.argv[3]).strip()
-if not change_base:
+sys.path.insert(0, os.path.abspath(sys.argv[4]))
+import planter_check_lib as pcl
+
+target_dirs = pcl.parse_target_dirs(sys.argv[2], workdir)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
+)
+raw_change_base = (
+    os.environ.get("PLANTER_RESOLVED_CHANGE_BASE") or sys.argv[3]
+).strip()
+if raw_change_base:
+    change_base = pcl.resolve_change_base(
+        workdir, raw_change_base, target_dirs=target_dirs or None
+    )
+else:
     change_base = "HEAD~1"
 if not target_dirs:
     try:
         diff_files = subprocess.run(
-            ["git", "-C", workdir, "diff", "--name-only", change_base],
+            ["git", "-C", git_root, "diff", "--name-only", change_base],
             capture_output=True, text=True, check=True,
         ).stdout.splitlines()
         seen_dirs = set()
         for df in diff_files:
-            if os.path.basename(df) in ("BUILD.bazel", "BUILD.gn"):
-                pkg_d = os.path.dirname(df).strip("/")
+            ws_df = pcl.to_workspace_path(df, repo_prefix)
+            if os.path.basename(ws_df) in ("BUILD.bazel", "BUILD.gn"):
+                pkg_d = os.path.dirname(ws_df).strip("/")
                 if pkg_d and pkg_d not in seen_dirs:
                     seen_dirs.add(pkg_d)
                     target_dirs.append(pkg_d)
@@ -139,9 +153,12 @@ def base_text(rel):
     """Returns the file at $PLANTER_CHANGE_BASE, or "" when it did not exist."""
     if not change_base:
         return ""
+    repo_rel = pcl.to_repo_path(rel, repo_prefix)
+    if not repo_rel:
+        return ""
     try:
         return subprocess.run(
-            ["git", "-C", workdir, "show", f"{change_base}:{rel}"],
+            ["git", "-C", git_root, "show", f"{change_base}:{repo_rel}"],
             capture_output=True, text=True, check=True).stdout
     except subprocess.CalledProcessError:
         return ""

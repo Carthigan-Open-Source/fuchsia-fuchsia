@@ -3328,6 +3328,531 @@ class BazelTestPatternTest(unittest.TestCase):
                 bad_out,
             )
 
+    def test_nested_repo_git_root_resolution_and_path_translation(self) -> None:
+        with tempfile.TemporaryDirectory() as outer:
+            real_ws = os.path.join(outer, "real_ws")
+            link_ws = os.path.join(outer, "link_ws")
+            os.makedirs(real_ws)
+            os.symlink(real_ws, link_ws)
+
+            def git(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root: str, rel: str, content: str) -> None:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            # Initialize root workspace repo ignoring /vendor/.
+            git(real_ws, "init", "-q")
+            git(real_ws, "config", "user.email", "test-user")
+            git(real_ws, "config", "user.name", "Test")
+            write(real_ws, ".gitignore", "/vendor/\n")
+            write(real_ws, "src/root_pkg/BUILD.gn", 'source_set("root") {}\n')
+            write(real_ws, "build/config/shared.gni", 'shared_var = "ok"\n')
+            git(real_ws, "add", ".")
+            git(real_ws, "commit", "-q", "-m", "root base")
+
+            # Initialize nested git repo at vendor/acme and nested jj repo at vendor/jjrepo.
+            sub_repo = os.path.join(real_ws, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(sub_repo, "old_pkg/BUILD.gn", 'source_set("old") {}\n')
+            write(sub_repo, "foo/defs.gni", 'local_var = "base"\n')
+            write(sub_repo, "foo/BUILD.gn", 'source_set("demo") {}\n')
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # Relocate old_pkg -> new_pkg inside the nested repo.
+            git(sub_repo, "mv", "old_pkg", "new_pkg")
+            git(sub_repo, "commit", "-q", "-m", "move old_pkg")
+
+            jj_repo = os.path.join(real_ws, "vendor", "jjrepo")
+            os.makedirs(os.path.join(jj_repo, ".jj"))
+            os.makedirs(os.path.join(jj_repo, "pkg"))
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # Auto-detect nested .git from target_dirs (even through symlinked workdir
+                # and nonexistent leaf paths).
+                groot, pref = pcl.resolve_git_context(
+                    link_ws, target_dirs=["vendor/acme/foo/nonexistent"]
+                )
+                self.assertEqual(
+                    os.path.realpath(groot), os.path.realpath(sub_repo)
+                )
+                self.assertEqual(pref, "vendor/acme")
+
+                # Auto-detect nested .jj repo from target_dirs.
+                jj_root, jj_pref = pcl.resolve_git_context(
+                    link_ws, target_dirs=["vendor/jjrepo/pkg"]
+                )
+                self.assertEqual(
+                    os.path.realpath(jj_root), os.path.realpath(jj_repo)
+                )
+                self.assertEqual(jj_pref, "vendor/jjrepo")
+
+                # Fall back to workdir for root-repo target or mixed repos.
+                r_root, r_pref = pcl.resolve_git_context(
+                    link_ws, target_dirs=["src/root_pkg"]
+                )
+                self.assertEqual(
+                    os.path.realpath(r_root), os.path.realpath(real_ws)
+                )
+                self.assertEqual(r_pref, "")
+                mix_root, mix_pref = pcl.resolve_git_context(
+                    link_ws, target_dirs=["src/root_pkg", "vendor/acme/foo"]
+                )
+                self.assertEqual(
+                    os.path.realpath(mix_root), os.path.realpath(real_ws)
+                )
+                self.assertEqual(mix_pref, "")
+
+                # Path translation helpers.
+                self.assertEqual(
+                    pcl.to_workspace_path("foo/BUILD.bazel", "vendor/acme"),
+                    "vendor/acme/foo/BUILD.bazel",
+                )
+                self.assertEqual(
+                    pcl.to_repo_path(
+                        "vendor/acme/foo/BUILD.bazel", "vendor/acme"
+                    ),
+                    "foo/BUILD.bazel",
+                )
+                self.assertEqual(
+                    pcl.to_repo_path("vendor/acme", "vendor/acme"), ""
+                )
+                self.assertEqual(
+                    pcl.to_repo_pathspec("vendor/acme", "vendor/acme"), "."
+                )
+                self.assertIsNone(
+                    pcl.to_repo_path("src/root_pkg/BUILD.gn", "vendor/acme")
+                )
+
+                # Explicit PLANTER_GIT_ROOT overrides target_dirs (both relative & absolute).
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "PLANTER_WORKDIR": link_ws,
+                        "PLANTER_GIT_ROOT": "vendor/acme",
+                        "PLANTER_TARGET_DIR": "src/root_pkg",
+                    },
+                ):
+                    eg, ep = pcl.resolve_git_context(link_ws)
+                    self.assertEqual(
+                        os.path.realpath(eg), os.path.realpath(sub_repo)
+                    )
+                    self.assertEqual(ep, "vendor/acme")
+
+                # Upstream relocation lookup runs in the nested repo and returns workspace path.
+                self.assertEqual(
+                    pcl.resolve_relocated_target_dir(
+                        link_ws, "vendor/acme/old_pkg"
+                    ),
+                    "vendor/acme/new_pkg",
+                )
+
+                # Local task commit + uncommitted edits + changed_files in nested repo.
+                write(
+                    sub_repo,
+                    "foo/BUILD.bazel",
+                    'fx_cc_library(name = "demo")\n',
+                )
+                self.assertTrue(
+                    pcl.has_uncommitted_worktree_edits(
+                        link_ws, target_dirs=["vendor/acme/foo"]
+                    )
+                )
+                self.assertEqual(
+                    pcl.changed_files(
+                        link_ws, "HEAD", target_dirs=["vendor/acme/foo"]
+                    ),
+                    ["vendor/acme/foo/BUILD.bazel"],
+                )
+                git(sub_repo, "add", "foo/BUILD.bazel")
+                git(
+                    sub_repo,
+                    "commit",
+                    "-q",
+                    "-m",
+                    "[bazel_migration] //"
+                    + "vendor/acme/foo\n\nTAG: planter\n",
+                )
+                self.assertEqual(
+                    pcl.resolve_change_base(
+                        link_ws, "HEAD", target_dirs=["vendor/acme/foo"]
+                    ),
+                    "HEAD~1",
+                )
+                self.assertEqual(
+                    pcl.changed_files(
+                        link_ws, "HEAD", target_dirs=["vendor/acme/foo"]
+                    ),
+                    ["vendor/acme/foo/BUILD.bazel"],
+                )
+
+                # read_imported_gni_text reads in-subrepo .gni from base_rev and
+                # root-repo .gni from disk.
+                write(sub_repo, "foo/defs.gni", 'local_var = "edited"\n')
+                sub_gni_txt, _ = pcl.read_imported_gni_text(
+                    link_ws,
+                    "vendor/acme/foo",
+                    "defs.gni",
+                    base_rev=sub_base,
+                    prefer_base=True,
+                )
+                self.assertIn('local_var = "base"', sub_gni_txt)
+                root_gni_txt, _ = pcl.read_imported_gni_text(
+                    link_ws,
+                    "vendor/acme/foo",
+                    "//build/config/shared.gni",
+                    base_rev=sub_base,
+                    prefer_base=True,
+                )
+                self.assertIn('shared_var = "ok"', root_gni_txt)
+
+    def test_nested_repo_shac_allowlist_and_build_only_scope(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        scope_sh = os.path.join(checks_dir, "build_only_scope.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root: str, rel: str, content: str) -> None:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            allow_repo_rel = (
+                "build/bazel/shac/allowlists/bazel_target_visibility.json"
+            )
+            allow_ws_rel = f"vendor/acme/{allow_repo_rel}"
+            write(
+                sub_repo,
+                allow_repo_rel,
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": "foo/other/BUILD.bazel",
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                            {
+                                "path": "foo/demo/BUILD.bazel",
+                                "targets": ["keep_me", "drop_me"],
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                        ]
+                    },
+                    indent=4,
+                )
+                + "\n",
+            )
+            write(
+                sub_repo,
+                "foo/demo/BUILD.bazel",
+                'fx_cc_library(name = "keep_me")\n',
+            )
+            write(sub_repo, "foo/demo/BUILD.gn", 'source_set("keep_me") {}\n')
+            write(sub_repo, "foo/demo/lib.cc", "int f() { return 0; }\n")
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+
+            # Removing a stale in-scope target in vendor/acme allowlist passes.
+            write(
+                sub_repo,
+                allow_repo_rel,
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "path": "foo/other/BUILD.bazel",
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                            {
+                                "path": "foo/demo/BUILD.bazel",
+                                "targets": ["keep_me"],
+                                "bug": "https://fxbug.dev/570203009",
+                            },
+                        ]
+                    },
+                    indent=4,
+                )
+                + "\n",
+            )
+            write(
+                sub_repo,
+                "foo/demo/BUILD.bazel",
+                'fx_cc_library(name = "keep_me", visibility = ["//visibility:private"])\n',
+            )
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/foo/demo",
+                PLANTER_CHANGE_BASE="HEAD",
+            )
+            out_ok = json.loads(
+                subprocess.check_output(["bash", scope_sh], env=env, text=True)
+            )
+            self.assertEqual(
+                [f for f in out_ok if f["severity"].upper() != "INFO"],
+                [],
+                out_ok,
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "allowed_shac_bazel_lint_allowlist_cleanup"
+                    and f["file"] == allow_ws_rel
+                    for f in out_ok
+                ),
+                out_ok,
+            )
+
+            # Removing an out-of-scope entry in vendor/acme allowlist fails.
+            write(
+                sub_repo,
+                allow_repo_rel,
+                json.dumps({"entries": []}, indent=4) + "\n",
+            )
+            out_bad = json.loads(
+                subprocess.check_output(["bash", scope_sh], env=env, text=True)
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "non_build_file_modified"
+                    and f["file"] == allow_ws_rel
+                    for f in out_bad
+                ),
+                out_bad,
+            )
+
+            # Non-build source edit in nested repo reports workspace-relative path.
+            git(sub_repo, "checkout", "--", allow_repo_rel)
+            write(sub_repo, "foo/demo/lib.cc", "int f() { return 1; }\n")
+            out_src = json.loads(
+                subprocess.check_output(["bash", scope_sh], env=env, text=True)
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "non_build_file_modified"
+                    and f["file"] == "vendor/acme/foo/demo/lib.cc"
+                    for f in out_src
+                ),
+                out_src,
+            )
+
+            # Unfinished git operation in nested repo's .git dir is detected.
+            sub_git_dir = git(sub_repo, "rev-parse", "--absolute-git-dir")
+            merge_head = os.path.join(sub_git_dir, "MERGE_HEAD")
+            with open(merge_head, "w", encoding="utf-8") as fh:
+                fh.write(git(sub_repo, "rev-parse", "HEAD") + "\n")
+            out_merge = json.loads(
+                subprocess.check_output(["bash", scope_sh], env=env, text=True)
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "unfinished_git_operation"
+                    for f in out_merge
+                ),
+                out_merge,
+            )
+
+    def test_nested_repo_bazel_shac_lint_and_cc_header_deps(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        shac_lint_sh = os.path.join(checks_dir, "bazel_shac_lint.sh")
+        cc_hdr_sh = os.path.join(
+            checks_dir, "cc_header_deps_and_annotations.sh"
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root: str, rel: str, content: str) -> None:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            # Stub scripts/shac/bazel_lint/{framework.py,checks/__init__.py,main.py}
+            # that validates CLI args (--root, --fuchsia-dir, --subrepo-prefix).
+            write(
+                tmpdir,
+                "scripts/shac/bazel_lint/framework.py",
+                'REGISTRY = {"fake_rule": object()}\n',
+            )
+            write(tmpdir, "scripts/shac/bazel_lint/checks/__init__.py", "")
+            write(
+                tmpdir,
+                "scripts/shac/bazel_lint/main.py",
+                (
+                    "import argparse, json, sys\n"
+                    "p = argparse.ArgumentParser()\n"
+                    "p.add_argument('--check', required=True)\n"
+                    "p.add_argument('--root', required=True)\n"
+                    "p.add_argument('--fuchsia-dir', required=True)\n"
+                    "p.add_argument('--subrepo-prefix', required=True)\n"
+                    "p.add_argument('--json', action='store_true')\n"
+                    "p.add_argument('files', nargs='*')\n"
+                    "a = p.parse_args()\n"
+                    "out = []\n"
+                    "for f in a.files:\n"
+                    "    out.append({\n"
+                    "        'filepath': f,\n"
+                    "        'line': 1,\n"
+                    "        'level': 'warning',\n"
+                    "        'message': f'root={a.root} fdir={a.fuchsia_dir} pref={a.subrepo_prefix}',\n"
+                    "    })\n"
+                    "    out.append({\n"
+                    "        'filepath': f,\n"
+                    "        'line': 2,\n"
+                    "        'level': 'error',\n"
+                    "        'message': f'changed line root={a.root} pref={a.subrepo_prefix}',\n"
+                    "    })\n"
+                    "print(json.dumps(out))\n"
+                    "sys.exit(42 if out else 0)\n"
+                ),
+            )
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(sub_repo, "shac.textproto", 'ignore: "ignored_dir"\n')
+            write(
+                sub_repo,
+                "foo/BUILD.bazel",
+                (
+                    'package(default_applicable_licenses = ["//:license"])\n'
+                    "x = 1\n"
+                    '# @bazel2gn:raw_attribute:configs = [ "//src:old" ]\n'
+                    'fx_cc_library(name = "existing", srcs = ["a.cc"])\n'
+                ),
+            )
+            write(sub_repo, "foo/BUILD.gn", 'source_set("existing") {}\n')
+            write(sub_repo, "foo/a.cc", "int a() { return 0; }\n")
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # Add an ignored file and edit line 2 + add an undocumented directive.
+            write(
+                sub_repo,
+                "ignored_dir/BUILD.bazel",
+                'fx_cc_library(name = "skip_me")\n',
+            )
+            write(
+                sub_repo,
+                "foo/BUILD.bazel",
+                (
+                    'package(default_applicable_licenses = ["//:license"])\n'
+                    "x = 2\n"
+                    '# @bazel2gn:raw_attribute:configs = [ "//src:old" ]\n'
+                    'fx_cc_library(name = "existing", srcs = ["a.cc"])\n'
+                    '# @bazel2gn:raw_attribute:configs = [ "//src:new" ]\n'
+                    'fx_cc_library(name = "added", srcs = ["a.cc"])\n'
+                ),
+            )
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/foo",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+
+            # Verify bazel_shac_lint.sh respects vendor/acme/shac.textproto ignore,
+            # passes --root/--fuchsia-dir/--subrepo-prefix, downgrades unchanged line 1,
+            # and reports workspace-relative file paths.
+            lint_out = json.loads(
+                subprocess.check_output(
+                    ["bash", shac_lint_sh], env=env, text=True
+                )
+            )
+            self.assertEqual(len(lint_out), 2, lint_out)
+            self.assertEqual(
+                {f["file"] for f in lint_out},
+                {"vendor/acme/foo/BUILD.bazel"},
+                lint_out,
+            )
+            by_line = {f["line"]: f for f in lint_out}
+            self.assertEqual(by_line[1]["severity"], "info", lint_out)
+            self.assertEqual(by_line[2]["severity"], "error", lint_out)
+            self.assertIn(
+                f"root={os.path.realpath(sub_repo)}",
+                by_line[1]["message"],
+            )
+            self.assertIn("pref=vendor/acme", by_line[1]["message"])
+
+            # Verify cc_header_deps_and_annotations.sh flags only the newly added
+            # undocumented directive (not the pre-existing one at sub_base), and also
+            # discovers target_dirs via PLANTER_GIT_ROOT when PLANTER_TARGET_DIR is unset.
+            cc_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_GIT_ROOT=sub_repo,
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            cc_out = json.loads(
+                subprocess.check_output(
+                    ["bash", cc_hdr_sh], env=cc_env, text=True
+                )
+            )
+            undoc = [
+                f
+                for f in cc_out
+                if f["category"] == "undocumented_bazel2gn_directive"
+            ]
+            self.assertEqual(len(undoc), 1, cc_out)
+            self.assertEqual(undoc[0]["file"], "vendor/acme/foo/BUILD.bazel")
+            self.assertEqual(undoc[0]["line"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

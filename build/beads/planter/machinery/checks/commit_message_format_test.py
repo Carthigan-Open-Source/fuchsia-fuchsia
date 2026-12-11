@@ -627,6 +627,87 @@ Change-Id: I1234567890
             self.assertIn("[sub]", broad[0]["remediation"])
             self.assertNotIn("[sys_cfg]", broad[0]["remediation"])
 
+    def test_nested_repo_commit_message_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {".gitignore": "/vendor/\n", "src/root/BUILD.gn": ""},
+                "root base",
+            )
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "foo/BUILD.gn": 'source_set("demo") {}\n',
+                    "foo/demo.cc": "int demo() { return 0; }\n",
+                },
+                "sub base",
+            )
+            with open(
+                os.path.join(sub_repo, "foo/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write(
+                    'load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")\n'
+                    'fx_cc_library(name = "demo", srcs = ["demo.cc"])\n'
+                )
+            _git(sub_repo, "rm", "-q", "foo/BUILD.gn")
+            _git(sub_repo, "add", "foo/BUILD.bazel")
+            pkg_rel = "vendor/acme/foo"
+            good_msg = (
+                f"[bazel_migration] //{pkg_rel}\n\n"
+                f"Bazel-Migration-Target: //{pkg_rel}:demo\n"
+                f"Test: fx bazel build --config=fuchsia_platform @//{pkg_rel}:demo\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(sub_repo, "commit", "-q", "-m", good_msg)
+
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env.update(
+                {
+                    "PLANTER_WORKDIR": tmpdir,
+                    "PLANTER_TARGET_DIR": pkg_rel,
+                    "PLANTER_CHANGE_BASE": sub_base,
+                }
+            )
+            res_ok = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in res_ok
+                    if f["severity"].upper() in ("ERROR", "WARNING")
+                ],
+                [],
+                res_ok,
+            )
+
+            # Amending the nested repo's commit to drop Bazel-Migration-Target fails.
+            bad_msg = (
+                f"[bazel_migration] //{pkg_rel}\n\n"
+                "Test: fx lint\n"
+                "Change-Id: I1234567890abcdef1234567890abcdef12345678\n"
+            )
+            _git(sub_repo, "commit", "-q", "--amend", "-m", bad_msg)
+            res_bad = json.loads(
+                subprocess.check_output(["bash", SCRIPT], env=env, text=True)
+            )
+            self.assertTrue(
+                any(
+                    f["category"] == "missing_bazel_migration_target_footer"
+                    for f in res_bad
+                ),
+                res_bad,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

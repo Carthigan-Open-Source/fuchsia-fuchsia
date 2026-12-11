@@ -83,26 +83,6 @@ LINT_SUPPRESSION_ADD_RE = re.compile(
 )
 
 
-def git_lines(args):
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
-        )
-    except Exception:
-        return []
-    return [l.strip() for l in out.splitlines() if l.strip()]
-
-
-def git_out(args):
-    try:
-        return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
-        ).strip()
-    except Exception:
-        return ""
-
-
-changed = set()
 # Resolve target package directories from environment overrides or CLI arguments
 raw_tdirs = re.split(
     r"[\s,]+",
@@ -119,6 +99,63 @@ for d in raw_tdirs:
         check_dirs.append(nd)
         if nd.startswith("build/secondary/"):
             check_dirs.append(nd[len("build/secondary/"):])
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=check_dirs or None
+)
+
+
+def git_lines(args):
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
+        )
+    except Exception:
+        return []
+    return [l.strip() for l in out.splitlines() if l.strip()]
+
+
+def git_out(args):
+    try:
+        return subprocess.check_output(
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except Exception:
+        return ""
+
+
+def git_ws_lines(args):
+    return pcl.translate_repo_paths(git_lines(args), repo_prefix)
+
+
+def git_show_out(ref: str, ws_path: str) -> str:
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return ""
+    return git_out(["show", f"{ref}:{repo_rel}"])
+
+
+def git_diff_path_text(ws_path: str, *diff_args) -> str:
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return ""
+    try:
+        return subprocess.check_output(
+            ["git", "-C", git_root, "diff"] + list(diff_args) + ["--", repo_rel],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except Exception:
+        return ""
+
+
+def git_diff_path_lines(ws_path: str, *diff_args):
+    repo_rel = pcl.to_repo_path(ws_path, repo_prefix)
+    if not repo_rel:
+        return []
+    return git_lines(["diff"] + list(diff_args) + ["--", repo_rel])
+
+
+changed = set()
 # The task's change: everything since the resolved change base ("HEAD~1" when HEAD is the task's
 # own commit, "HEAD" when HEAD is unrelated upstream history or a stacked prerequisite commit).
 change_base = pcl.resolve_change_base(workdir, target_dirs=check_dirs)
@@ -127,9 +164,9 @@ change_base = pcl.resolve_change_base(workdir, target_dirs=check_dirs)
 # default `git diff`. Query `--cached --ignore-submodules=none` against `change_base` as well
 # so staged or committed gitlink edits/deletions are caught without flagging unupdated working-tree
 # submodule checkouts.
-changed.update(git_lines(["diff", "--no-renames", "--name-only", change_base]))
+changed.update(git_ws_lines(["diff", "--no-renames", "--name-only", change_base]))
 changed.update(
-    git_lines(
+    git_ws_lines(
         ["diff", "--cached", "--no-renames", "--ignore-submodules=none", "--name-only", change_base]
     )
 )
@@ -144,9 +181,14 @@ AGENT_REPORT_RE = re.compile(r"CoderReport[\w.-]*\.json")
 
 
 def untracked_change_files():
-    files = git_lines(["ls-files", "--others", "--exclude-standard"])
-    reports = {f for f in files if "/" not in f and AGENT_REPORT_RE.fullmatch(f)}
-    return [f for f in files if f not in reports], sorted(reports)
+    raw_files = git_lines(["ls-files", "--others", "--exclude-standard"])
+    reports = {
+        pcl.to_workspace_path(f, repo_prefix)
+        for f in raw_files
+        if "/" not in f and AGENT_REPORT_RE.fullmatch(f)
+    }
+    ws_files = pcl.translate_repo_paths(raw_files, repo_prefix)
+    return [f for f in ws_files if f not in reports], sorted(reports)
 
 
 untracked_files, untracked_agent_reports = untracked_change_files()
@@ -166,10 +208,10 @@ def is_build_file(path: str) -> bool:
 
 # Newly added and deleted files (not in-place modifications of existing ones).
 added = set(
-    git_lines(["diff", "--no-renames", "--name-only", "--diff-filter=A", change_base])
+    git_ws_lines(["diff", "--no-renames", "--name-only", "--diff-filter=A", change_base])
 )
 added.update(
-    git_lines(
+    git_ws_lines(
         [
             "diff",
             "--cached",
@@ -183,10 +225,10 @@ added.update(
 )
 added.update(untracked_files)
 deleted = set(
-    git_lines(["diff", "--no-renames", "--name-only", "--diff-filter=D", change_base])
+    git_ws_lines(["diff", "--no-renames", "--name-only", "--diff-filter=D", change_base])
 )
 deleted.update(
-    git_lines(
+    git_ws_lines(
         [
             "diff",
             "--cached",
@@ -202,9 +244,12 @@ deleted.update(p for p in changed if not os.path.exists(os.path.join(workdir, p)
 
 
 def git_blob_bytes(ref: str, rel_path: str):
+    repo_rel = pcl.to_repo_path(rel_path, repo_prefix)
+    if not repo_rel:
+        return None
     try:
         return subprocess.check_output(
-            ["git", "-C", workdir, "show", f"{ref}:{rel_path}"],
+            ["git", "-C", git_root, "show", f"{ref}:{repo_rel}"],
             stderr=subprocess.DEVNULL,
         )
     except Exception:
@@ -500,13 +545,8 @@ def check_allowed_ifttt_or_clippy_warn_all_test_edit(path: str):
             )
         )
     )
-    try:
-        diff_text = subprocess.check_output(
-            ["git", "-C", workdir, "diff", "-U0", change_base, "--", path],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
+    diff_text = git_diff_path_text(path, "-U0", change_base)
+    if not diff_text:
         return None
     hunks = _split_diff_hunks(diff_text)
     if not hunks:
@@ -646,7 +686,7 @@ def check_allowed_host_test_data_path_edit(path: str):
     )
     if not (has_host_data_rule or has_host_test_with_data):
         return None
-    diff_lines = git_lines(["diff", "-U0", change_base, "--", path])
+    diff_lines = git_diff_path_lines(path, "-U0", change_base)
     hunk_spans = []
     removed = []
     added_lines = []
@@ -876,7 +916,7 @@ def is_package_readme_label_update(path: str) -> bool:
         return False
     if f"{pkg}/BUILD.bazel" not in changed and f"{pkg}/BUILD.gn" not in changed:
         return False
-    diff_lines = git_lines(["diff", "-U0", change_base, "--", path])
+    diff_lines = git_diff_path_lines(path, "-U0", change_base)
     mod_lines = [
         line[1:].strip()
         for line in diff_lines
@@ -1018,9 +1058,12 @@ def is_idk_include_path_fix(path: str) -> bool:
     full_path = os.path.join(workdir, path)
     if not os.path.isfile(full_path):
         return False
+    repo_rel = pcl.to_repo_path(path, repo_prefix)
+    if not repo_rel:
+        return False
     try:
         diff_out = subprocess.check_output(
-            ["git", "-C", workdir, "diff", "-U0", change_base, "--", path],
+            ["git", "-C", git_root, "diff", "-U0", change_base, "--", repo_rel],
             stderr=subprocess.DEVNULL,
             text=True,
         )
@@ -1345,7 +1388,7 @@ def check_allowed_gn_bridge_cutover_test_edit(path: str):
         if not re.search(r"//" + re.escape(td) + r'(?=[:"/\s\'])', owner_bz_txt):
             continue
         td_bz_rel = f"{td}/BUILD.bazel"
-        base_td_bz = git_out(["show", f"{change_base}:{td_bz_rel}"])
+        base_td_bz = git_show_out(change_base, td_bz_rel)
         if not base_td_bz or not bridge_re.search(base_td_bz):
             continue
         try:
@@ -1357,7 +1400,7 @@ def check_allowed_gn_bridge_cutover_test_edit(path: str):
             cutover_tds.append((td, base_td_bz, cur_td_bz))
     if not cutover_tds:
         return None
-    diff_lines = git_lines(["diff", "-U0", change_base, "--", norm])
+    diff_lines = git_diff_path_lines(norm, "-U0", change_base)
     removed = [
         ln[1:].strip()
         for ln in diff_lines
@@ -1404,12 +1447,12 @@ def detect_unfinished_git_operation():
         if not git_path:
             continue
         abs_git_path = (
-            git_path if os.path.isabs(git_path) else os.path.join(workdir, git_path)
+            git_path if os.path.isabs(git_path) else os.path.join(git_root, git_path)
         )
         if os.path.exists(abs_git_path):
             active_state = state_name
             break
-    unmerged = set(git_lines(["diff", "--name-only", "--diff-filter=U"]))
+    unmerged = set(git_ws_lines(["diff", "--name-only", "--diff-filter=U"]))
     if not active_state and not unmerged:
         return None, unmerged
     sorted_unmerged = sorted(unmerged)

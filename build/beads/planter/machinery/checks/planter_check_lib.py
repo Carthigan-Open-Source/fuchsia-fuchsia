@@ -6,13 +6,16 @@
 """Shared helpers for Planter deterministic check scripts and tools."""
 
 import ast
+import builtins as _builtins
 import dataclasses
 import fcntl
+import io as _io
 import json
 import os
 import re
 import signal
 import subprocess
+import tempfile as _tempfile
 import time
 
 EXCLUDED_GLOBAL_DIRS = {
@@ -282,6 +285,215 @@ def parse_target_dirs(raw_dirs, workdir=None):
     return out
 
 
+def _is_same_or_subpath(path, root):
+    if not path or not root:
+        return False
+    try:
+        real_p = os.path.realpath(os.path.abspath(path))
+        real_r = os.path.realpath(os.path.abspath(root))
+        return os.path.commonpath([real_p, real_r]) == real_r
+    except ValueError:
+        return False
+
+
+def _find_nested_repo_root(abs_workdir, real_workdir, rel_dir):
+    norm = normalize_target_dir(rel_dir, workdir=abs_workdir)
+    if not norm:
+        return ""
+    cur = os.path.abspath(os.path.join(abs_workdir, norm))
+    while cur:
+        real_cur = os.path.realpath(cur)
+        if real_cur == real_workdir or not _is_same_or_subpath(
+            cur, abs_workdir
+        ):
+            break
+        if os.path.exists(os.path.join(cur, ".git")) or os.path.isdir(
+            os.path.join(cur, ".jj")
+        ):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return ""
+
+
+def resolve_git_root(workdir, target_dirs=None):
+    """Resolves the owning Git/jj repository root for `workdir` and `target_dirs`.
+
+    Honors `PLANTER_GIT_ROOT` when set; otherwise walks up from `target_dirs`
+    (or `PLANTER_TARGET_DIRS` / `PLANTER_TARGET_DIR`) to detect a nested
+    `.git`/`.jj` repository strictly under `workdir`, falling back to
+    `os.path.abspath(workdir)`.
+    """
+    if not workdir:
+        return ""
+    abs_wdir = os.path.abspath(workdir)
+    real_wdir = os.path.realpath(abs_wdir)
+    env_wdir = os.environ.get("PLANTER_WORKDIR", "").strip()
+    same_workdir = (
+        not env_wdir
+        or not os.path.isdir(env_wdir)
+        or os.path.realpath(os.path.abspath(env_wdir)) == real_wdir
+    )
+
+    env_groot = os.environ.get("PLANTER_GIT_ROOT", "").strip()
+    if env_groot:
+        cand = (
+            os.path.abspath(env_groot)
+            if os.path.isabs(env_groot)
+            else os.path.abspath(os.path.join(abs_wdir, env_groot))
+        )
+        if same_workdir or _is_same_or_subpath(cand, abs_wdir):
+            return cand
+
+    raw_tdirs = (
+        parse_target_dirs(target_dirs, abs_wdir)
+        if target_dirs is not None
+        else []
+    )
+    if not raw_tdirs and same_workdir:
+        raw_env_dirs = (
+            f"{os.environ.get('PLANTER_TARGET_DIRS', '').strip()} "
+            f"{os.environ.get('PLANTER_TARGET_DIR', '').strip()}"
+        ).strip()
+        raw_tdirs = parse_target_dirs(raw_env_dirs, abs_wdir)
+    if not raw_tdirs and same_workdir:
+        env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
+        if env_changed:
+            raw_tdirs = parse_target_dirs(
+                [
+                    os.path.dirname(ln.strip()) or ln.strip()
+                    for ln in env_changed.splitlines()
+                    if ln.strip()
+                ],
+                abs_wdir,
+            )
+
+    roots_by_real = {}
+    for td in raw_tdirs:
+        nested = _find_nested_repo_root(abs_wdir, real_wdir, td)
+        chosen = nested or abs_wdir
+        roots_by_real[os.path.realpath(chosen)] = chosen
+    if len(roots_by_real) == 1:
+        only_real, only_path = next(iter(roots_by_real.items()))
+        if only_real != real_wdir:
+            return only_path
+    return abs_wdir
+
+
+def git_repo_rel_prefix(workdir, git_root=None, target_dirs=None):
+    """Returns the POSIX path of `git_root` relative to `workdir` ('' when identical)."""
+    if not workdir:
+        return ""
+    groot = (
+        git_root
+        if git_root is not None
+        else resolve_git_root(workdir, target_dirs=target_dirs)
+    )
+    if not groot:
+        return ""
+    real_wdir = os.path.realpath(os.path.abspath(workdir))
+    real_groot = os.path.realpath(os.path.abspath(groot))
+    if real_groot == real_wdir:
+        return ""
+    try:
+        rel = os.path.relpath(real_groot, real_wdir)
+    except ValueError:
+        return ""
+    if (
+        rel in ("", ".")
+        or rel == ".."
+        or rel.startswith("../")
+        or os.path.isabs(rel)
+    ):
+        return ""
+    return rel.replace(os.sep, "/").strip("/")
+
+
+def resolve_git_context(workdir, target_dirs=None):
+    """Returns `(git_root, repo_rel_prefix)` for `workdir` and `target_dirs`."""
+    groot = resolve_git_root(workdir, target_dirs=target_dirs)
+    return groot, git_repo_rel_prefix(workdir, git_root=groot)
+
+
+def to_workspace_path(rel_path, repo_prefix):
+    """Translates a repo-relative path to a workspace-relative path using `repo_prefix`."""
+    norm = (rel_path or "").strip().lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm == ".":
+        norm = ""
+    pref = (repo_prefix or "").strip("/")
+    if not pref:
+        return norm
+    if not norm:
+        return pref
+    return f"{pref}/{norm}"
+
+
+def to_repo_path(ws_path, repo_prefix):
+    """Translates a workspace-relative path to a repo-relative path, or None if outside the repo."""
+    norm = (ws_path or "").strip().lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm == ".":
+        norm = ""
+    pref = (repo_prefix or "").strip("/")
+    if not pref:
+        return norm
+    if norm == pref:
+        return ""
+    if norm.startswith(pref + "/"):
+        return norm[len(pref) + 1 :]
+    return None
+
+
+def to_repo_pathspec(ws_path, repo_prefix):
+    """Like `to_repo_path`, mapping the repository root itself ('') to '.' for git pathspecs."""
+    rel = to_repo_path(ws_path, repo_prefix)
+    if rel is None:
+        return None
+    return rel or "."
+
+
+def translate_repo_paths(paths, repo_prefix):
+    """Translates a sequence of repo-relative paths to workspace-relative paths."""
+    out = []
+    for p in paths or ():
+        s = (p or "").strip()
+        if s:
+            out.append(to_workspace_path(s, repo_prefix))
+    return out
+
+
+def normalize_workspace_path(path, workdir, git_root=None, repo_prefix=None):
+    """Normalizes a path from env (workspace-relative, or repo-relative when unambiguous)."""
+    norm = (path or "").strip().lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if norm == ".":
+        norm = ""
+    pref = (
+        repo_prefix
+        if repo_prefix is not None
+        else git_repo_rel_prefix(workdir, git_root=git_root)
+    )
+    if not pref or not norm or norm == pref or norm.startswith(pref + "/"):
+        return norm
+    groot = git_root or (
+        os.path.join(os.path.abspath(workdir), pref) if workdir else ""
+    )
+    if (
+        groot
+        and workdir
+        and os.path.exists(os.path.join(groot, norm))
+        and not os.path.exists(os.path.join(workdir, norm))
+    ):
+        return f"{pref}/{norm}"
+    return norm
+
+
 def _git_out(workdir, args):
     try:
         return subprocess.check_output(
@@ -350,17 +562,21 @@ def resolve_relocated_target_dir(workdir, td):
     ):
         return ""
     abs_wdir = os.path.abspath(workdir)
+    git_root, repo_prefix = resolve_git_context(abs_wdir, target_dirs=[cur])
+    repo_cur = to_repo_path(cur, repo_prefix)
+    if not repo_cur:
+        return ""
     head_sha = _git_out(
-        workdir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+        git_root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
     )
-    cache_key = (abs_wdir, head_sha, cur)
+    cache_key = (abs_wdir, os.path.abspath(git_root), head_sha, cur)
     if cache_key in _relocated_target_dir_cache:
         return _relocated_target_dir_cache[cache_key]
     resolved = ""
-    probe = cur
+    probe = repo_cur
     for _ in range(3):
         del_sha = _git_out(
-            workdir,
+            git_root,
             [
                 "log",
                 "-n",
@@ -376,7 +592,7 @@ def resolve_relocated_target_dir(workdir, td):
         if not del_sha:
             break
         ren_out = _git_out(
-            workdir,
+            git_root,
             [
                 "-c",
                 "diff.renameLimit=5000",
@@ -410,8 +626,9 @@ def resolve_relocated_target_dir(workdir, td):
         if not next_dir or next_dir == probe:
             break
         probe = next_dir
-        if os.path.isdir(os.path.join(workdir, probe)):
-            resolved = probe
+        ws_probe = to_workspace_path(probe, repo_prefix)
+        if os.path.isdir(os.path.join(abs_wdir, ws_probe)):
+            resolved = ws_probe
             break
     _relocated_target_dir_cache[cache_key] = resolved
     return resolved
@@ -459,9 +676,14 @@ _SHARED_INFRA_PREFIXES = (
 
 
 # Check whether the git working tree has uncommitted tracked or untracked task files.
-def has_uncommitted_worktree_edits(workdir):
-    """Returns True when `workdir` has tracked diffs or untracked non-artifact files."""
+def has_uncommitted_worktree_edits(workdir, target_dirs=None):
+    """Returns True when `workdir` (or its resolved nested git root) has uncommitted edits."""
     if not workdir or not os.path.isdir(workdir):
+        return False
+    git_root, repo_prefix = resolve_git_context(
+        workdir, target_dirs=target_dirs
+    )
+    if not git_root or not os.path.isdir(git_root):
         return False
     raw = []
     for args in (
@@ -469,16 +691,21 @@ def has_uncommitted_worktree_edits(workdir):
         ["diff", "--cached", "--name-only"],
         ["ls-files", "--others", "--exclude-standard"],
     ):
-        raw.extend(_git_out(workdir, args).splitlines())
+        raw.extend(_git_out(git_root, args).splitlines())
     for entry in raw:
-        path = entry.strip()
-        if not path:
+        raw_path = entry.strip()
+        if not raw_path:
             continue
+        path = to_workspace_path(raw_path, repo_prefix)
         if (
             path.startswith("third_party/bazel_vendor/")
             or "/__pycache__/" in path
             or path.startswith("__pycache__/")
             or path.endswith(".pyc")
+            or (
+                "/" not in raw_path
+                and re.fullmatch(r"CoderReport[\w.-]*\.json", raw_path)
+            )
             or (
                 "/" not in path
                 and re.fullmatch(r"CoderReport[\w.-]*\.json", path)
@@ -595,7 +822,14 @@ def _matches_migration_subject_pkg(pkg, sdir):
 
 # Detect stacked prerequisite commits migrating child or upstream packages outside `tdirs`.
 def _is_prerequisite_stack_commit(
-    workdir, commit_msg, subj, commit_files, tdirs, check_untracked=False
+    workdir,
+    commit_msg,
+    subj,
+    commit_files,
+    tdirs,
+    check_untracked=False,
+    git_root=None,
+    repo_prefix=None,
 ):
     """Returns True when a migration commit belongs to a stacked prerequisite package."""
     if not tdirs:
@@ -609,13 +843,16 @@ def _is_prerequisite_stack_commit(
     if commit_bazel_pkgs & tdir_set:
         return False
     if check_untracked:
-        untracked = [
-            ln.strip()
-            for ln in _git_out(
-                workdir, ["ls-files", "--others", "--exclude-standard"]
-            ).splitlines()
-            if ln.strip()
-        ]
+        if git_root is None or repo_prefix is None:
+            groot, rpref = resolve_git_context(workdir, target_dirs=tdirs)
+        else:
+            groot, rpref = git_root, repo_prefix
+        untracked = translate_repo_paths(
+            _git_out(
+                groot, ["ls-files", "--others", "--exclude-standard"]
+            ).splitlines(),
+            rpref,
+        )
         untracked_bazel_pkgs = {
             os.path.dirname(f)
             for f in untracked
@@ -680,59 +917,62 @@ def _resolve_git_dir_fast(workdir):
 def wait_for_tests_json_parity_restore(workdir, timeout_sec=180):
     if os.environ.get("PLANTER_IN_TESTS_JSON_PARITY_RESTORE") == "1":
         return
-    gdir = _resolve_git_dir_fast(workdir)
-    if not gdir:
-        return
-    parity_dir = os.path.join(gdir, "planter-tests-json-parity")
-    journal_path = os.path.join(parity_dir, "restore.json")
-    if not os.path.exists(journal_path):
-        return
-    lock_path = os.path.join(parity_dir, "lock")
-    deadline = time.monotonic() + timeout_sec
-    acquired_fd = None
-    while time.monotonic() < deadline:
+    gdirs = []
+    for cand_root in (workdir, resolve_git_root(workdir)):
+        gdir = _resolve_git_dir_fast(cand_root)
+        if gdir and gdir not in gdirs:
+            gdirs.append(gdir)
+    for gdir in gdirs:
+        parity_dir = os.path.join(gdir, "planter-tests-json-parity")
+        journal_path = os.path.join(parity_dir, "restore.json")
         if not os.path.exists(journal_path):
-            return
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-        except OSError:
-            return
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            acquired_fd = fd
-            break
-        except BlockingIOError:
-            os.close(fd)
-            time.sleep(0.25)
-    if acquired_fd is not None:
-        still_reverted = os.path.exists(journal_path)
-        try:
-            fcntl.flock(acquired_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        os.close(acquired_fd)
-        if still_reverted:
-            parity_sh = os.path.join(
-                os.path.dirname(os.path.abspath(__file__)),
-                "tests_json_parity.sh",
-            )
-            if os.path.isfile(parity_sh):
-                env = dict(
-                    os.environ,
-                    PLANTER_WORKDIR=os.path.abspath(workdir),
-                    PLANTER_SKIP_BUILD="1",
-                    PLANTER_IN_TESTS_JSON_PARITY_RESTORE="1",
+            continue
+        lock_path = os.path.join(parity_dir, "lock")
+        deadline = time.monotonic() + timeout_sec
+        acquired_fd = None
+        while time.monotonic() < deadline:
+            if not os.path.exists(journal_path):
+                break
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+            except OSError:
+                break
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired_fd = fd
+                break
+            except BlockingIOError:
+                os.close(fd)
+                time.sleep(0.25)
+        if acquired_fd is not None:
+            still_reverted = os.path.exists(journal_path)
+            try:
+                fcntl.flock(acquired_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(acquired_fd)
+            if still_reverted:
+                parity_sh = os.path.join(
+                    os.path.dirname(os.path.abspath(__file__)),
+                    "tests_json_parity.sh",
                 )
-                subprocess.run(
-                    ["bash", parity_sh],
-                    cwd=workdir,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30,
-                    check=False,
-                )
+                if os.path.isfile(parity_sh):
+                    env = dict(
+                        os.environ,
+                        PLANTER_WORKDIR=os.path.abspath(workdir),
+                        PLANTER_SKIP_BUILD="1",
+                        PLANTER_IN_TESTS_JSON_PARITY_RESTORE="1",
+                    )
+                    subprocess.run(
+                        ["bash", parity_sh],
+                        cwd=workdir,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                        check=False,
+                    )
 
 
 def resolve_change_base(workdir, change_base=None, target_dirs=None):
@@ -763,23 +1003,29 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
     if not workdir or not os.path.isdir(workdir):
         return base
 
+    git_root, repo_prefix = resolve_git_context(
+        workdir, target_dirs=target_dirs
+    )
+    if not git_root or not os.path.isdir(git_root):
+        return base
+
     head_sha = _git_out(
-        workdir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+        git_root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
     )
     if not head_sha:
         return base
 
     parent_sha = _git_out(
-        workdir, ["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]
+        git_root, ["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]
     )
     base_sha = _git_out(
-        workdir, ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"]
+        git_root, ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"]
     )
     origin_main = _git_out(
-        workdir, ["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]
+        git_root, ["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]
     )
     merge_base = (
-        _git_out(workdir, ["merge-base", origin_main, head_sha])
+        _git_out(git_root, ["merge-base", origin_main, head_sha])
         if (origin_main and head_sha)
         else ""
     )
@@ -789,16 +1035,15 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
         and (head_sha == origin_main or merge_base == head_sha)
     )
     tdirs = _resolve_active_target_dirs(workdir, target_dirs)
-    subj = _git_out(workdir, ["log", "-1", "--format=%s", "HEAD"])
-    head_msg = _git_out(workdir, ["log", "-1", "--format=%B", "HEAD"])
+    subj = _git_out(git_root, ["log", "-1", "--format=%s", "HEAD"])
+    head_msg = _git_out(git_root, ["log", "-1", "--format=%B", "HEAD"])
     head_files = (
-        [
-            line.strip()
-            for line in _git_out(
-                workdir, ["diff", "--name-only", "HEAD~1", "HEAD"]
-            ).splitlines()
-            if line.strip()
-        ]
+        translate_repo_paths(
+            _git_out(
+                git_root, ["diff", "--name-only", "HEAD~1", "HEAD"]
+            ).splitlines(),
+            repo_prefix,
+        )
         if parent_sha
         else []
     )
@@ -806,7 +1051,14 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
         parent_sha
         and not head_on_origin
         and _is_prerequisite_stack_commit(
-            workdir, head_msg, subj, head_files, tdirs, check_untracked=True
+            workdir,
+            head_msg,
+            subj,
+            head_files,
+            tdirs,
+            check_untracked=True,
+            git_root=git_root,
+            repo_prefix=repo_prefix,
         )
     )
 
@@ -814,42 +1066,42 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
         base_sha
         and merge_base
         and base_sha != merge_base
-        and _is_ancestor(workdir, base_sha, merge_base)
+        and _is_ancestor(git_root, base_sha, merge_base)
     ):
         base = merge_base
         base_sha = merge_base
     elif (
-        head_sha and base_sha and not _is_ancestor(workdir, base_sha, head_sha)
+        head_sha and base_sha and not _is_ancestor(git_root, base_sha, head_sha)
     ):
         if head_is_prereq:
             base = "HEAD"
         else:
-            pair_mb = _git_out(workdir, ["merge-base", base_sha, head_sha])
+            pair_mb = _git_out(git_root, ["merge-base", base_sha, head_sha])
             parent_on_origin = bool(
                 origin_main
                 and parent_sha
-                and _is_ancestor(workdir, parent_sha, origin_main)
+                and _is_ancestor(git_root, parent_sha, origin_main)
             )
             parent_is_prereq = False
             if parent_sha and not parent_on_origin:
                 p_subj = _git_out(
-                    workdir, ["log", "-1", "--format=%s", "HEAD~1"]
+                    git_root, ["log", "-1", "--format=%s", "HEAD~1"]
                 )
                 p_msg = _git_out(
-                    workdir, ["log", "-1", "--format=%B", "HEAD~1"]
+                    git_root, ["log", "-1", "--format=%B", "HEAD~1"]
                 )
                 p_parent = _git_out(
-                    workdir,
+                    git_root,
                     ["rev-parse", "--verify", "--quiet", "HEAD~2^{commit}"],
                 )
                 p_files = (
-                    [
-                        ln.strip()
-                        for ln in _git_out(
-                            workdir, ["diff", "--name-only", p_parent, "HEAD~1"]
-                        ).splitlines()
-                        if ln.strip()
-                    ]
+                    translate_repo_paths(
+                        _git_out(
+                            git_root,
+                            ["diff", "--name-only", p_parent, "HEAD~1"],
+                        ).splitlines(),
+                        repo_prefix,
+                    )
                     if p_parent
                     else []
                 )
@@ -860,12 +1112,14 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
                     p_files,
                     tdirs,
                     check_untracked=False,
+                    git_root=git_root,
+                    repo_prefix=repo_prefix,
                 )
             if pair_mb and (
                 not merge_base
                 or (
                     pair_mb != merge_base
-                    and _is_ancestor(workdir, merge_base, pair_mb)
+                    and _is_ancestor(git_root, merge_base, pair_mb)
                 )
             ):
                 base = pair_mb
@@ -874,7 +1128,7 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
             else:
                 base = merge_base or ("HEAD~1" if parent_sha else base)
         base_sha = _git_out(
-            workdir, ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"]
+            git_root, ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"]
         )
 
     # Do not step back to HEAD~1 when HEAD is already merged on origin/main
@@ -896,10 +1150,9 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
             _resolve_active_target_dirs(workdir, target_dirs)
         )
         # Include submodule gitlink edits hidden by `.gitmodules` `ignore = all`.
-        head_files = [
-            line.strip()
-            for line in _git_out(
-                workdir,
+        head_files = translate_repo_paths(
+            _git_out(
+                git_root,
                 [
                     "diff",
                     "--ignore-submodules=none",
@@ -907,9 +1160,9 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
                     "HEAD~1",
                     "HEAD",
                 ],
-            ).splitlines()
-            if line.strip()
-        ]
+            ).splitlines(),
+            repo_prefix,
+        )
         head_touches_tdirs = any(
             _is_direct_target_pkg_file(workdir, f, td, head_files)
             for td in tdirs
@@ -927,13 +1180,13 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
             is_prereq_head
             and base_sha
             and base_sha != head_sha
-            and _is_ancestor(workdir, base_sha, head_sha)
+            and _is_ancestor(git_root, base_sha, head_sha)
         ):
             has_prereq_markers = " //" in subj or bool(
                 re.search(r"(?mi)^Bazel-Migration-Target:", head_msg)
             )
             if (
-                has_uncommitted_worktree_edits(workdir)
+                has_uncommitted_worktree_edits(workdir, target_dirs=target_dirs)
                 or not head_touches_tdirs
                 or has_prereq_markers
             ):
@@ -948,7 +1201,7 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
         if re.search(r"(?m)^Reviewed-on:\s*\S", head_msg):
             return base
         if is_local_task_head and (base == "HEAD" or base_sha == head_sha):
-            if has_uncommitted_worktree_edits(workdir):
+            if has_uncommitted_worktree_edits(workdir, target_dirs=target_dirs):
                 return base
             if not tdirs or head_touches_tdirs:
                 return "HEAD~1"
@@ -958,14 +1211,14 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
             and (head_touches_tdirs or not head_files)
             and base_sha
             and base_sha != parent_sha
-            and _is_ancestor(workdir, base_sha, parent_sha)
+            and _is_ancestor(git_root, base_sha, parent_sha)
         ):
             head_cids = re.findall(r"(?mi)^Change-Id:\s*(I[0-9a-f]+)", head_msg)
             parent_subj = _git_out(
-                workdir, ["log", "-1", "--format=%s", "HEAD~1"]
+                git_root, ["log", "-1", "--format=%s", "HEAD~1"]
             )
             parent_msg = _git_out(
-                workdir, ["log", "-1", "--format=%B", "HEAD~1"]
+                git_root, ["log", "-1", "--format=%B", "HEAD~1"]
             )
             parent_cids = re.findall(
                 r"(?mi)^Change-Id:\s*(I[0-9a-f]+)", parent_msg
@@ -975,11 +1228,11 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
             ) or (parent_cids and not head_cids):
                 return "HEAD~1"
             stack_out = _git_out(
-                workdir, ["diff", "--name-only", base_sha, "HEAD~1"]
+                git_root, ["diff", "--name-only", base_sha, "HEAD~1"]
             )
-            stack_files = [
-                ln.strip() for ln in stack_out.splitlines() if ln.strip()
-            ]
+            stack_files = translate_repo_paths(
+                stack_out.splitlines(), repo_prefix
+            )
             if is_stacked_prerequisite_head(
                 parent_subj, parent_msg, stack_files, tdirs
             ):
@@ -1003,34 +1256,36 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
                 or (
                     base_sha
                     and base_sha != head_sha
-                    and _is_ancestor(workdir, base_sha, head_sha)
+                    and _is_ancestor(git_root, base_sha, head_sha)
                 )
             )
         ):
-            wt_candidates = (
-                _git_out(workdir, ["diff", "--name-only", "HEAD"]).splitlines()
+            wt_candidates = translate_repo_paths(
+                _git_out(git_root, ["diff", "--name-only", "HEAD"]).splitlines()
                 + _git_out(
-                    workdir, ["diff", "--cached", "--name-only"]
+                    git_root, ["diff", "--cached", "--name-only"]
                 ).splitlines()
                 + _git_out(
-                    workdir, ["ls-files", "--others", "--exclude-standard"]
-                ).splitlines()
+                    git_root, ["ls-files", "--others", "--exclude-standard"]
+                ).splitlines(),
+                repo_prefix,
             )
             wt_touches_tdirs = any(
-                f.strip() == td or f.strip().startswith(td + "/")
+                f == td or f.startswith(td + "/")
                 for td in tdirs
                 for f in wt_candidates
-                if f.strip()
             )
             if wt_touches_tdirs:
                 stack_out = (
-                    _git_out(workdir, ["diff", "--name-only", base_sha, "HEAD"])
+                    _git_out(
+                        git_root, ["diff", "--name-only", base_sha, "HEAD"]
+                    )
                     if base_sha
                     else ""
                 )
-                stack_files = [
-                    ln.strip() for ln in stack_out.splitlines() if ln.strip()
-                ]
+                stack_files = translate_repo_paths(
+                    stack_out.splitlines(), repo_prefix
+                )
                 if not any(
                     any(p == td or p.startswith(td + "/") for td in tdirs)
                     for p in stack_files
@@ -1041,11 +1296,16 @@ def resolve_change_base(workdir, change_base=None, target_dirs=None):
 
 
 def changed_files(workdir, change_base=None, target_dirs=None):
-    """Returns the list of changed and untracked files relative to `change_base`."""
+    """Returns the list of changed and untracked files relative to `workdir`."""
     eff_base = (
         resolve_change_base(workdir, change_base, target_dirs=target_dirs)
         if (workdir and os.path.isdir(workdir))
         else (change_base or "HEAD")
+    )
+    git_root, repo_prefix = (
+        resolve_git_context(workdir, target_dirs=target_dirs)
+        if (workdir and os.path.isdir(workdir))
+        else ("", "")
     )
     pinned_base = (
         os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
@@ -1055,14 +1315,14 @@ def changed_files(workdir, change_base=None, target_dirs=None):
         not pinned_base
         or eff_base == pinned_base
         or (
-            workdir
-            and os.path.isdir(workdir)
+            git_root
+            and os.path.isdir(git_root)
             and _git_out(
-                workdir,
+                git_root,
                 ["rev-parse", "--verify", "--quiet", f"{eff_base}^{{commit}}"],
             )
             == _git_out(
-                workdir,
+                git_root,
                 [
                     "rev-parse",
                     "--verify",
@@ -1093,18 +1353,27 @@ def changed_files(workdir, change_base=None, target_dirs=None):
         )
     ):
         env_files = [
-            line.strip()
+            normalize_workspace_path(
+                line.strip(),
+                workdir,
+                git_root=git_root,
+                repo_prefix=repo_prefix,
+            )
             for line in os.environ["PLANTER_CHANGED_FILES"].splitlines()
             if line.strip()
         ]
-        if eff_base == "HEAD" and tdirs and workdir and os.path.isdir(workdir):
-            head_files = [
-                line.strip()
-                for line in _git_out(
-                    workdir, ["diff", "--name-only", "HEAD~1", "HEAD"]
-                ).splitlines()
-                if line.strip()
-            ]
+        if (
+            eff_base == "HEAD"
+            and tdirs
+            and git_root
+            and os.path.isdir(git_root)
+        ):
+            head_files = translate_repo_paths(
+                _git_out(
+                    git_root, ["diff", "--name-only", "HEAD~1", "HEAD"]
+                ).splitlines(),
+                repo_prefix,
+            )
             head_touches_tdirs = any(
                 f == td or f.startswith(td + "/")
                 for td in tdirs
@@ -1112,18 +1381,21 @@ def changed_files(workdir, change_base=None, target_dirs=None):
             )
             if head_files and not head_touches_tdirs:
                 wt_dirty = set(
-                    line.strip()
-                    for line in _git_out(
-                        workdir, ["diff", "--name-only", "HEAD"]
-                    ).splitlines()
-                    if line.strip()
+                    translate_repo_paths(
+                        _git_out(
+                            git_root, ["diff", "--name-only", "HEAD"]
+                        ).splitlines(),
+                        repo_prefix,
+                    )
                 )
                 wt_dirty.update(
-                    line.strip()
-                    for line in _git_out(
-                        workdir, ["ls-files", "--others", "--exclude-standard"]
-                    ).splitlines()
-                    if line.strip()
+                    translate_repo_paths(
+                        _git_out(
+                            git_root,
+                            ["ls-files", "--others", "--exclude-standard"],
+                        ).splitlines(),
+                        repo_prefix,
+                    )
                 )
                 env_files = [
                     p
@@ -1133,16 +1405,16 @@ def changed_files(workdir, change_base=None, target_dirs=None):
                 ]
         return env_files
 
-    if not workdir or not os.path.isdir(workdir):
+    if not git_root or not os.path.isdir(git_root):
         return []
 
     seen = set()
     result = []
 
     for cmd in (
-        ["git", "-C", workdir, "diff", "--name-only", eff_base],
-        ["git", "-C", workdir, "diff", "--cached", "--name-only"],
-        ["git", "-C", workdir, "ls-files", "--others", "--exclude-standard"],
+        ["git", "-C", git_root, "diff", "--name-only", eff_base],
+        ["git", "-C", git_root, "diff", "--cached", "--name-only"],
+        ["git", "-C", git_root, "ls-files", "--others", "--exclude-standard"],
     ):
         try:
             out = subprocess.check_output(
@@ -1151,21 +1423,20 @@ def changed_files(workdir, change_base=None, target_dirs=None):
         except Exception:
             continue
         for line in out.splitlines():
-            rel = line.strip()
-            if not rel or rel in seen:
+            raw_rel = line.strip()
+            if not raw_rel:
                 continue
-            bname = os.path.basename(rel)
+            bname = os.path.basename(raw_rel)
             if bname.startswith("CoderReport") and bname.endswith(".json"):
                 continue
-            seen.add(rel)
-            result.append(rel)
+            ws_rel = to_workspace_path(raw_rel, repo_prefix)
+            if not ws_rel or ws_rel in seen:
+                continue
+            seen.add(ws_rel)
+            result.append(ws_rel)
 
     return result
 
-
-import builtins as _builtins
-import io as _io
-import tempfile as _tempfile
 
 _BUILD_FILENAME_RE = re.compile(
     r"(?:^|/)(?:BUILD|BUILD\.gn|BUILD\.bazel|MODULE\.bazel|[^/]+\.(?:bzl|gni))$"
@@ -1218,53 +1489,58 @@ def _is_intentional_unstaged_gn_removal(wdir, full, rel, head_blob):
 # Collect tracked build files in `workdir` that were committed non-empty in a
 # local migration `HEAD` commit but truncated to 0 bytes or unlinked on disk
 # (for example after an interrupted write or revert on a degraded FUSE mount).
-def find_truncated_head_build_blobs(workdir):
+def find_truncated_head_build_blobs(workdir, target_dirs=None):
     """Maps paths of 0-byte or unlinked working-tree build files to `HEAD` bytes."""
     if not workdir or not os.path.isdir(workdir):
         return {}
     wdir = os.path.abspath(workdir)
     wait_for_tests_json_parity_restore(wdir)
-    wt_diff = _git_out(wdir, ["diff", "--name-only", "HEAD"])
+    git_root, repo_prefix = resolve_git_context(wdir, target_dirs=target_dirs)
+    if not git_root or not os.path.isdir(git_root):
+        return {}
+    wt_diff = _git_out(git_root, ["diff", "--name-only", "HEAD"])
     if not wt_diff:
         return {}
     candidates = []
     for raw_ln in wt_diff.splitlines():
-        rel = raw_ln.strip()
-        if not rel or not _BUILD_FILENAME_RE.search(rel):
+        repo_rel = raw_ln.strip()
+        if not repo_rel or not _BUILD_FILENAME_RE.search(repo_rel):
             continue
-        full = os.path.join(wdir, rel)
+        ws_rel = to_workspace_path(repo_rel, repo_prefix)
+        full = os.path.join(wdir, ws_rel)
         is_zero, is_missing = _is_corrupted_worktree_build_candidate(full)
         if not is_zero and not is_missing:
             continue
-        candidates.append((rel, full, is_missing))
+        candidates.append((repo_rel, ws_rel, full, is_missing))
     if not candidates:
         return {}
 
     head_sha = _git_out(
-        wdir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+        git_root, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
     )
     parent_sha = _git_out(
-        wdir, ["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]
+        git_root, ["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"]
     )
     if not head_sha or not parent_sha:
         return {}
     origin_main = _git_out(
-        wdir, ["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]
+        git_root, ["rev-parse", "--verify", "--quiet", "origin/main^{commit}"]
     )
     if origin_main and (
         head_sha == origin_main
-        or _git_out(wdir, ["merge-base", origin_main, head_sha]) == head_sha
+        or _git_out(git_root, ["merge-base", origin_main, head_sha]) == head_sha
     ):
         return {}
-    subj = _git_out(wdir, ["log", "-1", "--format=%s", "HEAD"])
-    head_msg = _git_out(wdir, ["log", "-1", "--format=%B", "HEAD"])
+    subj = _git_out(git_root, ["log", "-1", "--format=%s", "HEAD"])
+    head_msg = _git_out(git_root, ["log", "-1", "--format=%B", "HEAD"])
     if re.search(r"(?m)^Reviewed-on:\s*\S", head_msg):
         return {}
-    tdirs = with_overlaid_target_dirs(_resolve_active_target_dirs(wdir, None))
-    head_files = [
-        line.strip()
-        for line in _git_out(
-            wdir,
+    tdirs = with_overlaid_target_dirs(
+        _resolve_active_target_dirs(wdir, target_dirs)
+    )
+    head_files = translate_repo_paths(
+        _git_out(
+            git_root,
             [
                 "diff",
                 "--ignore-submodules=none",
@@ -1272,11 +1548,18 @@ def find_truncated_head_build_blobs(workdir):
                 "HEAD~1",
                 "HEAD",
             ],
-        ).splitlines()
-        if line.strip()
-    ]
+        ).splitlines(),
+        repo_prefix,
+    )
     if _is_prerequisite_stack_commit(
-        wdir, head_msg, subj, head_files, tdirs, check_untracked=True
+        wdir,
+        head_msg,
+        subj,
+        head_files,
+        tdirs,
+        check_untracked=True,
+        git_root=git_root,
+        repo_prefix=repo_prefix,
     ) or is_stacked_prerequisite_head(subj, head_msg, head_files, tdirs):
         return {}
     has_task_footer = bool(
@@ -1301,15 +1584,15 @@ def find_truncated_head_build_blobs(workdir):
         return {}
 
     staged = set(
-        _git_out(wdir, ["diff", "--cached", "--name-only"]).splitlines()
+        _git_out(git_root, ["diff", "--cached", "--name-only"]).splitlines()
     )
     recovered = {}
-    for rel, full, is_missing in candidates:
-        if rel in staged:
+    for repo_rel, ws_rel, full, is_missing in candidates:
+        if repo_rel in staged:
             continue
         try:
             blob = subprocess.check_output(
-                ["git", "-C", wdir, "cat-file", "blob", f"HEAD:{rel}"],
+                ["git", "-C", git_root, "cat-file", "blob", f"HEAD:{repo_rel}"],
                 stderr=subprocess.DEVNULL,
             )
         except Exception:
@@ -1317,7 +1600,7 @@ def find_truncated_head_build_blobs(workdir):
         if not blob:
             continue
         if is_missing and _is_intentional_unstaged_gn_removal(
-            wdir, full, rel, blob
+            wdir, full, ws_rel, blob
         ):
             continue
         recovered[os.path.abspath(full)] = blob
@@ -1340,11 +1623,12 @@ def probe_workspace_write_error(workdir, extra_dirs=()):
     if skip_b or dry_r or not workdir or not os.path.isdir(workdir):
         return None
     wdir = os.path.abspath(workdir)
+    git_root = resolve_git_root(wdir)
     probe_dirs = []
-    gdir = _git_out(wdir, ["rev-parse", "--absolute-git-dir"])
+    gdir = _git_out(git_root, ["rev-parse", "--absolute-git-dir"])
     if gdir and os.path.isdir(gdir):
         probe_dirs.append(gdir)
-    for raw_d in list(extra_dirs or ()) + [wdir]:
+    for raw_d in list(extra_dirs or ()) + [git_root, wdir]:
         if not raw_d:
             continue
         cur = os.path.abspath(raw_d)
@@ -1638,9 +1922,20 @@ def is_includecode_repoint_edit(workdir, change_base, path):
     norm = path.strip("/")
     if not (norm.startswith("docs/") and norm.endswith(".md")):
         return False
+    git_root, repo_prefix = resolve_git_context(workdir)
+    repo_norm = to_repo_path(norm, repo_prefix)
+    if not repo_norm:
+        return False
     if (
         subprocess.call(
-            ["git", "-C", workdir, "cat-file", "-e", f"{change_base}:{norm}"],
+            [
+                "git",
+                "-C",
+                git_root,
+                "cat-file",
+                "-e",
+                f"{change_base}:{repo_norm}",
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -1648,7 +1943,7 @@ def is_includecode_repoint_edit(workdir, change_base, path):
     ):
         return False  # Newly added docs files are never allowed.
     diff = _git_out(
-        workdir, ["diff", "-U0", "--no-renames", change_base, "--", norm]
+        git_root, ["diff", "-U0", "--no-renames", change_base, "--", repo_norm]
     )
     removed, added, added_linenos = [], [], []
     cur_new_line = 0
@@ -2108,7 +2403,20 @@ def find_bazel_test_pattern_groups(workdir):
     if wdir in _bazel_test_pattern_groups_cache:
         return _bazel_test_pattern_groups_cache[wdir]
     rels = []
-    for repo_rel in ("", "vendor/google"):
+    repo_rels = [""]
+    vendor_dir = os.path.join(wdir, "vendor")
+    if os.path.isdir(vendor_dir):
+        try:
+            for entry in sorted(os.listdir(vendor_dir)):
+                cand_rel = f"vendor/{entry}"
+                cand_dir = os.path.join(wdir, cand_rel)
+                if os.path.isdir(cand_dir) and os.path.exists(
+                    os.path.join(cand_dir, ".git")
+                ):
+                    repo_rels.append(cand_rel)
+        except OSError:
+            pass
+    for repo_rel in repo_rels:
         repo_dir = os.path.join(wdir, repo_rel) if repo_rel else wdir
         if repo_rel and not os.path.exists(os.path.join(repo_dir, ".git")):
             continue
@@ -2332,12 +2640,19 @@ def read_imported_gni_text(
     if not gni_rel.startswith("build/secondary/"):
         cands.append(f"build/secondary/{gni_rel}")
 
+    git_root, repo_prefix = resolve_git_context(
+        wdir, target_dirs=[clean_pkg] if clean_pkg else None
+    )
+
     def _from_base(rel_path):
         if not base_rev:
             return None
+        repo_rel = to_repo_path(rel_path, repo_prefix)
+        if not repo_rel:
+            return None
         try:
             return subprocess.check_output(
-                ["git", "-C", wdir, "show", f"{base_rev}:{rel_path}"],
+                ["git", "-C", git_root, "show", f"{base_rev}:{repo_rel}"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
@@ -2381,10 +2696,16 @@ def expand_gn_foreach_or_var_dep_items(
     gn_cands = [gn_rel] + ([sec_rel] if sec_rel else [])
     base_gn = base_gn_text or ""
     if not base_gn and wdir and base_rev:
+        git_root, repo_prefix = resolve_git_context(
+            wdir, target_dirs=[clean_pkg] if clean_pkg else None
+        )
         for cand_rel in gn_cands:
+            repo_cand = to_repo_path(cand_rel, repo_prefix)
+            if not repo_cand:
+                continue
             try:
                 base_gn = subprocess.check_output(
-                    ["git", "-C", wdir, "show", f"{base_rev}:{cand_rel}"],
+                    ["git", "-C", git_root, "show", f"{base_rev}:{repo_cand}"],
                     stderr=subprocess.DEVNULL,
                     text=True,
                 )
@@ -2712,7 +3033,7 @@ def expand_gn_foreach_or_var_dep_items(
 
 
 _SHAC_BAZEL_LINT_ALLOWLIST_RE = re.compile(
-    r"^build/bazel/shac/allowlists/[^/]+\.json$"
+    r"^(?:(?P<repo_prefix>vendor/[^/]+)/)?build/bazel/shac/allowlists/[^/]+\.json$"
 )
 
 
@@ -2725,12 +3046,27 @@ def is_allowed_shac_bazel_lint_allowlist_removal(
 ) -> bool:
     """True if `path` is a shac bazel_lint allowlist JSON removing only stale in-scope entries."""
     norm = path.strip("/")
-    if not _SHAC_BAZEL_LINT_ALLOWLIST_RE.fullmatch(norm):
+    m_allow = _SHAC_BAZEL_LINT_ALLOWLIST_RE.fullmatch(norm)
+    if not m_allow:
         return False
+    allow_prefix = m_allow.group("repo_prefix") or ""
     cur_text = _read_worktree_text(workdir, norm)
     if cur_text is None or not change_base:
         return False
-    base_text = _git_out(workdir, ["show", f"{change_base}:{norm}"])
+    git_root, repo_prefix = resolve_git_context(
+        workdir, target_dirs=target_dirs
+    )
+    if allow_prefix and not repo_prefix:
+        cand_root = os.path.join(os.path.abspath(workdir), allow_prefix)
+        if os.path.exists(os.path.join(cand_root, ".git")) or os.path.isdir(
+            os.path.join(cand_root, ".jj")
+        ):
+            git_root = cand_root
+            repo_prefix = allow_prefix
+    repo_norm = to_repo_path(norm, repo_prefix)
+    if not repo_norm:
+        return False
+    base_text = _git_out(git_root, ["show", f"{change_base}:{repo_norm}"])
     if not base_text:
         return False
     try:
@@ -2768,10 +3104,10 @@ def is_allowed_shac_bazel_lint_allowlist_removal(
         ep = entry.get("path")
         if not isinstance(ep, str) or not ep.strip("/"):
             return False
-        ep_norm = ep.strip("/")
-        if ep_norm in changed_set:
+        ep_ws = to_workspace_path(ep.strip("/"), allow_prefix)
+        if ep_ws in changed_set:
             return True
-        return os.path.dirname(ep_norm).strip("/") in in_scope_pkgs
+        return os.path.dirname(ep_ws).strip("/") in in_scope_pkgs
 
     def _entry_shrunk_in_place(old_e: dict, new_e: dict) -> tuple[bool, bool]:
         if old_e == new_e:
