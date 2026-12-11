@@ -656,7 +656,7 @@ async fn test_migrate_preserves_and_verifies_symlink_attributes() {
     let dir_ino = recurse_resolve_f2fs(&f2fs, f2fs.root_ino(), "a/b/c").await;
     let symlink_ino = recurse_resolve_f2fs(&f2fs, dir_ino, "symlink").await;
     let symlink_inode = f2fs.read_inode(symlink_ino).await.expect("read inode");
-    let expected_attrs = inode_to_object_attributes(&symlink_inode, 0);
+    let expected_attrs = inode_to_object_attributes(&symlink_inode);
     assert_ne!(expected_attrs.access_time, Timestamp::zero());
     assert_ne!(expected_attrs.change_time, Timestamp::zero());
     assert!(expected_attrs.posix_attributes.is_some());
@@ -719,7 +719,7 @@ async fn test_migrate_preserves_and_verifies_symlink_attributes() {
         .expect("find symlink")
         .expect("symlink object");
     match value {
-        ObjectValue::Object { kind: ObjectKind::Symlink { refs, .. }, attributes } => {
+        ObjectValue::Object { kind: ObjectKind::Symlink { refs, .. }, attributes, .. } => {
             assert_eq!(refs, symlink_inode.header.links as u64);
             assert_eq!(attributes, expected_attrs);
         }

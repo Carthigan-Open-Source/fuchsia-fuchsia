@@ -15,7 +15,8 @@ use fxfs::object_handle::ObjectProperties;
 use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
 use fxfs::object_store::{
     AttributeId, AttributeKey, DirType, FSCRYPT_KEY_ID, HandleOptions, ObjectAttributes,
-    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue, StoreObjectHandle,
+    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStoreTrait, ObjectValue,
+    StoreObjectHandle,
 };
 use fxfs_crypto::WrappingKeyId;
 use fxfs_macros::ToWeakNode;
@@ -65,14 +66,16 @@ impl FxSymlink {
                         creation_time,
                         modification_time,
                         posix_attributes,
-                        allocated_size,
                         access_time,
                         change_time,
                         ..
                     },
+                legacy_allocated_size,
             } => Ok(ObjectProperties {
                 refs,
-                allocated_size,
+                allocated_size: store
+                    .get_allocated_size(self.object_id(), legacy_allocated_size)
+                    .await?,
 
                 // For POSIX compatibility we report the target length as file size.
                 data_attribute_size: link.len() as u64,
@@ -91,16 +94,18 @@ impl FxSymlink {
                         creation_time,
                         modification_time,
                         posix_attributes,
-                        allocated_size,
                         access_time,
                         change_time,
                         ..
                     },
+                legacy_allocated_size,
             } => {
                 let link_len = self.handle.read_encrypted_symlink(link.into_vec()).await?.len();
                 Ok(ObjectProperties {
                     refs,
-                    allocated_size,
+                    allocated_size: store
+                        .get_allocated_size(self.object_id(), legacy_allocated_size)
+                        .await?,
 
                     // For POSIX compatibility we report the target length as file size.
                     data_attribute_size: link_len as u64,
@@ -120,11 +125,11 @@ impl FxSymlink {
                         creation_time,
                         modification_time,
                         posix_attributes,
-                        allocated_size,
                         access_time,
                         change_time,
                         ..
                     },
+                legacy_allocated_size,
             } => {
                 // We don't take a transaction lock here because the lifetime of the symlink object
                 // (and its records in the LSM tree) is guaranteed for as long as this FxSymlink
@@ -181,7 +186,9 @@ impl FxSymlink {
                 };
                 Ok(ObjectProperties {
                     refs,
-                    allocated_size,
+                    allocated_size: store
+                        .get_allocated_size(self.object_id(), legacy_allocated_size)
+                        .await?,
 
                     // For POSIX compatibility we report the target length as file size.
                     data_attribute_size,

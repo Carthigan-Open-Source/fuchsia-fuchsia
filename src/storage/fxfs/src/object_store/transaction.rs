@@ -16,7 +16,8 @@ use crate::object_store::object_manager::{ObjectManager, reserved_space_from_jou
 use crate::object_store::object_record::{
     BytesAndNodes, EncryptionKey, ExtendedAttributeValue, FxfsKey, FxfsKeyV49, ObjectDescriptor,
     ObjectItem, ObjectItemV56, ObjectItemV59, ObjectItemV62, ObjectItemV63, ObjectItemV65,
-    ObjectItemV66, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue, ProjectProperty,
+    ObjectItemV66, ObjectItemV68, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue,
+    ProjectProperty,
 };
 use crate::object_store::store_object_handle::{MAX_INLINE_XATTR_SIZE, MAX_XATTR_NAME_SIZE};
 use crate::object_store::{
@@ -250,14 +251,14 @@ pub trait TransactionSink: Send + Sync + 'static {
 /// transaction, these are stored as a set which allows some mutations to be deduplicated and found
 /// (and we require custom comparison functions below).  For example, we need to be able to find
 /// object size changes.
-pub type Mutation = MutationV66;
+pub type Mutation = MutationV68;
 
 #[derive(
     Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, TypeFingerprint, Versioned,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum MutationV66 {
-    ObjectStore(ObjectStoreMutationV66),
+pub enum MutationV68 {
+    ObjectStore(ObjectStoreMutationV68),
     EncryptedObjectStore(#[serde(with = "crate::zerocopy_serialization")] Box<[u8]>),
     Allocator(AllocatorMutationV32),
 
@@ -279,6 +280,23 @@ pub enum MutationV66 {
     /// streams). This can be removed once all `< V61` versions are removed; it must remain the
     /// *last* variant so that the serialized variant tags of the preceding variants do not change
     /// when it is removed.
+    #[serde(skip)]
+    #[cfg_attr(fuzz, arbitrary(skip))]
+    UpdateBorrowed(u64),
+}
+
+#[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(MutationV68)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum MutationV66 {
+    ObjectStore(ObjectStoreMutationV66),
+    EncryptedObjectStore(#[serde(with = "crate::zerocopy_serialization")] Box<[u8]>),
+    Allocator(AllocatorMutationV32),
+    BeginFlush,
+    EndFlush(u64),
+    DeleteVolume,
+    UpdateMutationsKey(UpdateMutationsKey),
+    CreateInternalDir(u64),
     #[serde(skip)]
     #[cfg_attr(fuzz, arbitrary(skip))]
     UpdateBorrowed(u64),
@@ -461,9 +479,18 @@ impl Mutation {
 // We have custom comparison functions for mutations that just use the key, rather than the key and
 // value that would be used by default so that we can deduplicate and find mutations (see
 // get_object_mutation below).
-pub type ObjectStoreMutation = ObjectStoreMutationV66;
+pub type ObjectStoreMutation = ObjectStoreMutationV68;
 
 #[derive(Clone, Debug, Serialize, Deserialize, TypeFingerprint)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub struct ObjectStoreMutationV68 {
+    pub item: ObjectItemV68,
+    pub op: Operation,
+}
+
+#[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(ObjectStoreMutationV68)]
+#[migrate_nodefault]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
 pub struct ObjectStoreMutationV66 {
     pub item: ObjectItemV66,
@@ -567,7 +594,7 @@ impl ObjectStoreMutation {
             ObjectValue::Attribute { size, has_overwrite_extents } => {
                 !*has_overwrite_extents && *size <= MAX_FILE_SIZE
             }
-            ObjectValue::Object { kind, .. } => match kind {
+            ObjectValue::Object { kind, legacy_allocated_size: 0, .. } => match kind {
                 ObjectKind::File { .. }
                 | ObjectKind::Directory { .. }
                 | ObjectKind::NonInlineSymlink { .. } => true,
@@ -579,7 +606,9 @@ impl ObjectStoreMutation {
             ObjectValue::ExtendedAttribute(ExtendedAttributeValue::AttributeId(id)) => {
                 id.is_xattr()
             }
-            ObjectValue::Extent(_)
+            ObjectValue::Object { .. }
+            | ObjectValue::AllocatedSize(_)
+            | ObjectValue::Extent(_)
             | ObjectValue::Trim
             | ObjectValue::VerifiedAttribute { .. }
             | ObjectValue::BlobMetadataAttribute { .. } => false,
@@ -589,10 +618,10 @@ impl ObjectStoreMutation {
         }
         match &self.item.key.data {
             ObjectKeyData::Object => match (&self.op, value) {
-                (Operation::Insert, ObjectValue::Object { attributes, .. }) => {
-                    attributes.allocated_size == 0
-                }
-                (Operation::ReplaceOrInsert | Operation::Merge, ObjectValue::Object { .. })
+                (
+                    Operation::Insert | Operation::ReplaceOrInsert,
+                    ObjectValue::Object { legacy_allocated_size: 0, .. },
+                )
                 | (Operation::Merge, ObjectValue::None) => true,
                 _ => false,
             },
@@ -655,30 +684,31 @@ impl ObjectStoreMutation {
                             | ObjectValue::None
                     )
             }
+            ObjectKeyData::AllocatedSize | ObjectKeyData::GraveyardTrimEntry { .. } => false,
             ObjectKeyData::Attribute(_, AttributeKey::Extent(_)) => false,
         }
     }
 }
 
-impl Ord for ObjectStoreMutationV66 {
+impl Ord for ObjectStoreMutationV68 {
     fn cmp(&self, other: &Self) -> Ordering {
         self.item.key.cmp(&other.item.key)
     }
 }
 
-impl PartialOrd for ObjectStoreMutationV66 {
+impl PartialOrd for ObjectStoreMutationV68 {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for ObjectStoreMutationV66 {
+impl PartialEq for ObjectStoreMutationV68 {
     fn eq(&self, other: &Self) -> bool {
         self.item.key.eq(&other.item.key)
     }
 }
 
-impl Eq for ObjectStoreMutationV66 {}
+impl Eq for ObjectStoreMutationV68 {}
 
 impl Ord for AllocatorItem {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -1557,7 +1587,10 @@ impl<'a> Transaction<'a> {
                     ObjectKeyData::GraveyardAttributeEntry { .. } => {
                         // TODO(https://fxbug.dev/122974): Check lock requirements.
                     }
-                    ObjectKeyData::Keys => {
+                    ObjectKeyData::GraveyardTrimEntry { .. } => {
+                        // Protected by truncate_guard.
+                    }
+                    ObjectKeyData::Keys | ObjectKeyData::AllocatedSize => {
                         let id = key.object_id;
                         if !self.txn_locks.contains(&LockKey::object(*store_object_id, id))
                             && !self.new_objects.contains(&(*store_object_id, id))
@@ -2734,9 +2767,10 @@ mod tests {
     };
     use crate::filesystem::FxFilesystem;
     use crate::object_store::allocator::{Reservation, ReservationOwner};
+    use crate::object_store::object_record::ObjectAttributes;
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        AttributeKey, BytesAndNodes, NewChildStoreOptions, ObjectKey, ObjectValue,
+        AttributeKey, BytesAndNodes, NewChildStoreOptions, ObjectKey, ObjectKind, ObjectValue,
     };
     use anyhow::Error;
     use async_trait::async_trait;
@@ -4736,7 +4770,6 @@ mod tests {
                 ObjectKey::object(INVALID_OBJECT_ID),
                 ObjectValue::file(
                     1,
-                    0,
                     Timestamp::zero(),
                     Timestamp::zero(),
                     Timestamp::zero(),
@@ -4864,7 +4897,8 @@ mod tests {
                 ObjectKey::object(oid),
                 ObjectValue::Object {
                     kind: ObjectKind::File { refs: 1 },
-                    attributes: ObjectAttributes { allocated_size: 4096, ..Default::default() },
+                    attributes: ObjectAttributes::default(),
+                    legacy_allocated_size: 4096,
                 },
             )
             .accept_from_remote_volume()
@@ -4875,6 +4909,7 @@ mod tests {
                 ObjectValue::Object {
                     kind: ObjectKind::Graveyard,
                     attributes: ObjectAttributes::default(),
+                    legacy_allocated_size: 0,
                 },
             )
             .accept_from_remote_volume()
@@ -4993,7 +5028,11 @@ mod tests {
                 };
                 Mutation::insert_object(
                     ObjectKey::object(oid),
-                    ObjectValue::Object { kind, attributes: ObjectAttributes::default() },
+                    ObjectValue::Object {
+                        kind,
+                        attributes: ObjectAttributes::default(),
+                        legacy_allocated_size: 0,
+                    },
                 )
             };
             assert!(make_symlink(MAX_INLINE_SYMLINK_SIZE).accept_from_remote_volume());
@@ -5032,5 +5071,59 @@ mod tests {
                     .accept_from_remote_volume()
             );
         }
+    }
+
+    #[test]
+    fn test_accept_from_remote_volume_allocated_size_variants() {
+        let oid = 1000u64;
+        let obj = |legacy_allocated_size| ObjectValue::Object {
+            kind: ObjectKind::File { refs: 1 },
+            attributes: ObjectAttributes::default(),
+            legacy_allocated_size,
+        };
+
+        assert!(
+            Mutation::insert_object(ObjectKey::object(oid), obj(0)).accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::insert_object(ObjectKey::object(oid), obj(4096)).accept_from_remote_volume()
+        );
+        assert!(
+            Mutation::replace_or_insert_object(ObjectKey::object(oid), obj(0))
+                .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(ObjectKey::object(oid), obj(4096))
+                .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::merge_object(ObjectKey::object(oid), obj(0)).accept_from_remote_volume()
+        );
+
+        assert!(
+            Mutation::merge_object(ObjectKey::object(oid), ObjectValue::None)
+                .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::allocated_size(oid),
+                ObjectValue::AllocatedSize(0),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::object(oid),
+                ObjectValue::AllocatedSize(0),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_trim_entry(1, oid),
+                ObjectValue::Some,
+            )
+            .accept_from_remote_volume()
+        );
     }
 }

@@ -56,7 +56,8 @@ impl RemoteSymlink {
     }
 
     /// Reads the symlink's target and, if `query` is non-empty, its attributes from a single
-    /// `ObjectKey::object` lookup.
+    /// `ObjectKey::object` lookup (plus `ObjectKey::allocated_size` if `STORAGE_SIZE` is
+    /// requested).
     pub fn read_target_and_attributes(
         &self,
         query: fio::NodeAttributesQuery,
@@ -65,7 +66,7 @@ impl RemoteSymlink {
             return Ok((self.target()?, None));
         }
         let _guard = self.handle.store().read_lock(self.handle.object_id());
-        let (kind, object_attrs) = self.read_object_record()?;
+        let (kind, object_attrs, legacy_allocated_size) = self.read_object_record()?;
         let (refs, target) = match kind {
             ObjectKind::Symlink { refs, link } => (refs, link.into_vec()),
             ObjectKind::EncryptedSymlink { .. } | ObjectKind::NonInlineSymlink { .. } => {
@@ -77,7 +78,10 @@ impl RemoteSymlink {
             _ => return Err(FxfsError::Inconsistent.into()),
         };
         let target_len = target.len() as u64;
-        let attributes = self.build_attributes(query, refs, object_attrs, || Ok(target_len))?;
+        let attributes =
+            self.build_attributes(query, refs, object_attrs, legacy_allocated_size, || {
+                Ok(target_len)
+            })?;
         Ok((target, Some(attributes)))
     }
 
@@ -86,23 +90,27 @@ impl RemoteSymlink {
         query: fio::NodeAttributesQuery,
     ) -> Result<fio::NodeAttributes2, Error> {
         let _guard = self.handle.store().read_lock(self.handle.object_id());
-        let (kind, object_attrs) = self.read_object_record()?;
+        let (kind, object_attrs, legacy_allocated_size) = self.read_object_record()?;
         let (ObjectKind::Symlink { refs, .. }
         | ObjectKind::EncryptedSymlink { refs, .. }
         | ObjectKind::NonInlineSymlink { refs }) = kind
         else {
             return Err(FxfsError::Inconsistent.into());
         };
-        self.build_attributes(query, refs, object_attrs, || self.target_len(&kind))
+        self.build_attributes(query, refs, object_attrs, legacy_allocated_size, || {
+            self.target_len(&kind)
+        })
     }
 
-    fn read_object_record(&self) -> Result<(ObjectKind, ObjectAttributes), Error> {
-        let value = block_on(
-            self.handle.store().tree().find_value(&ObjectKey::object(self.handle.object_id())),
-        )?
-        .ok_or(FxfsError::NotFound)?;
+    fn read_object_record(&self) -> Result<(ObjectKind, ObjectAttributes, u64), Error> {
+        let object_id = self.handle.object_id();
+        let store = self.handle.store();
+        let value = block_on(store.tree().find_value(&ObjectKey::object(object_id)))?
+            .ok_or(FxfsError::NotFound)?;
         match value {
-            ObjectValue::Object { kind, attributes } => Ok((kind, attributes)),
+            ObjectValue::Object { kind, attributes, legacy_allocated_size } => {
+                Ok((kind, attributes, legacy_allocated_size))
+            }
             _ => Err(FxfsError::Inconsistent.into()),
         }
     }
@@ -112,13 +120,13 @@ impl RemoteSymlink {
         query: fio::NodeAttributesQuery,
         refs: u64,
         object_attrs: ObjectAttributes,
+        legacy_allocated_size: u64,
         content_size: impl FnOnce() -> Result<u64, Error>,
     ) -> Result<fio::NodeAttributes2, Error> {
         let ObjectAttributes {
             creation_time,
             modification_time,
             posix_attributes,
-            allocated_size,
             access_time,
             change_time,
             ..
@@ -140,7 +148,11 @@ impl RemoteSymlink {
                 abilities: SYMLINK_ABILITIES,
                 // For POSIX compatibility, symlinks report the length of their target.
                 content_size: content_size()?,
-                storage_size: allocated_size,
+                storage_size: block_on(
+                    self.handle
+                        .store()
+                        .get_allocated_size(self.handle.object_id(), legacy_allocated_size),
+                )?,
                 // TODO(https://fxbug.dev/570053552): Report 0 for open unlinked symlinks (like
                 // `FxSymlink`'s `to_be_purged` check) once write/unlink support lands.
                 link_count: refs,

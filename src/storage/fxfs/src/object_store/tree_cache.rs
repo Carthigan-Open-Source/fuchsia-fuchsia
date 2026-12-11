@@ -14,6 +14,7 @@ fn filter(key: &ObjectKey) -> bool {
         // Attribute and keys could also be added here to some immediate benefit, but would be
         // somewhat redundant with a node cache planned to be added after.
         ObjectKeyData::Object => true,
+        ObjectKeyData::AllocatedSize => true,
         ObjectKeyData::ExtendedAttribute { .. } => true,
         ObjectKeyData::Keys => true,
         _ => false,
@@ -66,6 +67,7 @@ impl<'a> ObjectCachePlaceholder<ObjectValue> for Placeholder<'a> {
     fn complete(mut self: Box<Self>, value: Option<&ObjectValue>) {
         let entry_value = match value {
             value @ Some(ObjectValue::Object { .. }) => value.cloned(),
+            value @ Some(ObjectValue::AllocatedSize(_)) => value.cloned(),
             value @ Some(ObjectValue::ExtendedAttribute(_)) => value.cloned(),
             value @ Some(ObjectValue::Keys(_)) => value.cloned(),
             _ => None,
@@ -136,6 +138,10 @@ impl ObjectCache<ObjectKey, ObjectValue> for TreeCache {
         }
         let mut inner = self.inner.lock();
         if let Some(replacement) = value {
+            if matches!(key.data, ObjectKeyData::Object) && matches!(replacement, ObjectValue::None)
+            {
+                inner.remove(&ObjectKey::allocated_size(key.object_id));
+            }
             if let Some(entry) = inner.get_mut(key) {
                 *entry = CacheValue::Value(replacement);
             }
@@ -143,13 +149,15 @@ impl ObjectCache<ObjectKey, ObjectValue> for TreeCache {
             inner.remove(key);
             if matches!(key.data, ObjectKeyData::Object) {
                 // Tombstoning an object consumes mutable-layer records for `key.object_id`,
-                // including its `Keys` record. Evicting any cached `ObjectKey::keys` entry avoids
-                // serving stale cached keys after the mutable-layer merge discards them and
-                // reclaims a cache slot. Note that `ObjectKeyData::Keys` still uses
-                // `MergeType::OptimizedMerge`, so point lookups will not observe a mutable-layer
-                // tombstone once `Keys` has been flushed to a persistent layer; `ExtendedAttribute`
-                // entries remain LRU-evicted to keep `invalidate` O(1).
+                // including its `Keys` and `AllocatedSize` records. Evicting any cached
+                // `ObjectKey::keys` and `ObjectKey::allocated_size` entries avoids serving stale
+                // cached values after the mutable-layer merge discards them and reclaims cache
+                // slots. Note that `ObjectKeyData::Keys` still uses `MergeType::OptimizedMerge`,
+                // so point lookups will not observe a mutable-layer tombstone once `Keys` has been
+                // flushed to a persistent layer; `ExtendedAttribute` entries remain LRU-evicted to
+                // keep `invalidate` O(1).
                 inner.remove(&ObjectKey::keys(key.object_id));
+                inner.remove(&ObjectKey::allocated_size(key.object_id));
             }
         }
     }
@@ -176,7 +184,7 @@ mod tests {
         let cache = TreeCache::new();
         let key = ObjectKey::object(1);
         let now = Timestamp::now();
-        let value = ObjectValue::file(1, 0, now, now, now, now, None, None);
+        let value = ObjectValue::file(1, now, now, now, now, None, None);
 
         let placeholder = match cache.lookup_or_reserve(&key) {
             ObjectCacheResult::Placeholder(placeholder) => placeholder,
@@ -204,7 +212,7 @@ mod tests {
 
         for i in 1..(ITEM_LIMIT as u64 + 2) {
             let key = ObjectKey::object(i);
-            let value = ObjectValue::file(1, 0, now, now, now, now, None, None);
+            let value = ObjectValue::file(1, now, now, now, now, None, None);
             let placeholder = match cache.lookup_or_reserve(&key) {
                 ObjectCacheResult::Placeholder(placeholder) => placeholder,
                 _ => panic!("Expected cache miss with placeholder returned."),
@@ -230,8 +238,8 @@ mod tests {
         let cache = TreeCache::new();
         let key = ObjectKey::object(1);
         let now = Timestamp::now();
-        let value1 = ObjectValue::file(1, 0, now, now, now, now, None, None);
-        let value2 = ObjectValue::file(2, 0, now, now, now, now, None, None);
+        let value1 = ObjectValue::file(1, now, now, now, now, None, None);
+        let value2 = ObjectValue::file(2, now, now, now, now, None, None);
 
         let placeholder = match cache.lookup_or_reserve(&key) {
             ObjectCacheResult::Placeholder(placeholder) => placeholder,
@@ -265,8 +273,9 @@ mod tests {
     async fn test_is_cacheable() {
         let cache = TreeCache::new();
 
-        // Cacheable keys: Object, ExtendedAttribute, Keys
+        // Cacheable keys: Object, AllocatedSize, ExtendedAttribute, Keys
         assert!(cache.is_cacheable(&ObjectKey::object(1)));
+        assert!(cache.is_cacheable(&ObjectKey::allocated_size(1)));
         assert!(cache.is_cacheable(&ObjectKey::keys(1)));
         assert!(cache.is_cacheable(&ObjectKey::extended_attribute(1, vec![1, 2, 3])));
 
@@ -278,6 +287,7 @@ mod tests {
             2,
             AttributeId::TEST_ID
         )));
+        assert!(!cache.is_cacheable(&ObjectKey::graveyard_trim_entry(1, 2)));
     }
 
     // Two clients looking for the same key don't interfere with each other. Prevents priority
@@ -287,8 +297,8 @@ mod tests {
         let cache = TreeCache::new();
         let key = ObjectKey::object(1);
         let now = Timestamp::now();
-        let value1 = ObjectValue::file(1, 0, now, now, now, now, None, None);
-        let value2 = ObjectValue::file(2, 0, now, now, now, now, None, None);
+        let value1 = ObjectValue::file(1, now, now, now, now, None, None);
+        let value2 = ObjectValue::file(2, now, now, now, now, None, None);
 
         let placeholder1 = match cache.lookup_or_reserve(&key) {
             ObjectCacheResult::Placeholder(placeholder) => placeholder,
@@ -365,7 +375,7 @@ mod tests {
         let cache = TreeCache::new();
         let key = ObjectKey::object(1);
         let now = Timestamp::now();
-        let value = ObjectValue::file(1, 0, now, now, now, now, None, None);
+        let value = ObjectValue::file(1, now, now, now, now, None, None);
 
         if let ObjectCacheResult::Placeholder(placeholder) = cache.lookup_or_reserve(&key) {
             placeholder.complete(Some(&value));
@@ -384,8 +394,8 @@ mod tests {
         let object_key = ObjectKey::object(1);
         let keys_key = ObjectKey::keys(1);
         let now = Timestamp::now();
-        let object_value1 = ObjectValue::file(1, 0, now, now, now, now, None, None);
-        let object_value2 = ObjectValue::file(2, 0, now, now, now, now, None, None);
+        let object_value1 = ObjectValue::file(1, now, now, now, now, None, None);
+        let object_value2 = ObjectValue::file(2, now, now, now, now, None, None);
         let keys_value = ObjectValue::keys(
             vec![(2, EncryptionKey::FscryptInoLblk32File { key_identifier: [3u8; 16] })].into(),
         );
@@ -416,5 +426,43 @@ mod tests {
         cache.invalidate(&object_key, None);
         assert_matches!(cache.lookup_or_reserve(&object_key), ObjectCacheResult::Placeholder(_));
         assert_matches!(cache.lookup_or_reserve(&keys_key), ObjectCacheResult::Placeholder(_));
+    }
+
+    #[fuchsia::test]
+    async fn test_allocated_size_is_cached_and_evicted_with_object_tombstone() {
+        let cache = TreeCache::new();
+        let obj_key = ObjectKey::object(1);
+        let size_key = ObjectKey::allocated_size(1);
+        let now = Timestamp::now();
+        let obj_val = ObjectValue::file(1, now, now, now, now, None, None);
+        let size_val = ObjectValue::AllocatedSize(4096);
+
+        let populate = || {
+            if let ObjectCacheResult::Placeholder(p) = cache.lookup_or_reserve(&obj_key) {
+                p.complete(Some(&obj_val));
+            } else {
+                panic!("Expected Placeholder for object");
+            }
+            if let ObjectCacheResult::Placeholder(p) = cache.lookup_or_reserve(&size_key) {
+                p.complete(Some(&size_val));
+            } else {
+                panic!("Expected Placeholder for allocated_size");
+            }
+            assert_matches!(
+                cache.lookup_or_reserve(&size_key),
+                ObjectCacheResult::Value(v) if *v == ObjectValue::AllocatedSize(4096)
+            );
+        };
+
+        // Invalidating `ObjectKey::object(1)` with `None` or `ObjectValue::None` also evicts
+        // `ObjectKey::allocated_size(1)`.
+        populate();
+        cache.invalidate(&obj_key, Some(ObjectValue::None));
+        assert_matches!(cache.lookup_or_reserve(&size_key), ObjectCacheResult::Placeholder(_));
+
+        cache.clear();
+        populate();
+        cache.invalidate(&obj_key, None);
+        assert_matches!(cache.lookup_or_reserve(&size_key), ObjectCacheResult::Placeholder(_));
     }
 }

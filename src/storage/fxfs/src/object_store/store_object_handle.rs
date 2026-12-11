@@ -9,7 +9,7 @@ use crate::log::*;
 use crate::lsm_tree::Query;
 use crate::lsm_tree::merge::{Merger, MergerIterator};
 use crate::lsm_tree::types::{ItemRef, LayerIterator};
-use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties};
+use crate::object_handle::{ObjectHandle, ObjectProperties};
 use crate::object_store::allocator::Preallocation;
 use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
 use crate::object_store::extent_record::{
@@ -21,7 +21,7 @@ use crate::object_store::object_record::{
     ObjectKind, ObjectValue, Timestamp,
 };
 use crate::object_store::transaction::{
-    AssocObj, AssociatedObject, LockKey, Mutation, ObjectStoreMutation, Options, ReadGuard,
+    AssocObj, AssociatedObject, LockKey, Mutation, Options, ReadGuard,
     TRANSACTION_MAX_JOURNAL_USAGE, Transaction, lock_keys,
 };
 use crate::object_store::{
@@ -549,15 +549,6 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         self.new_transaction_with_options(attribute_id, self.default_transaction_options()).await
     }
 
-    // If |transaction| has an impending mutation for the underlying object, returns that.
-    // Otherwise, looks up the object from the tree.
-    async fn txn_get_object_mutation(
-        &self,
-        transaction: &Transaction<'_>,
-    ) -> Result<ObjectStoreMutation, Error> {
-        self.store().txn_get_object_mutation(transaction, self.object_id()).await
-    }
-
     // Returns the amount deallocated.
     async fn deallocate_old_extents(
         &self,
@@ -690,34 +681,9 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         allocated: u64,
         deallocated: u64,
     ) -> Result<(), Error> {
-        if allocated == deallocated {
-            return Ok(());
-        }
-        let mut mutation = self.txn_get_object_mutation(transaction).await?;
-        if let ObjectValue::Object { ref mut attributes, .. } = mutation.item.value {
-            let old_attributes = attributes.clone();
-            // The only way for these to fail are if the volume is inconsistent.
-            attributes.allocated_size = attributes
-                .allocated_size
-                .checked_add(allocated)
-                .ok_or_else(|| anyhow!(FxfsError::Inconsistent).context("Allocated size overflow"))?
-                .checked_sub(deallocated)
-                .ok_or_else(|| {
-                    anyhow!(FxfsError::Inconsistent).context("Allocated size underflow")
-                })?;
-
-            self.store().update_quota_usage(
-                transaction,
-                Some(&old_attributes),
-                Some(attributes),
-            )?;
-        } else {
-            // This can occur when the object mutation is created from an object in the tree which
-            // was corrupt.
-            bail!(anyhow!(FxfsError::Inconsistent).context("Unexpected object value"));
-        }
-        transaction.add(self.store().store_object_id, Mutation::ObjectStore(mutation));
-        Ok(())
+        self.store()
+            .update_allocated_size(transaction, self.object_id(), allocated, deallocated)
+            .await
     }
 
     pub async fn update_attributes<'a>(
@@ -856,23 +822,10 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             TrimResult::Incomplete
         );
         if needs_trim {
-            // Add the object to the graveyard in case the following transactions don't get
+            // Add a trim entry in the graveyard in case the following transactions don't get
             // replayed.
-            let graveyard_id = store.graveyard_directory_object_id();
-            assert_ne!(graveyard_id, INVALID_OBJECT_ID);
-            if store
-                .tree
-                .find_value(&ObjectKey::graveyard_entry(graveyard_id, self.object_id()))
-                .await?
-                .is_none()
-            {
-                transaction.add(
-                    store.store_object_id,
-                    Mutation::replace_or_insert_object(
-                        ObjectKey::graveyard_entry(graveyard_id, self.object_id()),
-                        ObjectValue::Trim,
-                    ),
-                );
+            if store.graveyard_trim_entry(self.object_id()).await?.is_none() {
+                store.add_trim_to_graveyard(transaction, self.object_id());
             }
         } else {
             store
@@ -2733,23 +2686,29 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                         creation_time,
                         modification_time,
                         posix_attributes,
-                        allocated_size,
                         access_time,
                         change_time,
                         ..
                     },
-            } => Ok(ObjectProperties {
-                refs,
-                allocated_size,
-                data_attribute_size,
-                creation_time,
-                modification_time,
-                access_time,
-                change_time,
-                sub_dirs: 0,
-                posix_attributes,
-                dir_type: DirType::Normal,
-            }),
+                legacy_allocated_size,
+            } => {
+                let allocated_size = self
+                    .store()
+                    .get_allocated_size(self.object_id(), legacy_allocated_size)
+                    .await?;
+                Ok(ObjectProperties {
+                    refs,
+                    allocated_size,
+                    data_attribute_size,
+                    creation_time,
+                    modification_time,
+                    access_time,
+                    change_time,
+                    sub_dirs: 0,
+                    posix_attributes,
+                    dir_type: DirType::Normal,
+                })
+            }
             _ => bail!(FxfsError::NotFile),
         }
     }

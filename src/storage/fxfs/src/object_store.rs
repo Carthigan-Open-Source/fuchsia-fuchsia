@@ -56,7 +56,7 @@ use crate::object_store::graveyard::Graveyard;
 use crate::object_store::journal::{JournalCheckpoint, JournalCheckpointV32, JournaledTransaction};
 use crate::object_store::transaction::{
     AssocObj, AssociatedObject, LockKey, LockKeys, MutationV57, MutationV59, MutationV61,
-    MutationV62, MutationV63, MutationV65, MutationV66, ObjectMutationIterator,
+    MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, ObjectMutationIterator,
     ObjectStoreMutation, Operation, Options, ReservationOptions, Transaction, WriteGuard,
     lock_keys,
 };
@@ -749,6 +749,22 @@ pub trait ObjectStoreTrait: Send + Sync + 'static {
 
     /// Returns the filesystem that this store belongs to.
     fn filesystem(&self) -> Arc<dyn Filesystem>;
+
+    /// Returns the object's allocated size in bytes, checking `ObjectKey::allocated_size` first
+    /// and falling back to `legacy_allocated_size` when no separate record exists.
+    async fn get_allocated_size(
+        &self,
+        object_id: u64,
+        legacy_allocated_size: u64,
+    ) -> Result<u64, Error> {
+        match self.tree().find_value(&ObjectKey::allocated_size(object_id)).await? {
+            Some(ObjectValue::AllocatedSize(size)) => Ok(size),
+            None => Ok(legacy_allocated_size),
+            Some(_) => {
+                bail!(anyhow!(FxfsError::Inconsistent).context("Unexpected allocated_size value"))
+            }
+        }
+    }
 }
 
 /// An object store supports a file like interface for objects.  Objects are keyed by a 64 bit
@@ -1177,12 +1193,9 @@ impl ObjectStore {
         self.store_info.lock().as_ref().unwrap().graveyard_directory_object_id
     }
 
-    /// Returns the active graveyard entry (`ObjectValue::Some` or `ObjectValue::Trim`) for
-    /// `object_id`, or `None` if this store has no graveyard or the object has no live entry.
-    pub(crate) async fn graveyard_entry(
-        &self,
-        object_id: u64,
-    ) -> Result<Option<ObjectValue>, Error> {
+    /// Returns the active graveyard entry (`ObjectValue::Some` or pre-V68 `ObjectValue::Trim`)
+    /// for `object_id`, or `None` if this store has no graveyard or the object has no live entry.
+    pub async fn graveyard_entry(&self, object_id: u64) -> Result<Option<ObjectValue>, Error> {
         let Some(graveyard_id) = self
             .store_info
             .lock()
@@ -1194,6 +1207,21 @@ impl ObjectStore {
         };
         // `find_value` uses `OptimizedMerge` (Bloom-filtered) and strips `ObjectValue::None`.
         self.tree.find_value(&ObjectKey::graveyard_entry(graveyard_id, object_id)).await
+    }
+
+    /// Returns the active graveyard trim entry (`ObjectValue::Some`) for `object_id`, or `None`
+    /// if this store has no graveyard or the object has no live trim entry.
+    pub async fn graveyard_trim_entry(&self, object_id: u64) -> Result<Option<ObjectValue>, Error> {
+        let Some(graveyard_id) = self
+            .store_info
+            .lock()
+            .as_ref()
+            .map(|info| info.graveyard_directory_object_id)
+            .filter(|&id| id != INVALID_OBJECT_ID)
+        else {
+            return Ok(None);
+        };
+        self.tree.find_value(&ObjectKey::graveyard_trim_entry(graveyard_id, object_id)).await
     }
 
     pub fn internal_directory_object_id(&self) -> u64 {
@@ -1441,7 +1469,6 @@ impl ObjectStore {
                         ObjectKey::object(reserved_object_id.release().get()),
                         ObjectValue::file(
                             1,
-                            0,
                             now.clone(),
                             now.clone(),
                             now.clone(),
@@ -1579,10 +1606,10 @@ impl ObjectStore {
         let mut mutation = self.txn_get_object_mutation(transaction, object_id).await?;
         let refs = if let ObjectValue::Object {
             kind:
-                ObjectKind::File { refs, .. }
+                ObjectKind::File { refs }
                 | ObjectKind::Symlink { refs, .. }
                 | ObjectKind::EncryptedSymlink { refs, .. }
-                | ObjectKind::NonInlineSymlink { refs, .. },
+                | ObjectKind::NonInlineSymlink { refs },
             ..
         } = &mut mutation.item.value
         {
@@ -1717,6 +1744,9 @@ impl ObjectStore {
                     if next.is_none() {
                         if for_tombstone {
                             self.remove_from_graveyard(&mut transaction, object_id);
+                            if self.graveyard_trim_entry(object_id).await?.is_some() {
+                                self.remove_trim_from_graveyard(&mut transaction, object_id);
+                            }
                         } else {
                             self.remove_trim_from_graveyard_if_done(
                                 &mut transaction,
@@ -1860,8 +1890,9 @@ impl ObjectStore {
         Ok(Some((*found_attr_id, size)))
     }
 
-    /// Removes an `ObjectValue::Trim` graveyard entry for `object_id` if no attribute other than
-    /// `trimmed_attribute_id` still has extents past its size.
+    /// Removes the graveyard trim entry (or pre-V68 `ObjectValue::Trim` graveyard entry) for
+    /// `object_id` if no attribute other than `trimmed_attribute_id` still has extents past its
+    /// size.
     ///
     /// The caller must hold `LockKey::object(self.store_object_id(), object_id)` in `transaction`
     /// and have already finished trimming `trimmed_attribute_id` (or added mutations to
@@ -1872,7 +1903,10 @@ impl ObjectStore {
         object_id: u64,
         trimmed_attribute_id: AttributeId,
     ) -> Result<(), Error> {
-        if !matches!(self.graveyard_entry(object_id).await?, Some(ObjectValue::Trim)) {
+        let has_trim_entry = self.graveyard_trim_entry(object_id).await?.is_some();
+        let has_legacy_trim =
+            matches!(self.graveyard_entry(object_id).await?, Some(ObjectValue::Trim));
+        if !has_trim_entry && !has_legacy_trim {
             return Ok(());
         }
 
@@ -1924,7 +1958,12 @@ impl ObjectStore {
             }
         }
 
-        self.remove_from_graveyard(transaction, object_id);
+        if has_trim_entry {
+            self.remove_trim_from_graveyard(transaction, object_id);
+        }
+        if has_legacy_trim {
+            self.remove_from_graveyard(transaction, object_id);
+        }
         Ok(())
     }
 
@@ -2073,11 +2112,19 @@ impl ObjectStore {
         // Deletion marker records *must* be merged so as to consume all other records for the
         // object.
         if finished_tombstone_object {
-            let mutation = self.txn_get_object_mutation(transaction, object_id).await?;
-            let ObjectValue::Object { attributes, .. } = mutation.item.value else {
-                bail!(FxfsError::Inconsistent);
+            let ObjectStoreMutation {
+                item:
+                    Item {
+                        value: ObjectValue::Object { attributes, legacy_allocated_size, .. }, ..
+                    },
+                ..
+            } = self.txn_get_object_mutation(transaction, object_id).await?
+            else {
+                bail!(anyhow!(FxfsError::Inconsistent).context("Expected object value"));
             };
-            self.update_quota_usage(transaction, Some(&attributes), None)?;
+            let allocated_size =
+                self.txn_get_allocated_size(transaction, object_id, legacy_allocated_size).await?;
+            self.update_quota_usage(transaction, Some((&attributes, allocated_size)), None)?;
             transaction.add(
                 self.store_object_id,
                 Mutation::merge_object(ObjectKey::object(object_id), ObjectValue::None),
@@ -2148,7 +2195,6 @@ impl ObjectStore {
                 }
             }
             if deallocated > 0 {
-                let mut mutation = self.txn_get_object_mutation(transaction, object_id).await?;
                 transaction.add(
                     self.store_object_id,
                     Mutation::merge_object(
@@ -2156,19 +2202,7 @@ impl ObjectStore {
                         ObjectValue::deleted_extent(),
                     ),
                 );
-                // Update allocated size.
-                if let ObjectValue::Object { ref mut attributes, .. } = mutation.item.value {
-                    let old_attributes = attributes.clone();
-                    // The only way for these to fail are if the volume is inconsistent.
-                    attributes.allocated_size =
-                        attributes.allocated_size.checked_sub(deallocated).ok_or_else(|| {
-                            anyhow!(FxfsError::Inconsistent).context("Allocated size overflow")
-                        })?;
-                    self.update_quota_usage(transaction, Some(&old_attributes), Some(attributes))?;
-                } else {
-                    bail!(FxfsError::Inconsistent);
-                }
-                transaction.add(self.store_object_id, Mutation::ObjectStore(mutation));
+                self.update_allocated_size(transaction, object_id, 0, deallocated).await?;
             }
         }
         Ok(result)
@@ -3074,30 +3108,91 @@ impl ObjectStore {
     }
 
     // If |transaction| has an impending mutation for the underlying object, returns that.
-    // Otherwise, looks up the object from the tree and returns a suitable mutation for it.  The
-    // mutation is returned here rather than the item because the mutation includes the operation
-    // which has significance: inserting an object implies it's the first of its kind unlike
-    // replacing an object.
+    // Otherwise, looks up the object from the tree and constructs a ReplaceOrInsert mutation.
+    // The mutation is returned rather than immediately added because callers may inspect it
+    // without mutating it.
     async fn txn_get_object_mutation(
         &self,
         transaction: &Transaction<'_>,
         object_id: u64,
     ) -> Result<ObjectStoreMutation, Error> {
-        if let Some(mutation) =
-            transaction.get_object_mutation(self.store_object_id, ObjectKey::object(object_id))
-        {
+        let key = ObjectKey::object(object_id);
+        if let Some(mutation) = transaction.get_object_mutation(self.store_object_id, key.clone()) {
             Ok(mutation.clone())
         } else {
             Ok(ObjectStoreMutation {
-                item: self
-                    .tree
-                    .find(&ObjectKey::object(object_id))
-                    .await?
-                    .ok_or(FxfsError::Inconsistent)
-                    .context("Object id missing")?,
+                item: self.tree.find(&key).await?.ok_or_else(|| {
+                    anyhow!(FxfsError::Inconsistent)
+                        .context("Object id missing or unexpected value")
+                })?,
                 op: Operation::ReplaceOrInsert,
             })
         }
+    }
+
+    async fn txn_get_allocated_size(
+        &self,
+        transaction: &Transaction<'_>,
+        object_id: u64,
+        legacy_allocated_size: u64,
+    ) -> Result<u64, Error> {
+        if let Some(mutation) = transaction
+            .get_object_mutation(self.store_object_id, ObjectKey::allocated_size(object_id))
+        {
+            match mutation.item.value {
+                ObjectValue::AllocatedSize(size) => Ok(size),
+                _ => bail!(
+                    anyhow!(FxfsError::Inconsistent).context("Unexpected allocated_size mutation")
+                ),
+            }
+        } else {
+            self.get_allocated_size(object_id, legacy_allocated_size).await
+        }
+    }
+
+    pub(crate) async fn update_allocated_size(
+        &self,
+        transaction: &mut Transaction<'_>,
+        object_id: u64,
+        allocated: u64,
+        deallocated: u64,
+    ) -> Result<(), Error> {
+        if allocated == deallocated {
+            return Ok(());
+        }
+        let allocated_i64 = i64::try_from(allocated).map_err(|_| FxfsError::TooBig)?;
+        let deallocated_i64 = i64::try_from(deallocated).map_err(|_| FxfsError::TooBig)?;
+        let delta = allocated_i64 - deallocated_i64;
+        // TODO(https://fxbug.dev/562121082): Revisit remote-volume quota accounting
+        // (project_id / PosixOwner) when chown or quota reassignment can race with concurrent
+        // dirty writeback.
+        let ObjectStoreMutation {
+            item: Item { value: ObjectValue::Object { attributes, legacy_allocated_size, .. }, .. },
+            ..
+        } = self.txn_get_object_mutation(transaction, object_id).await?
+        else {
+            bail!(anyhow!(FxfsError::Inconsistent).context("Expected object value"));
+        };
+        let current_allocated_size =
+            self.txn_get_allocated_size(transaction, object_id, legacy_allocated_size).await?;
+        let new_allocated_size =
+            current_allocated_size.checked_add_signed(delta).ok_or_else(|| {
+                anyhow!(FxfsError::Inconsistent).context("Allocated size overflow/underflow")
+            })?;
+        // Keep `allocated_size <= i64::MAX` so `update_quota_usage` (used during object deletion
+        // and project-ID reassignment) cannot fail with `FxfsError::TooBig`.
+        let _ = i64::try_from(new_allocated_size).map_err(|_| FxfsError::TooBig)?;
+        transaction.add(
+            self.store_object_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::allocated_size(object_id),
+                ObjectValue::AllocatedSize(new_allocated_size),
+            ),
+        );
+        if let Some(usage_key) = attributes.project_id.map(ObjectKeyData::project_usage) {
+            self.reconcile_quota(transaction, Some(usage_key.clone()), Some(usage_key), 0, delta);
+        }
+        Ok(())
     }
 
     /// Like txn_get_object_mutation but with expanded visibility.
@@ -3168,23 +3263,41 @@ impl ObjectStore {
         );
     }
 
-    /// Removes the specified object from the graveyard.  NB: Care should be taken when calling
-    /// this because graveyard entries are used for purging deleted files *and* for trimming
-    /// extents.  For example, consider the following sequence:
-    ///
-    ///     1. Add Trim graveyard entry.
-    ///     2. Replace with Some graveyard entry (see above).
-    ///     3. Remove graveyard entry.
-    ///
-    /// If the desire in #3 is just to cancel the effect of the Some entry, then #3 should
-    /// actually be:
-    ///
-    ///     3. Replace with Trim graveyard entry.
+    /// Removes the specified object from the graveyard. Trim tracking is stored separately under
+    /// `ObjectKeyData::GraveyardTrimEntry` (or, for pre-V68 images, `ObjectValue::Trim`).
     pub fn remove_from_graveyard(&self, transaction: &mut Transaction<'_>, object_id: u64) {
         transaction.add(
             self.store_object_id,
             Mutation::replace_or_insert_object(
                 ObjectKey::graveyard_entry(self.graveyard_directory_object_id(), object_id),
+                ObjectValue::None,
+            ),
+        );
+    }
+
+    /// Adds a trim entry for `object_id` to the graveyard.
+    pub(crate) fn add_trim_to_graveyard(&self, transaction: &mut Transaction<'_>, object_id: u64) {
+        let graveyard_id = self.graveyard_directory_object_id();
+        assert_ne!(graveyard_id, INVALID_OBJECT_ID);
+        transaction.add(
+            self.store_object_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_trim_entry(graveyard_id, object_id),
+                ObjectValue::Some,
+            ),
+        );
+    }
+
+    /// Removes the graveyard trim entry for `object_id`.
+    pub(crate) fn remove_trim_from_graveyard(
+        &self,
+        transaction: &mut Transaction<'_>,
+        object_id: u64,
+    ) {
+        transaction.add(
+            self.store_object_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_trim_entry(self.graveyard_directory_object_id(), object_id),
                 ObjectValue::None,
             ),
         );
@@ -3319,22 +3432,22 @@ impl ObjectStore {
     pub(crate) fn update_quota_usage(
         &self,
         transaction: &mut Transaction<'_>,
-        old: Option<&ObjectAttributes>,
-        new: Option<&ObjectAttributes>,
+        old: Option<(&ObjectAttributes, u64)>,
+        new: Option<(&ObjectAttributes, u64)>,
     ) -> Result<(), Error> {
         let old_bytes = old
-            .map(|attributes| i64::try_from(attributes.allocated_size))
+            .map(|(_, allocated_size)| i64::try_from(allocated_size))
             .transpose()
             .map_err(|_| FxfsError::TooBig)?;
         let new_bytes = new
-            .map(|attributes| i64::try_from(attributes.allocated_size))
+            .map(|(_, allocated_size)| i64::try_from(allocated_size))
             .transpose()
             .map_err(|_| FxfsError::TooBig)?;
 
         self.reconcile_quota(
             transaction,
-            old.and_then(|attributes| attributes.project_id).map(ObjectKeyData::project_usage),
-            new.and_then(|attributes| attributes.project_id).map(ObjectKeyData::project_usage),
+            old.and_then(|(attributes, _)| attributes.project_id).map(ObjectKeyData::project_usage),
+            new.and_then(|(attributes, _)| attributes.project_id).map(ObjectKeyData::project_usage),
             old_bytes.unwrap_or(0),
             new_bytes.unwrap_or(0),
         );
@@ -3450,62 +3563,72 @@ impl ObjectStore {
             }
         }
         let mut mutation = self.txn_get_object_mutation(transaction, object_id).await?;
-        if let ObjectValue::Object { ref kind, ref mut attributes } = mutation.item.value {
-            if matches!(kind, ObjectKind::Graveyard) {
-                bail!(FxfsError::Inconsistent);
-            }
-            let old_attributes = attributes.clone();
-            if let Some(time) = change_time {
-                attributes.change_time = time;
-            }
-            if let Some(project_id) = project_id {
-                attributes.project_id = project_id;
-            }
-            if let Some(node_attributes) = node_attributes {
-                if let Some(time) = node_attributes.creation_time {
-                    attributes.creation_time = Timestamp::from_nanos(time);
-                }
-                if let Some(time) = node_attributes.modification_time {
-                    attributes.modification_time = Timestamp::from_nanos(time);
-                }
-                if let Some(time) = node_attributes.access_time {
-                    attributes.access_time = Timestamp::from_nanos(time);
-                }
-                if node_attributes.mode.is_some()
-                    || node_attributes.uid.is_some()
-                    || node_attributes.gid.is_some()
-                    || node_attributes.rdev.is_some()
-                {
-                    if let Some(a) = &mut attributes.posix_attributes {
-                        if let Some(mode) = node_attributes.mode {
-                            a.mode = mode;
-                        }
-                        if let Some(uid) = node_attributes.uid {
-                            a.uid = uid;
-                        }
-                        if let Some(gid) = node_attributes.gid {
-                            a.gid = gid;
-                        }
-                        if let Some(rdev) = node_attributes.rdev {
-                            a.rdev = rdev;
-                        }
-                    } else {
-                        attributes.posix_attributes = Some(PosixAttributes {
-                            mode: node_attributes.mode.unwrap_or_default(),
-                            uid: node_attributes.uid.unwrap_or_default(),
-                            gid: node_attributes.gid.unwrap_or_default(),
-                            rdev: node_attributes.rdev.unwrap_or_default(),
-                        });
-                    }
-                }
-            }
-            self.update_quota_usage(transaction, Some(&old_attributes), Some(attributes))?;
-        } else {
+        let ObjectValue::Object { kind, attributes, legacy_allocated_size } =
+            &mut mutation.item.value
+        else {
             bail!(
                 anyhow!(FxfsError::Inconsistent)
                     .context("ObjectStore.update_attributes_internal: Expected object value")
             );
         };
+        if matches!(kind, ObjectKind::Graveyard) {
+            bail!(FxfsError::Inconsistent);
+        }
+        let old_attributes =
+            project_id.is_some_and(|p| p != attributes.project_id).then(|| attributes.clone());
+        if let Some(time) = change_time {
+            attributes.change_time = time;
+        }
+        if let Some(project_id) = project_id {
+            attributes.project_id = project_id;
+        }
+        if let Some(node_attributes) = node_attributes {
+            if let Some(time) = node_attributes.creation_time {
+                attributes.creation_time = Timestamp::from_nanos(time);
+            }
+            if let Some(time) = node_attributes.modification_time {
+                attributes.modification_time = Timestamp::from_nanos(time);
+            }
+            if let Some(time) = node_attributes.access_time {
+                attributes.access_time = Timestamp::from_nanos(time);
+            }
+            if node_attributes.mode.is_some()
+                || node_attributes.uid.is_some()
+                || node_attributes.gid.is_some()
+                || node_attributes.rdev.is_some()
+            {
+                if let Some(a) = &mut attributes.posix_attributes {
+                    if let Some(mode) = node_attributes.mode {
+                        a.mode = mode;
+                    }
+                    if let Some(uid) = node_attributes.uid {
+                        a.uid = uid;
+                    }
+                    if let Some(gid) = node_attributes.gid {
+                        a.gid = gid;
+                    }
+                    if let Some(rdev) = node_attributes.rdev {
+                        a.rdev = rdev;
+                    }
+                } else {
+                    attributes.posix_attributes = Some(PosixAttributes {
+                        mode: node_attributes.mode.unwrap_or_default(),
+                        uid: node_attributes.uid.unwrap_or_default(),
+                        gid: node_attributes.gid.unwrap_or_default(),
+                        rdev: node_attributes.rdev.unwrap_or_default(),
+                    });
+                }
+            }
+        }
+        if let Some(old_attributes) = old_attributes {
+            let allocated_size =
+                self.txn_get_allocated_size(transaction, object_id, *legacy_allocated_size).await?;
+            self.update_quota_usage(
+                transaction,
+                Some((&old_attributes, allocated_size)),
+                Some((attributes, allocated_size)),
+            )?;
+        }
         transaction.add(self.store_object_id(), Mutation::ObjectStore(mutation));
         Ok(())
     }
@@ -3703,6 +3826,7 @@ impl JournalingObject for ObjectStore {
                                 item.key.data,
                                 ObjectKeyData::GraveyardEntry { .. }
                                     | ObjectKeyData::GraveyardAttributeEntry { .. }
+                                    | ObjectKeyData::GraveyardTrimEntry { .. }
                             )
                         {
                             if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
@@ -3723,6 +3847,7 @@ impl JournalingObject for ObjectStore {
                                 item.key.data,
                                 ObjectKeyData::GraveyardEntry { .. }
                                     | ObjectKeyData::GraveyardAttributeEntry { .. }
+                                    | ObjectKeyData::GraveyardTrimEntry { .. }
                             )
                         {
                             if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
@@ -3753,6 +3878,7 @@ impl JournalingObject for ObjectStore {
                                 item.key.data,
                                 ObjectKeyData::GraveyardEntry { .. }
                                     | ObjectKeyData::GraveyardAttributeEntry { .. }
+                                    | ObjectKeyData::GraveyardTrimEntry { .. }
                             )
                         {
                             if matches!(item.value, ObjectValue::Some | ObjectValue::Trim) {
@@ -3915,7 +4041,7 @@ impl JournalingObject for ObjectStore {
 
 /// The plaintext serialization of the mutations for a transaction that are encrypted then wrapped
 /// in `Mutation::EncryptedObjectStore`.
-pub type EncryptedTransaction = EncryptedTransactionV66;
+pub type EncryptedTransaction = EncryptedTransactionV68;
 
 static_assertions::const_assert!(EncryptedTransaction::MAX_CHUNK_SIZE % 16 == 0);
 impl EncryptedTransaction {
@@ -3965,6 +4091,28 @@ impl EncryptedTransaction {
 // wrapped in Mutation and the version associated with it will come from some parent type above
 // Mutation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct EncryptedTransactionV68(pub Vec<MutationV68>);
+
+impl TypeFingerprint for EncryptedTransactionV68 {
+    fn fingerprint() -> String {
+        format!(
+            "struct{{MAX_CHUNK_SIZE: {}, {}}}",
+            // The MAX_CHUNK_SIZE is an important part of the format.
+            Self::MAX_CHUNK_SIZE,
+            Vec::<MutationV68>::fingerprint()
+        )
+    }
+}
+
+impl Versioned for EncryptedTransactionV68 {
+    // This can serialize much larger sizes. They will be broken up before being wrapped in
+    // EncryptedObjectStore.
+    fn max_serialized_size() -> Option<u64> {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncryptedTransactionV66(pub Vec<MutationV66>);
 
 impl TypeFingerprint for EncryptedTransactionV66 {
@@ -3972,17 +4120,21 @@ impl TypeFingerprint for EncryptedTransactionV66 {
         format!(
             "struct{{MAX_CHUNK_SIZE: {}, {}}}",
             // The MAX_CHUNK_SIZE is an important part of the format.
-            Self::MAX_CHUNK_SIZE,
+            EncryptedTransaction::MAX_CHUNK_SIZE,
             Vec::<MutationV66>::fingerprint()
         )
     }
 }
 
 impl Versioned for EncryptedTransactionV66 {
-    // This can serialize much larger sizes. They will be broken up before being wrapped in
-    // EncryptedObjectStore.
     fn max_serialized_size() -> Option<u64> {
         None
+    }
+}
+
+impl From<EncryptedTransactionV66> for EncryptedTransactionV68 {
+    fn from(old: EncryptedTransactionV66) -> Self {
+        Self(old.0.into_iter().map(Into::into).collect())
     }
 }
 
@@ -4230,14 +4382,14 @@ mod tests {
         AttributeId, DirectWriter, EncryptedMutations, FsverityMetadata, HandleOptions,
         LastObjectId, LastObjectIdInfo, LockKey, LockState, MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS,
         MAX_FAST_LOW_32_BIT_ID_ATTEMPTS, MAX_STORE_INFO_SERIALIZED_SIZE, Mutation,
-        NewChildStoreOptions, OBJECT_ID_HI_MASK, ObjectEncryptionOptions, ObjectStore, ProjectId,
-        RootDigest, StoreInfo, StoreOptions, VOLUME_DATA_KEY_ID,
+        NewChildStoreOptions, OBJECT_ID_HI_MASK, ObjectEncryptionOptions, ObjectStore,
+        ObjectStoreTrait, ProjectId, RootDigest, StoreInfo, StoreOptions, VOLUME_DATA_KEY_ID,
     };
     use crate::drop_event::DropEvent;
     use crate::errors::FxfsError;
     use crate::filesystem::{
         FlushReason, ForceMajor, FxFilesystem, FxFilesystemBuilder, MAX_IN_FLIGHT_TRANSACTIONS,
-        OpenFxFilesystem,
+        OpenFxFilesystem, SyncOptions,
     };
     use crate::fsck::{fsck, fsck_volume};
     use crate::hooks::{Hooks, HooksHandle};
@@ -4251,13 +4403,17 @@ mod tests {
     use crate::object_store::directory::{Directory, replace_child};
     use crate::object_store::journal::{JournalCheckpoint, JournalOptions};
     use crate::object_store::object_record::{
-        AttributeKey, BytesAndNodes, ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKind,
-        ObjectValue, Timestamp,
+        AttributeKey, BytesAndNodes, DirTypeV54, EncryptionKeyV56, EncryptionKeysV56,
+        ObjectAttributes, ObjectAttributesV49, ObjectDescriptor, ObjectItemV56, ObjectKey,
+        ObjectKeyData, ObjectKeyDataV54, ObjectKeyV54, ObjectKind, ObjectKindV54, ObjectValue,
+        ObjectValueV56, ObjectValueV65, ObjectValueV66, Timestamp,
     };
     use crate::object_store::store_object_handle::{
         MAX_INLINE_XATTR_SIZE, SetExtendedAttributeMode,
     };
-    use crate::object_store::transaction::{Options, lock_keys};
+    use crate::object_store::transaction::{
+        MutationV56, ObjectStoreMutationV56, Options, lock_keys,
+    };
     use crate::object_store::volume::root_volume;
     use crate::serialized_types::{
         DEFAULT_MAX_SERIALIZED_RECORD_SIZE, Version, Versioned, VersionedLatest,
@@ -6265,7 +6421,7 @@ mod tests {
                 store.store_object_id(),
                 Mutation::insert_object(
                     ObjectKey::object(explicit_id),
-                    ObjectValue::file(1, 0, now, now, now, now, None, None),
+                    ObjectValue::file(1, now, now, now, now, None, None),
                 ),
             );
             transaction.commit().await.expect("commit failed");
@@ -6303,7 +6459,7 @@ mod tests {
             store.store_object_id(),
             Mutation::insert_object(
                 ObjectKey::object(dropped_id),
-                ObjectValue::file(1, 0, now, now, now, now, None, None),
+                ObjectValue::file(1, now, now, now, now, None, None),
             ),
         );
         transaction.commit().await.expect("commit failed");
@@ -7605,9 +7761,78 @@ mod tests {
             let oid = old_file.object_id();
 
             let mutations = transaction.take_mutations();
+            let convert_kind = |kind: ObjectKind| -> ObjectKindV54 {
+                match kind {
+                    ObjectKind::File { refs } => ObjectKindV54::File { refs },
+                    ObjectKind::Directory { sub_dirs, dir_type: super::DirType::Normal } => {
+                        ObjectKindV54::Directory { sub_dirs, dir_type: DirTypeV54::Normal }
+                    }
+                    other => panic!("Unexpected ObjectKind in test: {other:?}"),
+                }
+            };
+            let to_v49_attrs = |attrs: ObjectAttributes, allocated_size| -> ObjectAttributesV49 {
+                ObjectAttributesV49 {
+                    creation_time: attrs.creation_time,
+                    modification_time: attrs.modification_time,
+                    project_id: attrs.project_id,
+                    posix_attributes: attrs.posix_attributes,
+                    allocated_size,
+                    access_time: attrs.access_time,
+                    change_time: attrs.change_time,
+                }
+            };
             let mut old_data = Vec::new();
             for item in &mutations {
-                item.mutation.serialize_into(&mut old_data).expect("serialize failed");
+                let Mutation::ObjectStore(osm) = &item.mutation else {
+                    panic!("Unexpected mutation in test: {:?}", item.mutation);
+                };
+                let key_v54 = ObjectKeyV54 {
+                    object_id: osm.item.key.object_id,
+                    data: match &osm.item.key.data {
+                        ObjectKeyData::Object => ObjectKeyDataV54::Object,
+                        ObjectKeyData::Keys => ObjectKeyDataV54::Keys,
+                        ObjectKeyData::Attribute(id, k) => {
+                            ObjectKeyDataV54::Attribute(*id, k.clone())
+                        }
+                        ObjectKeyData::Child { name } => {
+                            ObjectKeyDataV54::Child { name: name.clone() }
+                        }
+                        other => panic!("Unexpected ObjectKeyData in test: {other:?}"),
+                    },
+                };
+                let value_v56 = match &osm.item.value {
+                    ObjectValue::Object { kind, attributes, legacy_allocated_size } => {
+                        ObjectValueV56::Object {
+                            kind: convert_kind(kind.clone()),
+                            attributes: to_v49_attrs(attributes.clone(), *legacy_allocated_size),
+                        }
+                    }
+                    ObjectValue::Keys(keys) => {
+                        let keys_v56 = keys
+                            .iter()
+                            .map(|(id, k)| {
+                                let EncryptionKey::Fxfs(fxfs_key) = k else {
+                                    panic!("Unexpected EncryptionKey in test: {k:?}");
+                                };
+                                (*id, EncryptionKeyV56::Fxfs(fxfs_key.clone()))
+                            })
+                            .collect();
+                        ObjectValueV56::Keys(EncryptionKeysV56::new(keys_v56))
+                    }
+                    ObjectValue::Attribute { size, has_overwrite_extents } => {
+                        ObjectValueV56::Attribute {
+                            size: *size,
+                            has_overwrite_extents: *has_overwrite_extents,
+                        }
+                    }
+                    ObjectValue::Child(c) => ObjectValueV56::Child(c.clone()),
+                    other => panic!("Unexpected ObjectValue in test: {other:?}"),
+                };
+                let mutation_v56 = MutationV56::ObjectStore(ObjectStoreMutationV56 {
+                    item: ObjectItemV56 { key: key_v54, value: value_v56 },
+                    op: osm.op.clone(),
+                });
+                mutation_v56.serialize_into(&mut old_data).expect("serialize failed");
             }
 
             let mut stream_cipher = StreamCipher::new(&unwrapped_key, 0);
@@ -7994,7 +8219,6 @@ mod tests {
 
         let base_attr = ObjectAttributes {
             project_id: None,
-            allocated_size: 0,
             creation_time: Timestamp::zero(),
             modification_time: Timestamp::zero(),
             access_time: Timestamp::zero(),
@@ -8009,9 +8233,9 @@ mod tests {
                 .await
                 .expect("new_transaction failed");
             store.update_quota_usage(&mut transaction, None, None).expect("update_quota_usage");
-            let attr = ObjectAttributes { project_id: Some(p1), allocated_size: 100, ..base_attr };
+            let attr = ObjectAttributes { project_id: Some(p1), ..base_attr };
             store
-                .update_quota_usage(&mut transaction, Some(&attr), Some(&attr))
+                .update_quota_usage(&mut transaction, Some((&attr, 100)), Some((&attr, 100)))
                 .expect("update_quota_usage");
             assert!(transaction.mutations().is_empty());
         }
@@ -8022,10 +8246,9 @@ mod tests {
                 .new_transaction(lock_keys![], Options::default())
                 .await
                 .expect("new_transaction failed");
-            let new_attr =
-                ObjectAttributes { project_id: Some(p1), allocated_size: 500, ..base_attr };
+            let new_attr = ObjectAttributes { project_id: Some(p1), ..base_attr };
             store
-                .update_quota_usage(&mut transaction, None, Some(&new_attr))
+                .update_quota_usage(&mut transaction, None, Some((&new_attr, 500)))
                 .expect("update_quota_usage");
             assert_eq!(
                 transaction
@@ -8043,10 +8266,9 @@ mod tests {
                 .new_transaction(lock_keys![], Options::default())
                 .await
                 .expect("new_transaction failed");
-            let old_attr =
-                ObjectAttributes { project_id: Some(p1), allocated_size: 500, ..base_attr };
+            let old_attr = ObjectAttributes { project_id: Some(p1), ..base_attr };
             store
-                .update_quota_usage(&mut transaction, Some(&old_attr), None)
+                .update_quota_usage(&mut transaction, Some((&old_attr, 500)), None)
                 .expect("update_quota_usage");
             assert_eq!(
                 transaction
@@ -8064,12 +8286,14 @@ mod tests {
                 .new_transaction(lock_keys![], Options::default())
                 .await
                 .expect("new_transaction failed");
-            let old_attr =
-                ObjectAttributes { project_id: Some(p1), allocated_size: 500, ..base_attr };
-            let new_attr =
-                ObjectAttributes { project_id: Some(p1), allocated_size: 800, ..base_attr };
+            let old_attr = ObjectAttributes { project_id: Some(p1), ..base_attr };
+            let new_attr = ObjectAttributes { project_id: Some(p1), ..base_attr };
             store
-                .update_quota_usage(&mut transaction, Some(&old_attr), Some(&new_attr))
+                .update_quota_usage(
+                    &mut transaction,
+                    Some((&old_attr, 500)),
+                    Some((&new_attr, 800)),
+                )
                 .expect("update_quota_usage");
             assert_eq!(
                 transaction
@@ -8087,12 +8311,14 @@ mod tests {
                 .new_transaction(lock_keys![], Options::default())
                 .await
                 .expect("new_transaction failed");
-            let old_attr =
-                ObjectAttributes { project_id: Some(p1), allocated_size: 500, ..base_attr };
-            let new_attr =
-                ObjectAttributes { project_id: Some(p2), allocated_size: 500, ..base_attr };
+            let old_attr = ObjectAttributes { project_id: Some(p1), ..base_attr };
+            let new_attr = ObjectAttributes { project_id: Some(p2), ..base_attr };
             store
-                .update_quota_usage(&mut transaction, Some(&old_attr), Some(&new_attr))
+                .update_quota_usage(
+                    &mut transaction,
+                    Some((&old_attr, 500)),
+                    Some((&new_attr, 500)),
+                )
                 .expect("update_quota_usage");
             assert_eq!(
                 transaction
@@ -8118,13 +8344,13 @@ mod tests {
                 .new_transaction(lock_keys![], Options::default())
                 .await
                 .expect("new_transaction failed");
-            let too_big_attr = ObjectAttributes {
-                project_id: Some(p1),
-                allocated_size: (i64::MAX as u64) + 1,
-                ..base_attr
-            };
+            let too_big_attr = ObjectAttributes { project_id: Some(p1), ..base_attr };
             assert_matches!(
-                store.update_quota_usage(&mut transaction, None, Some(&too_big_attr)),
+                store.update_quota_usage(
+                    &mut transaction,
+                    None,
+                    Some((&too_big_attr, (i64::MAX as u64) + 1))
+                ),
                 Err(e) if e.root_cause().downcast_ref::<FxfsError>() == Some(&FxfsError::TooBig)
             );
         }
@@ -8562,6 +8788,7 @@ mod tests {
                     ObjectValue::Object {
                         kind: ObjectKind::File { refs: 1 },
                         attributes: ObjectAttributes::default(),
+                        legacy_allocated_size: 0,
                     },
                 ),
             );
@@ -8616,5 +8843,213 @@ mod tests {
         fsck(fs.clone()).await.expect("fsck failed");
         drop(root_vol);
         fs.close().await.unwrap();
+    }
+
+    #[test]
+    fn test_legacy_object_migration_preserves_allocated_size() {
+        let attrs_v49 = ObjectAttributesV49 {
+            creation_time: Timestamp::from_nanos(100),
+            modification_time: Timestamp::from_nanos(200),
+            project_id: Some(ProjectId::new(7).unwrap()),
+            posix_attributes: None,
+            allocated_size: 16384,
+            access_time: Timestamp::from_nanos(300),
+            change_time: Timestamp::from_nanos(400),
+        };
+        let v65 = ObjectValueV65::Object {
+            kind: ObjectKind::File { refs: 3 },
+            attributes: attrs_v49.clone(),
+        };
+        let v66: ObjectValueV66 = v65.into();
+        let v67: ObjectValue = v66.into();
+        assert_eq!(
+            v67,
+            ObjectValue::Object {
+                kind: ObjectKind::File { refs: 3 },
+                attributes: ObjectAttributes {
+                    creation_time: attrs_v49.creation_time,
+                    modification_time: attrs_v49.modification_time,
+                    project_id: attrs_v49.project_id,
+                    posix_attributes: attrs_v49.posix_attributes,
+                    access_time: attrs_v49.access_time,
+                    change_time: attrs_v49.change_time,
+                },
+                legacy_allocated_size: 16384,
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_allocated_size_split_across_layers_and_major_compaction() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume("test", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
+        let store_id = store.store_object_id();
+        let root_dir_id = store.root_directory_object_id();
+        let root_dir = Directory::open(&store, root_dir_id).await.unwrap();
+        let p1 = ProjectId::new(11).unwrap();
+        let p2 = ProjectId::new(12).unwrap();
+
+        let (object_id, legacy_id) = {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir_id)],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let file = root_dir.create_child_file(&mut txn, "f").await.unwrap();
+            let legacy_file = root_dir.create_child_file(&mut txn, "legacy").await.unwrap();
+            let mut legacy_mutation = txn
+                .get_object_mutation(store_id, ObjectKey::object(legacy_file.object_id()))
+                .unwrap()
+                .clone();
+            if let ObjectValue::Object { legacy_allocated_size, .. } =
+                &mut legacy_mutation.item.value
+            {
+                *legacy_allocated_size = 4096;
+            } else {
+                panic!("Unexpected object value");
+            }
+            txn.add(store_id, Mutation::ObjectStore(legacy_mutation));
+            txn.commit().await.unwrap();
+            (file.object_id(), legacy_file.object_id())
+        };
+        assert_eq!(store.get_allocated_size(legacy_id, 4096).await.unwrap(), 4096);
+        // Warm `TreeCache` with the pre-split `Object` record to verify major compaction clears
+        // stale `legacy_allocated_size` entries from the cache.
+        assert_matches!(
+            store.tree().find_value(&ObjectKey::object(legacy_id)).await.unwrap().unwrap(),
+            ObjectValue::Object { legacy_allocated_size: 4096, .. }
+        );
+        store.flush_with_reason(FlushReason::Journal(ForceMajor::True)).await.unwrap();
+        // Major compaction splits `legacy_allocated_size` into an explicit `AllocatedSize` key.
+        assert_matches!(
+            store.tree().find_value(&ObjectKey::object(legacy_id)).await.unwrap().unwrap(),
+            ObjectValue::Object { legacy_allocated_size: 0, .. }
+        );
+        assert_eq!(
+            store.tree().find_value(&ObjectKey::allocated_size(legacy_id)).await.unwrap(),
+            Some(ObjectValue::AllocatedSize(4096))
+        );
+        // Set `legacy_id` back to 0 allocated size (0 extents) so fsck passes below.
+        {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, legacy_id)],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            store.update_allocated_size(&mut txn, legacy_id, 0, 4096).await.unwrap();
+            txn.commit().await.unwrap();
+        }
+        assert_eq!(
+            store.tree().find_value(&ObjectKey::allocated_size(legacy_id)).await.unwrap(),
+            Some(ObjectValue::AllocatedSize(0))
+        );
+        assert_eq!(store.get_allocated_size(legacy_id, 9999).await.unwrap(), 0);
+
+        // Write 8192 bytes: creates `ObjectKey::allocated_size` without rewriting `Object`.
+        let handle =
+            ObjectStore::open_object(&store, object_id, HandleOptions::default()).await.unwrap();
+        {
+            let mut buf = handle.allocate_buffer(8192).await;
+            buf.as_mut_ptr_slice().fill(0xab);
+            handle.write_or_append(Some(0), buf.as_ref()).await.unwrap();
+        }
+        assert_eq!(store.get_allocated_size(object_id, 0).await.unwrap(), 8192);
+        assert_eq!(handle.get_properties().await.unwrap().allocated_size, 8192);
+
+        // Assign `p1`, update `mtime`, truncate to 4096, and reassign `p1 -> p2`.
+        let new_mtime = Timestamp::from_nanos(999_999);
+        {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store_id, object_id),
+                        LockKey::ProjectId { store_object_id: store_id, project_id: p1 },
+                    ],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let attrs = fidl_fuchsia_io::MutableNodeAttributes {
+                modification_time: Some(new_mtime.as_nanos()),
+                ..Default::default()
+            };
+            store
+                .update_attributes_internal(&mut txn, object_id, Some(&attrs), None, Some(Some(p1)))
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+        }
+        handle.truncate(4096).await.unwrap();
+        {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store_id, object_id),
+                        LockKey::ProjectId { store_object_id: store_id, project_id: p1 },
+                        LockKey::ProjectId { store_object_id: store_id, project_id: p2 },
+                    ],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            store
+                .update_attributes_internal(&mut txn, object_id, None, None, Some(Some(p2)))
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+        }
+
+        // `ObjectKey::allocated_size` (4096 after `truncate(4096)`) overrides any non-zero
+        // `legacy_allocated_size` passed from `ObjectValue::Object`.
+        assert_eq!(handle.get_properties().await.unwrap().allocated_size, 4096);
+        assert_eq!(store.get_allocated_size(object_id, 9999).await.unwrap(), 4096);
+        assert_eq!(
+            store.tree().find_value(&ObjectKey::project_usage(root_dir_id, p1)).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.tree().find_value(&ObjectKey::project_usage(root_dir_id, p2)).await.unwrap(),
+            Some(ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 4096, nodes: 1 }))
+        );
+
+        // Journal replay preserves both `Object` attributes and separate `AllocatedSize`.
+        drop(handle);
+        drop(root_dir);
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() }).await.unwrap();
+        let snapshot = fs.device().snapshot().unwrap();
+        drop(store);
+        drop(root_vol);
+        fs.close().await.unwrap();
+
+        let replayed = FxFilesystem::open(snapshot).await.expect("replay open failed");
+        let replayed_vol = root_volume(replayed.clone()).await.unwrap();
+        let replayed_store = replayed_vol.volume("test", StoreOptions::default()).await.unwrap();
+        assert_matches!(
+            replayed_store.tree().find_value(&ObjectKey::object(object_id)).await.unwrap().unwrap(),
+            ObjectValue::Object {
+                attributes: ObjectAttributes { modification_time, project_id, .. },
+                legacy_allocated_size: 0,
+                ..
+            } if modification_time == new_mtime && project_id == Some(p2)
+        );
+        assert_eq!(
+            replayed_store.tree().find_value(&ObjectKey::allocated_size(object_id)).await.unwrap(),
+            Some(ObjectValue::AllocatedSize(4096))
+        );
+        assert_eq!(replayed_store.get_allocated_size(object_id, 9999).await.unwrap(), 4096);
+        fsck_volume(&replayed, store_id, None).await.unwrap();
+        fsck(replayed.clone()).await.unwrap();
+        drop(replayed_store);
+        drop(replayed_vol);
+        replayed.close().await.unwrap();
     }
 }

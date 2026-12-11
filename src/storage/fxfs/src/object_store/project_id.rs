@@ -93,7 +93,7 @@ impl ObjectStore {
             .await?
             .ok_or(FxfsError::NotFound)?
         {
-            ObjectValue::Object { kind, attributes } => (kind, attributes),
+            ObjectValue::Object { kind, attributes, .. } => (kind, attributes),
             _ => return Err(FxfsError::Inconsistent.into()),
         };
 

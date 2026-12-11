@@ -2016,6 +2016,7 @@ mod tests {
                 ObjectValue::Object {
                     kind: ObjectKind::File { refs: 1 },
                     attributes: ObjectAttributes::default(),
+                    legacy_allocated_size: 0,
                 },
             ),
         );

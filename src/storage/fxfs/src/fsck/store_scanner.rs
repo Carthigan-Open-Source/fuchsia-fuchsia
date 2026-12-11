@@ -9,13 +9,13 @@ use crate::lsm_tree::types::{Item, ItemRef, LayerIterator};
 use crate::object_handle::INVALID_OBJECT_ID;
 use crate::object_store::allocator::{self, AllocatorKey, AllocatorValue};
 use crate::object_store::directory::decrypt_filename;
-use crate::object_store::graveyard::Graveyard;
+use crate::object_store::graveyard::{Graveyard, GraveyardEntryKind};
 use crate::object_store::object_record::EncryptedCasefoldChild;
 use crate::object_store::{
     AttributeId, AttributeKey, BytesAndNodes, ChildValue, DirType, ExtendedAttributeValue, Extent,
     ExtentMode, ExtentValue, FSCRYPT_KEY_ID, FsverityMetadata, MAX_INLINE_SYMLINK_SIZE,
-    ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore,
-    ObjectValue, ProjectId, ProjectProperty, RootDigest, VOLUME_DATA_KEY_ID,
+    ObjectDescriptor, ObjectKey, ObjectKeyData, ObjectKind, ObjectStore, ObjectValue, ProjectId,
+    ProjectProperty, RootDigest, VOLUME_DATA_KEY_ID,
 };
 use crate::range::RangeExt;
 use anyhow::{Error, bail};
@@ -52,6 +52,8 @@ struct ScannedAttributes {
     tombstoned_attributes: Vec<AttributeId>,
     // The object's allocated size, according to its metadata.
     stored_allocated_size: u64,
+    // The project ID assigned to this object, if any.
+    project_id: Option<ProjectId>,
     // The allocated size of the object (computed by summing up the extents for the file).
     observed_allocated_size: u64,
     // The object is in the graveyard which means extents beyond the end of the file are allowed.
@@ -334,15 +336,6 @@ impl<'a> ScannedStore<'a> {
         }
     }
 
-    /// Tracks quota usage (project ID, and in the future user/group) for an object.
-    fn track_quota_usage(&mut self, object_id: u64, attributes: &ObjectAttributes) {
-        if let Some(project_id) = attributes.project_id {
-            self.project_usages.add_node(project_id, object_id, attributes.allocated_size);
-        }
-
-        // TODO(https://fxbug.dev/562121082): Accumulate Owner (user/group) usage here.
-    }
-
     // Process an object store record, adding or updating any objects known to the ScannedStore.
     fn process(&mut self, key: &ObjectKey, value: &ObjectValue) -> Result<(), Error> {
         match key.data {
@@ -363,8 +356,11 @@ impl<'a> ScannedStore<'a> {
                             value.into(),
                         ))?;
                     }
-                    ObjectValue::Object { kind: ObjectKind::File { refs }, attributes } => {
-                        self.track_quota_usage(key.object_id, attributes);
+                    ObjectValue::Object {
+                        kind: ObjectKind::File { refs },
+                        attributes,
+                        legacy_allocated_size,
+                    } => {
                         self.current_object = Some(CurrentObject {
                             object_id: key.object_id,
                             key_ids: HashMap::default(),
@@ -383,7 +379,8 @@ impl<'a> ScannedStore<'a> {
                                 attributes: ScannedAttributes {
                                     attributes: Vec::new(),
                                     tombstoned_attributes: Vec::new(),
-                                    stored_allocated_size: attributes.allocated_size,
+                                    stored_allocated_size: *legacy_allocated_size,
+                                    project_id: attributes.project_id,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -397,8 +394,8 @@ impl<'a> ScannedStore<'a> {
                         // TODO: https://fxbug.dev/356897866: Add validation for fscrypt.
                         kind: ObjectKind::Directory { sub_dirs, dir_type },
                         attributes,
+                        legacy_allocated_size,
                     } => {
-                        self.track_quota_usage(key.object_id, attributes);
                         let parent = if self.root_objects.contains(&key.object_id) {
                             Some(INVALID_OBJECT_ID)
                         } else {
@@ -421,7 +418,8 @@ impl<'a> ScannedStore<'a> {
                                 attributes: ScannedAttributes {
                                     attributes: Vec::new(),
                                     tombstoned_attributes: Vec::new(),
-                                    stored_allocated_size: attributes.allocated_size,
+                                    stored_allocated_size: *legacy_allocated_size,
+                                    project_id: attributes.project_id,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -431,7 +429,7 @@ impl<'a> ScannedStore<'a> {
                             }),
                         );
                     }
-                    ObjectValue::Object { kind: ObjectKind::Graveyard, attributes } => {
+                    ObjectValue::Object { kind: ObjectKind::Graveyard, attributes, .. } => {
                         self.objects.insert(key.object_id, ScannedObject::Graveyard);
                         if let Some(project_id) = attributes.project_id {
                             self.fsck.error(FsckError::ProjectOnGraveyard(
@@ -444,6 +442,7 @@ impl<'a> ScannedStore<'a> {
                     ObjectValue::Object {
                         kind: ObjectKind::Symlink { refs, link },
                         attributes,
+                        legacy_allocated_size,
                     } => {
                         if link.len() > MAX_INLINE_SYMLINK_SIZE {
                             self.fsck.warning(FsckWarning::OversizedInlineSymlink(
@@ -451,7 +450,6 @@ impl<'a> ScannedStore<'a> {
                                 key.object_id,
                             ))?;
                         }
-                        self.track_quota_usage(key.object_id, attributes);
                         self.current_object = Some(CurrentObject {
                             object_id: key.object_id,
                             key_ids: HashMap::default(),
@@ -467,7 +465,8 @@ impl<'a> ScannedStore<'a> {
                                 attributes: ScannedAttributes {
                                     attributes: Vec::new(),
                                     tombstoned_attributes: Vec::new(),
-                                    stored_allocated_size: attributes.allocated_size,
+                                    stored_allocated_size: *legacy_allocated_size,
+                                    project_id: attributes.project_id,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -479,6 +478,7 @@ impl<'a> ScannedStore<'a> {
                     ObjectValue::Object {
                         kind: ObjectKind::EncryptedSymlink { refs, link },
                         attributes,
+                        legacy_allocated_size,
                     } => {
                         if link.len() > MAX_INLINE_SYMLINK_SIZE {
                             self.fsck.warning(FsckWarning::OversizedInlineSymlink(
@@ -486,7 +486,6 @@ impl<'a> ScannedStore<'a> {
                                 key.object_id,
                             ))?;
                         }
-                        self.track_quota_usage(key.object_id, attributes);
                         self.current_object = Some(CurrentObject {
                             object_id: key.object_id,
                             key_ids: HashMap::default(),
@@ -502,7 +501,8 @@ impl<'a> ScannedStore<'a> {
                                 attributes: ScannedAttributes {
                                     attributes: Vec::new(),
                                     tombstoned_attributes: Vec::new(),
-                                    stored_allocated_size: attributes.allocated_size,
+                                    stored_allocated_size: *legacy_allocated_size,
+                                    project_id: attributes.project_id,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -514,8 +514,8 @@ impl<'a> ScannedStore<'a> {
                     ObjectValue::Object {
                         kind: ObjectKind::NonInlineSymlink { refs },
                         attributes,
+                        legacy_allocated_size,
                     } => {
-                        self.track_quota_usage(key.object_id, attributes);
                         self.current_object = Some(CurrentObject {
                             object_id: key.object_id,
                             key_ids: HashMap::default(),
@@ -531,7 +531,8 @@ impl<'a> ScannedStore<'a> {
                                 attributes: ScannedAttributes {
                                     attributes: Vec::new(),
                                     tombstoned_attributes: Vec::new(),
-                                    stored_allocated_size: attributes.allocated_size,
+                                    stored_allocated_size: *legacy_allocated_size,
+                                    project_id: attributes.project_id,
                                     observed_allocated_size: 0,
                                     in_graveyard: false,
                                     extended_attributes: Vec::new(),
@@ -924,6 +925,45 @@ impl<'a> ScannedStore<'a> {
             },
             ObjectKeyData::GraveyardEntry { .. } => {}
             ObjectKeyData::GraveyardAttributeEntry { .. } => {}
+            ObjectKeyData::GraveyardTrimEntry { .. } => {}
+            ObjectKeyData::AllocatedSize => match value {
+                ObjectValue::None => {}
+                ObjectValue::AllocatedSize(size) => match self.objects.get_mut(&key.object_id) {
+                    Some(
+                        ScannedObject::File(ScannedFile { attributes, .. })
+                        | ScannedObject::Directory(ScannedDir { attributes, .. })
+                        | ScannedObject::Symlink(ScannedSymlink { attributes, .. }),
+                    ) => {
+                        attributes.stored_allocated_size = *size;
+                    }
+                    Some(ScannedObject::Graveyard) => {
+                        self.fsck.error(FsckError::UnexpectedRecordInObjectStore(
+                            self.store_id,
+                            key.into(),
+                            value.into(),
+                        ))?;
+                    }
+                    Some(ScannedObject::Tombstone) => {
+                        self.fsck.error(FsckError::TombstonedObjectHasRecords(
+                            self.store_id,
+                            key.object_id,
+                        ))?;
+                    }
+                    None => {
+                        self.fsck.warning(FsckWarning::OrphanedAllocatedSize(
+                            self.store_id,
+                            key.object_id,
+                        ))?;
+                    }
+                },
+                _ => {
+                    self.fsck.error(FsckError::MalformedObjectRecord(
+                        self.store_id,
+                        key.into(),
+                        value.into(),
+                    ))?;
+                }
+            },
             ObjectKeyData::PosixOwner { owner } => {
                 // Should only be set on the root object store
                 if self.root_dir_id != key.object_id {
@@ -1750,6 +1790,23 @@ pub(super) async fn scan_store(
     }
     scanned.finish_file()?;
 
+    for (&object_id, object) in &scanned.objects {
+        let attributes = match object {
+            ScannedObject::File(ScannedFile { attributes, .. })
+            | ScannedObject::Directory(ScannedDir { attributes, .. })
+            | ScannedObject::Symlink(ScannedSymlink { attributes, .. }) => attributes,
+            ScannedObject::Graveyard | ScannedObject::Tombstone => continue,
+        };
+        if let Some(project_id) = attributes.project_id {
+            scanned.project_usages.add_node(
+                project_id,
+                object_id,
+                attributes.stored_allocated_size,
+            );
+        }
+        // TODO(https://fxbug.dev/562121082): Accumulate Owner (user/group) usage here.
+    }
+
     scanned.project_usages.verify(
         fsck,
         |project_id, stored, actual| {
@@ -1773,20 +1830,23 @@ pub(super) async fn scan_store(
             FsckFatal::MalformedGraveyard,
         )?;
         while let Some(info) = iter.get() {
-            match info.value() {
-                ObjectValue::Some => {
-                    scanned.handle_graveyard_entry(info.object_id(), info.attribute_id(), true)?
+            match (info.kind(), info.value()) {
+                (GraveyardEntryKind::Object, ObjectValue::Some) => {
+                    scanned.handle_graveyard_entry(info.object_id(), None, true)?
                 }
-                ObjectValue::Trim => {
-                    if let Some(attribute_id) = info.attribute_id() {
-                        fsck.error(FsckError::TrimValueForGraveyardAttributeEntry(
-                            store_id,
-                            info.object_id(),
-                            attribute_id,
-                        ))?
-                    } else {
-                        scanned.handle_graveyard_entry(info.object_id(), None, false)?
-                    }
+                (GraveyardEntryKind::Attribute(attribute_id), ObjectValue::Some) => {
+                    scanned.handle_graveyard_entry(info.object_id(), Some(attribute_id), true)?
+                }
+                (GraveyardEntryKind::Trim, ObjectValue::Some)
+                | (GraveyardEntryKind::Object, ObjectValue::Trim) => {
+                    scanned.handle_graveyard_entry(info.object_id(), None, false)?
+                }
+                (GraveyardEntryKind::Attribute(attribute_id), ObjectValue::Trim) => {
+                    fsck.error(FsckError::TrimValueForGraveyardAttributeEntry(
+                        store_id,
+                        info.object_id(),
+                        attribute_id,
+                    ))?
                 }
                 _ => fsck.error(FsckError::BadGraveyardValue(store_id, info.object_id()))?,
             }

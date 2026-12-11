@@ -92,7 +92,6 @@ fn create_tree(depth: u64, size: u64) -> LSMTree<ObjectKey, ObjectValue> {
             let key_id = if i % 2 == 0 { i * depth } else { i * depth + layer_idx };
             let value = ObjectValue::file(
                 1,
-                4096,
                 Timestamp::default(),
                 Timestamp::default(),
                 Timestamp::default(),

@@ -4,11 +4,12 @@
 
 mod legacy;
 #[cfg(test)]
-pub use legacy::ObjectKeyDataV54;
+pub use legacy::{DirTypeV54, ObjectKeyDataV54, ObjectKindV54};
 pub use legacy::{
-    EncryptionKeyV56, EncryptionKeysV56, ObjectItemV56, ObjectItemV59, ObjectItemV62,
-    ObjectItemV63, ObjectItemV65, ObjectKeyV54, ObjectKindV59, ObjectValueV56, ObjectValueV59,
-    ObjectValueV62, ObjectValueV65,
+    EncryptionKeyV56, EncryptionKeysV56, ObjectAttributesV49, ObjectItemV56, ObjectItemV59,
+    ObjectItemV62, ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectKeyDataV63, ObjectKeyV54,
+    ObjectKeyV63, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65,
+    ObjectValueV66,
 };
 
 // TODO(https://fxbug.dev/294069602): need validation after deserialization.
@@ -102,7 +103,7 @@ pub enum PosixOwnerV63 {
     Group(u32),
 }
 
-pub type ObjectKeyData = ObjectKeyDataV63;
+pub type ObjectKeyData = ObjectKeyDataV68;
 
 #[derive(
     Clone,
@@ -118,7 +119,7 @@ pub type ObjectKeyData = ObjectKeyDataV63;
     SerializeKey,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectKeyDataV63 {
+pub enum ObjectKeyDataV68 {
     /// A generic, untyped object.  This must come first and sort before all other keys for a given
     /// object because it's also used as a tombstone and it needs to merge with all following keys.
     Object,
@@ -157,6 +158,20 @@ pub enum ObjectKeyDataV63 {
     /// Storage usage tracked for a POSIX user or group id.  Like `Project`, these records are only
     /// ever attached to the volume's root node, and their values are deltas that the merger sums.
     PosixOwner { owner: PosixOwnerV63 },
+    /// A graveyard entry tracking pending extent trimming for a shrunk live object.
+    ///
+    /// With a remote volume, the server and client must manipulate completely disjoint sets of
+    /// keys so their transactions can commit without colliding: the server drives trimming (because
+    /// it manages data writeback and extent allocation), while the client drives unlinking and
+    /// linking (via `GraveyardEntry`).
+    GraveyardTrimEntry { object_id: u64 },
+    /// An object's `allocated_size` stored separately from `Object`.
+    ///
+    /// With a remote volume, the server and client must manipulate completely disjoint sets of
+    /// keys so their transactions can commit without colliding: the server manages data writeback,
+    /// extent allocation, and trimming (which update `allocated_size`), while the client owns
+    /// `ObjectKeyData::Object` metadata (timestamps, refs, POSIX attributes, etc.).
+    AllocatedSize,
 }
 
 impl ObjectKeyData {
@@ -226,7 +241,7 @@ pub enum AttributeKeyV32 {
 }
 
 /// ObjectKey is a key in the object store.
-pub type ObjectKey = ObjectKeyV63;
+pub type ObjectKey = ObjectKeyV68;
 
 #[derive(
     Clone,
@@ -243,11 +258,11 @@ pub type ObjectKey = ObjectKeyV63;
     Versioned,
 )]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct ObjectKeyV63 {
+pub struct ObjectKeyV68 {
     /// The ID of the object referred to.
     pub object_id: u64,
     /// The type and data of the key.
-    pub data: ObjectKeyDataV63,
+    pub data: ObjectKeyDataV68,
 }
 // LINT.ThenChange(//src/storage/fxfs/src/object_store/extent_record.rs)
 
@@ -261,6 +276,11 @@ impl ObjectKey {
     /// Creates a generic ObjectKey.
     pub fn object(object_id: u64) -> Self {
         Self { object_id: object_id, data: ObjectKeyData::Object }
+    }
+
+    /// Creates an ObjectKey for an object's allocated size.
+    pub fn allocated_size(object_id: u64) -> Self {
+        Self { object_id, data: ObjectKeyData::AllocatedSize }
     }
 
     /// Creates an ObjectKey for encryption keys.
@@ -353,6 +373,14 @@ impl ObjectKey {
         }
     }
 
+    /// Creates a graveyard trim entry for an object with extents pending trim past EOF.
+    pub fn graveyard_trim_entry(graveyard_object_id: u64, object_id: u64) -> Self {
+        Self {
+            object_id: graveyard_object_id,
+            data: ObjectKeyData::GraveyardTrimEntry { object_id },
+        }
+    }
+
     /// Creates an ObjectKey for a ProjectLimit entry.
     pub fn project_limit(object_id: u64, project_id: ProjectId) -> Self {
         Self {
@@ -420,6 +448,7 @@ impl LayerKey for ObjectKey {
         // subsets of the keyspace are merged.
         match self.data {
             ObjectKeyData::Object
+            | ObjectKeyData::AllocatedSize
             | ObjectKeyData::Keys
             | ObjectKeyData::Attribute(..)
             | ObjectKeyData::Child { .. }
@@ -429,6 +458,7 @@ impl LayerKey for ObjectKey {
             | ObjectKeyData::LegacyCasefoldChild(_)
             | ObjectKeyData::GraveyardEntry { .. }
             | ObjectKeyData::GraveyardAttributeEntry { .. }
+            | ObjectKeyData::GraveyardTrimEntry { .. }
             | ObjectKeyData::Project { property: ProjectProperty::Limit, .. }
             | ObjectKeyData::ExtendedAttribute { .. } => MergeType::OptimizedMerge,
             ObjectKeyData::Project { property: ProjectProperty::Usage, .. }
@@ -1088,11 +1118,11 @@ pub struct PosixAttributesV32 {
 /// Object-level attributes.  Note that these are not the same as "attributes" in the
 /// ObjectValue::Attribute sense, which refers to an arbitrary data payload associated with an
 /// object.  This naming collision is unfortunate.
-pub type ObjectAttributes = ObjectAttributesV49;
+pub type ObjectAttributes = ObjectAttributesV68;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct ObjectAttributesV49 {
+pub struct ObjectAttributesV68 {
     /// The timestamp at which the object was created (i.e. crtime).
     pub creation_time: TimestampV49,
     /// The timestamp at which the object's data was last modified (i.e. mtime).
@@ -1102,8 +1132,6 @@ pub struct ObjectAttributesV49 {
     pub project_id: Option<ProjectId>,
     /// Mode, uid, gid, and rdev
     pub posix_attributes: Option<PosixAttributesV32>,
-    /// The number of bytes allocated to all extents across all attributes for this object.
-    pub allocated_size: u64,
     /// The timestamp at which the object was last read (i.e. atime).
     pub access_time: TimestampV49,
     /// The timestamp at which the object's status was last modified (i.e. ctime).
@@ -1206,14 +1234,14 @@ impl std::ops::Deref for EncryptionKeys {
 /// ObjectValue is the value of an item in the object store.
 /// Note that the tree stores deltas on objects, so these values describe deltas. Unless specified
 /// otherwise, a value indicates an insert/replace mutation.
-pub type ObjectValue = ObjectValueV66;
+pub type ObjectValue = ObjectValueV68;
 impl Value for ObjectValue {
     const DELETED_MARKER: Self = Self::None;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectValueV66 {
+pub enum ObjectValueV68 {
     /// Some keys have no value (this often indicates a tombstone of some sort).  Records with this
     /// value are always filtered when a major compaction is performed, so the meaning must be the
     /// same as if the item was not present.
@@ -1222,7 +1250,18 @@ pub enum ObjectValueV66 {
     /// (None) i.e. their value is really a boolean: None => false, Some => true.
     Some,
     /// The value for an ObjectKey::Object record.
-    Object { kind: ObjectKindV62, attributes: ObjectAttributesV49 },
+    Object {
+        kind: ObjectKindV62,
+        attributes: ObjectAttributesV68,
+        /// Legacy pre-V68 `allocated_size` carried over across 1-to-1 deserialization migration.
+        /// Newly created V68+ objects set `0`; superseded whenever `ObjectKeyData::AllocatedSize`
+        /// is present (and cleared when major compaction splits it out).
+        ///
+        /// See `ALLOCATED_SIZE_SPLIT_VERSION`: runtime fallback paths can be removed once
+        /// `EARLIEST_SUPPORTED_VERSION >= ALLOCATED_SIZE_SPLIT_VERSION`, and this field can be
+        /// dropped in a follow-up `ObjectValue` version bump.
+        legacy_allocated_size: u64,
+    },
     /// Specifies encryption keys to use for an object.
     Keys(EncryptionKeysV59),
     /// An attribute associated with a file object. |size| is the size of the attribute in bytes.
@@ -1231,9 +1270,13 @@ pub enum ObjectValueV66 {
     Extent(ExtentValueV65),
     /// A child of an object.
     Child(ChildValue),
-    /// Graveyard entries can contain these entries which will cause a file that has extents beyond
-    /// EOF to be trimmed at mount time.  This is used in cases where shrinking a file can exceed
-    /// the bounds of a single transaction.
+    /// Legacy (< V68) graveyard trim value retained for reading pre-V68 images; V68+ writes
+    /// record pending trims on `ObjectKeyData::GraveyardTrimEntry` with `ObjectValue::Some`.
+    ///
+    /// See `ALLOCATED_SIZE_SPLIT_VERSION`: compatibility handling must remain until
+    /// `EARLIEST_SUPPORTED_VERSION > ALLOCATED_SIZE_SPLIT_VERSION` (unless `major_iter` also
+    /// migrates `ObjectValue::Trim`), and this variant can be dropped in a follow-up `ObjectValue`
+    /// version bump (cannot be deleted in-place without shifting subsequent variant discriminants).
     Trim,
     /// Added to support tracking Project ID usage and limits.
     BytesAndNodes(BytesAndNodes),
@@ -1246,6 +1289,9 @@ pub enum ObjectValueV66 {
     /// A `BLOB_METADATA` attribute. `size` is the size of the attribute in bytes;
     /// `uncompressed_size` is the blob's uncompressed size in bytes.
     BlobMetadataAttribute { size: u64, uncompressed_size: u64 },
+    /// The value for an `ObjectKey::allocated_size` record: the number of bytes allocated to all
+    /// extents across all attributes for this object.
+    AllocatedSize(u64),
 }
 
 /// Storage for a pair of related byte and node values.
@@ -1288,7 +1334,6 @@ impl ObjectValue {
     /// Creates an ObjectValue for a file object.
     pub fn file(
         refs: u64,
-        allocated_size: u64,
         creation_time: Timestamp,
         modification_time: Timestamp,
         access_time: Timestamp,
@@ -1303,10 +1348,10 @@ impl ObjectValue {
                 modification_time,
                 project_id,
                 posix_attributes,
-                allocated_size,
                 access_time,
                 change_time,
             },
+            legacy_allocated_size: 0,
         }
     }
     pub fn keys(encryption_keys: EncryptionKeys) -> ObjectValue {
@@ -1351,6 +1396,7 @@ impl ObjectValue {
                 project_id,
                 ..Default::default()
             },
+            legacy_allocated_size: 0,
         }
     }
     /// Creates an ObjectValue for an encrypted symlink object.
@@ -1368,6 +1414,7 @@ impl ObjectValue {
                 project_id,
                 ..Default::default()
             },
+            legacy_allocated_size: 0,
         }
     }
     /// Creates an ObjectValue for a non-inline symlink object whose target is stored in
@@ -1385,6 +1432,7 @@ impl ObjectValue {
                 project_id,
                 ..Default::default()
             },
+            legacy_allocated_size: 0,
         }
     }
     pub fn inline_extended_attribute(value: impl Into<Vec<u8>>) -> ObjectValue {
@@ -1395,9 +1443,9 @@ impl ObjectValue {
     }
 }
 
-pub type ObjectItem = ObjectItemV66;
+pub type ObjectItem = ObjectItemV68;
 
-pub type ObjectItemV66 = Item<ObjectKeyV63, ObjectValueV66>;
+pub type ObjectItemV68 = Item<ObjectKeyV68, ObjectValueV68>;
 
 impl ObjectItem {
     pub fn is_tombstone(&self) -> bool {

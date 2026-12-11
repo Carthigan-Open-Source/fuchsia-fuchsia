@@ -442,6 +442,7 @@ impl<S: HandleOwner> Directory<S> {
                         change_time,
                         ..
                     },
+                ..
             } => Ok(ObjectProperties {
                 refs: if self.is_deleted() { 0 } else { 1 },
                 allocated_size: 0,
@@ -657,10 +658,10 @@ impl<S: LocalHandleOwner> Directory<S> {
                         modification_time: now.clone(),
                         project_id: None,
                         posix_attributes: None,
-                        allocated_size: 0,
                         access_time: now.clone(),
                         change_time: now,
                     },
+                    legacy_allocated_size: 0,
                 },
             ),
         );
@@ -1036,10 +1037,13 @@ impl<S: LocalHandleOwner> Directory<S> {
         transaction: &mut Transaction<'_>,
         child_object_id: u64,
     ) -> Result<(), Error> {
-        let ObjectValue::Object { attributes: ObjectAttributes { project_id, .. }, .. } =
-            self.store().txn_get_object_mutation(transaction, self.object_id()).await?.item.value
-        else {
-            bail!(FxfsError::Inconsistent);
+        let project_id = {
+            let mutation =
+                self.store().txn_get_object_mutation(transaction, self.object_id()).await?;
+            let ObjectValue::Object { attributes, .. } = &mutation.item.value else {
+                bail!(FxfsError::Inconsistent);
+            };
+            attributes.project_id
         };
         if let Some(project_id) = project_id {
             self.store()
@@ -2002,6 +2006,9 @@ async fn replace_child_with_object_impl<'a, S: LocalHandleOwner>(
                         if dst.0.store().graveyard_entry(old_id).await?.is_some() {
                             dst.0.store().remove_from_graveyard(transaction, old_id);
                         }
+                        if dst.0.store().graveyard_trim_entry(old_id).await?.is_some() {
+                            dst.0.store().remove_trim_from_graveyard(transaction, old_id);
+                        }
                         ReplacedChild::Purged(old_id)
                     } else {
                         // Could not purge completely in this transaction; fall back to graveyard.
@@ -2117,8 +2124,8 @@ mod tests {
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
         AttributeId, HandleOptions, LockKey, MAX_INLINE_XATTR_SIZE, NewChildStoreOptions,
-        ObjectDescriptor, ObjectKind, ObjectStore, SetExtendedAttributeMode, StoreObjectHandle,
-        StoreOptions, SymlinkTarget, resolve_symlink,
+        ObjectDescriptor, ObjectKind, ObjectStore, ObjectStoreTrait, SetExtendedAttributeMode,
+        StoreObjectHandle, StoreOptions, SymlinkTarget, resolve_symlink,
     };
     use anyhow::Error;
     use assert_matches::assert_matches;
@@ -6213,14 +6220,23 @@ mod tests {
             match value {
                 ObjectValue::Object {
                     kind: ObjectKind::Symlink { .. } | ObjectKind::EncryptedSymlink { .. },
-                    attributes,
+                    legacy_allocated_size,
+                    ..
                 } => {
                     assert!(expected_target.len() <= MAX_INLINE_SYMLINK_SIZE);
-                    assert_eq!(attributes.allocated_size, 0);
+                    let allocated_size =
+                        store.get_allocated_size(*id, legacy_allocated_size).await.unwrap();
+                    assert_eq!(allocated_size, 0);
                 }
-                ObjectValue::Object { kind: ObjectKind::NonInlineSymlink { .. }, attributes } => {
+                ObjectValue::Object {
+                    kind: ObjectKind::NonInlineSymlink { .. },
+                    legacy_allocated_size,
+                    ..
+                } => {
                     assert!(expected_target.len() > MAX_INLINE_SYMLINK_SIZE);
-                    assert_eq!(attributes.allocated_size, fs.block_size());
+                    let allocated_size =
+                        store.get_allocated_size(*id, legacy_allocated_size).await.unwrap();
+                    assert_eq!(allocated_size, fs.block_size());
                 }
                 _ => panic!("unexpected object value: {value:?}"),
             }

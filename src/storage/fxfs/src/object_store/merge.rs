@@ -1092,7 +1092,6 @@ mod tests {
             ObjectKey::object(2),
             ObjectValue::file(
                 1,
-                0,
                 Timestamp::default(),
                 Timestamp::default(),
                 Timestamp::default(),
@@ -1110,7 +1109,6 @@ mod tests {
                     ObjectKey::object(1),
                     ObjectValue::file(
                         1,
-                        100,
                         Timestamp::default(),
                         Timestamp::default(),
                         Timestamp::default(),
@@ -1123,6 +1121,7 @@ mod tests {
                     ObjectKey::attribute(1, AttributeId::TEST_ID, AttributeKey::Attribute),
                     ObjectValue::attribute(100, false),
                 ),
+                Item::new(ObjectKey::allocated_size(1), ObjectValue::AllocatedSize(100)),
                 other_object.clone(),
             ],
             &[tombstone, other_object],

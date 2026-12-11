@@ -1081,8 +1081,9 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     }
 
     /// Finishes trimming any leftover extents for `attribute_id` from a prior shrink before growing
-    /// or overwriting, committing the final trim batch (along with any `ObjectValue::Trim` removal)
-    /// and starting a fresh transaction so `store.tree` reflects the trimmed state.
+    /// or overwriting, committing the final trim batch (along with any `GraveyardTrimEntry` or
+    /// pre-V68 `ObjectValue::Trim` removal) and starting a fresh transaction so `store.tree`
+    /// reflects the trimmed state.
     ///
     /// If `from_offset` is `Some(offset)`, trims extents beyond `offset`; otherwise uses the
     /// attribute's stored size (`TrimMode::UseSize`).
@@ -1098,9 +1099,14 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         debug_assert!(transaction.is_empty());
         let store = self.store();
         let object_id = self.object_id();
-        let Some(graveyard_entry) = store.graveyard_entry(object_id).await? else {
+        // Check both `GraveyardTrimEntry` and `GraveyardEntry` (including `ObjectValue::Some`,
+        // which can overwrite a pre-V68 `ObjectValue::Trim` if the file is unlinked while open;
+        // see `ALLOCATED_SIZE_SPLIT_VERSION`).
+        if store.graveyard_trim_entry(object_id).await?.is_none()
+            && store.graveyard_entry(object_id).await?.is_none()
+        {
             return Ok(transaction);
-        };
+        }
         // Declare `abort_guard` before `transaction` so that if this future is dropped or returns
         // an error, `transaction` drops (releasing locks) before the guard queues a graveyard trim.
         let mut abort_guard = None;
@@ -1122,11 +1128,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                 TrimResult::Done(_) => break,
             }
         }
-        if matches!(graveyard_entry, ObjectValue::Trim) {
-            store
-                .remove_trim_from_graveyard_if_done(&mut transaction, object_id, attribute_id)
-                .await?;
-        }
+        store.remove_trim_from_graveyard_if_done(&mut transaction, object_id, attribute_id).await?;
         if !transaction.is_empty() {
             let committed = transaction.commit().await?;
             if let Some(guard) = abort_guard.take() {
@@ -5469,13 +5471,13 @@ pub mod tests {
         // 420 extents spans 3 trim batches (Batch 0 + Batch 1 in `commit_and_trim`'s loop + final
         // Batch 2) and must clear the graveyard entry inline without needing the reaper.
         populate_sparse_extents(&file, 0..420).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
         file.truncate(0).await.expect("truncate(0)");
         assert_eq!(file.get_size(), 0);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after truncate");
 
@@ -5485,7 +5487,7 @@ pub mod tests {
         file.write_attr(attr_id, &[0xBBu8; 100]).await.expect("write_attr");
         assert_eq!(file.read_attr(attr_id).await.unwrap().unwrap().as_ref(), &[0xBBu8; 100]);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         drop(truncate_guard);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after write_attr");
@@ -5504,13 +5506,16 @@ pub mod tests {
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
         assert_eq!(file.get_size(), 0);
         assert!(file.get_properties().await.unwrap().allocated_size > 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         assert_eq!(store.graveyard_count(), 1);
         drop(truncate_guard);
 
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after commit-2 drop");
 
@@ -5522,13 +5527,16 @@ pub mod tests {
         drop_at_nth_commit(&mut hooks, &fs, 3, file.truncate(0)).await;
         assert_eq!(file.get_size(), 0);
         assert!(file.get_properties().await.unwrap().allocated_size > 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         assert_eq!(store.graveyard_count(), 1);
         drop(truncate_guard);
 
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after commit-3 drop");
 
@@ -5544,17 +5552,23 @@ pub mod tests {
         let attr_id = AttributeId(10);
         populate_large_attr(&file, attr_id, 0xAA).await;
 
-        // Pause the graveyard reaper so `DATA` stays partially untrimmed with `ObjectValue::Trim`.
+        // Pause the graveyard reaper so `DATA` stays partially untrimmed with `GraveyardTrimEntry`.
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         let allocated_before_write_attr = file.get_properties().await.unwrap().allocated_size;
         assert!(allocated_before_write_attr > 221 * 4096);
 
         // Shrinking and completing the trim of a different attribute must not remove the shared
-        // `ObjectValue::Trim` graveyard entry while `DATA` still has extents past its size.
+        // `GraveyardTrimEntry` while `DATA` still has extents past its size.
         file.write_attr(attr_id, &[0xBBu8; 100]).await.expect("write_attr");
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         assert!(file.get_properties().await.unwrap().allocated_size > 4096);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck before flush");
         drop(truncate_guard);
@@ -5562,7 +5576,7 @@ pub mod tests {
         fs.graveyard().flush().await;
         assert_eq!(file.read_attr(attr_id).await.unwrap().unwrap().as_ref(), &[0xBBu8; 100]);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after flush");
 
         drop(hooks);
@@ -5584,7 +5598,7 @@ pub mod tests {
             drop(commit_guard);
         }
         fs.graveyard().flush().await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 221 * 4096);
         let data = file.read_attr(attr_id).await.unwrap().unwrap();
@@ -5605,14 +5619,17 @@ pub mod tests {
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.write_attr(attr_id, &[0xBBu8; 100])).await;
         assert!(file.get_properties().await.unwrap().allocated_size > 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         assert_eq!(store.graveyard_count(), 1);
         drop(truncate_guard);
 
         fs.graveyard().flush().await;
         assert_eq!(file.read_attr(attr_id).await.unwrap().unwrap().as_ref(), &[0xBBu8; 100]);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after flush");
 
@@ -5643,7 +5660,10 @@ pub mod tests {
             .expect("write_attr should succeed and defer remaining trim to graveyard");
         assert!(held.lock().is_some());
         assert!(file.get_properties().await.unwrap().allocated_size > 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         assert_eq!(store.graveyard_count(), 1);
         drop(truncate_guard);
 
@@ -5652,7 +5672,7 @@ pub mod tests {
         fs.graveyard().flush().await;
         assert_eq!(file.read_attr(attr_id).await.unwrap().unwrap().as_ref(), &[0xCCu8; 100]);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after flush");
 
@@ -5673,7 +5693,10 @@ pub mod tests {
         // `store.trim` call below.
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.write_attr(attr_id, &[0xBBu8; 100])).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
         // Park `store.trim` after it finishes scanning `DATA` and blocks waiting for `attr_id`.
         {
@@ -5692,19 +5715,22 @@ pub mod tests {
             // already moved past `DATA`.
             drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
 
-            // Resuming `store.trim` finishes `attr_id`, but must preserve `ObjectValue::Trim`
+            // Resuming `store.trim` finishes `attr_id`, but must preserve `GraveyardTrimEntry`
             // because `DATA` now has extents past its size.
             drop(attr_lock);
             trim_fut.await.expect("store.trim failed");
         }
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         assert!(file.get_properties().await.unwrap().allocated_size > 4096);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck before flush");
         drop(truncate_guard);
 
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after flush");
 
         drop(hooks);
@@ -5718,26 +5744,32 @@ pub mod tests {
         populate_sparse_extents(&file, 0..220).await;
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
 
-        // First shrink leaves ~20 untrimmed extents + `ObjectValue::Trim`.
+        // First shrink leaves ~20 untrimmed extents + `GraveyardTrimEntry`.
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(4096)).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
         // Second shrink completes in a single batch (`NeedsTrim(false)`) and must remove the
         // graveyard `Trim` entry immediately without needing the graveyard worker.
         file.truncate(0).await.expect("second truncate");
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         // Repeat for `write_attr`.
         let attr_id = AttributeId(10);
         populate_large_attr(&file, attr_id, 0xAA).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.write_attr(attr_id, &[0xBBu8; 200])).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
         file.write_attr(attr_id, &[0xCCu8; 100]).await.expect("second write_attr");
         assert_eq!(file.read_attr(attr_id).await.unwrap().unwrap().as_ref(), &[0xCCu8; 100]);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         drop(truncate_guard);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
@@ -5752,7 +5784,10 @@ pub mod tests {
         populate_sparse_extents(&file, 0..220).await;
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(4096)).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
         file.enable_verity(fio::VerificationOptions {
             hash_algorithm: Some(fio::HashAlgorithm::Sha256),
@@ -5764,7 +5799,7 @@ pub mod tests {
         drop(truncate_guard);
 
         fs.graveyard().flush().await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         let extents = file.device_extents().await.expect("device_extents");
         assert!(extents.iter().all(|e| e.logical_range().end <= 4096));
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
@@ -5831,7 +5866,7 @@ pub mod tests {
         let oid1 = file.object_id();
         let truncate_guard = fs.truncate_guard(store.store_object_id(), oid1).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
-        assert_eq!(store.graveyard_entry(oid1).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(store.graveyard_trim_entry(oid1).await.unwrap(), Some(ObjectValue::Some));
         assert_eq!(store.graveyard_count(), 1);
         store.flush().await.expect("flush store");
         drop(file);
@@ -5869,7 +5904,7 @@ pub mod tests {
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after tombstone race");
 
         // 2. Inline purge (`replace_child_with_purge(..., true)`) on a file with pending
-        //    `ObjectValue::Trim` and <=200 remaining extents must remove the graveyard entry in
+        //    `GraveyardTrimEntry` and <=200 remaining extents must remove the graveyard entry in
         //    the same transaction so fsck does not report `UnexpectedObjectInGraveyard`, and the
         //    already-queued `Message::Trim` must be a clean no-op.
         let file2 = {
@@ -5889,7 +5924,7 @@ pub mod tests {
         let oid2 = file2.object_id();
         let truncate_guard = fs.truncate_guard(store.store_object_id(), oid2).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file2.truncate(0)).await;
-        assert_eq!(store.graveyard_entry(oid2).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(store.graveyard_trim_entry(oid2).await.unwrap(), Some(ObjectValue::Some));
         store.flush().await.expect("flush store");
         drop(file2);
 
@@ -5912,7 +5947,7 @@ pub mod tests {
             );
             transaction.commit().await.expect("commit");
         }
-        assert_eq!(store.graveyard_entry(oid2).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(oid2).await.unwrap(), None);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after inline purge");
         drop(truncate_guard);
 
@@ -5956,16 +5991,19 @@ pub mod tests {
         assert_eq!(store.graveyard_count(), 1);
 
         // 1. Interrupted multi-batch shrink + queued `Message::Trim` on an unlinked open file
-        //    must trim extents while preserving `ObjectValue::Some`.
+        //    records `GraveyardTrimEntry` alongside `GraveyardEntry(Some)` and clears only
+        //    `GraveyardTrimEntry` once trimmed.
         let truncate_guard = fs.truncate_guard(store.store_object_id(), oid).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(4096)).await;
         assert_eq!(store.graveyard_entry(oid).await.unwrap(), Some(ObjectValue::Some));
-        assert_eq!(store.graveyard_count(), 1);
+        assert_eq!(store.graveyard_trim_entry(oid).await.unwrap(), Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_count(), 2);
         drop(truncate_guard);
 
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
         assert_eq!(store.graveyard_entry(oid).await.unwrap(), Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_trim_entry(oid).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 1);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after dropped shrink");
 
@@ -5973,6 +6011,7 @@ pub mod tests {
         file.truncate(0).await.expect("single-batch truncate(0)");
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
         assert_eq!(store.graveyard_entry(oid).await.unwrap(), Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_trim_entry(oid).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 1);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after single shrink");
 
@@ -5981,12 +6020,14 @@ pub mod tests {
         file.truncate(0).await.expect("multi-batch truncate(0)");
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
         assert_eq!(store.graveyard_entry(oid).await.unwrap(), Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_trim_entry(oid).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 1);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after multi shrink");
 
         drop(file);
         store.tombstone_object(oid, Options::default(), None).await.expect("tombstone_object");
         assert_eq!(store.graveyard_entry(oid).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(oid).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck after tombstone");
 
@@ -6026,12 +6067,15 @@ pub mod tests {
 
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         drop(truncate_guard);
 
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         assert_eq!(file.read_attr(max_attr).await.unwrap().unwrap().as_ref(), &[0x77; 100]);
         assert_eq!(
@@ -6057,12 +6101,15 @@ pub mod tests {
         populate_sparse_extents(&file, 0..220).await;
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         drop(truncate_guard);
 
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(store.graveyard_count(), 0);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
 
@@ -6369,19 +6416,22 @@ pub mod tests {
 
     // Writes 450 sparse extents starting at block 1 and commits a single `shrink(shrink_to)` batch
     // without running `commit_and_trim`, leaving >1 batch of untrimmed extents plus
-    // `ObjectValue::Trim` in the graveyard (and nothing queued in the reaper yet).
+    // `GraveyardTrimEntry` in the graveyard (and nothing queued in the reaper yet).
     async fn populate_and_defer_trim(file: &DataObjectHandle<ObjectStore>, shrink_to: u64) -> u64 {
         let store = file.store();
         assert_eq!(file.get_size(), 0);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         populate_sparse_extents(file, 1..451).await;
         let mut transaction = file.new_transaction().await.expect("new_txn");
         let needs_trim = file.shrink(&mut transaction, shrink_to).await.expect("shrink");
         assert!(needs_trim.0);
         transaction.commit().await.expect("commit shrink");
         assert_eq!(file.get_size(), shrink_to);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         file.get_properties().await.unwrap().allocated_size
     }
 
@@ -6394,7 +6444,7 @@ pub mod tests {
         file.truncate(4096).await.expect("truncate(4096)");
         assert_eq!(file.get_size(), 4096);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
@@ -6415,7 +6465,10 @@ pub mod tests {
         }
         assert_eq!(file.get_size(), 0);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, initial_alloc);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
@@ -6432,7 +6485,7 @@ pub mod tests {
         assert_eq!(file.get_size(), 0);
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         drop(hooks);
         fsck(fs.clone()).await.expect("fsck failed");
@@ -6464,7 +6517,7 @@ pub mod tests {
         assert!(after_err > 0 && after_err < initial_alloc);
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         drop(hooks);
         fsck(fs.clone()).await.expect("fsck failed");
@@ -6494,7 +6547,7 @@ pub mod tests {
         assert!(after_batch0 > 0 && after_batch0 < initial_alloc);
         fs.graveyard().flush().await;
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         drop(hooks);
         fsck(fs.clone()).await.expect("fsck failed");
@@ -6517,7 +6570,7 @@ pub mod tests {
         .expect("overwrite failed");
         assert_eq!(file.get_size(), 4096);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         let mut read_buf = file.allocate_buffer(4096).await;
         file.read_aligned(0, read_buf.as_mut()).await.expect("read_aligned");
         assert_eq!(&read_buf.to_vec()[..], &[0xCCu8; 4096]);
@@ -6792,20 +6845,23 @@ pub mod tests {
 
         // Populate exactly `TRANSACTION_MUTATION_THRESHOLD` sparse extents so a single `shrink(0)`
         // deallocates every extent while still returning `NeedsTrim(true)` and inserting
-        // `ObjectValue::Trim`.
+        // `GraveyardTrimEntry`.
         populate_sparse_extents(&file, 0..TRANSACTION_MUTATION_THRESHOLD as u64).await;
         let mut transaction = file.new_transaction().await.expect("new_txn");
         let needs_trim = file.shrink(&mut transaction, 0).await.expect("shrink");
         assert!(needs_trim.0);
         transaction.commit().await.expect("commit shrink");
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
-        // Growing must clear the `ObjectValue::Trim` entry even though 0 extents remain to trim.
+        // Growing must clear `GraveyardTrimEntry` even though 0 extents remain to trim.
         file.truncate(4096).await.expect("grow");
         assert_eq!(file.get_size(), 4096);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
         fs.close().await.expect("close failed");
@@ -6853,7 +6909,7 @@ pub mod tests {
             res
         );
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         // Must complete immediately while `truncate_guard` is still held, proving no spurious
         // `Message::Trim` was queued after `trim_before_grow` committed its final batch.
@@ -6883,12 +6939,15 @@ pub mod tests {
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
         assert_eq!(file.get_size(), 0);
         assert!(file.overwrite_ranges_is_empty());
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
         // `allocate` past `old_size` must trim all leftover extents before scanning `store.tree`,
         // avoiding data resurrection and keeping in-memory `overwrite_ranges` in sync.
         file.allocate(0..225 * 8192).await.expect("allocate after dropped truncate");
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(
             file.read_bytes(205 * 8192..205 * 8192 + 4096).await.unwrap().as_ref(),
             &[0u8; 4096]
@@ -6934,7 +6993,10 @@ pub mod tests {
         drop_at_nth_commit(&mut hooks, &fs, 2, file.truncate(0)).await;
         assert_eq!(file.get_size(), 0);
         assert!(file.get_properties().await.unwrap().allocated_size > 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
         assert!(has_overwrite_extents_flag(&store, file.object_id()).await);
 
         // Reopening while the graveyard Trim entry is pending skips untrimmed overwrite extents
@@ -6954,7 +7016,7 @@ pub mod tests {
             .expect("allocate after interrupted truncate");
         assert_eq!(reopened.get_size(), new_size);
         assert_eq!(reopened.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(reopened.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(reopened.object_id()).await.unwrap(), None);
         assert_eq!(
             reopened.with_overwrite_ranges(|r| r.unwrap().overlap(0..new_size).collect::<Vec<_>>()),
             vec![
@@ -6986,31 +7048,34 @@ pub mod tests {
         let (fs, store, file, mut hooks) = trim_test_setup_with_hooks().await;
 
         // 1. `write_or_append` growing past `old_size` must trim leftover extents and clear
-        //    `ObjectValue::Trim`.
+        //    `GraveyardTrimEntry`.
         populate_and_defer_trim(&file, 0).await;
         let mut buf = file.allocate_buffer(4096).await;
         buf.as_mut_ptr_slice().fill(0xDD);
         file.write_or_append(Some(450 * 8192), buf.as_ref()).await.expect("write_or_append");
         assert_eq!(file.get_size(), 450 * 8192 + 4096);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         assert_eq!(
             file.read_bytes(449 * 8192..449 * 8192 + 4096).await.unwrap().as_ref(),
             &[0u8; 4096]
         );
 
         // 2. `write_attr` growing an attribute that has untrimmed extents from a prior dropped
-        //    shrink must trim the leftover extents and clear `ObjectValue::Trim`.
+        //    shrink must trim the leftover extents and clear `GraveyardTrimEntry`.
         let attr_id = AttributeId(10);
         populate_large_attr(&file, attr_id, 0xAA).await;
         let truncate_guard = fs.truncate_guard(store.store_object_id(), file.object_id()).await;
         drop_at_nth_commit(&mut hooks, &fs, 2, file.write_attr(attr_id, &[0xBBu8; 100])).await;
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Trim));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
         file.write_attr(attr_id, &[0xCCu8; 200]).await.expect("growing write_attr");
         assert_eq!(file.read_attr(attr_id).await.unwrap().unwrap().as_ref(), &[0xCCu8; 200]);
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 8192);
-        assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), None);
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
         drop(truncate_guard);
 
         // 3. Growing an unlinked open file (`ObjectValue::Some` in graveyard) after a deferred
@@ -7044,6 +7109,10 @@ pub mod tests {
             transaction.commit().await.expect("commit shrink");
         }
         assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Some));
+        assert_eq!(
+            store.graveyard_trim_entry(file.object_id()).await.unwrap(),
+            Some(ObjectValue::Some)
+        );
 
         file.truncate(250 * 8192 + 4096).await.expect("grow unlinked file");
         assert_eq!(file.get_properties().await.unwrap().allocated_size, 4096);
@@ -7052,9 +7121,80 @@ pub mod tests {
             &[0u8; 4096]
         );
         assert_eq!(store.graveyard_entry(file.object_id()).await.unwrap(), Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_trim_entry(file.object_id()).await.unwrap(), None);
 
         drop(hooks);
         fsck_volume(&fs, store.store_object_id(), None).await.expect("fsck");
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_legacy_trim_unlinked_while_open_still_trims_on_grow() {
+        let (fs, store, file) = trim_test_setup(None).await;
+        let store_id = store.store_object_id();
+        let oid = file.object_id();
+
+        populate_sparse_extents(&file, 1..251).await;
+        {
+            let mut transaction = file.new_transaction().await.expect("shrink txn");
+            assert!(file.shrink(&mut transaction, 0).await.expect("shrink").0);
+            transaction.commit().await.expect("commit shrink");
+        }
+        // Replace `GraveyardTrimEntry` with pre-V68 `GraveyardEntry -> ObjectValue::Trim`.
+        {
+            let mut transaction = store
+                .new_transaction(lock_keys![LockKey::object(store_id, oid)], Options::default())
+                .await
+                .expect("legacy trim txn");
+            store.remove_trim_from_graveyard(&mut transaction, oid);
+            transaction.add(
+                store_id,
+                Mutation::replace_or_insert_object(
+                    ObjectKey::graveyard_entry(store.graveyard_directory_object_id(), oid),
+                    ObjectValue::Trim,
+                ),
+            );
+            transaction.commit().await.expect("commit legacy trim");
+        }
+        assert_eq!(store.graveyard_trim_entry(oid).await.unwrap(), None);
+        assert_eq!(store.graveyard_entry(oid).await.unwrap(), Some(ObjectValue::Trim));
+
+        // Unlink while keeping `file` open; `add_to_graveyard` overwrites `ObjectValue::Trim`
+        // with `ObjectValue::Some`.
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open root");
+        {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![
+                        LockKey::object(store_id, root_dir.object_id()),
+                        LockKey::object(store_id, oid),
+                    ],
+                    Options::default(),
+                )
+                .await
+                .expect("unlink txn");
+            replace_child(&mut transaction, None, (&root_dir, "trim_test"))
+                .await
+                .expect("replace_child");
+            store.add_to_graveyard(&mut transaction, oid);
+            transaction.commit().await.expect("commit unlink");
+        }
+        assert_eq!(store.graveyard_trim_entry(oid).await.unwrap(), None);
+        assert_eq!(store.graveyard_entry(oid).await.unwrap(), Some(ObjectValue::Some));
+
+        // Growing the open handle must still trim the leftover extents rather than exposing old
+        // data, while leaving `GraveyardEntry -> ObjectValue::Some` intact.
+        file.truncate(250 * 8192 + 4096).await.expect("grow unlinked file");
+        assert_eq!(file.get_properties().await.unwrap().allocated_size, 0);
+        assert_eq!(
+            file.read_bytes(249 * 8192..249 * 8192 + 4096).await.unwrap().as_ref(),
+            &[0u8; 4096]
+        );
+        assert_eq!(store.graveyard_entry(oid).await.unwrap(), Some(ObjectValue::Some));
+        assert_eq!(store.graveyard_trim_entry(oid).await.unwrap(), None);
+
+        fsck_volume(&fs, store_id, None).await.expect("fsck");
         fs.close().await.expect("close failed");
     }
 }

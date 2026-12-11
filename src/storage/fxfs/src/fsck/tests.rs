@@ -1489,6 +1489,7 @@ async fn test_non_file_marked_as_verified() {
                     ObjectValue::Object {
                         kind: ObjectKind::Directory { sub_dirs: 0, dir_type: DirType::Normal },
                         attributes: ObjectAttributes { ..Default::default() },
+                        legacy_allocated_size: 0,
                     },
                 ),
                 Item::new(
@@ -1532,6 +1533,7 @@ async fn test_verified_file_merkle_attribute_missing() {
                     ObjectValue::Object {
                         kind: ObjectKind::File { refs: 1 },
                         attributes: ObjectAttributes { ..Default::default() },
+                        legacy_allocated_size: 0,
                     },
                 ),
                 Item::new(
@@ -1964,6 +1966,7 @@ async fn test_invalid_value_graveyard_attribute_entry() {
                     ObjectValue::Object {
                         kind: ObjectKind::File { refs: 1 },
                         attributes: ObjectAttributes { ..Default::default() },
+                        legacy_allocated_size: 0,
                     },
                 ),
                 Item::new(
@@ -2032,6 +2035,7 @@ async fn test_tombstoned_attribute_does_not_exist() {
                     ObjectValue::Object {
                         kind: ObjectKind::Directory { sub_dirs: 0, dir_type: DirType::Normal },
                         attributes: ObjectAttributes { ..Default::default() },
+                        legacy_allocated_size: 0,
                     },
                 ),
                 Item::new(
@@ -2563,10 +2567,17 @@ async fn test_file_length_mismatch() {
                     attributes: ObjectAttributes {
                         creation_time: Timestamp::now(),
                         modification_time: Timestamp::now(),
-                        allocated_size: 123,
                         ..Default::default()
                     },
+                    legacy_allocated_size: 0,
                 },
+            ),
+        );
+        transaction.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::allocated_size(handle.object_id()),
+                ObjectValue::AllocatedSize(123),
             ),
         );
         transaction.commit().await.expect("commit transaction failed");
@@ -4186,16 +4197,24 @@ async fn test_project_usage_overflow() {
                 .unwrap()
                 .clone();
             if let ObjectValue::Object {
-                attributes: ObjectAttributes { project_id: child_pid, allocated_size, .. },
+                attributes: ObjectAttributes { project_id: child_pid, .. },
                 ..
             } = &mut mutation.item.value
             {
                 *child_pid = Some(project_id);
-                *allocated_size = size;
             } else {
                 panic!("Unexpected object type");
             }
             transaction.add(store_id, Mutation::ObjectStore(mutation));
+            if size > 0 {
+                transaction.add(
+                    store_id,
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::allocated_size(file.object_id()),
+                        ObjectValue::AllocatedSize(size),
+                    ),
+                );
+            }
             object_ids.push(file.object_id());
         }
 
@@ -6824,4 +6843,225 @@ async fn test_repair_orphaned_keys_in_root_store_on_open() {
             .expect("expected root_store fsck to pass after boot-time repair");
         replay_fs.close().await.expect("close replay_fs failed");
     }
+}
+
+#[fuchsia::test]
+async fn test_orphan_allocated_size_warns() {
+    let mut test = FsckTest::new().await;
+    let orphan_oid = 1000u64;
+    let store_id = {
+        let fs = test.filesystem();
+        let store = fs.root_store();
+        let store_id = store.store_object_id();
+        let mut transaction = store
+            .new_transaction(lock_keys![LockKey::object(store_id, orphan_oid)], Options::default())
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::allocated_size(orphan_oid),
+                ObjectValue::AllocatedSize(4096),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        store_id
+    };
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+        .await
+        .expect_err("Fsck should fail on orphan AllocatedSize");
+
+    assert_matches!(
+        &test.errors()[..],
+        [
+            FsckIssue::Warning(FsckWarning::OrphanedAllocatedSize(sid, oid)),
+            FsckIssue::Error(FsckError::BadLastObjectId(_, _))
+        ] if *sid == store_id && *oid == orphan_oid
+    );
+}
+
+#[fuchsia::test]
+async fn test_allocated_size_overrides_legacy_allocated_size_in_fsck() {
+    let mut test = FsckTest::new().await;
+    let store_id = {
+        let fs = test.filesystem();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol
+            .new_volume("vol", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
+        let store_id = store.store_object_id();
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root_dir failed");
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let handle = root_dir
+            .create_child_file(&mut transaction, "override_test")
+            .await
+            .expect("create_child_file failed");
+        let oid = handle.object_id();
+        // Give the Object record a non-zero `legacy_allocated_size` and override it with `0`.
+        let mut mutation = transaction
+            .get_object_mutation(store_id, ObjectKey::object(oid))
+            .expect("missing object mutation")
+            .clone();
+        if let ObjectValue::Object { legacy_allocated_size, .. } = &mut mutation.item.value {
+            *legacy_allocated_size = 8192;
+        } else {
+            panic!("Unexpected object value");
+        }
+        transaction.add(store_id, Mutation::ObjectStore(mutation));
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::allocated_size(oid),
+                ObjectValue::AllocatedSize(0),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        store_id
+    };
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() }).await.expect(
+        "Fsck should succeed when AllocatedSize(0) overrides non-zero legacy_allocated_size",
+    );
+    assert!(test.errors().is_empty(), "unexpected fsck issues: {:?}", test.errors());
+
+    // Now set AllocatedSize(4096) on the 0-extent file and verify fsck catches the mismatch.
+    test.remount_rw().await.expect("remount_rw failed");
+    {
+        let fs = test.filesystem();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol.volume("vol", StoreOptions::default()).await.expect("volume failed");
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root_dir failed");
+        let (oid, _, _) = root_dir.lookup("override_test").await.unwrap().unwrap();
+        let mut transaction = store
+            .new_transaction(lock_keys![LockKey::object(store_id, oid)], Options::default())
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::allocated_size(oid),
+                ObjectValue::AllocatedSize(4096),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+    }
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+        .await
+        .expect_err("Fsck should fail on AllocatedSizeMismatch");
+    assert_matches!(
+        &test.errors()[..],
+        [FsckIssue::Error(FsckError::AllocatedSizeMismatch(sid, _, 0, 4096))]
+            if *sid == store_id
+    );
+}
+
+#[fuchsia::test]
+async fn test_graveyard_trim_entry_fsck() {
+    let mut test = FsckTest::new().await;
+    let store_id = {
+        let fs = test.filesystem();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol
+            .new_volume("vol", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
+        let store_id = store.store_object_id();
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root_dir failed");
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let handle1 = root_dir
+            .create_child_file(&mut transaction, "live_trimmed")
+            .await
+            .expect("create_child_file failed");
+        let oid1 = handle1.object_id();
+        let handle2 =
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .expect("create_object failed");
+        let oid2 = handle2.object_id();
+        let graveyard_id = store.graveyard_directory_object_id();
+        // Standalone trim entry (live file with pending trim).
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_trim_entry(graveyard_id, oid1),
+                ObjectValue::Some,
+            ),
+        );
+        // Coexisting graveyard entry and trim entry (unlinked file with pending trim).
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(graveyard_id, oid2),
+                ObjectValue::Some,
+            ),
+        );
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_trim_entry(graveyard_id, oid2),
+                ObjectValue::Some,
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        store_id
+    };
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+        .await
+        .expect("Fsck should succeed");
+    assert!(test.errors().is_empty());
+
+    // An invalid `ObjectValue::Trim` on a `GraveyardTrimEntry` key should fail fsck.
+    let bad_oid = 9999u64;
+    test.remount_rw().await.expect("remount_rw failed");
+    {
+        let fs = test.filesystem();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol.volume("vol", StoreOptions::default()).await.expect("volume failed");
+        let mut transaction = store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store_id,
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_trim_entry(store.graveyard_directory_object_id(), bad_oid),
+                ObjectValue::Trim,
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+    }
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions { volume_store_id: Some(store_id), ..Default::default() })
+        .await
+        .expect_err("Fsck should fail");
+    assert!(test.errors().iter().any(|issue| matches!(
+        issue,
+        FsckIssue::Error(FsckError::BadGraveyardValue(sid, oid))
+            if *sid == store_id && *oid == bad_oid
+    )));
 }

@@ -9,8 +9,8 @@ use super::{
     AttributeId, AttributeKeyV32, BytesAndNodes, CasefoldString, ChildValue, DirTypeV59,
     EncryptedCasefoldChild, EncryptedChild, EncryptionKeyV59, EncryptionKeysV59,
     ExtendedAttributeValueV32, ExtentValueV38, ExtentValueV65, FsverityMetadataV50, Item,
-    ObjectAttributesV49, ObjectKeyDataV63, ObjectKeyV63, ObjectKindV62, ObjectValueV66, ProjectId,
-    ProjectPropertyV32,
+    ObjectAttributesV68, ObjectKeyDataV68, ObjectKeyV68, ObjectKindV62, ObjectValueV68,
+    PosixAttributesV32, ProjectId, ProjectPropertyV32, TimestampV49,
 };
 use crate::serialized_types::{Migrate, Versioned, migrate_nodefault, migrate_to_version};
 use fprint::TypeFingerprint;
@@ -123,10 +123,91 @@ impl From<EncryptionKeyV56> for EncryptionKeyV59 {
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
 pub struct EncryptionKeysV56(Vec<(u64, EncryptionKeyV56)>);
 
+#[cfg(test)]
+impl EncryptionKeysV56 {
+    pub fn new(keys: Vec<(u64, EncryptionKeyV56)>) -> Self {
+        Self(keys)
+    }
+}
+
 impl From<EncryptionKeysV56> for EncryptionKeysV59 {
     fn from(old: EncryptionKeysV56) -> Self {
         Self(old.0.into_iter().map(|(id, key)| (id, key.into())).collect())
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum ObjectValueV66 {
+    None,
+    Some,
+    Object { kind: ObjectKindV62, attributes: ObjectAttributesV49 },
+    Keys(EncryptionKeysV59),
+    Attribute { size: u64, has_overwrite_extents: bool },
+    Extent(ExtentValueV65),
+    Child(ChildValue),
+    Trim,
+    BytesAndNodes(BytesAndNodes),
+    ExtendedAttribute(ExtendedAttributeValueV32),
+    VerifiedAttribute { size: u64, fsverity_metadata: FsverityMetadataV50 },
+    BlobMetadataAttribute { size: u64, uncompressed_size: u64 },
+}
+
+impl From<ObjectValueV66> for ObjectValueV68 {
+    fn from(old: ObjectValueV66) -> Self {
+        match old {
+            ObjectValueV66::None => ObjectValueV68::None,
+            ObjectValueV66::Some => ObjectValueV68::Some,
+            ObjectValueV66::Object { kind, attributes } => ObjectValueV68::Object {
+                kind,
+                attributes: ObjectAttributesV68 {
+                    creation_time: attributes.creation_time,
+                    modification_time: attributes.modification_time,
+                    project_id: attributes.project_id,
+                    posix_attributes: attributes.posix_attributes,
+                    access_time: attributes.access_time,
+                    change_time: attributes.change_time,
+                },
+                legacy_allocated_size: attributes.allocated_size,
+            },
+            ObjectValueV66::Keys(keys) => ObjectValueV68::Keys(keys),
+            ObjectValueV66::Attribute { size, has_overwrite_extents } => {
+                ObjectValueV68::Attribute { size, has_overwrite_extents }
+            }
+            ObjectValueV66::Extent(extent) => ObjectValueV68::Extent(extent),
+            ObjectValueV66::Child(child) => ObjectValueV68::Child(child),
+            ObjectValueV66::Trim => ObjectValueV68::Trim,
+            ObjectValueV66::BytesAndNodes(bn) => ObjectValueV68::BytesAndNodes(bn),
+            ObjectValueV66::ExtendedAttribute(xattr) => ObjectValueV68::ExtendedAttribute(xattr),
+            ObjectValueV66::VerifiedAttribute { size, fsverity_metadata } => {
+                ObjectValueV68::VerifiedAttribute { size, fsverity_metadata }
+            }
+            ObjectValueV66::BlobMetadataAttribute { size, uncompressed_size } => {
+                ObjectValueV68::BlobMetadataAttribute { size, uncompressed_size }
+            }
+        }
+    }
+}
+
+pub type ObjectItemV66 = Item<ObjectKeyV63, ObjectValueV66>;
+
+impl From<ObjectItemV66> for super::ObjectItemV68 {
+    fn from(item: ObjectItemV66) -> Self {
+        Self { key: item.key.into(), value: item.value.into() }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, TypeFingerprint)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub struct ObjectAttributesV49 {
+    pub creation_time: TimestampV49,
+    pub modification_time: TimestampV49,
+    #[serde(with = "crate::object_store::project_id::optional_project_id")]
+    pub project_id: Option<ProjectId>,
+    pub posix_attributes: Option<PosixAttributesV32>,
+    pub allocated_size: u64,
+    pub access_time: TimestampV49,
+    pub change_time: TimestampV49,
 }
 
 #[derive(Migrate, Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
@@ -148,12 +229,84 @@ pub enum ObjectValueV65 {
 
 pub type ObjectItemV65 = Item<ObjectKeyV63, ObjectValueV65>;
 
-impl From<ObjectItemV65> for super::ObjectItemV66 {
+impl From<ObjectItemV65> for ObjectItemV66 {
     fn from(item: ObjectItemV65) -> Self {
         Self { key: item.key, value: item.value.into() }
     }
 }
 
+#[derive(
+    Migrate,
+    Clone,
+    Debug,
+    Eq,
+    Hash,
+    PartialEq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    TypeFingerprint,
+    SerializeKey,
+)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+#[migrate_to_version(ObjectKeyDataV68)]
+pub enum ObjectKeyDataV63 {
+    Object,
+    Keys,
+    Attribute(AttributeId, AttributeKeyV32),
+    Child {
+        name: String,
+    },
+    GraveyardEntry {
+        object_id: u64,
+    },
+    Project {
+        project_id: ProjectId,
+        property: ProjectPropertyV32,
+    },
+    ExtendedAttribute {
+        #[serde(with = "crate::zerocopy_serialization")]
+        name: Vec<u8>,
+    },
+    GraveyardAttributeEntry {
+        object_id: u64,
+        attribute_id: AttributeId,
+    },
+    EncryptedCasefoldChild(EncryptedCasefoldChild),
+    LegacyCasefoldChild(CasefoldString),
+    EncryptedChild(EncryptedChild),
+    CasefoldChild {
+        hash_code: u32,
+        name: String,
+    },
+    PosixOwner {
+        owner: super::PosixOwnerV63,
+    },
+}
+
+#[derive(
+    Migrate,
+    Clone,
+    Debug,
+    Eq,
+    Ord,
+    Hash,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+    Deserialize,
+    SerializeKey,
+    TypeFingerprint,
+    Versioned,
+)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+#[migrate_to_version(ObjectKeyV68)]
+#[migrate_nodefault]
+pub struct ObjectKeyV63 {
+    pub object_id: u64,
+    pub data: ObjectKeyDataV63,
+}
 #[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[migrate_to_version(ObjectValueV65)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
