@@ -233,7 +233,7 @@ zx::result<fuchsia_wlan_broadcom::WifiConfig> brcmf_get_meta_data(brcmf_if* ifp)
 /* Search through the given country code table and issue the iovar */
 zx_status_t brcmf_set_country(brcmf_pub* drvr, const std::array<uint8_t, 2>& country) {
   struct brcmf_if* ifp = brcmf_get_ifp(drvr, 0);
-  struct brcmf_fil_country_le ccreq;
+  struct brcmf_fil_country_le ccreq = {};
   zx_status_t err;
   bcme_status_t fw_err = BCME_OK;
   BRCMF_DBG(TRACE, "Enter: code=%c%c", country[0], country[1]);
@@ -242,9 +242,6 @@ zx_status_t brcmf_set_country(brcmf_pub* drvr, const std::array<uint8_t, 2>& cou
   if (config.is_error()) {
     return config.status_value();
   }
-
-  // This is the default value in case the relevant entry is not found in the table.
-  ccreq.rev = 0;
 
   // Search through the table for a valid entry.
   const auto& cc_table = config.value().cc_table();
@@ -261,10 +258,8 @@ zx_status_t brcmf_set_country(brcmf_pub* drvr, const std::array<uint8_t, 2>& cou
   // It appears brcm firmware expects ccode and country_abbrev to have the same value
   ccreq.ccode[0] = country[0];
   ccreq.ccode[1] = country[1];
-  ccreq.ccode[2] = 0;
   ccreq.country_abbrev[0] = country[0];
   ccreq.country_abbrev[1] = country[1];
-  ccreq.country_abbrev[2] = 0;
 
   // Log out the country code settings for reference
   BRCMF_INFO("Country code set ccode %s, abbrev %s, rev %d", ccreq.ccode, ccreq.country_abbrev,
