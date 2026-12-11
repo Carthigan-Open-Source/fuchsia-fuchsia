@@ -280,6 +280,43 @@ class AnalyzeMigrationDagTest(unittest.TestCase):
         self.assertIn("//src/lib/foo:foo", completed.stdout)
         self.assertNotIn("child_test", completed.stdout)
 
+    def test_driver_templates_are_unmigrated_in_scope(self):
+        _write_build_file(
+            self.root,
+            "src/devices/example/BUILD.gn",
+            """
+            fuchsia_cc_driver("cc_drv") {
+              sources = [ "driver.cc" ]
+            }
+            fuchsia_rust_driver("rust_drv") {
+              sources = [ "src/lib.rs" ]
+            }
+            """,
+        )
+
+        (
+            _edges,
+            _gn_info,
+            statuses,
+            _depths,
+            _truncated,
+        ) = amd.build_full_dag_with_tests(
+            self.root,
+            [
+                "//src/devices/example:cc_drv",
+                "//src/devices/example:rust_drv",
+            ],
+        )
+
+        self.assertEqual(
+            statuses["//src/devices/example:cc_drv"][0],
+            "UNMIGRATED_IN_SCOPE",
+        )
+        self.assertEqual(
+            statuses["//src/devices/example:rust_drv"][0],
+            "UNMIGRATED_IN_SCOPE",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
