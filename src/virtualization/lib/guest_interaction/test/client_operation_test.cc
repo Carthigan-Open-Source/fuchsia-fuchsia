@@ -2,17 +2,26 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <fcntl.h>
 #include <fidl/fuchsia.virtualization.guest.interaction/cpp/fidl.h>
+#include <lib/fdio/fd.h>
 #include <lib/fit/defer.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/socket.h>
+#include <lib/zx/time.h>
+#include <threads.h>
 #include <unistd.h>
 
+#include <future>
 #include <optional>
 #include <thread>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
 #include "src/lib/testing/predicates/status.h"
+#include "src/virtualization/lib/grpc/fdio_util.h"
+#include "src/virtualization/lib/guest_interaction/client/client_impl.h"
 #include "src/virtualization/lib/guest_interaction/client/client_operation_state.h"
 #include "src/virtualization/lib/guest_interaction/test/operation_test_lib.h"
 
@@ -46,8 +55,8 @@ TEST_F(AsyncEndToEndTest, GetMissingFile) {
   GetCallData<FakePlatform>* client_call_data = new GetCallData<FakePlatform>(
       fake_fd, [&operation_status](zx_status_t status) { operation_status = status; });
 
-  client_call_data->reader_ =
-      stub_->AsyncGet(&(client_call_data->ctx_), get_request, client_cq_.get(), client_call_data);
+  client_call_data->reader_ = stub_->AsyncGet(client_call_data->ctx_.get(), get_request,
+                                              client_cq_.get(), client_call_data);
 
   // Wait for the request to go out.
   ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
@@ -97,8 +106,8 @@ TEST_F(AsyncEndToEndTest, SmallFile) {
   uint32_t fake_fd = 0;
   GetCallData<FakePlatform>* client_call_data = new GetCallData<FakePlatform>(
       fake_fd, [&operation_status](zx_status_t status) { operation_status = status; });
-  client_call_data->reader_ =
-      stub_->AsyncGet(&(client_call_data->ctx_), get_request, client_cq_.get(), client_call_data);
+  client_call_data->reader_ = stub_->AsyncGet(client_call_data->ctx_.get(), get_request,
+                                              client_cq_.get(), client_call_data);
 
   // Wait for the request to go out.
   ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
@@ -157,8 +166,8 @@ TEST_F(AsyncEndToEndTest, LargeFile) {
   uint32_t fake_fd = 0;
   GetCallData<FakePlatform>* client_call_data = new GetCallData<FakePlatform>(
       fake_fd, [&operation_status](zx_status_t status) { operation_status = status; });
-  client_call_data->reader_ =
-      stub_->AsyncGet(&(client_call_data->ctx_), get_request, client_cq_.get(), client_call_data);
+  client_call_data->reader_ = stub_->AsyncGet(client_call_data->ctx_.get(), get_request,
+                                              client_cq_.get(), client_call_data);
 
   // Wait for the request to go out.
   ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
@@ -230,8 +239,8 @@ TEST_F(AsyncEndToEndTest, BrokenWrite) {
   uint32_t fake_fd = 0;
   GetCallData<FakePlatform>* client_call_data = new GetCallData<FakePlatform>(
       fake_fd, [&operation_status](zx_status_t status) { operation_status = status; });
-  client_call_data->reader_ =
-      stub_->AsyncGet(&(client_call_data->ctx_), get_request, client_cq_.get(), client_call_data);
+  client_call_data->reader_ = stub_->AsyncGet(client_call_data->ctx_.get(), get_request,
+                                              client_cq_.get(), client_call_data);
 
   // Wait for the request to go out.
   ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
@@ -285,8 +294,8 @@ TEST_F(AsyncEndToEndTest, GrpcFailure) {
   uint32_t fake_fd = 0;
   GetCallData<FakePlatform>* client_call_data = new GetCallData<FakePlatform>(
       fake_fd, [&operation_status](zx_status_t status) { operation_status = status; });
-  client_call_data->reader_ =
-      stub_->AsyncGet(&(client_call_data->ctx_), get_request, client_cq_.get(), client_call_data);
+  client_call_data->reader_ = stub_->AsyncGet(client_call_data->ctx_.get(), get_request,
+                                              client_cq_.get(), client_call_data);
 
   // Wait for the request to go out and then tell the client that it was
   // unsuccessful.
@@ -321,8 +330,8 @@ TEST_F(AsyncEndToEndTest, GetFinishError) {
   uint32_t fake_fd = 0;
   GetCallData<FakePlatform>* client_call_data = new GetCallData<FakePlatform>(
       fake_fd, [&operation_status](zx_status_t status) { operation_status = status; });
-  client_call_data->reader_ =
-      stub_->AsyncGet(&(client_call_data->ctx_), get_request, client_cq_.get(), client_call_data);
+  client_call_data->reader_ = stub_->AsyncGet(client_call_data->ctx_.get(), get_request,
+                                              client_cq_.get(), client_call_data);
 
   ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
   client_call_data->Proceed(true);
@@ -365,7 +374,7 @@ TEST_F(AsyncEndToEndTest, PutReadFails) {
       [&operation_status](zx_status_t status) { operation_status = status; });
 
   client_call_data->writer_ =
-      stub_->AsyncPut(&(client_call_data->ctx_), &(client_call_data->response_), client_cq_.get(),
+      stub_->AsyncPut(client_call_data->ctx_.get(), &client_call_data->response_, client_cq_.get(),
                       client_call_data);
 
   // Server should get the client request.
@@ -415,7 +424,7 @@ TEST_F(AsyncEndToEndTest, PutReadFailsAndFinishFailsPreservesLocalError) {
       [&operation_status](zx_status_t status) { operation_status = status; });
 
   client_call_data->writer_ =
-      stub_->AsyncPut(&(client_call_data->ctx_), &(client_call_data->response_), client_cq_.get(),
+      stub_->AsyncPut(client_call_data->ctx_.get(), &client_call_data->response_, client_cq_.get(),
                       client_call_data);
 
   ASSERT_GRPC_CQ_NEXT(server_cq_, &srv_ctx, true);
@@ -460,7 +469,7 @@ TEST_F(AsyncEndToEndTest, PutOneFragment) {
       [&operation_status](zx_status_t status) { operation_status = status; });
 
   client_call_data->writer_ =
-      stub_->AsyncPut(&(client_call_data->ctx_), &(client_call_data->response_), client_cq_.get(),
+      stub_->AsyncPut(client_call_data->ctx_.get(), &client_call_data->response_, client_cq_.get(),
                       client_call_data);
 
   // Server should get the client request.
@@ -521,7 +530,7 @@ TEST_F(AsyncEndToEndTest, PutMultipleFragments) {
       [&operation_status](zx_status_t status) { operation_status = status; });
 
   client_call_data->writer_ =
-      stub_->AsyncPut(&(client_call_data->ctx_), &(client_call_data->response_), client_cq_.get(),
+      stub_->AsyncPut(client_call_data->ctx_.get(), &client_call_data->response_, client_cq_.get(),
                       client_call_data);
 
   // Server should get the client request.
@@ -591,7 +600,7 @@ TEST_F(AsyncEndToEndTest, PutGrpcFailure) {
       [&operation_status](zx_status_t status) { operation_status = status; });
 
   client_call_data->writer_ =
-      stub_->AsyncPut(&(client_call_data->ctx_), &(client_call_data->response_), client_cq_.get(),
+      stub_->AsyncPut(client_call_data->ctx_.get(), &client_call_data->response_, client_cq_.get(),
                       client_call_data);
 
   // Server should get the client request.
@@ -615,7 +624,7 @@ TEST_F(AsyncEndToEndTest, PutGrpcFailure) {
 
   // Break the call mid-transfer. The client must still read the final status and then report a
   // transport failure.
-  client_call_data->ctx_.TryCancel();
+  client_call_data->ctx_->TryCancel();
   while (!operation_status.has_value()) {
     void* tag;
     bool ok;
@@ -644,7 +653,7 @@ TEST_F(AsyncEndToEndTest, PutServerFailsMidTransfer) {
       [&operation_status](zx_status_t status) { operation_status = status; });
 
   client_call_data->writer_ =
-      stub_->AsyncPut(&(client_call_data->ctx_), &(client_call_data->response_), client_cq_.get(),
+      stub_->AsyncPut(client_call_data->ctx_.get(), &client_call_data->response_, client_cq_.get(),
                       client_call_data);
 
   ASSERT_GRPC_CQ_NEXT(server_cq_, &srv_ctx, true);
@@ -691,7 +700,7 @@ TEST_F(AsyncEndToEndTest, PutFinishError) {
       [&operation_status](zx_status_t status) { operation_status = status; });
 
   client_call_data->writer_ =
-      stub_->AsyncPut(&(client_call_data->ctx_), &(client_call_data->response_), client_cq_.get(),
+      stub_->AsyncPut(client_call_data->ctx_.get(), &client_call_data->response_, client_cq_.get(),
                       client_call_data);
 
   ASSERT_GRPC_CQ_NEXT(server_cq_, &srv_ctx, true);
@@ -724,6 +733,12 @@ struct RecordingCommandListener
     auto [client_end, server_end_out] =
         fidl::Endpoints<fuchsia_virtualization_guest_interaction::CommandListener>::Create();
     server_end = std::move(server_end_out);
+    client.Bind(std::move(client_end), dispatcher, this);
+  }
+
+  RecordingCommandListener(
+      fidl::ClientEnd<fuchsia_virtualization_guest_interaction::CommandListener> client_end,
+      async_dispatcher_t* dispatcher) {
     client.Bind(std::move(client_end), dispatcher, this);
   }
 
@@ -767,6 +782,7 @@ struct RecordingCommandListener
 // 3. Server sends stdout/stderr and then terminates the transfer.
 // 4. Server finishes the stream with a non-OK gRPC status.
 // 5. The reader's Finish() operation itself fails.
+// 6. The call is cancelled after starting, while both stdin and stdout/stderr streams are live.
 
 TEST_F(AsyncEndToEndTest, Client_Exec_ImmediateFailure) {
   // Create a service that can accept incoming Exec requests.
@@ -1034,4 +1050,206 @@ TEST_F(AsyncEndToEndTest, Client_ExecRead_FailedFinishTerminates) {
   EXPECT_STATUS(*listener.terminated_status, ZX_ERR_PEER_CLOSED);
   ASSERT_TRUE(listener.terminated_return_code.has_value());
   EXPECT_EQ(*listener.terminated_return_code, 0);
+}
+
+TEST_F(AsyncEndToEndTest, Client_Exec_CancelAfterStartUnwindsBothStreams) {
+  grpc::ServerContext srv_ctx;
+  grpc::ServerAsyncReaderWriter<ExecResponse, ExecRequest> srv_rw(&srv_ctx);
+  service_->RequestExec(&srv_ctx, &srv_rw, server_cq_.get(), server_cq_.get(), &srv_ctx);
+
+  RecordingCommandListener listener(loop_.dispatcher());
+
+  bool ctx_destroyed = false;
+  std::shared_ptr<grpc::ClientContext> cli_ctx(new grpc::ClientContext(),
+                                               [&ctx_destroyed](grpc::ClientContext* ctx) {
+                                                 delete ctx;
+                                                 ctx_destroyed = true;
+                                               });
+  grpc::ClientContext* raw_ctx = cli_ctx.get();
+
+  std::map<std::string, std::string> empty_env;
+  ExecCallData<FakePlatform>* client_call_data = new ExecCallData<FakePlatform>(
+      "echo hello", empty_env, 0, 1, 2, listener.TakeServerEnd(), std::move(cli_ctx));
+  client_call_data->rw_ = stub_->AsyncExec(raw_ctx, client_cq_.get(), client_call_data);
+
+  ASSERT_GRPC_CQ_NEXT(server_cq_, &srv_ctx, true);
+
+  // Starting the call splits it into a stdin writer and a stdout/stderr reader that share the
+  // context.
+  ASSERT_GRPC_CQ_NEXT(client_cq_, client_call_data, true);
+  client_call_data->Proceed(true);
+
+  raw_ctx->TryCancel();
+
+  // Both halves must unwind after cancellation. The shared context is released only after both
+  // have been destroyed.
+  while (!ctx_destroyed) {
+    void* tag;
+    bool ok;
+    ASSERT_TRUE(client_cq_->Next(&tag, &ok));
+    static_cast<CallData*>(tag)->Proceed(ok);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(RunLoopUntil([&listener]() {
+    return listener.started_status.has_value() && listener.terminated_status.has_value() &&
+           listener.peer_closed;
+  }));
+
+  ASSERT_TRUE(listener.started_status.has_value());
+  EXPECT_OK(*listener.started_status);
+  ASSERT_TRUE(listener.terminated_status.has_value());
+  EXPECT_STATUS(*listener.terminated_status, ZX_ERR_PEER_CLOSED);
+  ASSERT_TRUE(listener.terminated_return_code.has_value());
+  EXPECT_EQ(*listener.terminated_return_code, 0);
+}
+
+TEST_F(AsyncEndToEndTest, ClientImplShutdownTracksWorkerAndClosesExecSocketsBeforeEvents) {
+  zx::socket vsock_local, vsock_peer;
+  ASSERT_OK(zx::socket::create(ZX_SOCKET_STREAM, &vsock_local, &vsock_peer));
+  fbl::unique_fd vsock_fd;
+  ASSERT_OK(fdio_fd_create(vsock_local.release(), vsock_fd.reset_and_get_address()));
+  ASSERT_EQ(SetNonBlocking(vsock_fd), 0);
+
+  ClientImpl<PosixPlatform> client(vsock_fd.release());
+  EXPECT_FALSE(client.IsRunning());
+
+  thrd_t worker;
+  ASSERT_EQ(client.Start(worker), thrd_success);
+  auto stop_first_worker = fit::defer([&] {
+    client.Stop();
+    thrd_join(worker, nullptr);
+  });
+  EXPECT_TRUE(client.IsRunning());
+
+  client.Stop();
+  stop_first_worker.cancel();
+  ASSERT_EQ(thrd_join(worker, nullptr), thrd_success);
+  EXPECT_FALSE(client.IsRunning());
+
+  std::promise<void> entered_callback;
+  std::future<void> entered_callback_future = entered_callback.get_future();
+  std::promise<void> allow_callback_exit;
+  std::shared_future<void> allow_callback_exit_future = allow_callback_exit.get_future().share();
+  bool allow_callback_exit_set = false;
+  std::optional<zx_status_t> get_status;
+
+  ASSERT_EQ(client.Start(worker), thrd_success);
+  auto cleanup_worker = fit::defer([&] {
+    client.Shutdown();
+    if (!allow_callback_exit_set) {
+      allow_callback_exit_set = true;
+      allow_callback_exit.set_value();
+    }
+    thrd_join(worker, nullptr);
+  });
+  EXPECT_TRUE(client.IsRunning());
+
+  fbl::unique_fd manifest_fd(open("/pkg/meta/client_operation_test_cmp.cm", O_RDONLY));
+  ASSERT_TRUE(manifest_fd.is_valid());
+  zx::handle file_handle;
+  ASSERT_OK(fdio_fd_transfer(manifest_fd.release(), file_handle.reset_and_get_address()));
+
+  client.Get("/remote/source",
+             fidl::ClientEnd<fuchsia_io::File>(zx::channel(std::move(file_handle))),
+             [&](zx_status_t status) {
+               entered_callback.set_value();
+               allow_callback_exit_future.wait();
+               get_status = status;
+             });
+
+  client.Shutdown();
+  entered_callback_future.wait();
+
+  // The worker loop is still active draining the cancelled operation, so IsRunning() must remain
+  // true until run() exits.
+  EXPECT_TRUE(client.IsRunning());
+
+  // Starting Get() or Put() after Shutdown() must reject without touching fdio and close the
+  // provided file handle before invoking the callback.
+  {
+    auto [file_client, file_server] = fidl::Endpoints<fuchsia_io::File>::Create();
+    std::optional<zx_status_t> post_shutdown_get_status;
+    zx_status_t peer_closed_status = ZX_ERR_BAD_STATE;
+    client.Get("/remote/source", std::move(file_client), [&](zx_status_t status) {
+      zx_signals_t observed = 0;
+      peer_closed_status = file_server.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
+                                                          zx::time::infinite_past(), &observed);
+      post_shutdown_get_status = status;
+    });
+    ASSERT_TRUE(post_shutdown_get_status.has_value());
+    EXPECT_STATUS(*post_shutdown_get_status, ZX_ERR_PEER_CLOSED);
+    EXPECT_OK(peer_closed_status);
+  }
+  {
+    auto [file_client, file_server] = fidl::Endpoints<fuchsia_io::File>::Create();
+    std::optional<zx_status_t> post_shutdown_put_status;
+    zx_status_t peer_closed_status = ZX_ERR_BAD_STATE;
+    client.Put(std::move(file_client), "/remote/dest", [&](zx_status_t status) {
+      zx_signals_t observed = 0;
+      peer_closed_status = file_server.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
+                                                          zx::time::infinite_past(), &observed);
+      post_shutdown_put_status = status;
+    });
+    ASSERT_TRUE(post_shutdown_put_status.has_value());
+    EXPECT_STATUS(*post_shutdown_put_status, ZX_ERR_PEER_CLOSED);
+    EXPECT_OK(peer_closed_status);
+  }
+
+  // Starting Exec() after Shutdown() must close all stdio sockets before emitting CommandListener
+  // events so listeners reacting to OnStarted/OnTerminated observe peer-closed sockets immediately.
+  zx::socket stdin_writer, stdin_reader;
+  zx::socket stdout_writer, stdout_reader;
+  zx::socket stderr_writer, stderr_reader;
+  ASSERT_OK(zx::socket::create(ZX_SOCKET_STREAM, &stdin_writer, &stdin_reader));
+  ASSERT_OK(zx::socket::create(ZX_SOCKET_STREAM, &stdout_writer, &stdout_reader));
+  ASSERT_OK(zx::socket::create(ZX_SOCKET_STREAM, &stderr_writer, &stderr_reader));
+  auto [listener_client, listener_server] =
+      fidl::Endpoints<fuchsia_virtualization_guest_interaction::CommandListener>::Create();
+
+  std::promise<void> watcher_ready;
+  std::future<void> watcher_ready_future = watcher_ready.get_future();
+  zx_status_t stdin_wait = ZX_ERR_BAD_STATE;
+  zx_status_t stdout_wait = ZX_ERR_BAD_STATE;
+  zx_status_t stderr_wait = ZX_ERR_BAD_STATE;
+  std::thread readable_watcher([&] {
+    watcher_ready.set_value();
+    zx_signals_t observed = 0;
+    ZX_ASSERT(listener_client.channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite(),
+                                                 &observed) == ZX_OK);
+    stdin_wait = stdin_writer.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &observed);
+    stdout_wait =
+        stdout_reader.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &observed);
+    stderr_wait =
+        stderr_reader.wait_one(ZX_SOCKET_PEER_CLOSED, zx::time::infinite_past(), &observed);
+  });
+  watcher_ready_future.wait();
+
+  client.Exec("echo hello", {}, std::move(stdin_reader), std::move(stdout_writer),
+              std::move(stderr_writer), std::move(listener_server));
+  readable_watcher.join();
+
+  EXPECT_OK(stdin_wait);
+  EXPECT_OK(stdout_wait);
+  EXPECT_OK(stderr_wait);
+
+  RecordingCommandListener listener(std::move(listener_client), loop_.dispatcher());
+
+  ASSERT_NO_FATAL_FAILURE(RunLoopUntil([&listener] {
+    return listener.started_status.has_value() && listener.terminated_status.has_value() &&
+           listener.peer_closed;
+  }));
+  ASSERT_TRUE(listener.started_status.has_value());
+  EXPECT_STATUS(*listener.started_status, ZX_ERR_INTERNAL);
+  ASSERT_TRUE(listener.terminated_status.has_value());
+  EXPECT_STATUS(*listener.terminated_status, ZX_ERR_PEER_CLOSED);
+  ASSERT_TRUE(listener.terminated_return_code.has_value());
+  EXPECT_EQ(*listener.terminated_return_code, 0);
+
+  allow_callback_exit_set = true;
+  allow_callback_exit.set_value();
+  cleanup_worker.cancel();
+  ASSERT_EQ(thrd_join(worker, nullptr), thrd_success);
+  EXPECT_FALSE(client.IsRunning());
+  ASSERT_TRUE(get_status.has_value());
+  EXPECT_STATUS(*get_status, ZX_ERR_PEER_CLOSED);
 }

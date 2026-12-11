@@ -9,6 +9,7 @@
 #include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <memory>
 #include <vector>
 
 #include <grpc/support/log.h>
@@ -62,8 +63,10 @@ static inline zx_status_t translate_rpc_status(OperationStatus status) {
 template <class T>
 class GetCallData final : public CallData {
  public:
-  GetCallData<T>(int32_t fd, TransferCallback callback)
-      : status_(CallStatus::CREATE),
+  GetCallData<T>(int32_t fd, TransferCallback callback,
+                 std::shared_ptr<grpc::ClientContext> ctx = std::make_shared<grpc::ClientContext>())
+      : ctx_(std::move(ctx)),
+        status_(CallStatus::CREATE),
         callback_(std::move(callback)),
         fd_(fd),
         exit_status_(OperationStatus::OK) {}
@@ -128,7 +131,7 @@ class GetCallData final : public CallData {
     }
   }
 
-  grpc::ClientContext ctx_;
+  std::shared_ptr<grpc::ClientContext> ctx_;
   std::unique_ptr<grpc::ClientAsyncReaderInterface<GetResponse>> reader_;
   GetResponse response_;
   T platform_interface_;
@@ -147,8 +150,10 @@ class GetCallData final : public CallData {
 template <class T>
 class PutCallData final : public CallData {
  public:
-  PutCallData(int32_t fd, std::string destination, TransferCallback callback)
-      : status_(TRANSFER),
+  PutCallData(int32_t fd, std::string destination, TransferCallback callback,
+              std::shared_ptr<grpc::ClientContext> ctx = std::make_shared<grpc::ClientContext>())
+      : ctx_(std::move(ctx)),
+        status_(TRANSFER),
         destination_(std::move(destination)),
         callback_(std::move(callback)),
         exit_status_(OperationStatus::OK),
@@ -217,7 +222,7 @@ class PutCallData final : public CallData {
     }
   }
 
-  grpc::ClientContext ctx_;
+  std::shared_ptr<grpc::ClientContext> ctx_;
   std::unique_ptr<grpc::ClientAsyncWriterInterface<PutRequest>> writer_;
   PutResponse response_;
   T platform_interface_;
@@ -421,8 +426,9 @@ class ExecCallData final : public CallData {
  public:
   ExecCallData(std::string command, const std::map<std::string, std::string>& env_vars,
                int32_t std_in, int32_t std_out, int32_t std_err,
-               fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> listener)
-      : ctx_(std::make_shared<grpc::ClientContext>()),
+               fidl::ServerEnd<fuchsia_virtualization_guest_interaction::CommandListener> listener,
+               std::shared_ptr<grpc::ClientContext> ctx = std::make_shared<grpc::ClientContext>())
+      : ctx_(std::move(ctx)),
         stdin_(std_in),
         stdout_(std_out),
         stderr_(std_err),

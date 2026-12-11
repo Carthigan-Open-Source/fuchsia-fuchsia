@@ -126,13 +126,17 @@ cc_test_executable("client_operation_test") {
   deps = [
     ":client_lib",
     ":fuchsia.virtualization.guest.interaction_cpp",
+    ":guest_interaction_client",
     ":operation_test_lib",
     "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/fdio",
     "//sdk/lib/sys/cpp",
     "//src/lib/fxl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//src/virtualization/lib/grpc",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
   ]
 }
 
