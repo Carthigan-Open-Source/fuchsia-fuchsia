@@ -732,6 +732,94 @@ pub mod natural {
 
     #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(u32)]
+    pub enum CustomErrorEnum {
+        ErrFoo = 1,
+        UnknownOrdinal_(u32) = 2,
+    }
+    impl ::std::convert::From<u32> for CustomErrorEnum {
+        fn from(value: u32) -> Self {
+            match value {
+                1 => Self::ErrFoo,
+
+                _ => Self::UnknownOrdinal_(value),
+            }
+        }
+    }
+
+    impl ::std::convert::From<CustomErrorEnum> for u32 {
+        fn from(value: CustomErrorEnum) -> Self {
+            match value {
+                CustomErrorEnum::ErrFoo => 1,
+
+                CustomErrorEnum::UnknownOrdinal_(value) => value,
+            }
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::CustomErrorEnum, ___E> for CustomErrorEnum
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::CustomErrorEnum>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::Encode::encode(&self, encoder, out, ())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::CustomErrorEnum, ___E>
+        for &'a CustomErrorEnum
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::CustomErrorEnum>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::CustomErrorEnum { value } = out);
+            let _ = value.write(::fidl_next::wire::Uint32::from(match *self {
+                CustomErrorEnum::ErrFoo => 1,
+
+                CustomErrorEnum::UnknownOrdinal_(value) => value,
+            }));
+
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::wire::CustomErrorEnum> for CustomErrorEnum {
+        fn from(wire: crate::wire::CustomErrorEnum) -> Self {
+            match u32::from(wire.value) {
+                1 => Self::ErrFoo,
+
+                value => Self::UnknownOrdinal_(value),
+            }
+        }
+    }
+
+    impl ::fidl_next::FromWire<crate::wire::CustomErrorEnum> for CustomErrorEnum {
+        #[inline]
+        fn from_wire(wire: crate::wire::CustomErrorEnum) -> Self {
+            Self::from(wire)
+        }
+    }
+
+    impl<'a> ::fidl_next::FromWire<&'a crate::wire::CustomErrorEnum> for CustomErrorEnum {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::CustomErrorEnum) -> Self {
+            Self::from(*wire)
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(u32)]
     pub enum ErrorEnum {
         ErrFoo = 1,
         ErrBar = 2,
@@ -818,6 +906,101 @@ pub mod natural {
     impl<'a> ::fidl_next::FromWire<&'a crate::wire::ErrorEnum> for ErrorEnum {
         #[inline]
         fn from_wire(wire: &'a crate::wire::ErrorEnum) -> Self {
+            Self::from(*wire)
+        }
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(u32)]
+    pub enum FlexibleErrorEnum {
+        ErrFoo = 1,
+        ErrBar = 2,
+        UnknownOrdinal_(u32) = 3,
+    }
+    impl ::std::convert::From<u32> for FlexibleErrorEnum {
+        fn from(value: u32) -> Self {
+            match value {
+                1 => Self::ErrFoo,
+                2 => Self::ErrBar,
+
+                _ => Self::UnknownOrdinal_(value),
+            }
+        }
+    }
+
+    impl ::std::convert::From<FlexibleErrorEnum> for u32 {
+        fn from(value: FlexibleErrorEnum) -> Self {
+            match value {
+                FlexibleErrorEnum::ErrFoo => 1,
+                FlexibleErrorEnum::ErrBar => 2,
+
+                FlexibleErrorEnum::UnknownOrdinal_(value) => value,
+            }
+        }
+    }
+
+    unsafe impl<___E> ::fidl_next::Encode<crate::wire::FlexibleErrorEnum, ___E> for FlexibleErrorEnum
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::FlexibleErrorEnum>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::Encode::encode(&self, encoder, out, ())
+        }
+    }
+
+    unsafe impl<'a, ___E> ::fidl_next::Encode<crate::wire::FlexibleErrorEnum, ___E>
+        for &'a FlexibleErrorEnum
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<crate::wire::FlexibleErrorEnum>,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::FlexibleErrorEnum { value } = out);
+            let _ = value.write(::fidl_next::wire::Uint32::from(match *self {
+                FlexibleErrorEnum::ErrFoo => 1,
+
+                FlexibleErrorEnum::ErrBar => 2,
+
+                FlexibleErrorEnum::UnknownOrdinal_(value) => value,
+            }));
+
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::wire::FlexibleErrorEnum> for FlexibleErrorEnum {
+        fn from(wire: crate::wire::FlexibleErrorEnum) -> Self {
+            match u32::from(wire.value) {
+                1 => Self::ErrFoo,
+
+                2 => Self::ErrBar,
+
+                value => Self::UnknownOrdinal_(value),
+            }
+        }
+    }
+
+    impl ::fidl_next::FromWire<crate::wire::FlexibleErrorEnum> for FlexibleErrorEnum {
+        #[inline]
+        fn from_wire(wire: crate::wire::FlexibleErrorEnum) -> Self {
+            Self::from(wire)
+        }
+    }
+
+    impl<'a> ::fidl_next::FromWire<&'a crate::wire::FlexibleErrorEnum> for FlexibleErrorEnum {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::FlexibleErrorEnum) -> Self {
             Self::from(*wire)
         }
     }
@@ -3035,6 +3218,104 @@ pub mod natural {
     pub type WithErrorSyntaxErrorAsPrimitiveResponse = ();
 
     pub type WithErrorSyntaxErrorAsEnumResponse = ();
+
+    pub type WithErrorSyntaxErrorAsFlexibleEnumResponse = ();
+
+    pub type WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse = ();
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(u32)]
+    pub enum WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+        UnknownOrdinal_(u32) = 0,
+    }
+    impl ::std::convert::From<u32> for WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+        fn from(value: u32) -> Self {
+            match value {
+                _ => Self::UnknownOrdinal_(value),
+            }
+        }
+    }
+
+    impl ::std::convert::From<WithErrorSyntaxErrorAsEmptyFlexibleEnumError> for u32 {
+        fn from(value: WithErrorSyntaxErrorAsEmptyFlexibleEnumError) -> Self {
+            match value {
+                WithErrorSyntaxErrorAsEmptyFlexibleEnumError::UnknownOrdinal_(value) => value,
+            }
+        }
+    }
+
+    unsafe impl<___E>
+        ::fidl_next::Encode<crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError, ___E>
+        for WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::Encode::encode(&self, encoder, out, ())
+        }
+    }
+
+    unsafe impl<'a, ___E>
+        ::fidl_next::Encode<crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError, ___E>
+        for &'a WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    where
+        ___E: ?Sized,
+    {
+        #[inline]
+        fn encode(
+            self,
+            encoder: &mut ___E,
+            out: &mut ::core::mem::MaybeUninit<
+                crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError,
+            >,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::EncodeError> {
+            ::fidl_next::munge!(let crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError { value } = out);
+            let _ = value.write(::fidl_next::wire::Uint32::from(match *self {
+                WithErrorSyntaxErrorAsEmptyFlexibleEnumError::UnknownOrdinal_(value) => value,
+            }));
+
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>
+        for WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    {
+        fn from(wire: crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError) -> Self {
+            match u32::from(wire.value) {
+                value => Self::UnknownOrdinal_(value),
+            }
+        }
+    }
+
+    impl ::fidl_next::FromWire<crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>
+        for WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    {
+        #[inline]
+        fn from_wire(wire: crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError) -> Self {
+            Self::from(wire)
+        }
+    }
+
+    impl<'a> ::fidl_next::FromWire<&'a crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>
+        for WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    {
+        #[inline]
+        fn from_wire(wire: &'a crate::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError) -> Self {
+            Self::from(*wire)
+        }
+    }
+
+    pub type WithErrorSyntaxErrorAsGeneratedNameEnumResponse = ();
 }
 
 pub mod wire {
@@ -3346,6 +3627,67 @@ pub mod wire {
         type Natural = crate::natural::ChannelProtocolMethodBResponse;
     }
 
+    /// The wire type corresponding to [`CustomErrorEnum`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct CustomErrorEnum {
+        pub(crate) value: ::fidl_next::wire::Uint32,
+    }
+
+    impl ::fidl_next::Constrained for CustomErrorEnum {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for CustomErrorEnum {
+        type Narrowed<'de> = Self;
+
+        #[inline]
+        fn zero_padding(_: &mut ::core::mem::MaybeUninit<Self>) {
+            // Wire enums have no padding
+        }
+    }
+
+    impl CustomErrorEnum {
+        pub const ERR_FOO: CustomErrorEnum =
+            CustomErrorEnum { value: ::fidl_next::wire::Uint32(1) };
+    }
+
+    unsafe impl<___D> ::fidl_next::Decode<___D> for CustomErrorEnum
+    where
+        ___D: ?Sized,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            _: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::natural::CustomErrorEnum> for CustomErrorEnum {
+        fn from(natural: crate::natural::CustomErrorEnum) -> Self {
+            match natural {
+                crate::natural::CustomErrorEnum::ErrFoo => CustomErrorEnum::ERR_FOO,
+
+                crate::natural::CustomErrorEnum::UnknownOrdinal_(value) => {
+                    CustomErrorEnum { value: ::fidl_next::wire::Uint32::from(value) }
+                }
+            }
+        }
+    }
+
+    impl ::fidl_next::IntoNatural for CustomErrorEnum {
+        type Natural = crate::natural::CustomErrorEnum;
+    }
+
     /// The wire type corresponding to [`ErrorEnum`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[repr(transparent)]
@@ -3413,6 +3755,72 @@ pub mod wire {
 
     impl ::fidl_next::IntoNatural for ErrorEnum {
         type Natural = crate::natural::ErrorEnum;
+    }
+
+    /// The wire type corresponding to [`FlexibleErrorEnum`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct FlexibleErrorEnum {
+        pub(crate) value: ::fidl_next::wire::Uint32,
+    }
+
+    impl ::fidl_next::Constrained for FlexibleErrorEnum {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for FlexibleErrorEnum {
+        type Narrowed<'de> = Self;
+
+        #[inline]
+        fn zero_padding(_: &mut ::core::mem::MaybeUninit<Self>) {
+            // Wire enums have no padding
+        }
+    }
+
+    impl FlexibleErrorEnum {
+        pub const ERR_FOO: FlexibleErrorEnum =
+            FlexibleErrorEnum { value: ::fidl_next::wire::Uint32(1) };
+
+        pub const ERR_BAR: FlexibleErrorEnum =
+            FlexibleErrorEnum { value: ::fidl_next::wire::Uint32(2) };
+    }
+
+    unsafe impl<___D> ::fidl_next::Decode<___D> for FlexibleErrorEnum
+    where
+        ___D: ?Sized,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            _: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::natural::FlexibleErrorEnum> for FlexibleErrorEnum {
+        fn from(natural: crate::natural::FlexibleErrorEnum) -> Self {
+            match natural {
+                crate::natural::FlexibleErrorEnum::ErrFoo => FlexibleErrorEnum::ERR_FOO,
+
+                crate::natural::FlexibleErrorEnum::ErrBar => FlexibleErrorEnum::ERR_BAR,
+
+                crate::natural::FlexibleErrorEnum::UnknownOrdinal_(value) => {
+                    FlexibleErrorEnum { value: ::fidl_next::wire::Uint32::from(value) }
+                }
+            }
+        }
+    }
+
+    impl ::fidl_next::IntoNatural for FlexibleErrorEnum {
+        type Natural = crate::natural::FlexibleErrorEnum;
     }
 
     /// The wire type corresponding to [`ManyParametersFifteenRequest`].
@@ -4524,6 +4932,75 @@ pub mod wire {
 
     /// The wire type corresponding to [`WithErrorSyntaxErrorAsEnumResponse`].
     pub type WithErrorSyntaxErrorAsEnumResponse = ::fidl_next::wire::Unit;
+
+    /// The wire type corresponding to [`WithErrorSyntaxErrorAsFlexibleEnumResponse`].
+    pub type WithErrorSyntaxErrorAsFlexibleEnumResponse = ::fidl_next::wire::Unit;
+
+    /// The wire type corresponding to [`WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse`].
+    pub type WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse = ::fidl_next::wire::Unit;
+
+    /// The wire type corresponding to [`WithErrorSyntaxErrorAsEmptyFlexibleEnumError`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+        pub(crate) value: ::fidl_next::wire::Uint32,
+    }
+
+    impl ::fidl_next::Constrained for WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+        type Constraint = ();
+
+        fn validate(
+            _: ::fidl_next::Slot<'_, Self>,
+            _: Self::Constraint,
+        ) -> Result<(), ::fidl_next::ValidationError> {
+            Ok(())
+        }
+    }
+
+    unsafe impl ::fidl_next::Wire for WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+        type Narrowed<'de> = Self;
+
+        #[inline]
+        fn zero_padding(_: &mut ::core::mem::MaybeUninit<Self>) {
+            // Wire enums have no padding
+        }
+    }
+
+    impl WithErrorSyntaxErrorAsEmptyFlexibleEnumError {}
+
+    unsafe impl<___D> ::fidl_next::Decode<___D> for WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    where
+        ___D: ?Sized,
+    {
+        fn decode(
+            slot: ::fidl_next::Slot<'_, Self>,
+            _: &mut ___D,
+            _: (),
+        ) -> ::core::result::Result<(), ::fidl_next::DecodeError> {
+            Ok(())
+        }
+    }
+
+    impl ::core::convert::From<crate::natural::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>
+        for WithErrorSyntaxErrorAsEmptyFlexibleEnumError
+    {
+        fn from(natural: crate::natural::WithErrorSyntaxErrorAsEmptyFlexibleEnumError) -> Self {
+            match natural {
+                crate::natural::WithErrorSyntaxErrorAsEmptyFlexibleEnumError::UnknownOrdinal_(
+                    value,
+                ) => WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+                    value: ::fidl_next::wire::Uint32::from(value),
+                },
+            }
+        }
+    }
+
+    impl ::fidl_next::IntoNatural for WithErrorSyntaxErrorAsEmptyFlexibleEnumError {
+        type Natural = crate::natural::WithErrorSyntaxErrorAsEmptyFlexibleEnumError;
+    }
+
+    /// The wire type corresponding to [`WithErrorSyntaxErrorAsGeneratedNameEnumResponse`].
+    pub type WithErrorSyntaxErrorAsGeneratedNameEnumResponse = ::fidl_next::wire::Unit;
 }
 
 pub mod wire_optional {
@@ -5756,6 +6233,15 @@ pub mod generic {
 
     /// The generic type corresponding to [`WithErrorSyntaxErrorAsEnumResponse`].
     pub type WithErrorSyntaxErrorAsEnumResponse = ();
+
+    /// The generic type corresponding to [`WithErrorSyntaxErrorAsFlexibleEnumResponse`].
+    pub type WithErrorSyntaxErrorAsFlexibleEnumResponse = ();
+
+    /// The generic type corresponding to [`WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse`].
+    pub type WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse = ();
+
+    /// The generic type corresponding to [`WithErrorSyntaxErrorAsGeneratedNameEnumResponse`].
+    pub type WithErrorSyntaxErrorAsGeneratedNameEnumResponse = ();
 }
 
 pub use self::natural::*;
@@ -6901,6 +7387,214 @@ where
     }
 }
 
+/// The type corresponding to the PlatformClient protocol.
+#[derive(PartialEq, Debug)]
+pub struct PlatformClient;
+
+impl ::fidl_next::Discoverable for PlatformClient {
+    const PROTOCOL_NAME: &'static str = "test.protocols.PlatformClient";
+}
+
+#[cfg(target_os = "fuchsia")]
+impl ::fidl_next::HasTransport for PlatformClient {
+    type Transport = ::fidl_next::fuchsia::zx::Channel;
+}
+
+pub mod platform_client {
+    pub mod prelude {
+        pub use crate::{
+            PlatformClient, PlatformClientClientHandler, PlatformClientLocalClientHandler,
+            PlatformClientLocalServerHandler, PlatformClientServerHandler, platform_client,
+        };
+    }
+
+    mod ___detail {
+        unsafe impl<___T> ::fidl_next::HasConnectionHandles<___T> for crate::PlatformClient
+        where
+            ___T: ::fidl_next::Transport,
+        {
+            type Client = PlatformClientClient<___T>;
+            type Server = PlatformClientServer<___T>;
+        }
+
+        /// The client for the `PlatformClient` protocol.
+        #[repr(transparent)]
+        pub struct PlatformClientClient<___T: ::fidl_next::Transport> {
+            #[allow(dead_code)]
+            client: ::fidl_next::protocol::Client<___T>,
+        }
+
+        impl<___T> PlatformClientClient<___T> where ___T: ::fidl_next::Transport {}
+
+        /// The server for the `PlatformClient` protocol.
+        #[repr(transparent)]
+        pub struct PlatformClientServer<___T: ::fidl_next::Transport> {
+            server: ::fidl_next::protocol::Server<___T>,
+        }
+
+        impl<___T> PlatformClientServer<___T> where ___T: ::fidl_next::Transport {}
+    }
+}
+
+#[diagnostic::on_unimplemented(
+    note = "If {Self} implements the non-local PlatformClientClientHandler trait, use `spawn_as_local` or the `Local` adapter type"
+)]
+
+/// A client handler for the PlatformClient protocol.
+///
+/// See [`PlatformClient`] for more details.
+pub trait PlatformClientLocalClientHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchLocalClientMessage<___H, ___T> for PlatformClient
+where
+    ___H: PlatformClientLocalClientHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_event(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<(), ::fidl_next::ProtocolError<___T::Error>> {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+#[diagnostic::on_unimplemented(
+    note = "If {Self} implements the non-local PlatformClientServerHandler trait, use `spawn_as_local` or the `Local` adapter type"
+)]
+
+/// A server handler for the PlatformClient protocol.
+///
+/// See [`PlatformClient`] for more details.
+pub trait PlatformClientLocalServerHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchLocalServerMessage<___H, ___T> for PlatformClient
+where
+    ___H: PlatformClientLocalServerHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_one_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+
+    async fn on_two_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+        responder: ::fidl_next::protocol::Responder<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+/// A client handler for the PlatformClient protocol.
+///
+/// See [`PlatformClient`] for more details.
+pub trait PlatformClientClientHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchClientMessage<___H, ___T> for PlatformClient
+where
+    ___H: PlatformClientClientHandler<___T> + ::core::marker::Send,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_event(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<(), ::fidl_next::ProtocolError<___T::Error>> {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+/// A server handler for the PlatformClient protocol.
+///
+/// See [`PlatformClient`] for more details.
+pub trait PlatformClientServerHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchServerMessage<___H, ___T> for PlatformClient
+where
+    ___H: PlatformClientServerHandler<___T> + ::core::marker::Send,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_one_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+
+    async fn on_two_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+        responder: ::fidl_next::protocol::Responder<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+impl<___T> PlatformClientClientHandler<___T> for ::fidl_next::IgnoreEvents where
+    ___T: ::fidl_next::Transport
+{
+}
+
+impl<___H, ___T> PlatformClientLocalClientHandler<___T> for ::fidl_next::Local<___H>
+where
+    ___H: PlatformClientClientHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+}
+
+impl<___H, ___T> PlatformClientLocalServerHandler<___T> for ::fidl_next::Local<___H>
+where
+    ___H: PlatformClientServerHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+}
+
 /// The type corresponding to the PlatformServer protocol.
 #[derive(PartialEq, Debug)]
 pub struct PlatformServer;
@@ -7105,6 +7799,220 @@ where
 impl<___H, ___T> PlatformServerLocalServerHandler<___T> for ::fidl_next::Local<___H>
 where
     ___H: PlatformServerServerHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+}
+
+/// The type corresponding to the PlatformServerAndExternalClient protocol.
+#[derive(PartialEq, Debug)]
+pub struct PlatformServerAndExternalClient;
+
+impl ::fidl_next::Discoverable for PlatformServerAndExternalClient {
+    const PROTOCOL_NAME: &'static str = "test.protocols.PlatformServerAndExternalClient";
+}
+
+#[cfg(target_os = "fuchsia")]
+impl ::fidl_next::HasTransport for PlatformServerAndExternalClient {
+    type Transport = ::fidl_next::fuchsia::zx::Channel;
+}
+
+pub mod platform_server_and_external_client {
+    pub mod prelude {
+        pub use crate::{
+            PlatformServerAndExternalClient, PlatformServerAndExternalClientClientHandler,
+            PlatformServerAndExternalClientLocalClientHandler,
+            PlatformServerAndExternalClientLocalServerHandler,
+            PlatformServerAndExternalClientServerHandler, platform_server_and_external_client,
+        };
+    }
+
+    mod ___detail {
+        unsafe impl<___T> ::fidl_next::HasConnectionHandles<___T> for crate::PlatformServerAndExternalClient
+        where
+            ___T: ::fidl_next::Transport,
+        {
+            type Client = PlatformServerAndExternalClientClient<___T>;
+            type Server = PlatformServerAndExternalClientServer<___T>;
+        }
+
+        /// The client for the `PlatformServerAndExternalClient` protocol.
+        #[repr(transparent)]
+        pub struct PlatformServerAndExternalClientClient<___T: ::fidl_next::Transport> {
+            #[allow(dead_code)]
+            client: ::fidl_next::protocol::Client<___T>,
+        }
+
+        impl<___T> PlatformServerAndExternalClientClient<___T> where ___T: ::fidl_next::Transport {}
+
+        /// The server for the `PlatformServerAndExternalClient` protocol.
+        #[repr(transparent)]
+        pub struct PlatformServerAndExternalClientServer<___T: ::fidl_next::Transport> {
+            server: ::fidl_next::protocol::Server<___T>,
+        }
+
+        impl<___T> PlatformServerAndExternalClientServer<___T> where ___T: ::fidl_next::Transport {}
+    }
+}
+
+#[diagnostic::on_unimplemented(
+    note = "If {Self} implements the non-local PlatformServerAndExternalClientClientHandler trait, use `spawn_as_local` or the `Local` adapter type"
+)]
+
+/// A client handler for the PlatformServerAndExternalClient protocol.
+///
+/// See [`PlatformServerAndExternalClient`] for more details.
+pub trait PlatformServerAndExternalClientLocalClientHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchLocalClientMessage<___H, ___T>
+    for PlatformServerAndExternalClient
+where
+    ___H: PlatformServerAndExternalClientLocalClientHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_event(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<(), ::fidl_next::ProtocolError<___T::Error>> {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+#[diagnostic::on_unimplemented(
+    note = "If {Self} implements the non-local PlatformServerAndExternalClientServerHandler trait, use `spawn_as_local` or the `Local` adapter type"
+)]
+
+/// A server handler for the PlatformServerAndExternalClient protocol.
+///
+/// See [`PlatformServerAndExternalClient`] for more details.
+pub trait PlatformServerAndExternalClientLocalServerHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchLocalServerMessage<___H, ___T>
+    for PlatformServerAndExternalClient
+where
+    ___H: PlatformServerAndExternalClientLocalServerHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_one_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+
+    async fn on_two_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+        responder: ::fidl_next::protocol::Responder<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+/// A client handler for the PlatformServerAndExternalClient protocol.
+///
+/// See [`PlatformServerAndExternalClient`] for more details.
+pub trait PlatformServerAndExternalClientClientHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchClientMessage<___H, ___T> for PlatformServerAndExternalClient
+where
+    ___H: PlatformServerAndExternalClientClientHandler<___T> + ::core::marker::Send,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_event(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<(), ::fidl_next::ProtocolError<___T::Error>> {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+/// A server handler for the PlatformServerAndExternalClient protocol.
+///
+/// See [`PlatformServerAndExternalClient`] for more details.
+pub trait PlatformServerAndExternalClientServerHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchServerMessage<___H, ___T> for PlatformServerAndExternalClient
+where
+    ___H: PlatformServerAndExternalClientServerHandler<___T> + ::core::marker::Send,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_one_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+
+    async fn on_two_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+        responder: ::fidl_next::protocol::Responder<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+impl<___T> PlatformServerAndExternalClientClientHandler<___T> for ::fidl_next::IgnoreEvents where
+    ___T: ::fidl_next::Transport
+{
+}
+
+impl<___H, ___T> PlatformServerAndExternalClientLocalClientHandler<___T>
+    for ::fidl_next::Local<___H>
+where
+    ___H: PlatformServerAndExternalClientClientHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+}
+
+impl<___H, ___T> PlatformServerAndExternalClientLocalServerHandler<___T>
+    for ::fidl_next::Local<___H>
+where
+    ___H: PlatformServerAndExternalClientServerHandler<___T>,
     ___T: ::fidl_next::Transport,
 {
 }
@@ -8369,5 +9277,290 @@ where
         >,
     ) {
         ___H::with_request_with_response(&mut self.0, request, responder).await
+    }
+}
+
+/// The type corresponding to the WithSelector protocol.
+#[derive(PartialEq, Debug)]
+pub struct WithSelector;
+
+#[cfg(target_os = "fuchsia")]
+impl ::fidl_next::HasTransport for WithSelector {
+    type Transport = ::fidl_next::fuchsia::zx::Channel;
+}
+
+pub mod with_selector {
+    pub mod prelude {
+        pub use crate::{
+            WithSelector, WithSelectorClientHandler, WithSelectorLocalClientHandler,
+            WithSelectorLocalServerHandler, WithSelectorServerHandler, with_selector,
+        };
+    }
+
+    pub struct FullSelector;
+
+    impl ::fidl_next::Method for FullSelector {
+        const ORDINAL: u64 = 8504140630278380232;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::WithSelector;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    pub struct ShortSelector;
+
+    impl ::fidl_next::Method for ShortSelector {
+        const ORDINAL: u64 = 4757609132006600056;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::WithSelector;
+
+        type Request = ::fidl_next::wire::EmptyMessageBody;
+    }
+
+    mod ___detail {
+        unsafe impl<___T> ::fidl_next::HasConnectionHandles<___T> for crate::WithSelector
+        where
+            ___T: ::fidl_next::Transport,
+        {
+            type Client = WithSelectorClient<___T>;
+            type Server = WithSelectorServer<___T>;
+        }
+
+        /// The client for the `WithSelector` protocol.
+        #[repr(transparent)]
+        pub struct WithSelectorClient<___T: ::fidl_next::Transport> {
+            #[allow(dead_code)]
+            client: ::fidl_next::protocol::Client<___T>,
+        }
+
+        impl<___T> WithSelectorClient<___T>
+        where
+            ___T: ::fidl_next::Transport,
+        {
+            pub fn full_selector(&self) -> ::fidl_next::SendFuture<'_, ___T> {
+                ::fidl_next::SendFuture::from_untyped(
+                    self.client.send_one_way::<::fidl_next::wire::EmptyMessageBody>(
+                        8504140630278380232,
+                        <super::FullSelector as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
+            }
+
+            pub fn short_selector(&self) -> ::fidl_next::SendFuture<'_, ___T> {
+                ::fidl_next::SendFuture::from_untyped(
+                    self.client.send_one_way::<::fidl_next::wire::EmptyMessageBody>(
+                        4757609132006600056,
+                        <super::ShortSelector as ::fidl_next::Method>::FLEXIBILITY,
+                        (),
+                    ),
+                )
+            }
+        }
+
+        /// The server for the `WithSelector` protocol.
+        #[repr(transparent)]
+        pub struct WithSelectorServer<___T: ::fidl_next::Transport> {
+            server: ::fidl_next::protocol::Server<___T>,
+        }
+
+        impl<___T> WithSelectorServer<___T> where ___T: ::fidl_next::Transport {}
+    }
+}
+
+#[diagnostic::on_unimplemented(
+    note = "If {Self} implements the non-local WithSelectorClientHandler trait, use `spawn_as_local` or the `Local` adapter type"
+)]
+
+/// A client handler for the WithSelector protocol.
+///
+/// See [`WithSelector`] for more details.
+pub trait WithSelectorLocalClientHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchLocalClientMessage<___H, ___T> for WithSelector
+where
+    ___H: WithSelectorLocalClientHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_event(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<(), ::fidl_next::ProtocolError<___T::Error>> {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+#[diagnostic::on_unimplemented(
+    note = "If {Self} implements the non-local WithSelectorServerHandler trait, use `spawn_as_local` or the `Local` adapter type"
+)]
+
+/// A server handler for the WithSelector protocol.
+///
+/// See [`WithSelector`] for more details.
+pub trait WithSelectorLocalServerHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+    fn full_selector(&mut self) -> impl ::core::future::Future<Output = ()>;
+
+    fn short_selector(&mut self) -> impl ::core::future::Future<Output = ()>;
+}
+
+impl<___H, ___T> ::fidl_next::DispatchLocalServerMessage<___H, ___T> for WithSelector
+where
+    ___H: WithSelectorLocalServerHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_one_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            8504140630278380232 => {
+                handler.full_selector().await;
+                Ok(())
+            }
+
+            4757609132006600056 => {
+                handler.short_selector().await;
+                Ok(())
+            }
+
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+
+    async fn on_two_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+        responder: ::fidl_next::protocol::Responder<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+/// A client handler for the WithSelector protocol.
+///
+/// See [`WithSelector`] for more details.
+pub trait WithSelectorClientHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+}
+
+impl<___H, ___T> ::fidl_next::DispatchClientMessage<___H, ___T> for WithSelector
+where
+    ___H: WithSelectorClientHandler<___T> + ::core::marker::Send,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_event(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<(), ::fidl_next::ProtocolError<___T::Error>> {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+/// A server handler for the WithSelector protocol.
+///
+/// See [`WithSelector`] for more details.
+pub trait WithSelectorServerHandler<
+    #[cfg(target_os = "fuchsia")] ___T: ::fidl_next::Transport = ::fidl_next::fuchsia::zx::Channel,
+    #[cfg(not(target_os = "fuchsia"))] ___T: ::fidl_next::Transport,
+>
+{
+    fn full_selector(&mut self) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
+    fn short_selector(&mut self)
+    -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+}
+
+impl<___H, ___T> ::fidl_next::DispatchServerMessage<___H, ___T> for WithSelector
+where
+    ___H: WithSelectorServerHandler<___T> + ::core::marker::Send,
+    ___T: ::fidl_next::Transport,
+{
+    async fn on_one_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            8504140630278380232 => {
+                handler.full_selector().await;
+                Ok(())
+            }
+
+            4757609132006600056 => {
+                handler.short_selector().await;
+                Ok(())
+            }
+
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+
+    async fn on_two_way(
+        handler: &mut ___H,
+        mut message: ::fidl_next::Message<___T>,
+        responder: ::fidl_next::protocol::Responder<___T>,
+    ) -> ::core::result::Result<
+        (),
+        ::fidl_next::ProtocolError<<___T as ::fidl_next::Transport>::Error>,
+    > {
+        match *message.header().ordinal {
+            ordinal => Err(::fidl_next::ProtocolError::UnknownOrdinal(ordinal)),
+        }
+    }
+}
+
+impl<___T> WithSelectorClientHandler<___T> for ::fidl_next::IgnoreEvents where
+    ___T: ::fidl_next::Transport
+{
+}
+
+impl<___H, ___T> WithSelectorLocalClientHandler<___T> for ::fidl_next::Local<___H>
+where
+    ___H: WithSelectorClientHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+}
+
+impl<___H, ___T> WithSelectorLocalServerHandler<___T> for ::fidl_next::Local<___H>
+where
+    ___H: WithSelectorServerHandler<___T>,
+    ___T: ::fidl_next::Transport,
+{
+    async fn full_selector(&mut self) {
+        ___H::full_selector(&mut self.0).await
+    }
+
+    async fn short_selector(&mut self) {
+        ___H::short_selector(&mut self.0).await
     }
 }

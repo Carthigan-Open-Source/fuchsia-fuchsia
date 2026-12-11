@@ -40,9 +40,13 @@ class MainProtocolOnAnonRequest;
 
 class MainProtocolTwoWayLocalWithErrorResult;
 
+class MainProtocolTwoWayAliasWithErrorResult;
+
 class MainProtocolTwoWayAnonWithErrorResult;
 
 class MainProtocolTwoWayImportWithErrorResult;
+
+using LocalStructPayloadAlias = ::test_protocolpayloads::LocalStructPayload;
 
 class LocalStructPayload {
  private:
@@ -156,6 +160,59 @@ class MainProtocolTwoWayLocalWithErrorResult {
 
   static size_t TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult::Tag tag);
   static std::optional<::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult::Tag> IndexToTag(size_t index);
+};
+
+class MainProtocolTwoWayAliasWithErrorResult {
+ private:
+  using Storage_ =
+      std::variant<
+          std::monostate, ::test_protocolpayloads::LocalStructPayload, uint32_t>;
+
+ public:
+  // TODO: share union tag types between wire & natural.
+  enum class Tag : fidl_union_tag_t {
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+  };
+
+  MainProtocolTwoWayAliasWithErrorResult(MainProtocolTwoWayAliasWithErrorResult&& other) noexcept;
+  MainProtocolTwoWayAliasWithErrorResult& operator=(MainProtocolTwoWayAliasWithErrorResult&& other) noexcept;
+  MainProtocolTwoWayAliasWithErrorResult(const MainProtocolTwoWayAliasWithErrorResult& other) noexcept;
+  MainProtocolTwoWayAliasWithErrorResult& operator=(const MainProtocolTwoWayAliasWithErrorResult& other) noexcept;
+  bool operator==(const MainProtocolTwoWayAliasWithErrorResult& other) const noexcept;
+  bool operator!=(const MainProtocolTwoWayAliasWithErrorResult& other) const noexcept;
+
+  ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag Which() const;
+  static MainProtocolTwoWayAliasWithErrorResult WithResponse(::test_protocolpayloads::LocalStructPayload val);
+  const ::fidl::internal::UnionMemberView<1, Storage_> response() const;
+  ::fidl::internal::UnionMemberView<1, Storage_> response();
+
+  // Sets the union to hold the response member.
+  //
+
+  MainProtocolTwoWayAliasWithErrorResult& response(::test_protocolpayloads::LocalStructPayload value);
+  static MainProtocolTwoWayAliasWithErrorResult WithErr(uint32_t val);
+  const ::fidl::internal::UnionMemberView<2, Storage_> err() const;
+  ::fidl::internal::UnionMemberView<2, Storage_> err();
+
+  // Sets the union to hold the err member.
+  //
+
+  MainProtocolTwoWayAliasWithErrorResult& err(uint32_t value);
+
+  MainProtocolTwoWayAliasWithErrorResult(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  std::shared_ptr<Storage_> storage_;
+  std::shared_ptr<Storage_> CloneStorage_() const;
+  friend struct ::fidl::internal::NaturalUnionCodingTraits<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult>;
+  static constexpr auto kMembers = std::make_tuple(
+      ::fidl::internal::NaturalUnionMember<::fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>(), ::fidl::internal::NaturalUnionMember<fidl::internal::NaturalCodingConstraintEmpty>());
+
+  explicit MainProtocolTwoWayAliasWithErrorResult(std::shared_ptr<Storage_> storage);
+
+  static size_t TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag tag);
+  static std::optional<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag> IndexToTag(size_t index);
 };
 
 class MainProtocolOneWayAnonRequest {
@@ -778,6 +835,24 @@ struct IsUnion<::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult> 
 template <>
 struct internal::NaturalCodingTraits<::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalUnionCodingTraits<::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult> {};
+template <>
+struct IsFidlType<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 8;
+  static constexpr bool kHasPointer = true;
+};
+
+template <>
+struct IsUnion<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalUnionCodingTraits<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> {};
 template <>
 struct IsFidlType<::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult> : public std::true_type {};
 

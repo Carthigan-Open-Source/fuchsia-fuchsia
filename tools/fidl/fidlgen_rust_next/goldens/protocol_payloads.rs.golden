@@ -228,6 +228,42 @@ pub mod main_protocol {
         }
     }
 
+    pub struct TwoWayAliasWithError;
+
+    impl ::fidl_next::Method for TwoWayAliasWithError {
+        const ORDINAL: u64 = 282935723361652603;
+        const FLEXIBILITY: ::fidl_next::protocol::Flexibility =
+            ::fidl_next::protocol::Flexibility::Strict;
+
+        type Protocol = crate::MainProtocol;
+
+        type Request = crate::wire::LocalStructPayload;
+    }
+
+    impl ::fidl_next::TwoWayMethod for TwoWayAliasWithError {
+        type Response = ::fidl_next::wire::Result<
+            'static,
+            crate::wire::LocalStructPayload,
+            ::fidl_next::wire::Uint32,
+        >;
+    }
+
+    impl<___R> ::fidl_next::Respond<___R> for TwoWayAliasWithError {
+        type Output = ::core::result::Result<___R, ::fidl_next::never::Never>;
+
+        fn respond(response: ___R) -> Self::Output {
+            ::core::result::Result::Ok(response)
+        }
+    }
+
+    impl<___R> ::fidl_next::RespondErr<___R> for TwoWayAliasWithError {
+        type Output = ::core::result::Result<::fidl_next::never::Never, ___R>;
+
+        fn respond_err(response: ___R) -> Self::Output {
+            ::core::result::Result::Err(response)
+        }
+    }
+
     pub struct OnLocal;
 
     impl ::fidl_next::Method for OnLocal {
@@ -656,6 +692,43 @@ pub mod main_protocol {
                 ))
             }
 
+            pub fn two_way_alias_with_error(
+                &self,
+
+                a: impl ::fidl_next::Encode<
+                    ::fidl_next::wire::Uint32,
+                    <___T as ::fidl_next::Transport>::SendBuffer,
+                >,
+
+                b: impl ::fidl_next::Encode<
+                    ::fidl_next::wire::Uint32,
+                    <___T as ::fidl_next::Transport>::SendBuffer,
+                >,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::TwoWayAliasWithError, ___T>
+            where
+                <___T as ::fidl_next::Transport>::SendBuffer:
+                    ::fidl_next::encoder::InternalHandleEncoder,
+            {
+                self.two_way_alias_with_error_with(crate::generic::LocalStructPayload { a, b })
+            }
+
+            pub fn two_way_alias_with_error_with<___R>(
+                &self,
+                request: ___R,
+            ) -> ::fidl_next::TwoWayFuture<'_, super::TwoWayAliasWithError, ___T>
+            where
+                ___R: ::fidl_next::Encode<
+                        crate::wire::LocalStructPayload,
+                        <___T as ::fidl_next::Transport>::SendBuffer,
+                    >,
+            {
+                ::fidl_next::TwoWayFuture::from_untyped(self.client.send_two_way(
+                    282935723361652603,
+                    <super::TwoWayAliasWithError as ::fidl_next::Method>::FLEXIBILITY,
+                    request,
+                ))
+            }
+
             pub fn one_way_import(
                 &self,
 
@@ -1080,6 +1153,8 @@ where
 
 
 
+
+
                 for<'de> crate::wire::LocalStructPayload: ::fidl_next::Decode<
                     <<___T as ::fidl_next::Transport>::RecvBuffer as ::fidl_next::AsDecoder<'de>>::Decoder,
                     Constraint = (),
@@ -1149,6 +1224,9 @@ where
                             }
 
                     }
+
+
+
 
 
 
@@ -1297,6 +1375,14 @@ pub trait MainProtocolLocalServerHandler<
         responder: ::fidl_next::Responder<main_protocol::TwoWayLocalWithError, ___T>,
     ) -> impl ::core::future::Future<Output = ()>;
 
+    fn two_way_alias_with_error(
+        &mut self,
+
+        request: ::fidl_next::Request<main_protocol::TwoWayAliasWithError, ___T>,
+
+        responder: ::fidl_next::Responder<main_protocol::TwoWayAliasWithError, ___T>,
+    ) -> impl ::core::future::Future<Output = ()>;
+
     fn one_way_import(
         &mut self,
 
@@ -1368,6 +1454,13 @@ where
             >,
 
 
+
+
+
+            for<'de> crate::wire::LocalStructPayload: ::fidl_next::Decode<
+                <<___T as ::fidl_next::Transport>::RecvBuffer as ::fidl_next::AsDecoder<'de>>::Decoder,
+                Constraint = (),
+            >,
 
 
 
@@ -1489,6 +1582,9 @@ where
                             }
 
                     }
+
+
+
 
 
 
@@ -1647,6 +1743,25 @@ where
                                 }
                                 Err(error) => Err(::fidl_next::ProtocolError::InvalidMessage {
                                     ordinal: 2898559119954589948,
+                                    error,
+                                }),
+                            }
+
+                    }
+
+
+
+
+                    282935723361652603 => {
+                        let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                            match ::fidl_next::AsDecoderExt::into_decoded(message) {
+                                Ok(decoded) => {
+                                    handler.two_way_alias_with_error(::fidl_next::Request::from_decoded(decoded), responder).await;
+                                    Ok(())
+                                }
+                                Err(error) => Err(::fidl_next::ProtocolError::InvalidMessage {
+                                    ordinal: 282935723361652603,
                                     error,
                                 }),
                             }
@@ -1815,6 +1930,8 @@ where
 
 
 
+
+
                 for<'de> crate::wire::LocalStructPayload: ::fidl_next::Decode<
                     <<___T as ::fidl_next::Transport>::RecvBuffer as ::fidl_next::AsDecoder<'de>>::Decoder,
                     Constraint = (),
@@ -1884,6 +2001,9 @@ where
                             }
 
                     }
+
+
+
 
 
 
@@ -2028,6 +2148,14 @@ pub trait MainProtocolServerHandler<
         responder: ::fidl_next::Responder<main_protocol::TwoWayLocalWithError, ___T>,
     ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
 
+    fn two_way_alias_with_error(
+        &mut self,
+
+        request: ::fidl_next::Request<main_protocol::TwoWayAliasWithError, ___T>,
+
+        responder: ::fidl_next::Responder<main_protocol::TwoWayAliasWithError, ___T>,
+    ) -> impl ::core::future::Future<Output = ()> + ::core::marker::Send;
+
     fn one_way_import(
         &mut self,
 
@@ -2099,6 +2227,13 @@ where
             >,
 
 
+
+
+
+            for<'de> crate::wire::LocalStructPayload: ::fidl_next::Decode<
+                <<___T as ::fidl_next::Transport>::RecvBuffer as ::fidl_next::AsDecoder<'de>>::Decoder,
+                Constraint = (),
+            >,
 
 
 
@@ -2220,6 +2355,9 @@ where
                             }
 
                     }
+
+
+
 
 
 
@@ -2378,6 +2516,25 @@ where
                                 }
                                 Err(error) => Err(::fidl_next::ProtocolError::InvalidMessage {
                                     ordinal: 2898559119954589948,
+                                    error,
+                                }),
+                            }
+
+                    }
+
+
+
+
+                    282935723361652603 => {
+                        let responder = ::fidl_next::Responder::from_untyped(responder);
+
+                            match ::fidl_next::AsDecoderExt::into_decoded(message) {
+                                Ok(decoded) => {
+                                    handler.two_way_alias_with_error(::fidl_next::Request::from_decoded(decoded), responder).await;
+                                    Ok(())
+                                }
+                                Err(error) => Err(::fidl_next::ProtocolError::InvalidMessage {
+                                    ordinal: 282935723361652603,
                                     error,
                                 }),
                             }
@@ -2583,6 +2740,16 @@ where
         responder: ::fidl_next::Responder<main_protocol::TwoWayLocalWithError, ___T>,
     ) {
         ___H::two_way_local_with_error(&mut self.0, request, responder).await
+    }
+
+    async fn two_way_alias_with_error(
+        &mut self,
+
+        request: ::fidl_next::Request<main_protocol::TwoWayAliasWithError, ___T>,
+
+        responder: ::fidl_next::Responder<main_protocol::TwoWayAliasWithError, ___T>,
+    ) {
+        ___H::two_way_alias_with_error(&mut self.0, request, responder).await
     }
 
     async fn one_way_import(

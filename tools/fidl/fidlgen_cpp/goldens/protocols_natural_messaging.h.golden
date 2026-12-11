@@ -392,12 +392,62 @@ struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithErrorSyntax::E
 };
 
 template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> {
+  using Response = ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult;
+
+  using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>>;
+  using ResultCallback =
+      ::fit::callback<void(::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>&)>;
+  using DomainError = ::test_protocols::FlexibleErrorEnum;
+};
+
+template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> {
+  using Response = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult;
+
+  using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>>;
+  using ResultCallback =
+      ::fit::callback<void(::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>&)>;
+  using DomainError = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError;
+};
+
+template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> {
+  using Response = ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult;
+
+  using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>>;
+  using ResultCallback =
+      ::fit::callback<void(::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>&)>;
+  using DomainError = ::test_protocols::CustomErrorEnum;
+};
+
+template <>
 struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithErrorSyntax::HandleInResult> {
   using Response = ::test_protocols::WithErrorSyntaxHandleInResultResult;
 
   using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::HandleInResult>>;
   using ResultCallback =
       ::fit::callback<void(::fidl::Result<::test_protocols::WithErrorSyntax::HandleInResult>&)>;
+  using DomainError = uint32_t;
+};
+
+template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithErrorSyntax::ResourceTableInResult> {
+  using Response = ::test_protocols::WithErrorSyntaxResourceTableInResultResult;
+
+  using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ResourceTableInResult>>;
+  using ResultCallback =
+      ::fit::callback<void(::fidl::Result<::test_protocols::WithErrorSyntax::ResourceTableInResult>&)>;
+  using DomainError = uint32_t;
+};
+
+template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithErrorSyntax::ResourceUnionInResult> {
+  using Response = ::test_protocols::WithErrorSyntaxResourceUnionInResultResult;
+
+  using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ResourceUnionInResult>>;
+  using ResultCallback =
+      ::fit::callback<void(::fidl::Result<::test_protocols::WithErrorSyntax::ResourceUnionInResult>&)>;
   using DomainError = uint32_t;
 };
 
@@ -474,6 +524,78 @@ class ::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsEnum> final : pub
 };
 
 template <>
+class ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> final : public ::fit::result<::test_protocols::FlexibleErrorEnum> {
+ public:
+  using ::fit::result<::test_protocols::FlexibleErrorEnum>::result;
+  Response(::fit::result<::test_protocols::FlexibleErrorEnum> v);
+  Response() = delete;
+};
+template <>
+class ::fidl::internal::ResponseMessageConverter<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> {
+  using DomainObject = ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult;
+
+ public:
+  static DomainObject IntoDomainObject(const ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>& m);
+};
+
+template <>
+class ::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> final : public ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>> {
+ public:
+  using ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>>::result;
+
+ protected:
+  Result() = default;
+};
+
+template <>
+class ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> final : public ::fit::result<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> {
+ public:
+  using ::fit::result<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError>::result;
+  Response(::fit::result<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> v);
+  Response() = delete;
+};
+template <>
+class ::fidl::internal::ResponseMessageConverter<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> {
+  using DomainObject = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult;
+
+ public:
+  static DomainObject IntoDomainObject(const ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>& m);
+};
+
+template <>
+class ::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> final : public ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>> {
+ public:
+  using ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>>::result;
+
+ protected:
+  Result() = default;
+};
+
+template <>
+class ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> final : public ::fit::result<::test_protocols::CustomErrorEnum> {
+ public:
+  using ::fit::result<::test_protocols::CustomErrorEnum>::result;
+  Response(::fit::result<::test_protocols::CustomErrorEnum> v);
+  Response() = delete;
+};
+template <>
+class ::fidl::internal::ResponseMessageConverter<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> {
+  using DomainObject = ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult;
+
+ public:
+  static DomainObject IntoDomainObject(const ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>& m);
+};
+
+template <>
+class ::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> final : public ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>> {
+ public:
+  using ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>>::result;
+
+ protected:
+  Result() = default;
+};
+
+template <>
 class ::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult> final : public ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxHandleInResultResponse> {
  public:
   using ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxHandleInResultResponse>::result;
@@ -498,6 +620,54 @@ class ::fidl::Result<::test_protocols::WithErrorSyntax::HandleInResult> final : 
 };
 
 template <>
+class ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult> final : public ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse> {
+ public:
+  using ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::result;
+  Response(::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse> v);
+  Response() = delete;
+};
+template <>
+class ::fidl::internal::ResponseMessageConverter<::test_protocols::WithErrorSyntax::ResourceTableInResult> {
+  using DomainObject = ::test_protocols::WithErrorSyntaxResourceTableInResultResult;
+
+ public:
+  static DomainObject IntoDomainObject(::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult> m);
+};
+
+template <>
+class ::fidl::Result<::test_protocols::WithErrorSyntax::ResourceTableInResult> final : public ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse> {
+ public:
+  using ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::result;
+
+ protected:
+  Result() = default;
+};
+
+template <>
+class ::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult> final : public ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> {
+ public:
+  using ::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::result;
+  Response(::fit::result<uint32_t, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> v);
+  Response() = delete;
+};
+template <>
+class ::fidl::internal::ResponseMessageConverter<::test_protocols::WithErrorSyntax::ResourceUnionInResult> {
+  using DomainObject = ::test_protocols::WithErrorSyntaxResourceUnionInResultResult;
+
+ public:
+  static DomainObject IntoDomainObject(::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult> m);
+};
+
+template <>
+class ::fidl::Result<::test_protocols::WithErrorSyntax::ResourceUnionInResult> final : public ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> {
+ public:
+  using ::fit::result<::fidl::ErrorsIn<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::result;
+
+ protected:
+  Result() = default;
+};
+
+template <>
 class ::fidl::internal::NaturalClientImpl<::test_protocols::WithErrorSyntax> final : public ::fidl::internal::NaturalClientBase {
  public:
   using NaturalClientBase::NaturalClientBase;
@@ -507,7 +677,17 @@ class ::fidl::internal::NaturalClientImpl<::test_protocols::WithErrorSyntax> fin
 
   ::fidl::internal::NaturalThenable<::test_protocols::WithErrorSyntax::ErrorAsEnum> ErrorAsEnum() const;
 
+  ::fidl::internal::NaturalThenable<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> ErrorAsFlexibleEnum() const;
+
+  ::fidl::internal::NaturalThenable<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> ErrorAsEmptyFlexibleEnum() const;
+
+  ::fidl::internal::NaturalThenable<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> ErrorAsGeneratedNameEnum() const;
+
   ::fidl::internal::NaturalThenable<::test_protocols::WithErrorSyntax::HandleInResult> HandleInResult() const;
+
+  ::fidl::internal::NaturalThenable<::test_protocols::WithErrorSyntax::ResourceTableInResult> ResourceTableInResult() const;
+
+  ::fidl::internal::NaturalThenable<::test_protocols::WithErrorSyntax::ResourceUnionInResult> ResourceUnionInResult() const;
 };
 
 template <>
@@ -529,10 +709,35 @@ class ::fidl::internal::NaturalSyncClientImpl<::test_protocols::WithErrorSyntax>
   ::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsEnum> ErrorAsEnum();
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEnum:end
 
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum
+
+  ::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> ErrorAsFlexibleEnum();
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum
+
+  ::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> ErrorAsEmptyFlexibleEnum();
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum
+
+  ::fidl::Result<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> ErrorAsGeneratedNameEnum();
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum:end
+
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult
 
   ::fidl::Result<::test_protocols::WithErrorSyntax::HandleInResult> HandleInResult();
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult
+
+  ::fidl::Result<::test_protocols::WithErrorSyntax::ResourceTableInResult> ResourceTableInResult();
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult
+
+  ::fidl::Result<::test_protocols::WithErrorSyntax::ResourceUnionInResult> ResourceUnionInResult();
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult:end
 
  private:
   ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> _client_end() const;
@@ -612,9 +817,54 @@ class ::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::
 };
 
 template <>
+class ::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> : public ::fidl::CompleterBase {
+ public:
+  void Reply(const ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>& response);
+
+ protected:
+  using ::fidl::CompleterBase::CompleterBase;
+};
+
+template <>
+class ::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> : public ::fidl::CompleterBase {
+ public:
+  void Reply(const ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>& response);
+
+ protected:
+  using ::fidl::CompleterBase::CompleterBase;
+};
+
+template <>
+class ::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> : public ::fidl::CompleterBase {
+ public:
+  void Reply(const ::fidl::Response<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>& response);
+
+ protected:
+  using ::fidl::CompleterBase::CompleterBase;
+};
+
+template <>
 class ::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::HandleInResult> : public ::fidl::CompleterBase {
  public:
   void Reply(::fidl::Response<::test_protocols::WithErrorSyntax::HandleInResult> response);
+
+ protected:
+  using ::fidl::CompleterBase::CompleterBase;
+};
+
+template <>
+class ::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ResourceTableInResult> : public ::fidl::CompleterBase {
+ public:
+  void Reply(::fidl::Response<::test_protocols::WithErrorSyntax::ResourceTableInResult> response);
+
+ protected:
+  using ::fidl::CompleterBase::CompleterBase;
+};
+
+template <>
+class ::fidl::internal::NaturalCompleterBase<::test_protocols::WithErrorSyntax::ResourceUnionInResult> : public ::fidl::CompleterBase {
+ public:
+  void Reply(::fidl::Response<::test_protocols::WithErrorSyntax::ResourceUnionInResult> response);
 
  protected:
   using ::fidl::CompleterBase::CompleterBase;
@@ -646,10 +896,35 @@ class ::fidl::Server<::test_protocols::WithErrorSyntax> : public ::fidl::interna
   virtual void ErrorAsEnum(
       ErrorAsEnumCompleter::Sync& completer) = 0;
 
+  using ErrorAsFlexibleEnumCompleter = ::fidl::internal::NaturalCompleter<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>;
+
+  virtual void ErrorAsFlexibleEnum(
+      ErrorAsFlexibleEnumCompleter::Sync& completer) = 0;
+
+  using ErrorAsEmptyFlexibleEnumCompleter = ::fidl::internal::NaturalCompleter<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>;
+
+  virtual void ErrorAsEmptyFlexibleEnum(
+      ErrorAsEmptyFlexibleEnumCompleter::Sync& completer) = 0;
+
+  using ErrorAsGeneratedNameEnumCompleter = ::fidl::internal::NaturalCompleter<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>;
+
+  virtual void ErrorAsGeneratedNameEnum(
+      ErrorAsGeneratedNameEnumCompleter::Sync& completer) = 0;
+
   using HandleInResultCompleter = ::fidl::internal::NaturalCompleter<::test_protocols::WithErrorSyntax::HandleInResult>;
 
   virtual void HandleInResult(
       HandleInResultCompleter::Sync& completer) = 0;
+
+  using ResourceTableInResultCompleter = ::fidl::internal::NaturalCompleter<::test_protocols::WithErrorSyntax::ResourceTableInResult>;
+
+  virtual void ResourceTableInResult(
+      ResourceTableInResultCompleter::Sync& completer) = 0;
+
+  using ResourceUnionInResultCompleter = ::fidl::internal::NaturalCompleter<::test_protocols::WithErrorSyntax::ResourceUnionInResult>;
+
+  virtual void ResourceUnionInResult(
+      ResourceUnionInResultCompleter::Sync& completer) = 0;
 
   // |bind_handler| returns a handler that binds incoming connections to this
   // server implementation.
@@ -1262,6 +1537,339 @@ template <>
 struct ::fidl::internal::NaturalServerDispatcher<::test_protocols::PlatformServer> final {
   NaturalServerDispatcher() = delete;
   static void Dispatch(::fidl::Server<::test_protocols::PlatformServer>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+                       internal::MessageStorageViewBase* storage_view,
+                       ::fidl::Transaction* txn);
+
+ private:
+  static const ::fidl::internal::MethodEntry entries_[];
+  static const ::fidl::internal::MethodEntry* entries_end_;
+  static constexpr const ::fidl::internal::UnknownMethodHandlerEntry& unknown_method_handler_entry_ =
+      ::fidl::internal::UnknownMethodHandlerEntry::kClosedProtocolHandlerEntry;
+};
+
+template <>
+class ::fidl::internal::NaturalClientImpl<::test_protocols::PlatformClient> final : public ::fidl::internal::NaturalClientBase {
+ public:
+  using NaturalClientBase::NaturalClientBase;
+};
+
+template <>
+class ::fidl::internal::NaturalSyncClientImpl<::test_protocols::PlatformClient> final
+    : public ::fidl::internal::SyncEndpointManagedVeneer<::fidl::internal::NaturalSyncClientImpl<::test_protocols::PlatformClient>> {
+ public:
+ private:
+  ::fidl::UnownedClientEnd<::test_protocols::PlatformClient> _client_end() const;
+};
+
+template <>
+class ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformClient> : public ::fidl::internal::BaseEventHandlerInterface {
+ public:
+  NaturalEventHandlerInterface() = default;
+  virtual ~NaturalEventHandlerInterface() = default;
+};
+
+template <>
+class ::fidl::AsyncEventHandler<::test_protocols::PlatformClient>
+    : public ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformClient>, public ::fidl::internal::AsyncEventHandler {
+ public:
+  AsyncEventHandler() = default;
+};
+
+template <>
+class ::fidl::SyncEventHandler<::test_protocols::PlatformClient>
+    : public ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformClient>, public ::fidl::internal::SyncEventHandler {
+ public:
+  SyncEventHandler() = default;
+
+  // Handle all possible events defined in this protocol.
+  // Blocks to consume exactly one message from the channel, then call the corresponding virtual
+  // method.
+  ::fidl::Status HandleOneEvent(
+      ::fidl::UnownedClientEnd<::test_protocols::PlatformClient> client_end);
+};
+
+template <>
+class ::fidl::internal::NaturalEventDispatcher<::test_protocols::PlatformClient> final : public ::fidl::internal::IncomingEventDispatcher<::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformClient>> {
+ public:
+  explicit NaturalEventDispatcher(::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformClient>* event_handler);
+};
+
+template <>
+class ::fidl::internal::NaturalWeakEventSender<::test_protocols::PlatformClient> : public ::fidl::internal::WeakEventSenderBase {
+ public:
+  using WeakEventSenderBase::WeakEventSenderBase;
+};
+
+template <>
+class ::fidl::internal::NaturalEventSender<::test_protocols::PlatformClient>
+    : public ::fidl::internal::SyncEndpointManagedVeneer<::fidl::internal::NaturalEventSender<::test_protocols::PlatformClient>> {
+ public:
+  using SyncEndpointManagedVeneer::SyncEndpointManagedVeneer;
+};
+
+template <>
+class ::fidl::Server<::test_protocols::PlatformClient> : public ::fidl::internal::IncomingMessageDispatcher {
+ public:
+  Server() = default;
+  virtual ~Server() = default;
+
+  // The FIDL protocol type that is implemented by this server.
+  using _EnclosingProtocol = ::test_protocols::PlatformClient;
+
+  using Handler = fidl::ProtocolHandler<::test_protocols::PlatformClient>;
+
+  // |bind_handler| returns a handler that binds incoming connections to this
+  // server implementation.
+  //
+  // The returned handler borrows the server instance.
+  // The server must outlive the provided |dispatcher|. Only after
+  // the dispatcher is shutdown will it be safe to destroy the servers.
+  // The server should not be moved.
+  Handler bind_handler(async_dispatcher_t* dispatcher);
+
+ private:
+  void dispatch_message(
+      ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+      ::fidl::internal::MessageStorageViewBase* storage_view) final;
+};
+
+template <>
+struct ::fidl::internal::NaturalServerDispatcher<::test_protocols::PlatformClient> final {
+  NaturalServerDispatcher() = delete;
+  static void Dispatch(::fidl::Server<::test_protocols::PlatformClient>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+                       internal::MessageStorageViewBase* storage_view,
+                       ::fidl::Transaction* txn);
+
+ private:
+  static const ::fidl::internal::MethodEntry entries_[];
+  static const ::fidl::internal::MethodEntry* entries_end_;
+  static constexpr const ::fidl::internal::UnknownMethodHandlerEntry& unknown_method_handler_entry_ =
+      ::fidl::internal::UnknownMethodHandlerEntry::kClosedProtocolHandlerEntry;
+};
+
+template <>
+class ::fidl::internal::NaturalClientImpl<::test_protocols::PlatformServerAndExternalClient> final : public ::fidl::internal::NaturalClientBase {
+ public:
+  using NaturalClientBase::NaturalClientBase;
+};
+
+template <>
+class ::fidl::internal::NaturalSyncClientImpl<::test_protocols::PlatformServerAndExternalClient> final
+    : public ::fidl::internal::SyncEndpointManagedVeneer<::fidl::internal::NaturalSyncClientImpl<::test_protocols::PlatformServerAndExternalClient>> {
+ public:
+ private:
+  ::fidl::UnownedClientEnd<::test_protocols::PlatformServerAndExternalClient> _client_end() const;
+};
+
+template <>
+class ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformServerAndExternalClient> : public ::fidl::internal::BaseEventHandlerInterface {
+ public:
+  NaturalEventHandlerInterface() = default;
+  virtual ~NaturalEventHandlerInterface() = default;
+};
+
+template <>
+class ::fidl::AsyncEventHandler<::test_protocols::PlatformServerAndExternalClient>
+    : public ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformServerAndExternalClient>, public ::fidl::internal::AsyncEventHandler {
+ public:
+  AsyncEventHandler() = default;
+};
+
+template <>
+class ::fidl::SyncEventHandler<::test_protocols::PlatformServerAndExternalClient>
+    : public ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformServerAndExternalClient>, public ::fidl::internal::SyncEventHandler {
+ public:
+  SyncEventHandler() = default;
+
+  // Handle all possible events defined in this protocol.
+  // Blocks to consume exactly one message from the channel, then call the corresponding virtual
+  // method.
+  ::fidl::Status HandleOneEvent(
+      ::fidl::UnownedClientEnd<::test_protocols::PlatformServerAndExternalClient> client_end);
+};
+
+template <>
+class ::fidl::internal::NaturalEventDispatcher<::test_protocols::PlatformServerAndExternalClient> final : public ::fidl::internal::IncomingEventDispatcher<::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformServerAndExternalClient>> {
+ public:
+  explicit NaturalEventDispatcher(::fidl::internal::NaturalEventHandlerInterface<::test_protocols::PlatformServerAndExternalClient>* event_handler);
+};
+
+template <>
+class ::fidl::internal::NaturalWeakEventSender<::test_protocols::PlatformServerAndExternalClient> : public ::fidl::internal::WeakEventSenderBase {
+ public:
+  using WeakEventSenderBase::WeakEventSenderBase;
+};
+
+template <>
+class ::fidl::internal::NaturalEventSender<::test_protocols::PlatformServerAndExternalClient>
+    : public ::fidl::internal::SyncEndpointManagedVeneer<::fidl::internal::NaturalEventSender<::test_protocols::PlatformServerAndExternalClient>> {
+ public:
+  using SyncEndpointManagedVeneer::SyncEndpointManagedVeneer;
+};
+
+template <>
+class ::fidl::Server<::test_protocols::PlatformServerAndExternalClient> : public ::fidl::internal::IncomingMessageDispatcher {
+ public:
+  Server() = default;
+  virtual ~Server() = default;
+
+  // The FIDL protocol type that is implemented by this server.
+  using _EnclosingProtocol = ::test_protocols::PlatformServerAndExternalClient;
+
+  using Handler = fidl::ProtocolHandler<::test_protocols::PlatformServerAndExternalClient>;
+
+  // |bind_handler| returns a handler that binds incoming connections to this
+  // server implementation.
+  //
+  // The returned handler borrows the server instance.
+  // The server must outlive the provided |dispatcher|. Only after
+  // the dispatcher is shutdown will it be safe to destroy the servers.
+  // The server should not be moved.
+  Handler bind_handler(async_dispatcher_t* dispatcher);
+
+ private:
+  void dispatch_message(
+      ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+      ::fidl::internal::MessageStorageViewBase* storage_view) final;
+};
+
+template <>
+struct ::fidl::internal::NaturalServerDispatcher<::test_protocols::PlatformServerAndExternalClient> final {
+  NaturalServerDispatcher() = delete;
+  static void Dispatch(::fidl::Server<::test_protocols::PlatformServerAndExternalClient>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+                       internal::MessageStorageViewBase* storage_view,
+                       ::fidl::Transaction* txn);
+
+ private:
+  static const ::fidl::internal::MethodEntry entries_[];
+  static const ::fidl::internal::MethodEntry* entries_end_;
+  static constexpr const ::fidl::internal::UnknownMethodHandlerEntry& unknown_method_handler_entry_ =
+      ::fidl::internal::UnknownMethodHandlerEntry::kClosedProtocolHandlerEntry;
+};
+
+template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithSelector::FullSelector> {
+  using Completer = fidl::Completer<>;
+};
+
+template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_protocols::WithSelector::ShortSelector> {
+  using Completer = fidl::Completer<>;
+};
+
+template <>
+class ::fidl::internal::NaturalClientImpl<::test_protocols::WithSelector> final : public ::fidl::internal::NaturalClientBase {
+ public:
+  using NaturalClientBase::NaturalClientBase;
+  ::fit::result<::fidl::OneWayError> FullSelector() const;
+
+  ::fit::result<::fidl::OneWayError> ShortSelector() const;
+};
+
+template <>
+class ::fidl::internal::NaturalSyncClientImpl<::test_protocols::WithSelector> final
+    : public ::fidl::internal::SyncEndpointManagedVeneer<::fidl::internal::NaturalSyncClientImpl<::test_protocols::WithSelector>> {
+ public:
+  // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector
+
+  ::fit::result<::fidl::OneWayError> FullSelector();
+  // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector:end
+
+  // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector
+
+  ::fit::result<::fidl::OneWayError> ShortSelector();
+  // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector:end
+
+ private:
+  ::fidl::UnownedClientEnd<::test_protocols::WithSelector> _client_end() const;
+};
+
+template <>
+class ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::WithSelector> : public ::fidl::internal::BaseEventHandlerInterface {
+ public:
+  NaturalEventHandlerInterface() = default;
+  virtual ~NaturalEventHandlerInterface() = default;
+};
+
+template <>
+class ::fidl::AsyncEventHandler<::test_protocols::WithSelector>
+    : public ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::WithSelector>, public ::fidl::internal::AsyncEventHandler {
+ public:
+  AsyncEventHandler() = default;
+};
+
+template <>
+class ::fidl::SyncEventHandler<::test_protocols::WithSelector>
+    : public ::fidl::internal::NaturalEventHandlerInterface<::test_protocols::WithSelector>, public ::fidl::internal::SyncEventHandler {
+ public:
+  SyncEventHandler() = default;
+
+  // Handle all possible events defined in this protocol.
+  // Blocks to consume exactly one message from the channel, then call the corresponding virtual
+  // method.
+  ::fidl::Status HandleOneEvent(
+      ::fidl::UnownedClientEnd<::test_protocols::WithSelector> client_end);
+};
+
+template <>
+class ::fidl::internal::NaturalEventDispatcher<::test_protocols::WithSelector> final : public ::fidl::internal::IncomingEventDispatcher<::fidl::internal::NaturalEventHandlerInterface<::test_protocols::WithSelector>> {
+ public:
+  explicit NaturalEventDispatcher(::fidl::internal::NaturalEventHandlerInterface<::test_protocols::WithSelector>* event_handler);
+};
+
+template <>
+class ::fidl::internal::NaturalWeakEventSender<::test_protocols::WithSelector> : public ::fidl::internal::WeakEventSenderBase {
+ public:
+  using WeakEventSenderBase::WeakEventSenderBase;
+};
+
+template <>
+class ::fidl::internal::NaturalEventSender<::test_protocols::WithSelector>
+    : public ::fidl::internal::SyncEndpointManagedVeneer<::fidl::internal::NaturalEventSender<::test_protocols::WithSelector>> {
+ public:
+  using SyncEndpointManagedVeneer::SyncEndpointManagedVeneer;
+};
+
+template <>
+class ::fidl::Server<::test_protocols::WithSelector> : public ::fidl::internal::IncomingMessageDispatcher {
+ public:
+  Server() = default;
+  virtual ~Server() = default;
+
+  // The FIDL protocol type that is implemented by this server.
+  using _EnclosingProtocol = ::test_protocols::WithSelector;
+
+  using Handler = fidl::ProtocolHandler<::test_protocols::WithSelector>;
+
+  using FullSelectorCompleter = ::fidl::internal::NaturalCompleter<::test_protocols::WithSelector::FullSelector>;
+
+  virtual void FullSelector(
+      FullSelectorCompleter::Sync& completer) = 0;
+
+  using ShortSelectorCompleter = ::fidl::internal::NaturalCompleter<::test_protocols::WithSelector::ShortSelector>;
+
+  virtual void ShortSelector(
+      ShortSelectorCompleter::Sync& completer) = 0;
+
+  // |bind_handler| returns a handler that binds incoming connections to this
+  // server implementation.
+  //
+  // The returned handler borrows the server instance.
+  // The server must outlive the provided |dispatcher|. Only after
+  // the dispatcher is shutdown will it be safe to destroy the servers.
+  // The server should not be moved.
+  Handler bind_handler(async_dispatcher_t* dispatcher);
+
+ private:
+  void dispatch_message(
+      ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+      ::fidl::internal::MessageStorageViewBase* storage_view) final;
+};
+
+template <>
+struct ::fidl::internal::NaturalServerDispatcher<::test_protocols::WithSelector> final {
+  NaturalServerDispatcher() = delete;
+  static void Dispatch(::fidl::Server<::test_protocols::WithSelector>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
                        internal::MessageStorageViewBase* storage_view,
                        ::fidl::Transaction* txn);
 

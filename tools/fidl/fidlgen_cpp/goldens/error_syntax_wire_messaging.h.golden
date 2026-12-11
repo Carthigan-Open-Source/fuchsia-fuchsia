@@ -66,6 +66,42 @@ struct ::fidl::internal::WireMethodTypes<::test_errorsyntax::ExampleUseOfErrorSy
 };
 
 template <>
+struct ::fidl::internal::WireMethodTypes<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> {
+  static constexpr bool HasRequestPayload = false;
+  using Response = ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+  using DomainError = ::test_errorsyntax_parent::wire::ParentStrictError;
+
+  using Completer = fidl::Completer<::fidl::internal::WireCompleterBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>>;
+  using Thenable = ::fidl::internal::WireThenableImpl<
+      ::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError,
+      ::fidl::internal::OwnedEncodedMessage<
+          ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::internal::ChannelTransport>>;
+
+  using BufferThenable = ::fidl::internal::WireThenableImpl<
+      ::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError,
+      ::fidl::internal::UnownedEncodedMessage<
+          ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::internal::ChannelTransport>>;
+};
+
+template <>
+struct ::fidl::internal::WireMethodTypes<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> {
+  static constexpr bool HasRequestPayload = false;
+  using Response = ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
+  using DomainError = ::test_errorsyntax_parent::wire::ParentFlexibleError;
+
+  using Completer = fidl::Completer<::fidl::internal::WireCompleterBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>>;
+  using Thenable = ::fidl::internal::WireThenableImpl<
+      ::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError,
+      ::fidl::internal::OwnedEncodedMessage<
+          ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::internal::ChannelTransport>>;
+
+  using BufferThenable = ::fidl::internal::WireThenableImpl<
+      ::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError,
+      ::fidl::internal::UnownedEncodedMessage<
+          ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::internal::ChannelTransport>>;
+};
+
+template <>
 struct ::fidl::internal::WireServerDispatcher<::test_errorsyntax::ExampleUseOfErrorSyntax> final {
   WireServerDispatcher() = delete;
   static ::fidl::DispatchResult TryDispatch(::fidl::WireServer<::test_errorsyntax::ExampleUseOfErrorSyntax>* impl, ::fidl::IncomingHeaderAndMessage& msg,
@@ -196,6 +232,114 @@ struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRespons
   static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };
 
+template <>
+struct ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  TransactionalRequest();
+  using ResponseType = ::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>;
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 0 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> final : public ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult {
+  explicit WireResponse(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult);
+  WireResponse() = default;
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> body;
+  explicit TransactionalResponse(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult);
+  TransactionalResponse();
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 16 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  TransactionalRequest();
+  using ResponseType = ::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>;
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 0 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> final : public ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult {
+  explicit WireResponse(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult);
+  WireResponse() = default;
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 16;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct ::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> final {
+  FIDL_ALIGNDECL
+  fidl_message_header_t header;
+
+  ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> body;
+  explicit TransactionalResponse(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult);
+  TransactionalResponse();
+};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>
+    : public WireStructCodingTraitsBase<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 16 + sizeof(fidl_message_header_t);
+
+  static void Encode(internal::WireEncoder* encoder, ::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
 namespace fidl {
 
 template <>
@@ -295,6 +439,104 @@ struct TypeTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSynt
   static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
       ::fidl::internal::TransactionalMessageKind::kResponse;
 };
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(0 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kRequest;
+};
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> : public std::true_type {};
+template <>
+struct IsFidlType<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> {
+  static constexpr bool kHasServerToClientBody = true;
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(16 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kResponse;
+};
+template <>
+struct TypeTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> {
+  static constexpr bool kHasServerToClientBody = true;
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kResponse;
+};
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(0 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kRequest;
+};
+
+template <>
+struct IsFidlType<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> : public std::true_type {};
+template <>
+struct IsFidlTransactionalMessage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> : public std::true_type {};
+template <>
+struct IsFidlType<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> : public std::true_type {};
+
+template <>
+struct TypeTraits<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> {
+  static constexpr bool kHasServerToClientBody = true;
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = FIDL_ALIGN(16 + sizeof(fidl_message_header_t));
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kResponse;
+};
+template <>
+struct TypeTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> {
+  static constexpr bool kHasServerToClientBody = true;
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 1;
+  static constexpr uint32_t kPrimarySize = 16;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = true;
+  static constexpr ::fidl::internal::TransactionalMessageKind kMessageKind =
+      ::fidl::internal::TransactionalMessageKind::kResponse;
+};
 }  // namespace fidl
 
 template <>
@@ -328,6 +570,38 @@ struct ::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalR
     : public ::fidl::internal::ChannelMessageStorageBase<::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>>> {
   ::fidl::internal::InlineMessageBuffer<40> bytes_;
   ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>> handles_storage_;
+};
+template <>
+struct ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> final
+    : public ::fidl::internal::ChannelHandleStorageBase<::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>>> {
+  static constexpr uint32_t kNumHandles =
+      fidl::internal::ClampedHandleCount<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, fidl::MessageDirection::kReceiving>();
+
+  ::std::array<zx_handle_t, kNumHandles> handles_;
+  ::std::array<fidl_channel_handle_metadata_t, kNumHandles> handle_metadata_;
+};
+
+template <>
+struct ::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> final
+    : public ::fidl::internal::ChannelMessageStorageBase<::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>>> {
+  ::fidl::internal::InlineMessageBuffer<32> bytes_;
+  ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> handles_storage_;
+};
+template <>
+struct ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> final
+    : public ::fidl::internal::ChannelHandleStorageBase<::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>>> {
+  static constexpr uint32_t kNumHandles =
+      fidl::internal::ClampedHandleCount<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, fidl::MessageDirection::kReceiving>();
+
+  ::std::array<zx_handle_t, kNumHandles> handles_;
+  ::std::array<fidl_channel_handle_metadata_t, kNumHandles> handle_metadata_;
+};
+
+template <>
+struct ::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> final
+    : public ::fidl::internal::ChannelMessageStorageBase<::fidl::internal::IncomingMessageStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>>> {
+  ::fidl::internal::InlineMessageBuffer<32> bytes_;
+  ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> handles_storage_;
 };
 template <>
 struct ::fidl::internal::IncomingEventsHandleStorage<::test_errorsyntax::ExampleUseOfErrorSyntax> final : public ::fidl::internal::ChannelHandleStorageBase<::fidl::internal::IncomingEventsHandleStorage<::test_errorsyntax::ExampleUseOfErrorSyntax>> {
@@ -434,6 +708,94 @@ class [[nodiscard]] ::fidl::WireUnownedResult<::test_errorsyntax::ExampleUseOfEr
 };
 
 template <>
+struct ::fidl::internal::WireResultUnwrap<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> {
+  using Type = ::fit::result<::test_errorsyntax_parent::wire::ParentStrictError>;
+};
+
+template <>
+class [[nodiscard]] ::fidl::WireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> final : public ::fidl::BaseWireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> {
+ public:
+  WireResult(
+      ::fidl::UnownedClientEnd<::test_errorsyntax::ExampleUseOfErrorSyntax> client,
+      ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>* request);
+
+  explicit WireResult(const ::fidl::Status& result);
+  WireResult(WireResult&&) = delete;
+  WireResult(const WireResult&) = delete;
+  WireResult& operator=(WireResult&&) = delete;
+  WireResult& operator=(const WireResult&) = delete;
+  ~WireResult() = default;
+
+ private:
+  ::fidl::internal::InlineMessageBuffer<32> bytes_;
+  ::fidl::DecodedValue<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> decoded_;
+};
+
+template <>
+class [[nodiscard]] ::fidl::WireUnownedResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> final : public ::fidl::BaseWireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> {
+ public:
+  explicit WireUnownedResult(::fidl::UnownedClientEnd<::test_errorsyntax::ExampleUseOfErrorSyntax> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>* request);
+  explicit WireUnownedResult(::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>* response);
+  explicit WireUnownedResult(
+      ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>>>&& decoded,
+      ::fidl::internal::MessageStorageViewBase* storage_view);
+
+  explicit WireUnownedResult(const ::fidl::Status& result);
+  WireUnownedResult(WireUnownedResult&&) = default;
+  WireUnownedResult(const WireUnownedResult&) = delete;
+  WireUnownedResult& operator=(WireUnownedResult&&) = default;
+  WireUnownedResult& operator=(const WireUnownedResult&) = delete;
+  ~WireUnownedResult() = default;
+
+ private:
+  ::fidl::DecodedValue<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> decoded_;
+};
+
+template <>
+struct ::fidl::internal::WireResultUnwrap<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> {
+  using Type = ::fit::result<::test_errorsyntax_parent::wire::ParentFlexibleError>;
+};
+
+template <>
+class [[nodiscard]] ::fidl::WireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> final : public ::fidl::BaseWireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> {
+ public:
+  WireResult(
+      ::fidl::UnownedClientEnd<::test_errorsyntax::ExampleUseOfErrorSyntax> client,
+      ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>* request);
+
+  explicit WireResult(const ::fidl::Status& result);
+  WireResult(WireResult&&) = delete;
+  WireResult(const WireResult&) = delete;
+  WireResult& operator=(WireResult&&) = delete;
+  WireResult& operator=(const WireResult&) = delete;
+  ~WireResult() = default;
+
+ private:
+  ::fidl::internal::InlineMessageBuffer<32> bytes_;
+  ::fidl::DecodedValue<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> decoded_;
+};
+
+template <>
+class [[nodiscard]] ::fidl::WireUnownedResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> final : public ::fidl::BaseWireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> {
+ public:
+  explicit WireUnownedResult(::fidl::UnownedClientEnd<::test_errorsyntax::ExampleUseOfErrorSyntax> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>* request);
+  explicit WireUnownedResult(::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>* response);
+  explicit WireUnownedResult(
+      ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>>>&& decoded,
+      ::fidl::internal::MessageStorageViewBase* storage_view);
+
+  explicit WireUnownedResult(const ::fidl::Status& result);
+  WireUnownedResult(WireUnownedResult&&) = default;
+  WireUnownedResult(const WireUnownedResult&) = delete;
+  WireUnownedResult& operator=(WireUnownedResult&&) = default;
+  WireUnownedResult& operator=(const WireUnownedResult&) = delete;
+  ~WireUnownedResult() = default;
+
+ private:
+  ::fidl::DecodedValue<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> decoded_;
+};
+
+template <>
 class ::fidl::internal::WireEventHandlerInterface<::test_errorsyntax::ExampleUseOfErrorSyntax> : public ::fidl::internal::BaseEventHandlerInterface {
  public:
   WireEventHandlerInterface() = default;
@@ -485,6 +847,20 @@ class ::fidl::internal::WireSyncClientImpl<::test_errorsyntax::ExampleUseOfError
   ::fidl::WireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>
   CallWhichMayFail(::fidl::StringView s);
   // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWhichMayFail:end
+
+  // Allocates 48 bytes of message buffer on the stack. No heap allocation necessary.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError
+
+  ::fidl::WireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>
+  CallWithParentStrictError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError:end
+
+  // Allocates 48 bytes of message buffer on the stack. No heap allocation necessary.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError
+
+  ::fidl::WireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>
+  CallWithParentFlexibleError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError:end
 };
 
 template <>
@@ -503,6 +879,20 @@ class ::fidl::internal::WireSyncBufferClientImpl<::test_errorsyntax::ExampleUseO
   ::fidl::WireUnownedResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>
   CallWhichMayFail(::fidl::StringView s);
   // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWhichMayFail:end
+
+  // Caller provides the backing storage for FIDL message via an argument to `.buffer()`.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError
+
+  ::fidl::WireUnownedResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>
+  CallWithParentStrictError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError:end
+
+  // Caller provides the backing storage for FIDL message via an argument to `.buffer()`.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError
+
+  ::fidl::WireUnownedResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>
+  CallWithParentFlexibleError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError:end
 };
 
 template <>
@@ -573,6 +963,74 @@ class ::fidl::internal::WireCompleterBase<::test_errorsyntax::ExampleUseOfErrorS
   WireCompleterBase& operator=(WireCompleterBase&& other) noexcept;
 };
 
+template <>
+class ::fidl::internal::WireCompleterImpl<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> : public ::fidl::internal::CompleterImplBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> {
+ public:
+  using CompleterImplBase::CompleterImplBase;
+
+  void Reply(::fit::result<::test_errorsyntax_parent::wire::ParentStrictError> result);
+  void ReplySuccess();
+  void ReplyError(::test_errorsyntax_parent::wire::ParentStrictError error);
+
+ private:
+  void MakeReply(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult);
+};
+
+template <>
+class ::fidl::internal::WireBufferCompleterImpl<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> : public ::fidl::internal::BufferCompleterImplBase {
+ public:
+  using BufferCompleterImplBase::BufferCompleterImplBase;
+
+  void Reply(::fit::result<::test_errorsyntax_parent::wire::ParentStrictError> result);
+  void ReplySuccess();
+  void ReplyError(::test_errorsyntax_parent::wire::ParentStrictError error);
+
+ private:
+  void MakeReply(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult);
+};
+
+template <>
+class ::fidl::internal::WireCompleterBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> : public ::fidl::CompleterBase, public ::fidl::internal::WireCompleterImpl<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> {
+ public:
+  WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply);
+  WireCompleterBase(WireCompleterBase&& other) noexcept;
+  WireCompleterBase& operator=(WireCompleterBase&& other) noexcept;
+};
+
+template <>
+class ::fidl::internal::WireCompleterImpl<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> : public ::fidl::internal::CompleterImplBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> {
+ public:
+  using CompleterImplBase::CompleterImplBase;
+
+  void Reply(::fit::result<::test_errorsyntax_parent::wire::ParentFlexibleError> result);
+  void ReplySuccess();
+  void ReplyError(::test_errorsyntax_parent::wire::ParentFlexibleError error);
+
+ private:
+  void MakeReply(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult);
+};
+
+template <>
+class ::fidl::internal::WireBufferCompleterImpl<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> : public ::fidl::internal::BufferCompleterImplBase {
+ public:
+  using BufferCompleterImplBase::BufferCompleterImplBase;
+
+  void Reply(::fit::result<::test_errorsyntax_parent::wire::ParentFlexibleError> result);
+  void ReplySuccess();
+  void ReplyError(::test_errorsyntax_parent::wire::ParentFlexibleError error);
+
+ private:
+  void MakeReply(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult);
+};
+
+template <>
+class ::fidl::internal::WireCompleterBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> : public ::fidl::CompleterBase, public ::fidl::internal::WireCompleterImpl<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> {
+ public:
+  WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply);
+  WireCompleterBase(WireCompleterBase&& other) noexcept;
+  WireCompleterBase& operator=(WireCompleterBase&& other) noexcept;
+};
+
 // Pure-virtual interface to be implemented by a server.
 // This interface uses typed channels (i.e. |::fidl::ClientEnd<::test_errorsyntax::ExampleUseOfErrorSyntax>|
 // and |::fidl::ServerEnd<::test_errorsyntax::ExampleUseOfErrorSyntax>|).
@@ -600,6 +1058,16 @@ class ::fidl::WireServer<::test_errorsyntax::ExampleUseOfErrorSyntax> : public :
   virtual void CallWhichMayFail(
       ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailRequest* request,
       CallWhichMayFailCompleter::Sync& completer) = 0;
+
+  using CallWithParentStrictErrorCompleter = ::fidl::internal::WireCompleter<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>;
+
+  virtual void CallWithParentStrictError(
+      CallWithParentStrictErrorCompleter::Sync& completer) = 0;
+
+  using CallWithParentFlexibleErrorCompleter = ::fidl::internal::WireCompleter<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>;
+
+  virtual void CallWithParentFlexibleError(
+      CallWithParentFlexibleErrorCompleter::Sync& completer) = 0;
 
   // |bind_handler| returns a handler that binds incoming connections to this
   // server implementation.
@@ -637,6 +1105,18 @@ class ::fidl::internal::WireWeakAsyncClientImpl<::test_errorsyntax::ExampleUseOf
 
   ::fidl::internal::WireThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail> CallWhichMayFail(::fidl::StringView s);
   // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWhichMayFail:end
+
+  // Allocates 16 bytes of request buffer on the stack. The callback is stored on the heap.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError
+
+  ::fidl::internal::WireThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> CallWithParentStrictError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError:end
+
+  // Allocates 16 bytes of request buffer on the stack. The callback is stored on the heap.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError
+
+  ::fidl::internal::WireThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> CallWithParentFlexibleError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError:end
 };
 
 template <>
@@ -661,6 +1141,18 @@ class ::fidl::internal::WireWeakAsyncBufferClientImpl<::test_errorsyntax::Exampl
 
   ::fidl::internal::WireBufferThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail> CallWhichMayFail(::fidl::StringView s);
   // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWhichMayFail:end
+
+  // Caller provides the backing storage for FIDL message.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError
+
+  ::fidl::internal::WireBufferThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> CallWithParentStrictError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError:end
+
+  // Caller provides the backing storage for FIDL message.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError
+
+  ::fidl::internal::WireBufferThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> CallWithParentFlexibleError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError:end
 };
 template <>
 class ::fidl::internal::WireWeakSyncClientImpl<::test_errorsyntax::ExampleUseOfErrorSyntax> final : public ::fidl::internal::WireWeakOnewayClientImpl<::test_errorsyntax::ExampleUseOfErrorSyntax> {
@@ -678,6 +1170,18 @@ class ::fidl::internal::WireWeakSyncClientImpl<::test_errorsyntax::ExampleUseOfE
 
   ::fidl::WireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail> CallWhichMayFail(::fidl::StringView s);
   // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWhichMayFail:end
+
+  // Allocates 48 bytes of message buffer on the stack. No heap allocation necessary.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError
+
+  ::fidl::WireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> CallWithParentStrictError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError:end
+
+  // Allocates 48 bytes of message buffer on the stack. No heap allocation necessary.
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError
+
+  ::fidl::WireResult<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> CallWithParentFlexibleError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError:end
 };
 
 template <>

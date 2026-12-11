@@ -6,6 +6,10 @@
 
 static const struct FidlCodedString StringunboundednotnullableTable;
 const struct FidlCodedStruct test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichMayFail_ResponseTable;
+const struct FidlCodedStruct test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResponseTable;
+extern const struct FidlCodedEnum test_errorsyntax_parent_ParentFlexibleErrorTable;
+const struct FidlCodedStruct test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResponseTable;
+extern const struct FidlCodedEnum test_errorsyntax_parent_ParentStrictErrorTable;
 
 static const struct FidlStructElement Fields63test_errorsyntax_ExampleUseOfErrorSyntaxCallWhichMayFailRequest[] = {
     {
@@ -37,6 +41,24 @@ const struct FidlCodedStruct test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichM
     .element_count = 0,
 };
 
+const struct FidlCodedStruct test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResponseTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response",
+    .is_empty = kFidlEmpty_IsEmpty,
+    .size_v2 = 1,
+    .elements = NULL,
+    .element_count = 0,
+};
+
+const struct FidlCodedStruct test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResponseTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Response",
+    .is_empty = kFidlEmpty_IsEmpty,
+    .size_v2 = 1,
+    .elements = NULL,
+    .element_count = 0,
+};
+
 static const struct FidlUnionField Fields64test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichMayFail_Result[] = {
     {.type = (const fidl_type_t*)&test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichMayFail_ResponseTable},
     {.type = (const fidl_type_t*)&fidl_internal_kUint32Table},
@@ -57,6 +79,52 @@ const struct FidlCodedUnion test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichMa
     .is_resource = kFidlIsResource_NotResource,
     .nullable = kFidlNullability_Nullable,
     .fields = Fields64test_errorsyntax_ExampleUseOfErrorSyntax_CallWhichMayFail_Result,
+    .field_count = 2,
+};
+
+static const struct FidlUnionField Fields75test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result[] = {
+    {.type = (const fidl_type_t*)&test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResponseTable},
+    {.type = (const fidl_type_t*)&test_errorsyntax_parent_ParentFlexibleErrorTable},
+};
+const struct FidlCodedUnion test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields75test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_ResultNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields75test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result,
+    .field_count = 2,
+};
+
+static const struct FidlUnionField Fields73test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_Result[] = {
+    {.type = (const fidl_type_t*)&test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResponseTable},
+    {.type = (const fidl_type_t*)&test_errorsyntax_parent_ParentStrictErrorTable},
+};
+const struct FidlCodedUnion test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields73test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_Result,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_ResultNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields73test_errorsyntax_ExampleUseOfErrorSyntax_CallWithParentStrictError_Result,
     .field_count = 2,
 };
 

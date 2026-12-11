@@ -125,6 +125,80 @@
   "const_declarations": [],
   "enum_declarations": [
     {
+      "name": "test.protocols/CustomErrorEnum",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ErrorAsGeneratedNameEnum",
+        "Response",
+        "err"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 48,
+        "column": 86,
+        "length": 42
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "generated_name",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "CustomErrorEnum",
+                "expression": "\"CustomErrorEnum\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "CustomErrorEnum",
+                  "expression": "\"CustomErrorEnum\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+                "line": 48,
+                "column": 67,
+                "length": 17
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 48,
+            "column": 51,
+            "length": 34
+          }
+        }
+      ],
+      "type": "uint32",
+      "members": [
+        {
+          "name": "ERR_FOO",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 49,
+            "column": 9,
+            "length": 7
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "1",
+            "expression": "1",
+            "literal": {
+              "kind": "numeric",
+              "value": "1",
+              "expression": "1"
+            }
+          }
+        }
+      ],
+      "strict": false,
+      "maybe_unknown_value": 4294967295
+    },
+    {
       "name": "test.protocols/ErrorEnum",
       "naming_context": [
         "ErrorEnum"
@@ -180,6 +254,84 @@
         }
       ],
       "strict": true
+    },
+    {
+      "name": "test.protocols/FlexibleErrorEnum",
+      "naming_context": [
+        "FlexibleErrorEnum"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 33,
+        "column": 6,
+        "length": 17
+      },
+      "deprecated": false,
+      "type": "uint32",
+      "members": [
+        {
+          "name": "ERR_FOO",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 34,
+            "column": 5,
+            "length": 7
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "1",
+            "expression": "1",
+            "literal": {
+              "kind": "numeric",
+              "value": "1",
+              "expression": "1"
+            }
+          }
+        },
+        {
+          "name": "ERR_BAR",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 35,
+            "column": 5,
+            "length": 7
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "2",
+            "expression": "2",
+            "literal": {
+              "kind": "numeric",
+              "value": "2",
+              "expression": "2"
+            }
+          }
+        }
+      ],
+      "strict": false,
+      "maybe_unknown_value": 4294967295
+    },
+    {
+      "name": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ErrorAsEmptyFlexibleEnum",
+        "Response",
+        "err"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 47,
+        "column": 51,
+        "length": 16
+      },
+      "deprecated": false,
+      "type": "uint32",
+      "members": [],
+      "strict": false,
+      "maybe_unknown_value": 4294967295
     }
   ],
   "experimental_resource_declarations": [],
@@ -188,7 +340,7 @@
       "name": "test.protocols/AnotherDiscoverableProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 86,
+        "line": 102,
         "column": 17,
         "length": 27
       },
@@ -212,7 +364,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-                "line": 85,
+                "line": 101,
                 "column": 15,
                 "length": 32
               }
@@ -220,7 +372,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 85,
+            "line": 101,
             "column": 1,
             "length": 47
           }
@@ -234,7 +386,7 @@
       "name": "test.protocols/ChannelProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 47,
+        "line": 63,
         "column": 17,
         "length": 15
       },
@@ -258,7 +410,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-                "line": 46,
+                "line": 62,
                 "column": 12,
                 "length": 9
               }
@@ -266,7 +418,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 46,
+            "line": 62,
             "column": 1,
             "length": 21
           }
@@ -282,7 +434,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 48,
+            "line": 64,
             "column": 12,
             "length": 7
           },
@@ -313,7 +465,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 52,
+            "line": 68,
             "column": 15,
             "length": 6
           },
@@ -344,7 +496,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 56,
+            "line": 72,
             "column": 12,
             "length": 7
           },
@@ -389,7 +541,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 62,
+            "line": 78,
             "column": 12,
             "length": 10
           },
@@ -420,7 +572,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 65,
+            "line": 81,
             "column": 12,
             "length": 12
           },
@@ -464,7 +616,7 @@
       "name": "test.protocols/DiscoverableProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 81,
+        "line": 97,
         "column": 17,
         "length": 20
       },
@@ -475,7 +627,7 @@
           "arguments": [],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 80,
+            "line": 96,
             "column": 1,
             "length": 13
           }
@@ -491,7 +643,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 82,
+            "line": 98,
             "column": 12,
             "length": 6
           },
@@ -507,7 +659,7 @@
       "name": "test.protocols/HandleRightsProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 91,
+        "line": 120,
         "column": 17,
         "length": 20
       },
@@ -522,7 +674,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 92,
+            "line": 121,
             "column": 12,
             "length": 16
           },
@@ -553,7 +705,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 95,
+            "line": 124,
             "column": 12,
             "length": 14
           },
@@ -598,7 +750,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 100,
+            "line": 129,
             "column": 15,
             "length": 7
           },
@@ -628,7 +780,7 @@
       "name": "test.protocols/ManyParameters",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 130,
+        "line": 159,
         "column": 17,
         "length": 14
       },
@@ -643,7 +795,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 131,
+            "line": 160,
             "column": 12,
             "length": 7
           },
@@ -673,7 +825,7 @@
       "name": "test.protocols/MethodWithUnion",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 154,
+        "line": 183,
         "column": 17,
         "length": 15
       },
@@ -688,7 +840,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 155,
+            "line": 184,
             "column": 12,
             "length": 11
           },
@@ -729,10 +881,65 @@
       ]
     },
     {
+      "name": "test.protocols/PlatformClient",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 108,
+        "column": 17,
+        "length": 14
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "discoverable",
+          "arguments": [
+            {
+              "name": "client",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "platform",
+                "expression": "\"platform\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "platform",
+                  "expression": "\"platform\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+                "line": 107,
+                "column": 15,
+                "length": 17
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 107,
+            "column": 1,
+            "length": 32
+          }
+        }
+      ],
+      "openness": "closed",
+      "composed_protocols": [],
+      "methods": [],
+      "implementation_locations": {
+        "client": [
+          "platform"
+        ],
+        "server": [
+          "platform",
+          "external"
+        ]
+      }
+    },
+    {
       "name": "test.protocols/PlatformServer",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 89,
+        "line": 105,
         "column": 17,
         "length": 14
       },
@@ -756,7 +963,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-                "line": 88,
+                "line": 104,
                 "column": 15,
                 "length": 17
               }
@@ -764,9 +971,84 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 88,
+            "line": 104,
             "column": 1,
             "length": 32
+          }
+        }
+      ],
+      "openness": "closed",
+      "composed_protocols": [],
+      "methods": [],
+      "implementation_locations": {
+        "client": [
+          "platform",
+          "external"
+        ],
+        "server": [
+          "platform"
+        ]
+      }
+    },
+    {
+      "name": "test.protocols/PlatformServerAndExternalClient",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 111,
+        "column": 17,
+        "length": 31
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "discoverable",
+          "arguments": [
+            {
+              "name": "client",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "platform,external",
+                "expression": "\"platform,external\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "platform,external",
+                  "expression": "\"platform,external\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+                "line": 110,
+                "column": 15,
+                "length": 26
+              }
+            },
+            {
+              "name": "server",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "platform",
+                "expression": "\"platform\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "platform",
+                  "expression": "\"platform\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+                "line": 110,
+                "column": 43,
+                "length": 17
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 110,
+            "column": 1,
+            "length": 60
           }
         }
       ],
@@ -787,7 +1069,7 @@
       "name": "test.protocols/SyscallProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 73,
+        "line": 89,
         "column": 17,
         "length": 15
       },
@@ -811,7 +1093,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-                "line": 72,
+                "line": 88,
                 "column": 12,
                 "length": 9
               }
@@ -819,7 +1101,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 72,
+            "line": 88,
             "column": 1,
             "length": 21
           }
@@ -835,7 +1117,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 74,
+            "line": 90,
             "column": 12,
             "length": 7
           },
@@ -1099,7 +1381,7 @@
       "name": "test.protocols/WithErrorSyntax",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 33,
+        "line": 38,
         "column": 17,
         "length": 15
       },
@@ -1114,7 +1396,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 34,
+            "line": 39,
             "column": 12,
             "length": 16
           },
@@ -1172,7 +1454,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 39,
+            "line": 44,
             "column": 12,
             "length": 16
           },
@@ -1230,7 +1512,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 40,
+            "line": 45,
             "column": 12,
             "length": 11
           },
@@ -1284,12 +1566,189 @@
         },
         {
           "kind": "twoway",
+          "ordinal": 1614733448227738611,
+          "name": "ErrorAsFlexibleEnum",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 46,
+            "column": 12,
+            "length": 19
+          },
+          "deprecated": false,
+          "has_request": true,
+          "has_response": true,
+          "maybe_response_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Result",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "is_composed": false,
+          "has_error": true,
+          "maybe_response_success_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "maybe_response_err_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/FlexibleErrorEnum",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          }
+        },
+        {
+          "kind": "twoway",
+          "ordinal": 4503698643888014248,
+          "name": "ErrorAsEmptyFlexibleEnum",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 47,
+            "column": 12,
+            "length": 24
+          },
+          "deprecated": false,
+          "has_request": true,
+          "has_response": true,
+          "maybe_response_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "is_composed": false,
+          "has_error": true,
+          "maybe_response_success_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "maybe_response_err_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          }
+        },
+        {
+          "kind": "twoway",
+          "ordinal": 3991930318893888631,
+          "name": "ErrorAsGeneratedNameEnum",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 48,
+            "column": 12,
+            "length": 24
+          },
+          "deprecated": false,
+          "has_request": true,
+          "has_response": true,
+          "maybe_response_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Result",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "is_composed": false,
+          "has_error": true,
+          "maybe_response_success_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "maybe_response_err_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/CustomErrorEnum",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          }
+        },
+        {
+          "kind": "twoway",
           "ordinal": 1371676333068455103,
           "name": "HandleInResult",
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 41,
+            "line": 51,
             "column": 12,
             "length": 14
           },
@@ -1339,6 +1798,122 @@
               "has_flexible_envelope": false
             }
           }
+        },
+        {
+          "kind": "twoway",
+          "ordinal": 8284949443789915839,
+          "name": "ResourceTableInResult",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 54,
+            "column": 12,
+            "length": 21
+          },
+          "deprecated": false,
+          "has_request": true,
+          "has_response": true,
+          "maybe_response_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ResourceTableInResult_Result",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 3,
+              "max_handles": 1,
+              "max_out_of_line": 24,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "is_composed": false,
+          "has_error": true,
+          "maybe_response_success_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ResourceTableInResult_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 2,
+              "max_handles": 1,
+              "max_out_of_line": 8,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "maybe_response_err_type": {
+            "kind_v2": "primitive",
+            "subtype": "uint32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          }
+        },
+        {
+          "kind": "twoway",
+          "ordinal": 4330480833517519014,
+          "name": "ResourceUnionInResult",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 57,
+            "column": 12,
+            "length": 21
+          },
+          "deprecated": false,
+          "has_request": true,
+          "has_response": true,
+          "maybe_response_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ResourceUnionInResult_Result",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 2,
+              "max_handles": 1,
+              "max_out_of_line": 16,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "is_composed": false,
+          "has_error": true,
+          "maybe_response_success_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ResourceUnionInResult_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "maybe_response_err_type": {
+            "kind_v2": "primitive",
+            "subtype": "uint32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          }
         }
       ]
     },
@@ -1346,7 +1921,7 @@
       "name": "test.protocols/WithProtocolEnds",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 112,
+        "line": 141,
         "column": 17,
         "length": 16
       },
@@ -1361,7 +1936,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 113,
+            "line": 142,
             "column": 12,
             "length": 10
           },
@@ -1406,7 +1981,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 118,
+            "line": 147,
             "column": 12,
             "length": 10
           },
@@ -1451,7 +2026,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 123,
+            "line": 152,
             "column": 12,
             "length": 20
           },
@@ -1490,6 +2065,120 @@
           "has_error": false
         }
       ]
+    },
+    {
+      "name": "test.protocols/WithSelector",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 113,
+        "column": 17,
+        "length": 12
+      },
+      "deprecated": false,
+      "openness": "closed",
+      "composed_protocols": [],
+      "methods": [
+        {
+          "kind": "oneway",
+          "ordinal": 8504140630278380232,
+          "name": "FullSelector",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 115,
+            "column": 12,
+            "length": 12
+          },
+          "deprecated": false,
+          "has_request": true,
+          "maybe_attributes": [
+            {
+              "name": "selector",
+              "arguments": [
+                {
+                  "name": "value",
+                  "type": "string",
+                  "value": {
+                    "kind": "literal",
+                    "value": "other.library/OtherProtocol.RenamedMethod",
+                    "expression": "\"other.library/OtherProtocol.RenamedMethod\"",
+                    "literal": {
+                      "kind": "string",
+                      "value": "other.library/OtherProtocol.RenamedMethod",
+                      "expression": "\"other.library/OtherProtocol.RenamedMethod\""
+                    }
+                  },
+                  "location": {
+                    "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+                    "line": 114,
+                    "column": 15,
+                    "length": 43
+                  }
+                }
+              ],
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+                "line": 114,
+                "column": 5,
+                "length": 54
+              }
+            }
+          ],
+          "has_response": false,
+          "is_composed": false,
+          "has_error": false
+        },
+        {
+          "kind": "oneway",
+          "ordinal": 4757609132006600056,
+          "name": "ShortSelector",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 117,
+            "column": 12,
+            "length": 13
+          },
+          "deprecated": false,
+          "has_request": true,
+          "maybe_attributes": [
+            {
+              "name": "selector",
+              "arguments": [
+                {
+                  "name": "value",
+                  "type": "string",
+                  "value": {
+                    "kind": "literal",
+                    "value": "ShortName",
+                    "expression": "\"ShortName\"",
+                    "literal": {
+                      "kind": "string",
+                      "value": "ShortName",
+                      "expression": "\"ShortName\""
+                    }
+                  },
+                  "location": {
+                    "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+                    "line": 116,
+                    "column": 15,
+                    "length": 11
+                  }
+                }
+              ],
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+                "line": 116,
+                "column": 5,
+                "length": 22
+              }
+            }
+          ],
+          "has_response": false,
+          "is_composed": false,
+          "has_error": false
+        }
+      ]
     }
   ],
   "service_declarations": [],
@@ -1503,7 +2192,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 52,
+        "line": 68,
         "column": 22,
         "length": 48
       },
@@ -1526,7 +2215,7 @@
           "name": "a",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 53,
+            "line": 69,
             "column": 9,
             "length": 1
           },
@@ -1553,7 +2242,7 @@
           "name": "b",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 54,
+            "line": 70,
             "column": 9,
             "length": 1
           },
@@ -1585,7 +2274,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 48,
+        "line": 64,
         "column": 20,
         "length": 48
       },
@@ -1608,7 +2297,7 @@
           "name": "a",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 49,
+            "line": 65,
             "column": 9,
             "length": 1
           },
@@ -1635,7 +2324,7 @@
           "name": "b",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 50,
+            "line": 66,
             "column": 9,
             "length": 1
           },
@@ -1667,7 +2356,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 56,
+        "line": 72,
         "column": 20,
         "length": 48
       },
@@ -1690,7 +2379,7 @@
           "name": "a",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 57,
+            "line": 73,
             "column": 9,
             "length": 1
           },
@@ -1717,7 +2406,7 @@
           "name": "b",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 58,
+            "line": 74,
             "column": 9,
             "length": 1
           },
@@ -1749,7 +2438,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 59,
+        "line": 75,
         "column": 12,
         "length": 36
       },
@@ -1772,7 +2461,7 @@
           "name": "result",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 60,
+            "line": 76,
             "column": 9,
             "length": 6
           },
@@ -1804,7 +2493,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 65,
+        "line": 81,
         "column": 25,
         "length": 51
       },
@@ -1831,7 +2520,7 @@
           "name": "a",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 66,
+            "line": 82,
             "column": 9,
             "length": 1
           },
@@ -1863,7 +2552,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 67,
+        "line": 83,
         "column": 12,
         "length": 51
       },
@@ -1890,7 +2579,7 @@
           "name": "b",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 68,
+            "line": 84,
             "column": 9,
             "length": 1
           },
@@ -1922,7 +2611,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 62,
+        "line": 78,
         "column": 23,
         "length": 44
       },
@@ -1949,7 +2638,7 @@
           "name": "h",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 63,
+            "line": 79,
             "column": 9,
             "length": 1
           },
@@ -1981,7 +2670,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 100,
+        "line": 129,
         "column": 23,
         "length": 95
       },
@@ -2008,7 +2697,7 @@
           "name": "h",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 101,
+            "line": 130,
             "column": 9,
             "length": 1
           },
@@ -2040,7 +2729,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 92,
+        "line": 121,
         "column": 29,
         "length": 95
       },
@@ -2067,7 +2756,7 @@
           "name": "h",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 93,
+            "line": 122,
             "column": 9,
             "length": 1
           },
@@ -2099,7 +2788,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 95,
+        "line": 124,
         "column": 27,
         "length": 95
       },
@@ -2126,7 +2815,7 @@
           "name": "h",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 96,
+            "line": 125,
             "column": 9,
             "length": 1
           },
@@ -2158,7 +2847,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 97,
+        "line": 126,
         "column": 12,
         "length": 73
       },
@@ -2185,7 +2874,7 @@
           "name": "h",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 98,
+            "line": 127,
             "column": 9,
             "length": 1
           },
@@ -2217,7 +2906,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 131,
+        "line": 160,
         "column": 20,
         "length": 275
       },
@@ -2240,7 +2929,7 @@
           "name": "p1",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 132,
+            "line": 161,
             "column": 9,
             "length": 2
           },
@@ -2267,7 +2956,7 @@
           "name": "p2",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 133,
+            "line": 162,
             "column": 9,
             "length": 2
           },
@@ -2294,7 +2983,7 @@
           "name": "p3",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 134,
+            "line": 163,
             "column": 9,
             "length": 2
           },
@@ -2321,7 +3010,7 @@
           "name": "p4",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 135,
+            "line": 164,
             "column": 9,
             "length": 2
           },
@@ -2348,7 +3037,7 @@
           "name": "p5",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 136,
+            "line": 165,
             "column": 9,
             "length": 2
           },
@@ -2375,7 +3064,7 @@
           "name": "p6",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 137,
+            "line": 166,
             "column": 9,
             "length": 2
           },
@@ -2402,7 +3091,7 @@
           "name": "p7",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 138,
+            "line": 167,
             "column": 9,
             "length": 2
           },
@@ -2429,7 +3118,7 @@
           "name": "p8",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 139,
+            "line": 168,
             "column": 9,
             "length": 2
           },
@@ -2456,7 +3145,7 @@
           "name": "p9",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 140,
+            "line": 169,
             "column": 9,
             "length": 2
           },
@@ -2483,7 +3172,7 @@
           "name": "p10",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 141,
+            "line": 170,
             "column": 9,
             "length": 3
           },
@@ -2510,7 +3199,7 @@
           "name": "p11",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 142,
+            "line": 171,
             "column": 9,
             "length": 3
           },
@@ -2537,7 +3226,7 @@
           "name": "p12",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 143,
+            "line": 172,
             "column": 9,
             "length": 3
           },
@@ -2564,7 +3253,7 @@
           "name": "p13",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 144,
+            "line": 173,
             "column": 9,
             "length": 3
           },
@@ -2591,7 +3280,7 @@
           "name": "p14",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 145,
+            "line": 174,
             "column": 9,
             "length": 3
           },
@@ -2618,7 +3307,7 @@
           "name": "p15",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 146,
+            "line": 175,
             "column": 9,
             "length": 3
           },
@@ -2650,7 +3339,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 155,
+        "line": 184,
         "column": 24,
         "length": 34
       },
@@ -2674,7 +3363,7 @@
           "name": "u",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 156,
+            "line": 185,
             "column": 9,
             "length": 1
           },
@@ -2706,7 +3395,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 157,
+        "line": 186,
         "column": 12,
         "length": 43
       },
@@ -2730,7 +3419,7 @@
           "name": "u",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 158,
+            "line": 187,
             "column": 9,
             "length": 1
           },
@@ -2760,7 +3449,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 105,
+        "line": 134,
         "column": 6,
         "length": 12
       },
@@ -2786,7 +3475,7 @@
           "name": "client",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 106,
+            "line": 135,
             "column": 5,
             "length": 6
           },
@@ -2816,7 +3505,7 @@
           "name": "server",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 107,
+            "line": 136,
             "column": 5,
             "length": 6
           },
@@ -2846,7 +3535,7 @@
           "name": "client_opt",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 108,
+            "line": 137,
             "column": 5,
             "length": 10
           },
@@ -2876,7 +3565,7 @@
           "name": "server_opt",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 109,
+            "line": 138,
             "column": 5,
             "length": 10
           },
@@ -2908,7 +3597,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 74,
+        "line": 90,
         "column": 20,
         "length": 48
       },
@@ -2931,7 +3620,7 @@
           "name": "a",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 75,
+            "line": 91,
             "column": 9,
             "length": 1
           },
@@ -2958,7 +3647,7 @@
           "name": "b",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 76,
+            "line": 92,
             "column": 9,
             "length": 1
           },
@@ -3312,6 +4001,34 @@
       }
     },
     {
+      "name": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ErrorAsEmptyFlexibleEnum",
+        "Response",
+        "response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 47,
+        "column": 42,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [],
+      "resource": false,
+      "is_empty_success_struct": true,
+      "type_shape_v2": {
+        "inline_size": 1,
+        "alignment": 1,
+        "depth": 0,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
       "name": "test.protocols/WithErrorSyntax_ErrorAsEnum_Response",
       "naming_context": [
         "WithErrorSyntax",
@@ -3321,8 +4038,64 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 40,
+        "line": 45,
         "column": 29,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [],
+      "resource": false,
+      "is_empty_success_struct": true,
+      "type_shape_v2": {
+        "inline_size": 1,
+        "alignment": 1,
+        "depth": 0,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Response",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ErrorAsFlexibleEnum",
+        "Response",
+        "response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 46,
+        "column": 37,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [],
+      "resource": false,
+      "is_empty_success_struct": true,
+      "type_shape_v2": {
+        "inline_size": 1,
+        "alignment": 1,
+        "depth": 0,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Response",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ErrorAsGeneratedNameEnum",
+        "Response",
+        "response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 48,
+        "column": 42,
         "length": 2
       },
       "deprecated": false,
@@ -3349,7 +4122,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 39,
+        "line": 44,
         "column": 34,
         "length": 2
       },
@@ -3377,7 +4150,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 41,
+        "line": 51,
         "column": 33,
         "length": 44
       },
@@ -3404,7 +4177,7 @@
           "name": "h",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 42,
+            "line": 52,
             "column": 9,
             "length": 1
           },
@@ -3437,7 +4210,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 34,
+        "line": 39,
         "column": 35,
         "length": 65
       },
@@ -3460,7 +4233,7 @@
           "name": "a",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 35,
+            "line": 40,
             "column": 9,
             "length": 1
           },
@@ -3487,7 +4260,7 @@
           "name": "b",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 36,
+            "line": 41,
             "column": 9,
             "length": 1
           },
@@ -3514,7 +4287,7 @@
           "name": "c",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 37,
+            "line": 42,
             "column": 9,
             "length": 1
           },
@@ -3546,7 +4319,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 113,
+        "line": 142,
         "column": 23,
         "length": 67
       },
@@ -3572,7 +4345,7 @@
           "name": "in",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 114,
+            "line": 143,
             "column": 9,
             "length": 2
           },
@@ -3604,7 +4377,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 115,
+        "line": 144,
         "column": 12,
         "length": 80
       },
@@ -3630,7 +4403,7 @@
           "name": "out",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 116,
+            "line": 145,
             "column": 9,
             "length": 3
           },
@@ -3662,7 +4435,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 118,
+        "line": 147,
         "column": 23,
         "length": 79
       },
@@ -3688,7 +4461,7 @@
           "name": "in",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 119,
+            "line": 148,
             "column": 9,
             "length": 2
           },
@@ -3720,7 +4493,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 120,
+        "line": 149,
         "column": 12,
         "length": 68
       },
@@ -3746,7 +4519,7 @@
           "name": "out",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 121,
+            "line": 150,
             "column": 9,
             "length": 3
           },
@@ -3778,7 +4551,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 123,
+        "line": 152,
         "column": 33,
         "length": 48
       },
@@ -3802,7 +4575,7 @@
           "name": "in",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 124,
+            "line": 153,
             "column": 9,
             "length": 2
           },
@@ -3834,7 +4607,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 125,
+        "line": 154,
         "column": 12,
         "length": 49
       },
@@ -3858,7 +4631,7 @@
           "name": "out",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 126,
+            "line": 155,
             "column": 9,
             "length": 3
           },
@@ -3883,7 +4656,65 @@
     }
   ],
   "external_struct_declarations": [],
-  "table_declarations": [],
+  "table_declarations": [
+    {
+      "name": "test.protocols/WithErrorSyntax_ResourceTableInResult_Response",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ResourceTableInResult",
+        "Response",
+        "response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 54,
+        "column": 40,
+        "length": 46
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "type": {
+            "kind_v2": "handle",
+            "obj_type": 0,
+            "subtype": "handle",
+            "rights": 2147483648,
+            "nullable": false,
+            "resource_identifier": "zx/Handle",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "h",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 55,
+            "column": 12,
+            "length": 1
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": false,
+      "resource": true,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 2,
+        "max_handles": 1,
+        "max_out_of_line": 8,
+        "has_padding": false,
+        "has_flexible_envelope": true
+      }
+    }
+  ],
   "union_declarations": [
     {
       "name": "test.protocols/TheUnion",
@@ -3892,7 +4723,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 150,
+        "line": 179,
         "column": 6,
         "length": 8
       },
@@ -3916,7 +4747,7 @@
           },
           "location": {
             "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-            "line": 151,
+            "line": 180,
             "column": 8,
             "length": 1
           },
@@ -3937,6 +4768,85 @@
       }
     },
     {
+      "name": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ErrorAsEmptyFlexibleEnum",
+        "Response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 47,
+        "column": 42,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "response",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 17,
+            "column": 1,
+            "length": 8
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "err",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 18,
+            "column": 1,
+            "length": 3
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": false,
+      "is_result": true,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
       "name": "test.protocols/WithErrorSyntax_ErrorAsEnum_Result",
       "naming_context": [
         "WithErrorSyntax",
@@ -3945,7 +4855,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 40,
+        "line": 45,
         "column": 29,
         "length": 2
       },
@@ -4016,6 +4926,164 @@
       }
     },
     {
+      "name": "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Result",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ErrorAsFlexibleEnum",
+        "Response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 46,
+        "column": 37,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "response",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 13,
+            "column": 1,
+            "length": 8
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "err",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/FlexibleErrorEnum",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 14,
+            "column": 1,
+            "length": 3
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": false,
+      "is_result": true,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Result",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ErrorAsGeneratedNameEnum",
+        "Response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 48,
+        "column": 42,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "response",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 21,
+            "column": 1,
+            "length": 8
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "err",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/CustomErrorEnum",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 22,
+            "column": 1,
+            "length": 3
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": false,
+      "is_result": true,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
       "name": "test.protocols/WithErrorSyntax_ErrorAsPrimitive_Result",
       "naming_context": [
         "WithErrorSyntax",
@@ -4024,7 +5092,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 39,
+        "line": 44,
         "column": 34,
         "length": 2
       },
@@ -4102,7 +5170,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 41,
+        "line": 51,
         "column": 32,
         "length": 46
       },
@@ -4127,7 +5195,7 @@
           },
           "location": {
             "filename": "generated",
-            "line": 13,
+            "line": 26,
             "column": 1,
             "length": 8
           },
@@ -4151,7 +5219,7 @@
           },
           "location": {
             "filename": "generated",
-            "line": 14,
+            "line": 27,
             "column": 1,
             "length": 3
           },
@@ -4172,6 +5240,220 @@
       }
     },
     {
+      "name": "test.protocols/WithErrorSyntax_ResourceTableInResult_Result",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ResourceTableInResult",
+        "Response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 54,
+        "column": 39,
+        "length": 48
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "response",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ResourceTableInResult_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 2,
+              "max_handles": 1,
+              "max_out_of_line": 8,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 30,
+            "column": 1,
+            "length": 8
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "err",
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "uint32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 31,
+            "column": 1,
+            "length": 3
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": true,
+      "is_result": true,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 3,
+        "max_handles": 1,
+        "max_out_of_line": 24,
+        "has_padding": false,
+        "has_flexible_envelope": true
+      }
+    },
+    {
+      "name": "test.protocols/WithErrorSyntax_ResourceUnionInResult_Response",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ResourceUnionInResult",
+        "Response",
+        "response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 57,
+        "column": 40,
+        "length": 55
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "h",
+          "type": {
+            "kind_v2": "handle",
+            "obj_type": 0,
+            "subtype": "handle",
+            "rights": 2147483648,
+            "nullable": false,
+            "resource_identifier": "zx/Handle",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "line": 58,
+            "column": 12,
+            "length": 1
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": false,
+      "resource": true,
+      "is_result": false,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 1,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": true
+      }
+    },
+    {
+      "name": "test.protocols/WithErrorSyntax_ResourceUnionInResult_Result",
+      "naming_context": [
+        "WithErrorSyntax",
+        "ResourceUnionInResult",
+        "Response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "line": 57,
+        "column": 39,
+        "length": 57
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "response",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.protocols/WithErrorSyntax_ResourceUnionInResult_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": true
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 34,
+            "column": 1,
+            "length": 8
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "err",
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "uint32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 35,
+            "column": 1,
+            "length": 3
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": true,
+      "is_result": true,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 2,
+        "max_handles": 1,
+        "max_out_of_line": 16,
+        "has_padding": false,
+        "has_flexible_envelope": true
+      }
+    },
+    {
       "name": "test.protocols/WithErrorSyntax_ResponseAsStruct_Result",
       "naming_context": [
         "WithErrorSyntax",
@@ -4180,7 +5462,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/protocols.test.fidl",
-        "line": 34,
+        "line": 39,
         "column": 34,
         "length": 67
       },
@@ -4262,8 +5544,10 @@
     "test.protocols/ChannelProtocolMutateSocketRequest",
     "test.protocols/ChannelProtocolMutateSocketResponse",
     "test.protocols/ChannelProtocol",
+    "test.protocols/CustomErrorEnum",
     "test.protocols/DiscoverableProtocol",
     "test.protocols/ErrorEnum",
+    "test.protocols/FlexibleErrorEnum",
     "test.protocols/HandleRightsProtocolNoResponseMethodRequest",
     "test.protocols/HandleRightsProtocolResponseMethodRequest",
     "test.protocols/HandleRightsProtocolResponseMethodResponse",
@@ -4275,7 +5559,9 @@
     "test.protocols/MethodWithUnionUnionMethodRequest",
     "test.protocols/MethodWithUnionUnionMethodResponse",
     "test.protocols/MethodWithUnion",
+    "test.protocols/PlatformClient",
     "test.protocols/PlatformServer",
+    "test.protocols/PlatformServerAndExternalClient",
     "test.protocols/ProtocolEnds",
     "test.protocols/SyscallProtocolMethodCRequest",
     "test.protocols/SyscallProtocol",
@@ -4292,8 +5578,19 @@
     "test.protocols/WithErrorSyntax_ErrorAsPrimitive_Result",
     "test.protocols/WithErrorSyntax_ErrorAsEnum_Response",
     "test.protocols/WithErrorSyntax_ErrorAsEnum_Result",
+    "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Response",
+    "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Result",
+    "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response",
+    "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error",
+    "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result",
+    "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Response",
+    "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Result",
     "test.protocols/WithErrorSyntax_HandleInResult_Response",
     "test.protocols/WithErrorSyntax_HandleInResult_Result",
+    "test.protocols/WithErrorSyntax_ResourceTableInResult_Response",
+    "test.protocols/WithErrorSyntax_ResourceTableInResult_Result",
+    "test.protocols/WithErrorSyntax_ResourceUnionInResult_Response",
+    "test.protocols/WithErrorSyntax_ResourceUnionInResult_Result",
     "test.protocols/WithErrorSyntax",
     "test.protocols/WithProtocolEndsClientEndsRequest",
     "test.protocols/WithProtocolEndsClientEndsResponse",
@@ -4301,21 +5598,28 @@
     "test.protocols/WithProtocolEndsServerEndsResponse",
     "test.protocols/WithProtocolEndsStructContainingEndsRequest",
     "test.protocols/WithProtocolEndsStructContainingEndsResponse",
-    "test.protocols/WithProtocolEnds"
+    "test.protocols/WithProtocolEnds",
+    "test.protocols/WithSelector"
   ],
   "declarations": {
+    "test.protocols/CustomErrorEnum": "enum",
     "test.protocols/ErrorEnum": "enum",
+    "test.protocols/FlexibleErrorEnum": "enum",
+    "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error": "enum",
     "test.protocols/AnotherDiscoverableProtocol": "protocol",
     "test.protocols/ChannelProtocol": "protocol",
     "test.protocols/DiscoverableProtocol": "protocol",
     "test.protocols/HandleRightsProtocol": "protocol",
     "test.protocols/ManyParameters": "protocol",
     "test.protocols/MethodWithUnion": "protocol",
+    "test.protocols/PlatformClient": "protocol",
     "test.protocols/PlatformServer": "protocol",
+    "test.protocols/PlatformServerAndExternalClient": "protocol",
     "test.protocols/SyscallProtocol": "protocol",
     "test.protocols/WithAndWithoutRequestResponse": "protocol",
     "test.protocols/WithErrorSyntax": "protocol",
     "test.protocols/WithProtocolEnds": "protocol",
+    "test.protocols/WithSelector": "protocol",
     "test.protocols/ChannelProtocolEventARequest": "struct",
     "test.protocols/ChannelProtocolMethodARequest": "struct",
     "test.protocols/ChannelProtocolMethodBRequest": "struct",
@@ -4338,7 +5642,10 @@
     "test.protocols/WithAndWithoutRequestResponseWithRequestNoResponseRequest": "struct",
     "test.protocols/WithAndWithoutRequestResponseWithRequestWithResponseRequest": "struct",
     "test.protocols/WithAndWithoutRequestResponseWithRequestWithResponseResponse": "struct",
+    "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response": "struct",
     "test.protocols/WithErrorSyntax_ErrorAsEnum_Response": "struct",
+    "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Response": "struct",
+    "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Response": "struct",
     "test.protocols/WithErrorSyntax_ErrorAsPrimitive_Response": "struct",
     "test.protocols/WithErrorSyntax_HandleInResult_Response": "struct",
     "test.protocols/WithErrorSyntax_ResponseAsStruct_Response": "struct",
@@ -4348,10 +5655,17 @@
     "test.protocols/WithProtocolEndsServerEndsResponse": "struct",
     "test.protocols/WithProtocolEndsStructContainingEndsRequest": "struct",
     "test.protocols/WithProtocolEndsStructContainingEndsResponse": "struct",
+    "test.protocols/WithErrorSyntax_ResourceTableInResult_Response": "table",
     "test.protocols/TheUnion": "union",
+    "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result": "union",
     "test.protocols/WithErrorSyntax_ErrorAsEnum_Result": "union",
+    "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Result": "union",
+    "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Result": "union",
     "test.protocols/WithErrorSyntax_ErrorAsPrimitive_Result": "union",
     "test.protocols/WithErrorSyntax_HandleInResult_Result": "union",
+    "test.protocols/WithErrorSyntax_ResourceTableInResult_Result": "union",
+    "test.protocols/WithErrorSyntax_ResourceUnionInResult_Response": "union",
+    "test.protocols/WithErrorSyntax_ResourceUnionInResult_Result": "union",
     "test.protocols/WithErrorSyntax_ResponseAsStruct_Result": "union"
   }
 }

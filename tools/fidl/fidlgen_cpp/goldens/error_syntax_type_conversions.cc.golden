@@ -28,6 +28,24 @@ namespace internal {
   };
 }
 
+::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>::ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse src) {
+  return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse(WireNaturalConversionTraits<uint8_t, uint8_t>::ToNatural(std::move(src.__reserved)));
+}
+::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>::ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse src) {
+  return ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse{
+      .__reserved = WireNaturalConversionTraits<uint8_t, uint8_t>::ToWire(arena, std::move(src.__reserved())),
+  };
+}
+
+::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>::ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse src) {
+  return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse(WireNaturalConversionTraits<uint8_t, uint8_t>::ToNatural(std::move(src.__reserved)));
+}
+::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>::ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse src) {
+  return ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse{
+      .__reserved = WireNaturalConversionTraits<uint8_t, uint8_t>::ToWire(arena, std::move(src.__reserved())),
+  };
+}
+
 ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult>::ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult src) {
   switch (src.Which()) {
     case ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult::Tag::kResponse:
@@ -51,6 +69,52 @@ namespace internal {
   }
 }
 
+::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult>::ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult src) {
+  switch (src.Which()) {
+    case ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag::kResponse:
+      return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::WithResponse(
+          WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>::ToNatural(std::move(src.response())));
+    case ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag::kErr:
+      return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::WithErr(
+          WireNaturalConversionTraits<::test_errorsyntax_parent::wire::ParentStrictError, ::test_errorsyntax_parent::ParentStrictError>::ToNatural(std::move(src.err())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult>::ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult src) {
+  switch (src.Which()) {
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag::kResponse:
+      return ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::WithResponse(
+          WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>::ToWire(arena, std::move(src.response().value())));
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag::kErr:
+      return ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::WithErr(
+          WireNaturalConversionTraits<::test_errorsyntax_parent::wire::ParentStrictError, ::test_errorsyntax_parent::ParentStrictError>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
+::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult>::ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult src) {
+  switch (src.Which()) {
+    case ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag::kResponse:
+      return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::WithResponse(
+          WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>::ToNatural(std::move(src.response())));
+    case ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag::kErr:
+      return ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::WithErr(
+          WireNaturalConversionTraits<::test_errorsyntax_parent::wire::ParentFlexibleError, ::test_errorsyntax_parent::ParentFlexibleError>::ToNatural(std::move(src.err())));
+    default:
+      ZX_PANIC("unknown union tag in strict union");
+  }
+}
+::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult>::ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult src) {
+  switch (src.Which()) {
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag::kResponse:
+      return ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::WithResponse(
+          WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>::ToWire(arena, std::move(src.response().value())));
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag::kErr:
+      return ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::WithErr(
+          WireNaturalConversionTraits<::test_errorsyntax_parent::wire::ParentFlexibleError, ::test_errorsyntax_parent::ParentFlexibleError>::ToWire(arena, std::move(src.err().value())));
+  }
+}
+
 #if __FIDL_SUPPORT_HANDLES
 
 ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::ComposedCallWhichMayFail> WireNaturalConversionTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::ComposedCallWhichMayFail>, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::ComposedCallWhichMayFail>>::ToNatural(::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::ComposedCallWhichMayFail> src) {
@@ -69,6 +133,24 @@ namespace internal {
 ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail> WireNaturalConversionTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail> src) {
   return ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>(
       WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult, ::fit::result<uint32_t, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResponse>>::ToWire(arena, std::move(src)));
+}
+
+::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> WireNaturalConversionTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>>::ToNatural(::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> src) {
+  return ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>(
+      WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, ::fit::result<::test_errorsyntax_parent::ParentStrictError>>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> WireNaturalConversionTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> src) {
+  return ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>(
+      WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, ::fit::result<::test_errorsyntax_parent::ParentStrictError>>::ToWire(arena, std::move(src)));
+}
+
+::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> WireNaturalConversionTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>>::ToNatural(::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> src) {
+  return ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>(
+      WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, ::fit::result<::test_errorsyntax_parent::ParentFlexibleError>>::ToNatural(std::move(src)));
+}
+::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> WireNaturalConversionTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>>::ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> src) {
+  return ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>(
+      WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, ::fit::result<::test_errorsyntax_parent::ParentFlexibleError>>::ToWire(arena, std::move(src)));
 }
 
 #endif  // __FIDL_SUPPORT_HANDLES

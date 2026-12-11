@@ -204,6 +204,54 @@ class WithErrorSyntax final {
 
     static constexpr uint64_t kOrdinal = 5491891352371277635;
   };
+  class ErrorAsFlexibleEnum final {
+    ErrorAsFlexibleEnum() = delete;
+
+   public:
+    using Protocol = ::test_protocols::WithErrorSyntax;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = true;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 1614733448227738611;
+  };
+  class ErrorAsEmptyFlexibleEnum final {
+    ErrorAsEmptyFlexibleEnum() = delete;
+
+   public:
+    using Protocol = ::test_protocols::WithErrorSyntax;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = true;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 4503698643888014248;
+  };
+  class ErrorAsGeneratedNameEnum final {
+    ErrorAsGeneratedNameEnum() = delete;
+
+   public:
+    using Protocol = ::test_protocols::WithErrorSyntax;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = true;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 3991930318893888631;
+  };
   class HandleInResult final {
     HandleInResult() = delete;
 
@@ -219,6 +267,38 @@ class WithErrorSyntax final {
     static constexpr bool kHasFrameworkError = false;
 
     static constexpr uint64_t kOrdinal = 1371676333068455103;
+  };
+  class ResourceTableInResult final {
+    ResourceTableInResult() = delete;
+
+   public:
+    using Protocol = ::test_protocols::WithErrorSyntax;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = true;
+    static constexpr bool kHasDomainError = true;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 8284949443789915839;
+  };
+  class ResourceUnionInResult final {
+    ResourceUnionInResult() = delete;
+
+   public:
+    using Protocol = ::test_protocols::WithErrorSyntax;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = true;
+    static constexpr bool kHasDomainError = true;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 4330480833517519014;
   };
 };
 
@@ -357,6 +437,68 @@ class PlatformServer final {
 
   static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
   static constexpr char kDiscoverableName[] = "test.protocols.PlatformServer";
+};
+
+class PlatformClient final {
+  PlatformClient() = delete;
+
+ public:
+  using Transport = ::fidl::internal::ChannelTransport;
+
+  static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
+  static constexpr char kDiscoverableName[] = "test.protocols.PlatformClient";
+};
+
+class PlatformServerAndExternalClient final {
+  PlatformServerAndExternalClient() = delete;
+
+ public:
+  using Transport = ::fidl::internal::ChannelTransport;
+
+  static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
+  static constexpr char kDiscoverableName[] = "test.protocols.PlatformServerAndExternalClient";
+};
+
+class WithSelector final {
+  WithSelector() = delete;
+
+ public:
+  using Transport = ::fidl::internal::ChannelTransport;
+
+  static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
+
+  class FullSelector final {
+    FullSelector() = delete;
+
+   public:
+    using Protocol = ::test_protocols::WithSelector;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = false;
+    static constexpr bool kHasServerToClientBody = false;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = false;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 8504140630278380232;
+  };
+  class ShortSelector final {
+    ShortSelector() = delete;
+
+   public:
+    using Protocol = ::test_protocols::WithSelector;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = false;
+    static constexpr bool kHasServerToClientBody = false;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = false;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 4757609132006600056;
+  };
 };
 
 class HandleRightsProtocol final {
@@ -547,6 +689,15 @@ struct IsProtocol<::test_protocols::AnotherDiscoverableProtocol> : public std::t
 
 template <>
 struct IsProtocol<::test_protocols::PlatformServer> : public std::true_type {};
+
+template <>
+struct IsProtocol<::test_protocols::PlatformClient> : public std::true_type {};
+
+template <>
+struct IsProtocol<::test_protocols::PlatformServerAndExternalClient> : public std::true_type {};
+
+template <>
+struct IsProtocol<::test_protocols::WithSelector> : public std::true_type {};
 
 template <>
 struct IsProtocol<::test_protocols::HandleRightsProtocol> : public std::true_type {};

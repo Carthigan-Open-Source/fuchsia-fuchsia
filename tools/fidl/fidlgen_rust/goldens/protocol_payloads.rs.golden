@@ -25,6 +25,7 @@ impl fidl::endpoints::ProtocolMarker for MainProtocolMarker {
     const DEBUG_NAME: &'static str = "(anonymous) MainProtocol";
 }
 pub type MainProtocolTwoWayLocalWithErrorResult = Result<(u32, u32), u32>;
+pub type MainProtocolTwoWayAliasWithErrorResult = Result<(u32, u32), u32>;
 pub type MainProtocolTwoWayImportWithErrorResult = Result<i32, u32>;
 pub type MainProtocolTwoWayAnonWithErrorResult = Result<(u32, u32), u32>;
 
@@ -46,6 +47,9 @@ pub trait MainProtocolProxyInterface: Send + Sync {
     type TwoWayLocalWithErrorResponseFut: std::future::Future<Output = Result<MainProtocolTwoWayLocalWithErrorResult, fidl::Error>>
         + Send;
     fn r#two_way_local_with_error(&self, a: u32, b: u32) -> Self::TwoWayLocalWithErrorResponseFut;
+    type TwoWayAliasWithErrorResponseFut: std::future::Future<Output = Result<MainProtocolTwoWayAliasWithErrorResult, fidl::Error>>
+        + Send;
+    fn r#two_way_alias_with_error(&self, a: u32, b: u32) -> Self::TwoWayAliasWithErrorResponseFut;
     fn r#one_way_import(&self, a: i32) -> Result<(), fidl::Error>;
     type TwoWayImportResponseFut: std::future::Future<Output = Result<i32, fidl::Error>> + Send;
     fn r#two_way_import(&self, a: i32) -> Self::TwoWayImportResponseFut;
@@ -203,6 +207,27 @@ impl MainProtocolSynchronousProxy {
         Ok(_response.map(|x| (x.a, x.b)))
     }
     // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
+
+    // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+    pub fn r#two_way_alias_with_error(
+        &self,
+        mut a: u32,
+        mut b: u32,
+        ___deadline: zx::MonotonicInstant,
+    ) -> Result<MainProtocolTwoWayAliasWithErrorResult, fidl::Error> {
+        let _response = self.client.send_query::<
+            LocalStructPayload,
+            fidl::encoding::ResultType<LocalStructPayload, u32>,
+            MainProtocolMarker,
+        >(
+            (a, b,),
+            0x3ed308a953d4f7b,
+            fidl::encoding::DynamicFlags::empty(),
+            ___deadline,
+        )?;
+        Ok(_response.map(|x| (x.a, x.b)))
+    }
+    // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
 
     // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.OneWayImport
     pub fn r#one_way_import(&self, mut a: i32) -> Result<(), fidl::Error> {
@@ -412,6 +437,17 @@ impl MainProtocolProxy {
         MainProtocolProxyInterface::r#two_way_local_with_error(self, a, b)
     }
 
+    pub fn r#two_way_alias_with_error(
+        &self,
+        mut a: u32,
+        mut b: u32,
+    ) -> fidl::client::QueryResponseFut<
+        MainProtocolTwoWayAliasWithErrorResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    > {
+        MainProtocolProxyInterface::r#two_way_alias_with_error(self, a, b)
+    }
+
     pub fn r#one_way_import(&self, mut a: i32) -> Result<(), fidl::Error> {
         MainProtocolProxyInterface::r#one_way_import(self, a)
     }
@@ -592,6 +628,36 @@ impl MainProtocolProxyInterface for MainProtocolProxy {
             )
     }
     // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError:end
+
+    type TwoWayAliasWithErrorResponseFut = fidl::client::QueryResponseFut<
+        MainProtocolTwoWayAliasWithErrorResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    >;
+    // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+    fn r#two_way_alias_with_error(
+        &self,
+        mut a: u32,
+        mut b: u32,
+    ) -> Self::TwoWayAliasWithErrorResponseFut {
+        fn _decode(
+            mut _buf: Result<<fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc, fidl::Error>,
+        ) -> Result<MainProtocolTwoWayAliasWithErrorResult, fidl::Error> {
+            let _response = fidl::client::decode_transaction_body::<
+                fidl::encoding::ResultType<LocalStructPayload, u32>,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                0x3ed308a953d4f7b,
+            >(_buf?)?;
+            Ok(_response.map(|x| (x.a, x.b)))
+        }
+        self.client
+            .send_query_and_decode::<LocalStructPayload, MainProtocolTwoWayAliasWithErrorResult>(
+                (a, b),
+                0x3ed308a953d4f7b,
+                fidl::encoding::DynamicFlags::empty(),
+                _decode,
+            )
+    }
+    // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError:end
 
     // api-coverage-fidl-name:test.protocolpayloads/MainProtocol.OneWayImport
     fn r#one_way_import(&self, mut a: i32) -> Result<(), fidl::Error> {
@@ -999,6 +1065,25 @@ impl futures::Stream for MainProtocolRequestStream {
                             },
                         })
                     }
+                    0x3ed308a953d4f7b => {
+                        header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
+                        let mut req = fidl::new_empty!(
+                            LocalStructPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<LocalStructPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle =
+                            MainProtocolControlHandle { inner: this.inner.clone() };
+                        Ok(MainProtocolRequest::TwoWayAliasWithError {
+                            a: req.a,
+                            b: req.b,
+
+                            responder: MainProtocolTwoWayAliasWithErrorResponder {
+                                control_handle: std::mem::ManuallyDrop::new(control_handle),
+                                tx_id: header.tx_id,
+                            },
+                        })
+                    }
                     0x2e6b091ae4cee40c => {
                         header.validate_request_tx_id(fidl::MethodType::OneWay)?;
                         let mut req = fidl::new_empty!(
@@ -1114,6 +1199,7 @@ pub enum MainProtocolRequest {
     OneWayLocal { a: u32, b: u32, control_handle: MainProtocolControlHandle },
     TwoWayLocal { a: u32, b: u32, responder: MainProtocolTwoWayLocalResponder },
     TwoWayLocalWithError { a: u32, b: u32, responder: MainProtocolTwoWayLocalWithErrorResponder },
+    TwoWayAliasWithError { a: u32, b: u32, responder: MainProtocolTwoWayAliasWithErrorResponder },
     OneWayImport { a: i32, control_handle: MainProtocolControlHandle },
     TwoWayImport { a: i32, responder: MainProtocolTwoWayImportResponder },
     TwoWayImportWithError { a: i32, responder: MainProtocolTwoWayImportWithErrorResponder },
@@ -1175,6 +1261,17 @@ impl MainProtocolRequest {
         self,
     ) -> Option<(u32, u32, MainProtocolTwoWayLocalWithErrorResponder)> {
         if let MainProtocolRequest::TwoWayLocalWithError { a, b, responder } = self {
+            Some((a, b, responder))
+        } else {
+            None
+        }
+    }
+
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_two_way_alias_with_error(
+        self,
+    ) -> Option<(u32, u32, MainProtocolTwoWayAliasWithErrorResponder)> {
+        if let MainProtocolRequest::TwoWayAliasWithError { a, b, responder } = self {
             Some((a, b, responder))
         } else {
             None
@@ -1248,6 +1345,7 @@ impl MainProtocolRequest {
             MainProtocolRequest::OneWayLocal { .. } => "one_way_local",
             MainProtocolRequest::TwoWayLocal { .. } => "two_way_local",
             MainProtocolRequest::TwoWayLocalWithError { .. } => "two_way_local_with_error",
+            MainProtocolRequest::TwoWayAliasWithError { .. } => "two_way_alias_with_error",
             MainProtocolRequest::OneWayImport { .. } => "one_way_import",
             MainProtocolRequest::TwoWayImport { .. } => "two_way_import",
             MainProtocolRequest::TwoWayImportWithError { .. } => "two_way_import_with_error",
@@ -1587,6 +1685,72 @@ impl MainProtocolTwoWayLocalWithErrorResponder {
             result,
             self.tx_id,
             0x2839c029915cb8fc,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+}
+
+#[must_use = "FIDL methods require a response to be sent"]
+#[derive(Debug)]
+pub struct MainProtocolTwoWayAliasWithErrorResponder {
+    control_handle: std::mem::ManuallyDrop<MainProtocolControlHandle>,
+    tx_id: u32,
+}
+
+/// Set the the channel to be shutdown (see [`MainProtocolControlHandle::shutdown`])
+/// if the responder is dropped without sending a response, so that the client
+/// doesn't hang. To prevent this behavior, call `drop_without_shutdown`.
+impl std::ops::Drop for MainProtocolTwoWayAliasWithErrorResponder {
+    fn drop(&mut self) {
+        self.control_handle.shutdown();
+        // Safety: drops once, never accessed again
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+    }
+}
+
+impl fidl::endpoints::Responder for MainProtocolTwoWayAliasWithErrorResponder {
+    type ControlHandle = MainProtocolControlHandle;
+
+    fn control_handle(&self) -> &MainProtocolControlHandle {
+        &self.control_handle
+    }
+
+    fn drop_without_shutdown(mut self) {
+        // Safety: drops once, never accessed again due to mem::forget
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+        // Prevent Drop from running (which would shut down the channel)
+        std::mem::forget(self);
+    }
+}
+
+impl MainProtocolTwoWayAliasWithErrorResponder {
+    /// Sends a response to the FIDL transaction.
+    ///
+    /// Sets the channel to shutdown if an error occurs.
+    pub fn send(self, mut result: Result<(u32, u32), u32>) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        if _result.is_err() {
+            self.control_handle.shutdown();
+        }
+        self.drop_without_shutdown();
+        _result
+    }
+
+    /// Similar to "send" but does not shutdown the channel if an error occurs.
+    pub fn send_no_shutdown_on_err(
+        self,
+        mut result: Result<(u32, u32), u32>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        self.drop_without_shutdown();
+        _result
+    }
+
+    fn send_raw(&self, mut result: Result<(u32, u32), u32>) -> Result<(), fidl::Error> {
+        self.control_handle.inner.send::<fidl::encoding::ResultType<LocalStructPayload, u32>>(
+            result,
+            self.tx_id,
+            0x3ed308a953d4f7b,
             fidl::encoding::DynamicFlags::empty(),
         )
     }

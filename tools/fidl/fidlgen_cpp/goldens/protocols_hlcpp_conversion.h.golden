@@ -19,6 +19,18 @@ template <>
 struct NaturalToHLCPPTraits<::test_protocols::ErrorEnum> : public NaturalToHLCPPTraitsEnum<::test_protocols::ErrorEnum, ::test::protocols::ErrorEnum, uint32_t> {};
 template <>
 struct HLCPPToNaturalTraits<::test::protocols::ErrorEnum> : public HLCPPToNaturalTraitsEnum<::test::protocols::ErrorEnum, ::test_protocols::ErrorEnum> {};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::FlexibleErrorEnum> : public NaturalToHLCPPTraitsEnum<::test_protocols::FlexibleErrorEnum, ::test::protocols::FlexibleErrorEnum, uint32_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::FlexibleErrorEnum> : public HLCPPToNaturalTraitsEnum<::test::protocols::FlexibleErrorEnum, ::test_protocols::FlexibleErrorEnum> {};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> : public NaturalToHLCPPTraitsEnum<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError, ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error, uint32_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error> : public HLCPPToNaturalTraitsEnum<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error, ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> {};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::CustomErrorEnum> : public NaturalToHLCPPTraitsEnum<::test_protocols::CustomErrorEnum, ::test::protocols::CustomErrorEnum, uint32_t> {};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::CustomErrorEnum> : public HLCPPToNaturalTraitsEnum<::test::protocols::CustomErrorEnum, ::test_protocols::CustomErrorEnum> {};
 
 template <>
 struct NaturalToHLCPPTraits<fidl::ClientEnd<::test_protocols::WithAndWithoutRequestResponse>> {
@@ -327,6 +339,159 @@ struct HLCPPToNaturalTraits<fidl::InterfaceRequestHandler<::test::protocols::Pla
   }
 };
 template <>
+struct NaturalToHLCPPTraits<fidl::ClientEnd<::test_protocols::PlatformClient>> {
+  using HLCPPType = fidl::InterfaceHandle<::test::protocols::PlatformClient>;
+  static inline fidl::InterfaceHandle<::test::protocols::PlatformClient> Convert(fidl::ClientEnd<::test_protocols::PlatformClient>&& c) {
+    return fidl::InterfaceHandle<::test::protocols::PlatformClient>(c.TakeChannel());
+  }
+};
+
+template <>
+struct NaturalToHLCPPTraits<fidl::ServerEnd<::test_protocols::PlatformClient>> {
+  using HLCPPType = fidl::InterfaceRequest<::test::protocols::PlatformClient>;
+  static inline fidl::InterfaceRequest<::test::protocols::PlatformClient> Convert(fidl::ServerEnd<::test_protocols::PlatformClient>&& c) {
+    return fidl::InterfaceRequest<::test::protocols::PlatformClient>(c.TakeChannel());
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceHandle<::test::protocols::PlatformClient>> {
+  using NaturalType = fidl::ClientEnd<::test_protocols::PlatformClient>;
+  static inline fidl::ClientEnd<::test_protocols::PlatformClient> Convert(fidl::InterfaceHandle<::test::protocols::PlatformClient>&& c) {
+    return fidl::ClientEnd<::test_protocols::PlatformClient>(c.TakeChannel());
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceRequest<::test::protocols::PlatformClient>> {
+  using NaturalType = fidl::ServerEnd<::test_protocols::PlatformClient>;
+  static inline fidl::ServerEnd<::test_protocols::PlatformClient> Convert(fidl::InterfaceRequest<::test::protocols::PlatformClient>&& c) {
+    return fidl::ServerEnd<::test_protocols::PlatformClient>(c.TakeChannel());
+  }
+};
+
+template <>
+struct NaturalToHLCPPTraits<fidl::ProtocolHandler<::test_protocols::PlatformClient>> {
+  using HLCPPType = fidl::InterfaceRequestHandler<::test::protocols::PlatformClient>;
+  static inline fidl::InterfaceRequestHandler<::test::protocols::PlatformClient> Convert(fidl::ProtocolHandler<::test_protocols::PlatformClient>&& c) {
+    return [c = std::move(c)](fidl::InterfaceRequest<::test::protocols::PlatformClient> r) {
+      c(::fidl::HLCPPToNatural(r));
+    };
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceRequestHandler<::test::protocols::PlatformClient>> {
+  using NaturalType = fidl::ProtocolHandler<::test_protocols::PlatformClient>;
+  static inline fidl::ProtocolHandler<::test_protocols::PlatformClient> Convert(fidl::InterfaceRequestHandler<::test::protocols::PlatformClient>&& c) {
+    return [c = std::move(c)](fidl::ServerEnd<::test_protocols::PlatformClient> r) {
+      c(::fidl::NaturalToHLCPP(r));
+    };
+  }
+};
+template <>
+struct NaturalToHLCPPTraits<fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>> {
+  using HLCPPType = fidl::InterfaceHandle<::test::protocols::PlatformServerAndExternalClient>;
+  static inline fidl::InterfaceHandle<::test::protocols::PlatformServerAndExternalClient> Convert(fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>&& c) {
+    return fidl::InterfaceHandle<::test::protocols::PlatformServerAndExternalClient>(c.TakeChannel());
+  }
+};
+
+template <>
+struct NaturalToHLCPPTraits<fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>> {
+  using HLCPPType = fidl::InterfaceRequest<::test::protocols::PlatformServerAndExternalClient>;
+  static inline fidl::InterfaceRequest<::test::protocols::PlatformServerAndExternalClient> Convert(fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>&& c) {
+    return fidl::InterfaceRequest<::test::protocols::PlatformServerAndExternalClient>(c.TakeChannel());
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceHandle<::test::protocols::PlatformServerAndExternalClient>> {
+  using NaturalType = fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>;
+  static inline fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient> Convert(fidl::InterfaceHandle<::test::protocols::PlatformServerAndExternalClient>&& c) {
+    return fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>(c.TakeChannel());
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceRequest<::test::protocols::PlatformServerAndExternalClient>> {
+  using NaturalType = fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>;
+  static inline fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient> Convert(fidl::InterfaceRequest<::test::protocols::PlatformServerAndExternalClient>&& c) {
+    return fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>(c.TakeChannel());
+  }
+};
+
+template <>
+struct NaturalToHLCPPTraits<fidl::ProtocolHandler<::test_protocols::PlatformServerAndExternalClient>> {
+  using HLCPPType = fidl::InterfaceRequestHandler<::test::protocols::PlatformServerAndExternalClient>;
+  static inline fidl::InterfaceRequestHandler<::test::protocols::PlatformServerAndExternalClient> Convert(fidl::ProtocolHandler<::test_protocols::PlatformServerAndExternalClient>&& c) {
+    return [c = std::move(c)](fidl::InterfaceRequest<::test::protocols::PlatformServerAndExternalClient> r) {
+      c(::fidl::HLCPPToNatural(r));
+    };
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceRequestHandler<::test::protocols::PlatformServerAndExternalClient>> {
+  using NaturalType = fidl::ProtocolHandler<::test_protocols::PlatformServerAndExternalClient>;
+  static inline fidl::ProtocolHandler<::test_protocols::PlatformServerAndExternalClient> Convert(fidl::InterfaceRequestHandler<::test::protocols::PlatformServerAndExternalClient>&& c) {
+    return [c = std::move(c)](fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient> r) {
+      c(::fidl::NaturalToHLCPP(r));
+    };
+  }
+};
+template <>
+struct NaturalToHLCPPTraits<fidl::ClientEnd<::test_protocols::WithSelector>> {
+  using HLCPPType = fidl::InterfaceHandle<::test::protocols::WithSelector>;
+  static inline fidl::InterfaceHandle<::test::protocols::WithSelector> Convert(fidl::ClientEnd<::test_protocols::WithSelector>&& c) {
+    return fidl::InterfaceHandle<::test::protocols::WithSelector>(c.TakeChannel());
+  }
+};
+
+template <>
+struct NaturalToHLCPPTraits<fidl::ServerEnd<::test_protocols::WithSelector>> {
+  using HLCPPType = fidl::InterfaceRequest<::test::protocols::WithSelector>;
+  static inline fidl::InterfaceRequest<::test::protocols::WithSelector> Convert(fidl::ServerEnd<::test_protocols::WithSelector>&& c) {
+    return fidl::InterfaceRequest<::test::protocols::WithSelector>(c.TakeChannel());
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceHandle<::test::protocols::WithSelector>> {
+  using NaturalType = fidl::ClientEnd<::test_protocols::WithSelector>;
+  static inline fidl::ClientEnd<::test_protocols::WithSelector> Convert(fidl::InterfaceHandle<::test::protocols::WithSelector>&& c) {
+    return fidl::ClientEnd<::test_protocols::WithSelector>(c.TakeChannel());
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceRequest<::test::protocols::WithSelector>> {
+  using NaturalType = fidl::ServerEnd<::test_protocols::WithSelector>;
+  static inline fidl::ServerEnd<::test_protocols::WithSelector> Convert(fidl::InterfaceRequest<::test::protocols::WithSelector>&& c) {
+    return fidl::ServerEnd<::test_protocols::WithSelector>(c.TakeChannel());
+  }
+};
+
+template <>
+struct NaturalToHLCPPTraits<fidl::ProtocolHandler<::test_protocols::WithSelector>> {
+  using HLCPPType = fidl::InterfaceRequestHandler<::test::protocols::WithSelector>;
+  static inline fidl::InterfaceRequestHandler<::test::protocols::WithSelector> Convert(fidl::ProtocolHandler<::test_protocols::WithSelector>&& c) {
+    return [c = std::move(c)](fidl::InterfaceRequest<::test::protocols::WithSelector> r) {
+      c(::fidl::HLCPPToNatural(r));
+    };
+  }
+};
+
+template <>
+struct HLCPPToNaturalTraits<fidl::InterfaceRequestHandler<::test::protocols::WithSelector>> {
+  using NaturalType = fidl::ProtocolHandler<::test_protocols::WithSelector>;
+  static inline fidl::ProtocolHandler<::test_protocols::WithSelector> Convert(fidl::InterfaceRequestHandler<::test::protocols::WithSelector>&& c) {
+    return [c = std::move(c)](fidl::ServerEnd<::test_protocols::WithSelector> r) {
+      c(::fidl::NaturalToHLCPP(r));
+    };
+  }
+};
+template <>
 struct NaturalToHLCPPTraits<fidl::ClientEnd<::test_protocols::HandleRightsProtocol>> {
   using HLCPPType = fidl::InterfaceHandle<::test::protocols::HandleRightsProtocol>;
   static inline fidl::InterfaceHandle<::test::protocols::HandleRightsProtocol> Convert(fidl::ClientEnd<::test_protocols::HandleRightsProtocol>&& c) {
@@ -622,6 +787,36 @@ struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsEnum_Respo
   static inline ::test_protocols::WithErrorSyntaxErrorAsEnumResponse Convert(::test::protocols::WithErrorSyntax_ErrorAsEnum_Response&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response;
+  static inline ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response Convert(::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse;
+  static inline ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse Convert(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response;
+  static inline ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response Convert(::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse;
+  static inline ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse Convert(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response;
+  static inline ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response Convert(::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse;
+  static inline ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse Convert(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxHandleInResultResponse> {
   using HLCPPType = ::test::protocols::WithErrorSyntax_HandleInResult_Response;
   static inline ::test::protocols::WithErrorSyntax_HandleInResult_Response Convert(::test_protocols::WithErrorSyntaxHandleInResultResponse&&);
@@ -852,6 +1047,16 @@ struct HLCPPToNaturalTraits<::test::protocols::MethodWithUnionUnionMethodRespons
   static inline ::test_protocols::MethodWithUnionUnionMethodResponse Convert(::test::protocols::MethodWithUnionUnionMethodResponse&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResourceTableInResultResponse> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ResourceTableInResult_Response;
+  static inline ::test::protocols::WithErrorSyntax_ResourceTableInResult_Response Convert(::test_protocols::WithErrorSyntaxResourceTableInResultResponse&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ResourceTableInResult_Response> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxResourceTableInResultResponse;
+  static inline ::test_protocols::WithErrorSyntaxResourceTableInResultResponse Convert(::test::protocols::WithErrorSyntax_ResourceTableInResult_Response&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResponseAsStructResult> {
   using HLCPPType = ::test::protocols::WithErrorSyntax_ResponseAsStruct_Result;
   static inline ::test::protocols::WithErrorSyntax_ResponseAsStruct_Result Convert(::test_protocols::WithErrorSyntaxResponseAsStructResult&&);
@@ -882,6 +1087,36 @@ struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsEnum_Resul
   static inline ::test_protocols::WithErrorSyntaxErrorAsEnumResult Convert(::test::protocols::WithErrorSyntax_ErrorAsEnum_Result&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result;
+  static inline ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result Convert(::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult;
+  static inline ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult Convert(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result;
+  static inline ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result Convert(::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult;
+  static inline ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult Convert(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result;
+  static inline ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result Convert(::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult;
+  static inline ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult Convert(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxHandleInResultResult> {
   using HLCPPType = ::test::protocols::WithErrorSyntax_HandleInResult_Result;
   static inline ::test::protocols::WithErrorSyntax_HandleInResult_Result Convert(::test_protocols::WithErrorSyntaxHandleInResultResult&&);
@@ -890,6 +1125,36 @@ template <>
 struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_HandleInResult_Result> {
   using NaturalType = ::test_protocols::WithErrorSyntaxHandleInResultResult;
   static inline ::test_protocols::WithErrorSyntaxHandleInResultResult Convert(::test::protocols::WithErrorSyntax_HandleInResult_Result&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResourceTableInResultResult> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result;
+  static inline ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result Convert(::test_protocols::WithErrorSyntaxResourceTableInResultResult&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ResourceTableInResult_Result> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxResourceTableInResultResult;
+  static inline ::test_protocols::WithErrorSyntaxResourceTableInResultResult Convert(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response;
+  static inline ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response Convert(::test_protocols::WithErrorSyntaxResourceUnionInResultResponse&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse;
+  static inline ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse Convert(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response&&);
+};
+template <>
+struct NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResourceUnionInResultResult> {
+  using HLCPPType = ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result;
+  static inline ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result Convert(::test_protocols::WithErrorSyntaxResourceUnionInResultResult&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result> {
+  using NaturalType = ::test_protocols::WithErrorSyntaxResourceUnionInResultResult;
+  static inline ::test_protocols::WithErrorSyntaxResourceUnionInResultResult Convert(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result&&);
 };
 template <>
 struct NaturalToHLCPPTraits<::test_protocols::TheUnion> {
@@ -1002,6 +1267,39 @@ struct HLCPPToNaturalTraits<::test::protocols::TheUnion> {
 
 ::test_protocols::WithErrorSyntaxErrorAsEnumResponse HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsEnum_Response>::Convert(::test::protocols::WithErrorSyntax_ErrorAsEnum_Response&& value) {
   return ::test_protocols::WithErrorSyntaxErrorAsEnumResponse{{
+      .__reserved = ::fidl::HLCPPToNatural(std::move(value.__reserved)),
+  }};
+}
+::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse>::Convert(::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse&& value) {
+  ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response hlcpp;
+  hlcpp.__reserved = ::fidl::NaturalToHLCPP(std::move(value.__reserved()));
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response>::Convert(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Response&& value) {
+  return ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse{{
+      .__reserved = ::fidl::HLCPPToNatural(std::move(value.__reserved)),
+  }};
+}
+::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse>::Convert(::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse&& value) {
+  ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response hlcpp;
+  hlcpp.__reserved = ::fidl::NaturalToHLCPP(std::move(value.__reserved()));
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response>::Convert(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response&& value) {
+  return ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse{{
+      .__reserved = ::fidl::HLCPPToNatural(std::move(value.__reserved)),
+  }};
+}
+::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse>::Convert(::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse&& value) {
+  ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response hlcpp;
+  hlcpp.__reserved = ::fidl::NaturalToHLCPP(std::move(value.__reserved()));
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response>::Convert(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Response&& value) {
+  return ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse{{
       .__reserved = ::fidl::HLCPPToNatural(std::move(value.__reserved)),
   }};
 }
@@ -1300,6 +1598,21 @@ struct HLCPPToNaturalTraits<::test::protocols::TheUnion> {
       .u = ::fidl::HLCPPToNatural(std::move(value.u)),
   }};
 }
+::test::protocols::WithErrorSyntax_ResourceTableInResult_Response NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResourceTableInResultResponse>::Convert(::test_protocols::WithErrorSyntaxResourceTableInResultResponse&& value) {
+  ::test::protocols::WithErrorSyntax_ResourceTableInResult_Response hlcpp;
+  if (value.h().has_value()) {
+    hlcpp.set_h(::fidl::NaturalToHLCPP(std::move(value.h().value())));
+  }
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxResourceTableInResultResponse HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ResourceTableInResult_Response>::Convert(::test::protocols::WithErrorSyntax_ResourceTableInResult_Response&& value) {
+  ::test_protocols::WithErrorSyntaxResourceTableInResultResponse natural;
+  if (value.has_h()) {
+    natural.h() = ::fidl::HLCPPToNatural(std::move(*value.mutable_h()));
+  }
+  return natural;
+}
 
 ::test::protocols::WithErrorSyntax_ResponseAsStruct_Result NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResponseAsStructResult>::Convert(::test_protocols::WithErrorSyntaxResponseAsStructResult&& value) {
   ::test::protocols::WithErrorSyntax_ResponseAsStruct_Result hlcpp;
@@ -1385,6 +1698,90 @@ struct HLCPPToNaturalTraits<::test::protocols::TheUnion> {
       ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocols::WithErrorSyntax_ErrorAsEnum_Result");
   }
 }
+::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult>::Convert(::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult&& value) {
+  ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result hlcpp;
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::Tag::kResponse:
+      hlcpp.set_response(::fidl::NaturalToHLCPP(std::move(value.response().value())));
+      break;
+    case ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult::Tag::kErr:
+      hlcpp.set_err(::fidl::NaturalToHLCPP(std::move(value.err().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result>::Convert(::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result&& value) {
+  using _NaturalUnion = ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult;
+  switch (value.Which()) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kResponse:
+      return _NaturalUnion::WithResponse(
+          ::fidl::HLCPPToNatural(std::move(value.response())));
+    case ::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result::Tag::kErr:
+      return _NaturalUnion::WithErr(
+          ::fidl::HLCPPToNatural(std::move(value.err())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocols::WithErrorSyntax_ErrorAsFlexibleEnum_Result");
+  }
+}
+::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult>::Convert(::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult&& value) {
+  ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result hlcpp;
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::Tag::kResponse:
+      hlcpp.set_response(::fidl::NaturalToHLCPP(std::move(value.response().value())));
+      break;
+    case ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::Tag::kErr:
+      hlcpp.set_err(::fidl::NaturalToHLCPP(std::move(value.err().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result>::Convert(::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result&& value) {
+  using _NaturalUnion = ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult;
+  switch (value.Which()) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kResponse:
+      return _NaturalUnion::WithResponse(
+          ::fidl::HLCPPToNatural(std::move(value.response())));
+    case ::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result::Tag::kErr:
+      return _NaturalUnion::WithErr(
+          ::fidl::HLCPPToNatural(std::move(value.err())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocols::WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result");
+  }
+}
+::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult>::Convert(::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult&& value) {
+  ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result hlcpp;
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::Tag::kResponse:
+      hlcpp.set_response(::fidl::NaturalToHLCPP(std::move(value.response().value())));
+      break;
+    case ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult::Tag::kErr:
+      hlcpp.set_err(::fidl::NaturalToHLCPP(std::move(value.err().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result>::Convert(::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result&& value) {
+  using _NaturalUnion = ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult;
+  switch (value.Which()) {
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kResponse:
+      return _NaturalUnion::WithResponse(
+          ::fidl::HLCPPToNatural(std::move(value.response())));
+    case ::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result::Tag::kErr:
+      return _NaturalUnion::WithErr(
+          ::fidl::HLCPPToNatural(std::move(value.err())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocols::WithErrorSyntax_ErrorAsGeneratedNameEnum_Result");
+  }
+}
 ::test::protocols::WithErrorSyntax_HandleInResult_Result NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxHandleInResultResult>::Convert(::test_protocols::WithErrorSyntaxHandleInResultResult&& value) {
   ::test::protocols::WithErrorSyntax_HandleInResult_Result hlcpp;
   switch (value.Which()) {
@@ -1411,6 +1808,84 @@ struct HLCPPToNaturalTraits<::test::protocols::TheUnion> {
           ::fidl::HLCPPToNatural(std::move(value.err())));
     default:
       ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocols::WithErrorSyntax_HandleInResult_Result");
+  }
+}
+::test::protocols::WithErrorSyntax_ResourceTableInResult_Result NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResourceTableInResultResult>::Convert(::test_protocols::WithErrorSyntaxResourceTableInResultResult&& value) {
+  ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result hlcpp;
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceTableInResultResult::Tag::kResponse:
+      hlcpp.set_response(::fidl::NaturalToHLCPP(std::move(value.response().value())));
+      break;
+    case ::test_protocols::WithErrorSyntaxResourceTableInResultResult::Tag::kErr:
+      hlcpp.set_err(::fidl::NaturalToHLCPP(std::move(value.err().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxResourceTableInResultResult HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ResourceTableInResult_Result>::Convert(::test::protocols::WithErrorSyntax_ResourceTableInResult_Result&& value) {
+  using _NaturalUnion = ::test_protocols::WithErrorSyntaxResourceTableInResultResult;
+  switch (value.Which()) {
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kResponse:
+      return _NaturalUnion::WithResponse(
+          ::fidl::HLCPPToNatural(std::move(value.response())));
+    case ::test::protocols::WithErrorSyntax_ResourceTableInResult_Result::Tag::kErr:
+      return _NaturalUnion::WithErr(
+          ::fidl::HLCPPToNatural(std::move(value.err())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocols::WithErrorSyntax_ResourceTableInResult_Result");
+  }
+}
+::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse>::Convert(::test_protocols::WithErrorSyntaxResourceUnionInResultResponse&& value) {
+  ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response hlcpp;
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse::Tag::kH:
+      hlcpp.set_h(::fidl::NaturalToHLCPP(std::move(value.h().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxResourceUnionInResultResponse HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response>::Convert(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response&& value) {
+  using _NaturalUnion = ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse;
+  switch (value.Which()) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Response::Tag::kH:
+      return _NaturalUnion::WithH(
+          ::fidl::HLCPPToNatural(std::move(value.h())));
+    default:
+      return _NaturalUnion(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{});
+  }
+}
+::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result NaturalToHLCPPTraits<::test_protocols::WithErrorSyntaxResourceUnionInResultResult>::Convert(::test_protocols::WithErrorSyntaxResourceUnionInResultResult&& value) {
+  ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result hlcpp;
+  switch (value.Which()) {
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResult::Tag::kResponse:
+      hlcpp.set_response(::fidl::NaturalToHLCPP(std::move(value.response().value())));
+      break;
+    case ::test_protocols::WithErrorSyntaxResourceUnionInResultResult::Tag::kErr:
+      hlcpp.set_err(::fidl::NaturalToHLCPP(std::move(value.err().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_protocols::WithErrorSyntaxResourceUnionInResultResult HLCPPToNaturalTraits<::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result>::Convert(::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result&& value) {
+  using _NaturalUnion = ::test_protocols::WithErrorSyntaxResourceUnionInResultResult;
+  switch (value.Which()) {
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kResponse:
+      return _NaturalUnion::WithResponse(
+          ::fidl::HLCPPToNatural(std::move(value.response())));
+    case ::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result::Tag::kErr:
+      return _NaturalUnion::WithErr(
+          ::fidl::HLCPPToNatural(std::move(value.err())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocols::WithErrorSyntax_ResourceUnionInResult_Result");
   }
 }
 ::test::protocols::TheUnion NaturalToHLCPPTraits<::test_protocols::TheUnion>::Convert(::test_protocols::TheUnion&& value) {

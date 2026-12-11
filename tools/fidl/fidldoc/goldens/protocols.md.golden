@@ -8,11 +8,11 @@
 ## **PROTOCOLS**
 
 ## AnotherDiscoverableProtocol {#AnotherDiscoverableProtocol}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=86)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=102)*
 
 
 ## ChannelProtocol {#ChannelProtocol}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=47)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=63)*
 
 
 ### EventA {#ChannelProtocol.EventA}
@@ -152,7 +152,7 @@
 &lt;EMPTY&gt;
 
 ## DiscoverableProtocol {#DiscoverableProtocol}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=81)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=97)*
 
 
 ### Method {#DiscoverableProtocol.Method}
@@ -166,7 +166,7 @@
 
 
 ## HandleRightsProtocol {#HandleRightsProtocol}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=91)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=120)*
 
 
 ### AnEvent {#HandleRightsProtocol.AnEvent}
@@ -236,7 +236,7 @@
 </table>
 
 ## ManyParameters {#ManyParameters}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=130)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=159)*
 
 
 ### Fifteen {#ManyParameters.Fifteen}
@@ -342,7 +342,7 @@
 
 
 ## MethodWithUnion {#MethodWithUnion}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=154)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=183)*
 
 
 ### UnionMethod {#MethodWithUnion.UnionMethod}
@@ -375,12 +375,20 @@
         </tr>
 </table>
 
+## PlatformClient {#PlatformClient}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=108)*
+
+
 ## PlatformServer {#PlatformServer}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=89)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=105)*
+
+
+## PlatformServerAndExternalClient {#PlatformServerAndExternalClient}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=111)*
 
 
 ## SyscallProtocol {#SyscallProtocol}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=73)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=89)*
 
 
 ### MethodC {#SyscallProtocol.MethodC}
@@ -556,8 +564,30 @@
 </table>
 
 ## WithErrorSyntax {#WithErrorSyntax}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=33)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=38)*
 
+
+### ErrorAsEmptyFlexibleEnum {#WithErrorSyntax.ErrorAsEmptyFlexibleEnum}
+
+
+
+
+#### Request {#WithErrorSyntax.ErrorAsEmptyFlexibleEnum_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#WithErrorSyntax.ErrorAsEmptyFlexibleEnum_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result'>WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result</a></code>
+            </td>
+        </tr>
+</table>
 
 ### ErrorAsEnum {#WithErrorSyntax.ErrorAsEnum}
 
@@ -577,6 +607,50 @@
             <td><code>payload</code></td>
             <td>
                 <code><a class='link' href='#WithErrorSyntax_ErrorAsEnum_Result'>WithErrorSyntax_ErrorAsEnum_Result</a></code>
+            </td>
+        </tr>
+</table>
+
+### ErrorAsFlexibleEnum {#WithErrorSyntax.ErrorAsFlexibleEnum}
+
+
+
+
+#### Request {#WithErrorSyntax.ErrorAsFlexibleEnum_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#WithErrorSyntax.ErrorAsFlexibleEnum_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ErrorAsFlexibleEnum_Result'>WithErrorSyntax_ErrorAsFlexibleEnum_Result</a></code>
+            </td>
+        </tr>
+</table>
+
+### ErrorAsGeneratedNameEnum {#WithErrorSyntax.ErrorAsGeneratedNameEnum}
+
+
+
+
+#### Request {#WithErrorSyntax.ErrorAsGeneratedNameEnum_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#WithErrorSyntax.ErrorAsGeneratedNameEnum_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ErrorAsGeneratedNameEnum_Result'>WithErrorSyntax_ErrorAsGeneratedNameEnum_Result</a></code>
             </td>
         </tr>
 </table>
@@ -625,6 +699,50 @@
         </tr>
 </table>
 
+### ResourceTableInResult {#WithErrorSyntax.ResourceTableInResult}
+
+
+
+
+#### Request {#WithErrorSyntax.ResourceTableInResult_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#WithErrorSyntax.ResourceTableInResult_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ResourceTableInResult_Result'>WithErrorSyntax_ResourceTableInResult_Result</a></code>
+            </td>
+        </tr>
+</table>
+
+### ResourceUnionInResult {#WithErrorSyntax.ResourceUnionInResult}
+
+
+
+
+#### Request {#WithErrorSyntax.ResourceUnionInResult_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#WithErrorSyntax.ResourceUnionInResult_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ResourceUnionInResult_Result'>WithErrorSyntax_ResourceUnionInResult_Result</a></code>
+            </td>
+        </tr>
+</table>
+
 ### ResponseAsStruct {#WithErrorSyntax.ResponseAsStruct}
 
 
@@ -648,7 +766,7 @@
 </table>
 
 ## WithProtocolEnds {#WithProtocolEnds}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=112)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=141)*
 
 
 ### ClientEnds {#WithProtocolEnds.ClientEnds}
@@ -741,11 +859,35 @@
         </tr>
 </table>
 
+## WithSelector {#WithSelector}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=113)*
+
+
+### FullSelector {#WithSelector.FullSelector}
+
+
+
+
+#### Request {#WithSelector.FullSelector_Request}
+
+&lt;EMPTY&gt;
+
+
+### ShortSelector {#WithSelector.ShortSelector}
+
+
+
+
+#### Request {#WithSelector.ShortSelector_Request}
+
+&lt;EMPTY&gt;
+
+
 
 ## **STRUCTS**
 
 ### ProtocolEnds [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#ProtocolEnds data-text="ProtocolEnds"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=105)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=134)*
 
 <table>
     <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
@@ -783,18 +925,33 @@
         </tr>
 </table>
 
+### WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response  {#WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response data-text="WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=47)*
+
+&lt;EMPTY&gt;
+
 ### WithErrorSyntax_ErrorAsEnum_Response  {#WithErrorSyntax_ErrorAsEnum_Response data-text="WithErrorSyntax_ErrorAsEnum_Response"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=40)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=45)*
+
+&lt;EMPTY&gt;
+
+### WithErrorSyntax_ErrorAsFlexibleEnum_Response  {#WithErrorSyntax_ErrorAsFlexibleEnum_Response data-text="WithErrorSyntax_ErrorAsFlexibleEnum_Response"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=46)*
+
+&lt;EMPTY&gt;
+
+### WithErrorSyntax_ErrorAsGeneratedNameEnum_Response  {#WithErrorSyntax_ErrorAsGeneratedNameEnum_Response data-text="WithErrorSyntax_ErrorAsGeneratedNameEnum_Response"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=48)*
 
 &lt;EMPTY&gt;
 
 ### WithErrorSyntax_ErrorAsPrimitive_Response  {#WithErrorSyntax_ErrorAsPrimitive_Response data-text="WithErrorSyntax_ErrorAsPrimitive_Response"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=39)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=44)*
 
 &lt;EMPTY&gt;
 
 ### WithErrorSyntax_HandleInResult_Response [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#WithErrorSyntax_HandleInResult_Response data-text="WithErrorSyntax_HandleInResult_Response"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=41)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=51)*
 
 <table>
     <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
@@ -809,7 +966,7 @@
 </table>
 
 ### WithErrorSyntax_ResponseAsStruct_Response  {#WithErrorSyntax_ResponseAsStruct_Response data-text="WithErrorSyntax_ResponseAsStruct_Response"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=34)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=39)*
 
 <table>
     <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
@@ -842,6 +999,20 @@
 
 ## **ENUMS**
 
+### CustomErrorEnum [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#CustomErrorEnum data-text="CustomErrorEnum"}
+Type: <code>uint32</code>
+
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=48)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="CustomErrorEnum.ERR_FOO">
+<td><h3 id="CustomErrorEnum.ERR_FOO" class="add-link hide-from-toc">ERR_FOO</h3></td>
+            <td><code>1</code></td>
+            <td></td>
+        </tr>
+</table>
+
 ### ErrorEnum [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#ErrorEnum data-text="ErrorEnum"}
 Type: <code>uint32</code>
 
@@ -861,12 +1032,59 @@ Type: <code>uint32</code>
         </tr>
 </table>
 
+### FlexibleErrorEnum [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#FlexibleErrorEnum data-text="FlexibleErrorEnum"}
+Type: <code>uint32</code>
+
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=33)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="FlexibleErrorEnum.ERR_FOO">
+<td><h3 id="FlexibleErrorEnum.ERR_FOO" class="add-link hide-from-toc">ERR_FOO</h3></td>
+            <td><code>1</code></td>
+            <td></td>
+        </tr>
+        <tr id="FlexibleErrorEnum.ERR_BAR">
+<td><h3 id="FlexibleErrorEnum.ERR_BAR" class="add-link hide-from-toc">ERR_BAR</h3></td>
+            <td><code>2</code></td>
+            <td></td>
+        </tr>
+</table>
+
+### WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error data-text="WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error"}
+Type: <code>uint32</code>
+
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=47)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+</table>
+
+
+## **TABLES**
+
+### WithErrorSyntax_ResourceTableInResult_Response [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#WithErrorSyntax_ResourceTableInResult_Response data-text="WithErrorSyntax_ResourceTableInResult_Response"}
+
+
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=54)*
+
+<table>
+    <tr><th>Ordinal</th><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr id="WithErrorSyntax_ResourceTableInResult_Response.h">
+<td><h3 id="WithErrorSyntax_ResourceTableInResult_Response.h" class="add-link hide-from-toc">1</h3></td>
+            <td><code>h</code></td>
+            <td>
+                <code>handle&lt;handle&gt;</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
 
 
 ## **UNIONS**
 
 ### TheUnion [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#TheUnion data-text="TheUnion"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=150)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=179)*
 <table>
     <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
         <tr id="TheUnion.v">
@@ -879,8 +1097,30 @@ Type: <code>uint32</code>
         </tr>
 </table>
 
+### WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result data-text="WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=47)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result.response">
+<td><h3 id="WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response'>WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result.err">
+<td><h3 id="WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error'>WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error</a></code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
 ### WithErrorSyntax_ErrorAsEnum_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#WithErrorSyntax_ErrorAsEnum_Result data-text="WithErrorSyntax_ErrorAsEnum_Result"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=40)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=45)*
 <table>
     <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
         <tr id="WithErrorSyntax_ErrorAsEnum_Result.response">
@@ -901,8 +1141,52 @@ Type: <code>uint32</code>
         </tr>
 </table>
 
+### WithErrorSyntax_ErrorAsFlexibleEnum_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#WithErrorSyntax_ErrorAsFlexibleEnum_Result data-text="WithErrorSyntax_ErrorAsFlexibleEnum_Result"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=46)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="WithErrorSyntax_ErrorAsFlexibleEnum_Result.response">
+<td><h3 id="WithErrorSyntax_ErrorAsFlexibleEnum_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ErrorAsFlexibleEnum_Response'>WithErrorSyntax_ErrorAsFlexibleEnum_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="WithErrorSyntax_ErrorAsFlexibleEnum_Result.err">
+<td><h3 id="WithErrorSyntax_ErrorAsFlexibleEnum_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code><a class='link' href='#FlexibleErrorEnum'>FlexibleErrorEnum</a></code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### WithErrorSyntax_ErrorAsGeneratedNameEnum_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#WithErrorSyntax_ErrorAsGeneratedNameEnum_Result data-text="WithErrorSyntax_ErrorAsGeneratedNameEnum_Result"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=48)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="WithErrorSyntax_ErrorAsGeneratedNameEnum_Result.response">
+<td><h3 id="WithErrorSyntax_ErrorAsGeneratedNameEnum_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ErrorAsGeneratedNameEnum_Response'>WithErrorSyntax_ErrorAsGeneratedNameEnum_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="WithErrorSyntax_ErrorAsGeneratedNameEnum_Result.err">
+<td><h3 id="WithErrorSyntax_ErrorAsGeneratedNameEnum_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code><a class='link' href='#CustomErrorEnum'>CustomErrorEnum</a></code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
 ### WithErrorSyntax_ErrorAsPrimitive_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#WithErrorSyntax_ErrorAsPrimitive_Result data-text="WithErrorSyntax_ErrorAsPrimitive_Result"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=39)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=44)*
 <table>
     <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
         <tr id="WithErrorSyntax_ErrorAsPrimitive_Result.response">
@@ -924,7 +1208,7 @@ Type: <code>uint32</code>
 </table>
 
 ### WithErrorSyntax_HandleInResult_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#WithErrorSyntax_HandleInResult_Result data-text="WithErrorSyntax_HandleInResult_Result"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=41)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=51)*
 <table>
     <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
         <tr id="WithErrorSyntax_HandleInResult_Result.response">
@@ -945,8 +1229,66 @@ Type: <code>uint32</code>
         </tr>
 </table>
 
+### WithErrorSyntax_ResourceTableInResult_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#WithErrorSyntax_ResourceTableInResult_Result data-text="WithErrorSyntax_ResourceTableInResult_Result"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=54)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="WithErrorSyntax_ResourceTableInResult_Result.response">
+<td><h3 id="WithErrorSyntax_ResourceTableInResult_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ResourceTableInResult_Response'>WithErrorSyntax_ResourceTableInResult_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="WithErrorSyntax_ResourceTableInResult_Result.err">
+<td><h3 id="WithErrorSyntax_ResourceTableInResult_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### WithErrorSyntax_ResourceUnionInResult_Response [flexible](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#WithErrorSyntax_ResourceUnionInResult_Response data-text="WithErrorSyntax_ResourceUnionInResult_Response"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=57)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="WithErrorSyntax_ResourceUnionInResult_Response.h">
+<td><h3 id="WithErrorSyntax_ResourceUnionInResult_Response.h" class="add-link hide-from-toc">1</h3></td>
+            <td><code>h</code></td>
+            <td>
+                <code>handle&lt;handle&gt;</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### WithErrorSyntax_ResourceUnionInResult_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#WithErrorSyntax_ResourceUnionInResult_Result data-text="WithErrorSyntax_ResourceUnionInResult_Result"}
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=57)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="WithErrorSyntax_ResourceUnionInResult_Result.response">
+<td><h3 id="WithErrorSyntax_ResourceUnionInResult_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#WithErrorSyntax_ResourceUnionInResult_Response'>WithErrorSyntax_ResourceUnionInResult_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="WithErrorSyntax_ResourceUnionInResult_Result.err">
+<td><h3 id="WithErrorSyntax_ResourceUnionInResult_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
 ### WithErrorSyntax_ResponseAsStruct_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#WithErrorSyntax_ResponseAsStruct_Result data-text="WithErrorSyntax_ResponseAsStruct_Result"}
-*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=34)*
+*Defined in [test.protocols/protocols.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/protocols.test.fidl;l=39)*
 <table>
     <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
         <tr id="WithErrorSyntax_ResponseAsStruct_Result.response">

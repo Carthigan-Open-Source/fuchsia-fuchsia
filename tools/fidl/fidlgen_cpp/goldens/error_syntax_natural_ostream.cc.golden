@@ -23,6 +23,22 @@ std::ostream& fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSynt
   os << "}";
   return os;
 }
+std::ostream& fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>::Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& value) {
+  os << "test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse";
+  os << "{ ";
+  os << "__reserved";
+  os << " = " << fidl::ostream::Formatted<uint8_t>(value.__reserved()) << ", ";
+  os << "}";
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>::Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& value) {
+  os << "test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse";
+  os << "{ ";
+  os << "__reserved";
+  os << " = " << fidl::ostream::Formatted<uint8_t>(value.__reserved()) << ", ";
+  os << "}";
+  return os;
+}
 std::ostream& fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult>::Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult& value) {
   os << "test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult::";
   switch (value.Which()) {
@@ -31,6 +47,34 @@ std::ostream& fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSynt
       break;
     case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult::Tag::kErr:
       os << "err(" << fidl::ostream::Formatted<uint32_t>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult>::Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& value) {
+  os << "test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::";
+  switch (value.Which()) {
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag::kResponse:
+      os << "response(" << fidl::ostream::Formatted<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>(value.response().value()) << ")";
+      break;
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult::Tag::kErr:
+      os << "err(" << fidl::ostream::Formatted<::test_errorsyntax_parent::ParentStrictError>(value.err().value()) << ")";
+      break;
+    default:
+      os << "Unknown";
+  }
+  return os;
+}
+std::ostream& fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult>::Format(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& value) {
+  os << "test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::";
+  switch (value.Which()) {
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag::kResponse:
+      os << "response(" << fidl::ostream::Formatted<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>(value.response().value()) << ")";
+      break;
+    case ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult::Tag::kErr:
+      os << "err(" << fidl::ostream::Formatted<::test_errorsyntax_parent::ParentFlexibleError>(value.err().value()) << ")";
       break;
     default:
       os << "Unknown";
@@ -68,6 +112,22 @@ std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseO
 
 std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult& value) {
   return fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse& value) {
+  return fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult& value) {
+  return fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse& value) {
+  return fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult& value) {
+  return fidl::ostream::Formatter<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult>::Format(os, value);
 }
 
 #pragma clang diagnostic pop

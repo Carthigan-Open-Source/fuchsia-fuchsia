@@ -44,6 +44,26 @@ struct ::fidl::internal::NaturalMethodTypes<::test_errorsyntax::ExampleUseOfErro
 };
 
 template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> {
+  using Response = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+
+  using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>>;
+  using ResultCallback =
+      ::fit::callback<void(::fidl::Result<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>&)>;
+  using DomainError = ::test_errorsyntax_parent::ParentStrictError;
+};
+
+template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> {
+  using Response = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
+
+  using Completer = fidl::Completer<::fidl::internal::NaturalCompleterBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>>;
+  using ResultCallback =
+      ::fit::callback<void(::fidl::Result<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>&)>;
+  using DomainError = ::test_errorsyntax_parent::ParentFlexibleError;
+};
+
+template <>
 class ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::ComposedCallWhichMayFail> final : public ::fit::result<uint32_t, ::test_errorsyntax_parent::ParentUsesErrorSyntaxComposedCallWhichMayFailResponse> {
  public:
   using ::fit::result<uint32_t, ::test_errorsyntax_parent::ParentUsesErrorSyntaxComposedCallWhichMayFailResponse>::result;
@@ -92,12 +112,64 @@ class ::fidl::Result<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFa
 };
 
 template <>
+class ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> final : public ::fit::result<::test_errorsyntax_parent::ParentStrictError> {
+ public:
+  using ::fit::result<::test_errorsyntax_parent::ParentStrictError>::result;
+  Response(::fit::result<::test_errorsyntax_parent::ParentStrictError> v);
+  Response() = delete;
+};
+template <>
+class ::fidl::internal::ResponseMessageConverter<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> {
+  using DomainObject = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+
+ public:
+  static DomainObject IntoDomainObject(const ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>& m);
+};
+
+template <>
+class ::fidl::Result<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> final : public ::fit::result<::fidl::ErrorsIn<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> {
+ public:
+  using ::fit::result<::fidl::ErrorsIn<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>>::result;
+
+ protected:
+  Result() = default;
+};
+
+template <>
+class ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> final : public ::fit::result<::test_errorsyntax_parent::ParentFlexibleError> {
+ public:
+  using ::fit::result<::test_errorsyntax_parent::ParentFlexibleError>::result;
+  Response(::fit::result<::test_errorsyntax_parent::ParentFlexibleError> v);
+  Response() = delete;
+};
+template <>
+class ::fidl::internal::ResponseMessageConverter<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> {
+  using DomainObject = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
+
+ public:
+  static DomainObject IntoDomainObject(const ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>& m);
+};
+
+template <>
+class ::fidl::Result<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> final : public ::fit::result<::fidl::ErrorsIn<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> {
+ public:
+  using ::fit::result<::fidl::ErrorsIn<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>>::result;
+
+ protected:
+  Result() = default;
+};
+
+template <>
 class ::fidl::internal::NaturalClientImpl<::test_errorsyntax::ExampleUseOfErrorSyntax> final : public ::fidl::internal::NaturalClientBase {
  public:
   using NaturalClientBase::NaturalClientBase;
   ::fidl::internal::NaturalThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::ComposedCallWhichMayFail> ComposedCallWhichMayFail(const ::fidl::Request<::test_errorsyntax::ExampleUseOfErrorSyntax::ComposedCallWhichMayFail>& request) const;
 
   ::fidl::internal::NaturalThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail> CallWhichMayFail(const ::fidl::Request<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>& request) const;
+
+  ::fidl::internal::NaturalThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> CallWithParentStrictError() const;
+
+  ::fidl::internal::NaturalThenable<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> CallWithParentFlexibleError() const;
 };
 
 template <>
@@ -113,6 +185,16 @@ class ::fidl::internal::NaturalSyncClientImpl<::test_errorsyntax::ExampleUseOfEr
 
   ::fidl::Result<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail> CallWhichMayFail(const ::fidl::Request<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>& request);
   // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWhichMayFail:end
+
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError
+
+  ::fidl::Result<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> CallWithParentStrictError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError:end
+
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError
+
+  ::fidl::Result<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> CallWithParentFlexibleError();
+  // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError:end
 
  private:
   ::fidl::UnownedClientEnd<::test_errorsyntax::ExampleUseOfErrorSyntax> _client_end() const;
@@ -183,6 +265,24 @@ class ::fidl::internal::NaturalCompleterBase<::test_errorsyntax::ExampleUseOfErr
 };
 
 template <>
+class ::fidl::internal::NaturalCompleterBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> : public ::fidl::CompleterBase {
+ public:
+  void Reply(const ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>& response);
+
+ protected:
+  using ::fidl::CompleterBase::CompleterBase;
+};
+
+template <>
+class ::fidl::internal::NaturalCompleterBase<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> : public ::fidl::CompleterBase {
+ public:
+  void Reply(const ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>& response);
+
+ protected:
+  using ::fidl::CompleterBase::CompleterBase;
+};
+
+template <>
 class ::fidl::Server<::test_errorsyntax::ExampleUseOfErrorSyntax> : public ::fidl::internal::IncomingMessageDispatcher {
  public:
   Server() = default;
@@ -204,6 +304,16 @@ class ::fidl::Server<::test_errorsyntax::ExampleUseOfErrorSyntax> : public ::fid
 
   virtual void CallWhichMayFail(CallWhichMayFailRequest& request,
                                 CallWhichMayFailCompleter::Sync& completer) = 0;
+
+  using CallWithParentStrictErrorCompleter = ::fidl::internal::NaturalCompleter<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>;
+
+  virtual void CallWithParentStrictError(
+      CallWithParentStrictErrorCompleter::Sync& completer) = 0;
+
+  using CallWithParentFlexibleErrorCompleter = ::fidl::internal::NaturalCompleter<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>;
+
+  virtual void CallWithParentFlexibleError(
+      CallWithParentFlexibleErrorCompleter::Sync& completer) = 0;
 
   // |bind_handler| returns a handler that binds incoming connections to this
   // server implementation.

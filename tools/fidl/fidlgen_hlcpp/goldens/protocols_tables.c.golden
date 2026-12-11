@@ -15,11 +15,27 @@ static const struct FidlCodedHandle Request0notnullableTable;
 static const struct FidlCodedHandle Protocol35test_protocols_DiscoverableProtocolnullableTable;
 static const struct FidlCodedHandle Request0nullableTable;
 static const struct FidlCodedString StringunboundednotnullableTable;
+const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseTable;
+const struct FidlCodedEnum test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ErrorTable;
 const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsEnum_ResponseTable;
 const struct FidlCodedEnum test_protocols_ErrorEnumTable;
+const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseTable;
+const struct FidlCodedEnum test_protocols_FlexibleErrorEnumTable;
+const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseTable;
+const struct FidlCodedEnum test_protocols_CustomErrorEnumTable;
 const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsPrimitive_ResponseTable;
 const struct FidlCodedStruct test_protocols_WithErrorSyntax_HandleInResult_ResponseTable;
+const struct FidlCodedTable test_protocols_WithErrorSyntax_ResourceTableInResult_ResponseTable;
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseTable;
 const struct FidlCodedStruct test_protocols_WithErrorSyntax_ResponseAsStruct_ResponseTable;
+
+const struct FidlCodedEnum test_protocols_CustomErrorEnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.protocols/CustomErrorEnum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Uint32,
+    .strictness = kFidlStrictness_Flexible,
+    .validate = NULL,
+};
 
 static bool EnumValidatorFor_test_protocols_ErrorEnum(uint64_t v) {
   switch (v) {
@@ -36,6 +52,22 @@ const struct FidlCodedEnum test_protocols_ErrorEnumTable = {
     .underlying_type = kFidlCodedPrimitiveSubtype_Uint32,
     .strictness = kFidlStrictness_Strict,
     .validate = EnumValidatorFor_test_protocols_ErrorEnum,
+};
+
+const struct FidlCodedEnum test_protocols_FlexibleErrorEnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.protocols/FlexibleErrorEnum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Uint32,
+    .strictness = kFidlStrictness_Flexible,
+    .validate = NULL,
+};
+
+const struct FidlCodedEnum test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ErrorTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Uint32,
+    .strictness = kFidlStrictness_Flexible,
+    .validate = NULL,
 };
 
 const struct FidlCodedStruct test_protocols_ChannelProtocolEventARequestTable = {
@@ -610,9 +642,36 @@ const struct FidlCodedStruct test_protocols_WithAndWithoutRequestResponseWithReq
     .element_count = 1,
 };
 
+const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response",
+    .is_empty = kFidlEmpty_IsEmpty,
+    .size_v2 = 1,
+    .elements = NULL,
+    .element_count = 0,
+};
+
 const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsEnum_ResponseTable = {
     .tag = kFidlTypeStruct,
     .name = "test.protocols/WithErrorSyntax_ErrorAsEnum_Response",
+    .is_empty = kFidlEmpty_IsEmpty,
+    .size_v2 = 1,
+    .elements = NULL,
+    .element_count = 0,
+};
+
+const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Response",
+    .is_empty = kFidlEmpty_IsEmpty,
+    .size_v2 = 1,
+    .elements = NULL,
+    .element_count = 0,
+};
+
+const struct FidlCodedStruct test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseTable = {
+    .tag = kFidlTypeStruct,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Response",
     .is_empty = kFidlEmpty_IsEmpty,
     .size_v2 = 1,
     .elements = NULL,
@@ -844,6 +903,17 @@ const struct FidlCodedStruct test_protocols_WithProtocolEndsStructContainingEnds
     .element_count = 4,
 };
 
+static const struct FidlTableField Fields61test_protocols_WithErrorSyntax_ResourceTableInResult_Response[] = {
+    {.ordinal = 1, .type = (const fidl_type_t*)&Handlehandle2147483648notnullableTable},
+};
+const struct FidlCodedTable test_protocols_WithErrorSyntax_ResourceTableInResult_ResponseTable = {
+    .tag = kFidlTypeTable,
+    .name = "test.protocols/WithErrorSyntax_ResourceTableInResult_Response",
+    .is_resource = kFidlIsResource_Resource,
+    .fields = Fields61test_protocols_WithErrorSyntax_ResourceTableInResult_Response,
+    .field_count = 1,
+};
+
 static const struct FidlUnionField Fields23test_protocols_TheUnion[] = {
     {.type = (const fidl_type_t*)&fidl_internal_kUint32Table},
 };
@@ -866,6 +936,29 @@ const struct FidlCodedUnion test_protocols_TheUnionNullableRefTable = {
     .field_count = 1,
 };
 
+static const struct FidlUnionField Fields62test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result[] = {
+    {.type = (const fidl_type_t*)&test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResponseTable},
+    {.type = (const fidl_type_t*)&test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ErrorTable},
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields62test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_ResultNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields62test_protocols_WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Result,
+    .field_count = 2,
+};
+
 static const struct FidlUnionField Fields49test_protocols_WithErrorSyntax_ErrorAsEnum_Result[] = {
     {.type = (const fidl_type_t*)&test_protocols_WithErrorSyntax_ErrorAsEnum_ResponseTable},
     {.type = (const fidl_type_t*)&test_protocols_ErrorEnumTable},
@@ -886,6 +979,52 @@ const struct FidlCodedUnion test_protocols_WithErrorSyntax_ErrorAsEnum_ResultNul
     .is_resource = kFidlIsResource_NotResource,
     .nullable = kFidlNullability_Nullable,
     .fields = Fields49test_protocols_WithErrorSyntax_ErrorAsEnum_Result,
+    .field_count = 2,
+};
+
+static const struct FidlUnionField Fields57test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_Result[] = {
+    {.type = (const fidl_type_t*)&test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResponseTable},
+    {.type = (const fidl_type_t*)&test_protocols_FlexibleErrorEnumTable},
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields57test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_Result,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_ResultNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields57test_protocols_WithErrorSyntax_ErrorAsFlexibleEnum_Result,
+    .field_count = 2,
+};
+
+static const struct FidlUnionField Fields62test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_Result[] = {
+    {.type = (const fidl_type_t*)&test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResponseTable},
+    {.type = (const fidl_type_t*)&test_protocols_CustomErrorEnumTable},
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields62test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_Result,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_ResultNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields62test_protocols_WithErrorSyntax_ErrorAsGeneratedNameEnum_Result,
     .field_count = 2,
 };
 
@@ -932,6 +1071,74 @@ const struct FidlCodedUnion test_protocols_WithErrorSyntax_HandleInResult_Result
     .is_resource = kFidlIsResource_Resource,
     .nullable = kFidlNullability_Nullable,
     .fields = Fields52test_protocols_WithErrorSyntax_HandleInResult_Result,
+    .field_count = 2,
+};
+
+static const struct FidlUnionField Fields59test_protocols_WithErrorSyntax_ResourceTableInResult_Result[] = {
+    {.type = (const fidl_type_t*)&test_protocols_WithErrorSyntax_ResourceTableInResult_ResponseTable},
+    {.type = (const fidl_type_t*)&fidl_internal_kUint32Table},
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ResourceTableInResult_ResultTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ResourceTableInResult_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_Resource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields59test_protocols_WithErrorSyntax_ResourceTableInResult_Result,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ResourceTableInResult_ResultNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ResourceTableInResult_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_Resource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields59test_protocols_WithErrorSyntax_ResourceTableInResult_Result,
+    .field_count = 2,
+};
+
+static const struct FidlUnionField Fields61test_protocols_WithErrorSyntax_ResourceUnionInResult_Response[] = {
+    {.type = (const fidl_type_t*)&Handlehandle2147483648notnullableTable},
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ResourceUnionInResult_Response",
+    .strictness = kFidlStrictness_Flexible,
+    .is_resource = kFidlIsResource_Resource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields61test_protocols_WithErrorSyntax_ResourceUnionInResult_Response,
+    .field_count = 1,
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ResourceUnionInResult_Response",
+    .strictness = kFidlStrictness_Flexible,
+    .is_resource = kFidlIsResource_Resource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields61test_protocols_WithErrorSyntax_ResourceUnionInResult_Response,
+    .field_count = 1,
+};
+
+static const struct FidlUnionField Fields59test_protocols_WithErrorSyntax_ResourceUnionInResult_Result[] = {
+    {.type = (const fidl_type_t*)&test_protocols_WithErrorSyntax_ResourceUnionInResult_ResponseTable},
+    {.type = (const fidl_type_t*)&fidl_internal_kUint32Table},
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ResourceUnionInResult_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_Resource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields59test_protocols_WithErrorSyntax_ResourceUnionInResult_Result,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_protocols_WithErrorSyntax_ResourceUnionInResult_ResultNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocols/WithErrorSyntax_ResourceUnionInResult_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_Resource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields59test_protocols_WithErrorSyntax_ResourceUnionInResult_Result,
     .field_count = 2,
 };
 

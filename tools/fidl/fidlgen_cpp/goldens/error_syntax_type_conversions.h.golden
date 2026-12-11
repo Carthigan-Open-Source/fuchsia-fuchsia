@@ -51,6 +51,36 @@ struct WireTypeForNaturalType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhi
 };
 
 template <>
+struct WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> {
+  static ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse src);
+  static ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> {
+  using type = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse;
+};
+template <>
+struct WireTypeForNaturalType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse> {
+  using type = ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> {
+  static ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse src);
+  static ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> {
+  using type = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse;
+};
+template <>
+struct WireTypeForNaturalType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse> {
+  using type = ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse;
+};
+
+template <>
 struct WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult> {
   static ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult src);
   static ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult src);
@@ -69,6 +99,48 @@ struct NaturalTypeForWireType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxC
 template <>
 struct WireTypeForNaturalType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWhichMayFailResult> {
   using type = ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWhichMayFailResult;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> {
+  static ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult src);
+  static ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult>, std::unique_ptr<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult>> {
+  static std::unique_ptr<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> ToNatural(::fidl::WireOptional<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> src);
+  static ::fidl::WireOptional<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> {
+  using type = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+};
+template <>
+struct WireTypeForNaturalType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult> {
+  using type = ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult;
+};
+
+template <>
+struct WireNaturalConversionTraits<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> {
+  static ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult ToNatural(::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult src);
+  static ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult ToWire(fidl::AnyArena& arena, ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult>, std::unique_ptr<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult>> {
+  static std::unique_ptr<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> ToNatural(::fidl::WireOptional<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> src);
+  static ::fidl::WireOptional<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> {
+  using type = ::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
+};
+template <>
+struct WireTypeForNaturalType<::test_errorsyntax::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult> {
+  using type = ::test_errorsyntax::wire::ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult;
 };
 
 #if __FIDL_SUPPORT_HANDLES
@@ -101,6 +173,36 @@ struct NaturalTypeForWireType<::fidl::WireResponse<::test_errorsyntax::ExampleUs
 template <>
 struct WireTypeForNaturalType<::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>> {
   using type = ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWhichMayFail>;
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> {
+  static ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> ToNatural(::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> src);
+  static ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> {
+  using type = ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>> {
+  using type = ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentStrictError>;
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> {
+  static ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> ToNatural(::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> src);
+  static ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> {
+  using type = ::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>> {
+  using type = ::fidl::WireResponse<::test_errorsyntax::ExampleUseOfErrorSyntax::CallWithParentFlexibleError>;
 };
 
 #endif  // __FIDL_SUPPORT_HANDLES

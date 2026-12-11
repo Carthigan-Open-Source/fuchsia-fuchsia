@@ -358,6 +358,10 @@ pub mod natural {
             Self { value: ::fidl_next::FromWire::from_wire(&wire.value) }
         }
     }
+
+    pub type ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse = ();
+
+    pub type ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse = ();
 }
 
 pub mod wire {
@@ -515,6 +519,12 @@ pub mod wire {
     impl ::fidl_next::IntoNatural for ExampleUseOfErrorSyntaxCallWhichMayFailResponse {
         type Natural = crate::natural::ExampleUseOfErrorSyntaxCallWhichMayFailResponse;
     }
+
+    /// The wire type corresponding to [`ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse`].
+    pub type ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse = ::fidl_next::wire::Unit;
+
+    /// The wire type corresponding to [`ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse`].
+    pub type ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse = ::fidl_next::wire::Unit;
 }
 
 pub mod wire_optional {}
@@ -652,6 +662,12 @@ pub mod generic {
             Ok(())
         }
     }
+
+    /// The generic type corresponding to [`ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse`].
+    pub type ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponse = ();
+
+    /// The generic type corresponding to [`ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse`].
+    pub type ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponse = ();
 }
 
 pub use self::natural::*;

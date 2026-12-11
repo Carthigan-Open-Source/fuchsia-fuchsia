@@ -149,6 +149,16 @@ struct HLCPPToNaturalTraits<::test::protocolpayloads::MainProtocol_TwoWayLocalWi
   static inline ::test_protocolpayloads::MainProtocolTwoWayLocalWithErrorResult Convert(::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result&&);
 };
 template <>
+struct NaturalToHLCPPTraits<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> {
+  using HLCPPType = ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result;
+  static inline ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result Convert(::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult&&);
+};
+template <>
+struct HLCPPToNaturalTraits<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result> {
+  using NaturalType = ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult;
+  static inline ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult Convert(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result&&);
+};
+template <>
 struct NaturalToHLCPPTraits<::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult> {
   using HLCPPType = ::test::protocolpayloads::MainProtocol_TwoWayAnonWithError_Result;
   static inline ::test::protocolpayloads::MainProtocol_TwoWayAnonWithError_Result Convert(::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult&&);
@@ -287,6 +297,34 @@ struct HLCPPToNaturalTraits<::test::protocolpayloads::MainProtocol_TwoWayImportW
           ::fidl::HLCPPToNatural(std::move(value.err())));
     default:
       ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result");
+  }
+}
+::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result NaturalToHLCPPTraits<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult>::Convert(::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult&& value) {
+  ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result hlcpp;
+  switch (value.Which()) {
+    case ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kResponse:
+      hlcpp.set_response(::fidl::NaturalToHLCPP(std::move(value.response().value())));
+      break;
+    case ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kErr:
+      hlcpp.set_err(::fidl::NaturalToHLCPP(std::move(value.err().value())));
+      break;
+    default:
+      break;
+  }
+  return hlcpp;
+}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult HLCPPToNaturalTraits<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result>::Convert(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result&& value) {
+  using _NaturalUnion = ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult;
+  switch (value.Which()) {
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse:
+      return _NaturalUnion::WithResponse(
+          ::fidl::HLCPPToNatural(std::move(value.response())));
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr:
+      return _NaturalUnion::WithErr(
+          ::fidl::HLCPPToNatural(std::move(value.err())));
+    default:
+      ZX_PANIC("Can't convert invalid strict union %s from HLCPP to Natural", "::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result");
   }
 }
 ::test::protocolpayloads::MainProtocol_TwoWayAnonWithError_Result NaturalToHLCPPTraits<::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult>::Convert(::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult&& value) {

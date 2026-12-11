@@ -25,6 +25,10 @@ impl fidl::endpoints::ProtocolMarker for ExampleUseOfErrorSyntaxMarker {
     const DEBUG_NAME: &'static str = "(anonymous) ExampleUseOfErrorSyntax";
 }
 pub type ExampleUseOfErrorSyntaxCallWhichMayFailResult = Result<i64, u32>;
+pub type ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult =
+    Result<(), fidl_test_errorsyntax_parent::ParentStrictError>;
+pub type ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult =
+    Result<(), fidl_test_errorsyntax_parent::ParentFlexibleError>;
 
 pub trait ExampleUseOfErrorSyntaxProxyInterface: Send + Sync {
     type ComposedCallWhichMayFailResponseFut: std::future::Future<
@@ -38,6 +42,14 @@ pub trait ExampleUseOfErrorSyntaxProxyInterface: Send + Sync {
             Output = Result<ExampleUseOfErrorSyntaxCallWhichMayFailResult, fidl::Error>,
         > + Send;
     fn r#call_which_may_fail(&self, s: &str) -> Self::CallWhichMayFailResponseFut;
+    type CallWithParentStrictErrorResponseFut: std::future::Future<
+            Output = Result<ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, fidl::Error>,
+        > + Send;
+    fn r#call_with_parent_strict_error(&self) -> Self::CallWithParentStrictErrorResponseFut;
+    type CallWithParentFlexibleErrorResponseFut: std::future::Future<
+            Output = Result<ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, fidl::Error>,
+        > + Send;
+    fn r#call_with_parent_flexible_error(&self) -> Self::CallWithParentFlexibleErrorResponseFut;
 }
 #[derive(Debug)]
 #[cfg(target_os = "fuchsia")]
@@ -126,6 +138,44 @@ impl ExampleUseOfErrorSyntaxSynchronousProxy {
         Ok(_response.map(|x| x.value))
     }
     // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWhichMayFail:end
+
+    // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError
+    pub fn r#call_with_parent_strict_error(
+        &self,
+        ___deadline: zx::MonotonicInstant,
+    ) -> Result<ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, fidl::Error> {
+        let _response =
+            self.client.send_query::<fidl::encoding::EmptyPayload, fidl::encoding::ResultType<
+                fidl::encoding::EmptyStruct,
+                fidl_test_errorsyntax_parent::ParentStrictError,
+            >, ExampleUseOfErrorSyntaxMarker>(
+                (),
+                0x2f2ae96ed0f544f8,
+                fidl::encoding::DynamicFlags::empty(),
+                ___deadline,
+            )?;
+        Ok(_response.map(|x| x))
+    }
+    // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError:end
+
+    // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError
+    pub fn r#call_with_parent_flexible_error(
+        &self,
+        ___deadline: zx::MonotonicInstant,
+    ) -> Result<ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, fidl::Error> {
+        let _response =
+            self.client.send_query::<fidl::encoding::EmptyPayload, fidl::encoding::ResultType<
+                fidl::encoding::EmptyStruct,
+                fidl_test_errorsyntax_parent::ParentFlexibleError,
+            >, ExampleUseOfErrorSyntaxMarker>(
+                (),
+                0x331a9b02c6565829,
+                fidl::encoding::DynamicFlags::empty(),
+                ___deadline,
+            )?;
+        Ok(_response.map(|x| x))
+    }
+    // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError:end
 }
 
 #[cfg(target_os = "fuchsia")]
@@ -208,6 +258,24 @@ impl ExampleUseOfErrorSyntaxProxy {
     > {
         ExampleUseOfErrorSyntaxProxyInterface::r#call_which_may_fail(self, s)
     }
+
+    pub fn r#call_with_parent_strict_error(
+        &self,
+    ) -> fidl::client::QueryResponseFut<
+        ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    > {
+        ExampleUseOfErrorSyntaxProxyInterface::r#call_with_parent_strict_error(self)
+    }
+
+    pub fn r#call_with_parent_flexible_error(
+        &self,
+    ) -> fidl::client::QueryResponseFut<
+        ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    > {
+        ExampleUseOfErrorSyntaxProxyInterface::r#call_with_parent_flexible_error(self)
+    }
 }
 
 impl ExampleUseOfErrorSyntaxProxyInterface for ExampleUseOfErrorSyntaxProxy {
@@ -268,6 +336,68 @@ impl ExampleUseOfErrorSyntaxProxyInterface for ExampleUseOfErrorSyntaxProxy {
         )
     }
     // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWhichMayFail:end
+
+    type CallWithParentStrictErrorResponseFut = fidl::client::QueryResponseFut<
+        ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    >;
+    // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError
+    fn r#call_with_parent_strict_error(&self) -> Self::CallWithParentStrictErrorResponseFut {
+        fn _decode(
+            mut _buf: Result<<fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc, fidl::Error>,
+        ) -> Result<ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult, fidl::Error> {
+            let _response = fidl::client::decode_transaction_body::<
+                fidl::encoding::ResultType<
+                    fidl::encoding::EmptyStruct,
+                    fidl_test_errorsyntax_parent::ParentStrictError,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                0x2f2ae96ed0f544f8,
+            >(_buf?)?;
+            Ok(_response.map(|x| x))
+        }
+        self.client.send_query_and_decode::<
+            fidl::encoding::EmptyPayload,
+            ExampleUseOfErrorSyntaxCallWithParentStrictErrorResult,
+        >(
+            (),
+            0x2f2ae96ed0f544f8,
+            fidl::encoding::DynamicFlags::empty(),
+            _decode,
+        )
+    }
+    // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentStrictError:end
+
+    type CallWithParentFlexibleErrorResponseFut = fidl::client::QueryResponseFut<
+        ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult,
+        fidl::encoding::DefaultFuchsiaResourceDialect,
+    >;
+    // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError
+    fn r#call_with_parent_flexible_error(&self) -> Self::CallWithParentFlexibleErrorResponseFut {
+        fn _decode(
+            mut _buf: Result<<fidl::encoding::DefaultFuchsiaResourceDialect as fidl::encoding::ResourceDialect>::MessageBufEtc, fidl::Error>,
+        ) -> Result<ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult, fidl::Error> {
+            let _response = fidl::client::decode_transaction_body::<
+                fidl::encoding::ResultType<
+                    fidl::encoding::EmptyStruct,
+                    fidl_test_errorsyntax_parent::ParentFlexibleError,
+                >,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+                0x331a9b02c6565829,
+            >(_buf?)?;
+            Ok(_response.map(|x| x))
+        }
+        self.client.send_query_and_decode::<
+            fidl::encoding::EmptyPayload,
+            ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResult,
+        >(
+            (),
+            0x331a9b02c6565829,
+            fidl::encoding::DynamicFlags::empty(),
+            _decode,
+        )
+    }
+    // api-coverage-fidl-name:test.errorsyntax/ExampleUseOfErrorSyntax.CallWithParentFlexibleError:end
 }
 
 pub struct ExampleUseOfErrorSyntaxEventStream {
@@ -426,6 +556,34 @@ impl futures::Stream for ExampleUseOfErrorSyntaxRequestStream {
                         },
                     })
                 }
+                0x2f2ae96ed0f544f8 => {
+                    header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
+                    let mut req = fidl::new_empty!(fidl::encoding::EmptyPayload, fidl::encoding::DefaultFuchsiaResourceDialect);
+                    fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                    let control_handle = ExampleUseOfErrorSyntaxControlHandle {
+                        inner: this.inner.clone(),
+                    };
+                    Ok(ExampleUseOfErrorSyntaxRequest::CallWithParentStrictError {
+                        responder: ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponder {
+                            control_handle: std::mem::ManuallyDrop::new(control_handle),
+                            tx_id: header.tx_id,
+                        },
+                    })
+                }
+                0x331a9b02c6565829 => {
+                    header.validate_request_tx_id(fidl::MethodType::TwoWay)?;
+                    let mut req = fidl::new_empty!(fidl::encoding::EmptyPayload, fidl::encoding::DefaultFuchsiaResourceDialect);
+                    fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                    let control_handle = ExampleUseOfErrorSyntaxControlHandle {
+                        inner: this.inner.clone(),
+                    };
+                    Ok(ExampleUseOfErrorSyntaxRequest::CallWithParentFlexibleError {
+                        responder: ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponder {
+                            control_handle: std::mem::ManuallyDrop::new(control_handle),
+                            tx_id: header.tx_id,
+                        },
+                    })
+                }
                 _ => Err(fidl::Error::UnknownOrdinal {
                     ordinal: header.ordinal,
                     protocol_name: <ExampleUseOfErrorSyntaxMarker as fidl::endpoints::ProtocolMarker>::DEBUG_NAME,
@@ -445,6 +603,12 @@ pub enum ExampleUseOfErrorSyntaxRequest {
     CallWhichMayFail {
         s: String,
         responder: ExampleUseOfErrorSyntaxCallWhichMayFailResponder,
+    },
+    CallWithParentStrictError {
+        responder: ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponder,
+    },
+    CallWithParentFlexibleError {
+        responder: ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponder,
     },
 }
 
@@ -471,6 +635,28 @@ impl ExampleUseOfErrorSyntaxRequest {
         }
     }
 
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_call_with_parent_strict_error(
+        self,
+    ) -> Option<(ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponder)> {
+        if let ExampleUseOfErrorSyntaxRequest::CallWithParentStrictError { responder } = self {
+            Some((responder))
+        } else {
+            None
+        }
+    }
+
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_call_with_parent_flexible_error(
+        self,
+    ) -> Option<(ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponder)> {
+        if let ExampleUseOfErrorSyntaxRequest::CallWithParentFlexibleError { responder } = self {
+            Some((responder))
+        } else {
+            None
+        }
+    }
+
     /// Name of the method defined in FIDL
     pub fn method_name(&self) -> &'static str {
         match *self {
@@ -478,6 +664,12 @@ impl ExampleUseOfErrorSyntaxRequest {
                 "composed_call_which_may_fail"
             }
             ExampleUseOfErrorSyntaxRequest::CallWhichMayFail { .. } => "call_which_may_fail",
+            ExampleUseOfErrorSyntaxRequest::CallWithParentStrictError { .. } => {
+                "call_with_parent_strict_error"
+            }
+            ExampleUseOfErrorSyntaxRequest::CallWithParentFlexibleError { .. } => {
+                "call_with_parent_flexible_error"
+            }
         }
     }
 }
@@ -649,6 +841,156 @@ impl ExampleUseOfErrorSyntaxCallWhichMayFailResponder {
             result.map(|value| (value,)),
             self.tx_id,
             0x3424ff83ce3004a2,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+}
+
+#[must_use = "FIDL methods require a response to be sent"]
+#[derive(Debug)]
+pub struct ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponder {
+    control_handle: std::mem::ManuallyDrop<ExampleUseOfErrorSyntaxControlHandle>,
+    tx_id: u32,
+}
+
+/// Set the the channel to be shutdown (see [`ExampleUseOfErrorSyntaxControlHandle::shutdown`])
+/// if the responder is dropped without sending a response, so that the client
+/// doesn't hang. To prevent this behavior, call `drop_without_shutdown`.
+impl std::ops::Drop for ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponder {
+    fn drop(&mut self) {
+        self.control_handle.shutdown();
+        // Safety: drops once, never accessed again
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+    }
+}
+
+impl fidl::endpoints::Responder for ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponder {
+    type ControlHandle = ExampleUseOfErrorSyntaxControlHandle;
+
+    fn control_handle(&self) -> &ExampleUseOfErrorSyntaxControlHandle {
+        &self.control_handle
+    }
+
+    fn drop_without_shutdown(mut self) {
+        // Safety: drops once, never accessed again due to mem::forget
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+        // Prevent Drop from running (which would shut down the channel)
+        std::mem::forget(self);
+    }
+}
+
+impl ExampleUseOfErrorSyntaxCallWithParentStrictErrorResponder {
+    /// Sends a response to the FIDL transaction.
+    ///
+    /// Sets the channel to shutdown if an error occurs.
+    pub fn send(
+        self,
+        mut result: Result<(), fidl_test_errorsyntax_parent::ParentStrictError>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        if _result.is_err() {
+            self.control_handle.shutdown();
+        }
+        self.drop_without_shutdown();
+        _result
+    }
+
+    /// Similar to "send" but does not shutdown the channel if an error occurs.
+    pub fn send_no_shutdown_on_err(
+        self,
+        mut result: Result<(), fidl_test_errorsyntax_parent::ParentStrictError>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        self.drop_without_shutdown();
+        _result
+    }
+
+    fn send_raw(
+        &self,
+        mut result: Result<(), fidl_test_errorsyntax_parent::ParentStrictError>,
+    ) -> Result<(), fidl::Error> {
+        self.control_handle.inner.send::<fidl::encoding::ResultType<
+            fidl::encoding::EmptyStruct,
+            fidl_test_errorsyntax_parent::ParentStrictError,
+        >>(
+            result,
+            self.tx_id,
+            0x2f2ae96ed0f544f8,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+}
+
+#[must_use = "FIDL methods require a response to be sent"]
+#[derive(Debug)]
+pub struct ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponder {
+    control_handle: std::mem::ManuallyDrop<ExampleUseOfErrorSyntaxControlHandle>,
+    tx_id: u32,
+}
+
+/// Set the the channel to be shutdown (see [`ExampleUseOfErrorSyntaxControlHandle::shutdown`])
+/// if the responder is dropped without sending a response, so that the client
+/// doesn't hang. To prevent this behavior, call `drop_without_shutdown`.
+impl std::ops::Drop for ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponder {
+    fn drop(&mut self) {
+        self.control_handle.shutdown();
+        // Safety: drops once, never accessed again
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+    }
+}
+
+impl fidl::endpoints::Responder for ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponder {
+    type ControlHandle = ExampleUseOfErrorSyntaxControlHandle;
+
+    fn control_handle(&self) -> &ExampleUseOfErrorSyntaxControlHandle {
+        &self.control_handle
+    }
+
+    fn drop_without_shutdown(mut self) {
+        // Safety: drops once, never accessed again due to mem::forget
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.control_handle) };
+        // Prevent Drop from running (which would shut down the channel)
+        std::mem::forget(self);
+    }
+}
+
+impl ExampleUseOfErrorSyntaxCallWithParentFlexibleErrorResponder {
+    /// Sends a response to the FIDL transaction.
+    ///
+    /// Sets the channel to shutdown if an error occurs.
+    pub fn send(
+        self,
+        mut result: Result<(), fidl_test_errorsyntax_parent::ParentFlexibleError>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        if _result.is_err() {
+            self.control_handle.shutdown();
+        }
+        self.drop_without_shutdown();
+        _result
+    }
+
+    /// Similar to "send" but does not shutdown the channel if an error occurs.
+    pub fn send_no_shutdown_on_err(
+        self,
+        mut result: Result<(), fidl_test_errorsyntax_parent::ParentFlexibleError>,
+    ) -> Result<(), fidl::Error> {
+        let _result = self.send_raw(result);
+        self.drop_without_shutdown();
+        _result
+    }
+
+    fn send_raw(
+        &self,
+        mut result: Result<(), fidl_test_errorsyntax_parent::ParentFlexibleError>,
+    ) -> Result<(), fidl::Error> {
+        self.control_handle.inner.send::<fidl::encoding::ResultType<
+            fidl::encoding::EmptyStruct,
+            fidl_test_errorsyntax_parent::ParentFlexibleError,
+        >>(
+            result,
+            self.tx_id,
+            0x331a9b02c6565829,
             fidl::encoding::DynamicFlags::empty(),
         )
     }

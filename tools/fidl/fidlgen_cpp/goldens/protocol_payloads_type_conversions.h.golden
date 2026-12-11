@@ -147,6 +147,27 @@ struct WireTypeForNaturalType<::test_protocolpayloads::MainProtocolTwoWayLocalWi
 };
 
 template <>
+struct WireNaturalConversionTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> {
+  static ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult ToNatural(::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult src);
+  static ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult ToWire(fidl::AnyArena& arena, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult src);
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireOptional<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult>, std::unique_ptr<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult>> {
+  static std::unique_ptr<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> ToNatural(::fidl::WireOptional<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult> src);
+  static ::fidl::WireOptional<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult> ToWire(fidl::AnyArena& arena, std::unique_ptr<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult> {
+  using type = ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult;
+};
+template <>
+struct WireTypeForNaturalType<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult> {
+  using type = ::test_protocolpayloads::wire::MainProtocolTwoWayAliasWithErrorResult;
+};
+
+template <>
 struct WireNaturalConversionTraits<::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorResult, ::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult> {
   static ::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult ToNatural(::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorResult src);
   static ::test_protocolpayloads::wire::MainProtocolTwoWayAnonWithErrorResult ToWire(fidl::AnyArena& arena, ::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult src);
@@ -248,6 +269,21 @@ struct NaturalTypeForWireType<::fidl::WireResponse<::test_protocolpayloads::Main
 template <>
 struct WireTypeForNaturalType<::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>> {
   using type = ::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayLocalWithError>;
+};
+
+template <>
+struct WireNaturalConversionTraits<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>, ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>> {
+  static ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> ToNatural(::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> src);
+  static ::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> ToWire(fidl::AnyArena& arena, ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError> src);
+};
+
+template <>
+struct NaturalTypeForWireType<::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>> {
+  using type = ::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>;
+};
+template <>
+struct WireTypeForNaturalType<::fidl::Response<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>> {
+  using type = ::fidl::WireResponse<::test_protocolpayloads::MainProtocol::TwoWayAliasWithError>;
 };
 
 template <>

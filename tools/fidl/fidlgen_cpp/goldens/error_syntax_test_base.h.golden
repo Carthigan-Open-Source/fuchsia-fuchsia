@@ -25,6 +25,14 @@ class TestBase<::test_errorsyntax::ExampleUseOfErrorSyntax> : public ::fidl::Ser
                                 CallWhichMayFailCompleter::Sync& completer) {
     NotImplemented_("CallWhichMayFail", completer);
   }
+  virtual void CallWithParentStrictError(
+      CallWithParentStrictErrorCompleter::Sync& completer) {
+    NotImplemented_("CallWithParentStrictError", completer);
+  }
+  virtual void CallWithParentFlexibleError(
+      CallWithParentFlexibleErrorCompleter::Sync& completer) {
+    NotImplemented_("CallWithParentFlexibleError", completer);
+  }
 };
 #pragma clang diagnostic pop
 

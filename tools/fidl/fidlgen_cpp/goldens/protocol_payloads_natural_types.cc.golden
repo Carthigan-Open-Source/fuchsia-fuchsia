@@ -511,6 +511,118 @@ const ::fidl::internal::UnionMemberView<2, ::test_protocolpayloads::MainProtocol
   return *this;
 }
 
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::MainProtocolTwoWayAliasWithErrorResult(MainProtocolTwoWayAliasWithErrorResult&& other) noexcept : MainProtocolTwoWayAliasWithErrorResult(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{}) {
+  *storage_ = std::move(*other.storage_);
+}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult& ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::operator=(MainProtocolTwoWayAliasWithErrorResult&& other) noexcept {
+  if (this != &other) {
+    *storage_ = std::move(*other.storage_);
+  }
+  return *this;
+}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::MainProtocolTwoWayAliasWithErrorResult(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag)
+    : storage_(std::make_shared<Storage_>()) {}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::MainProtocolTwoWayAliasWithErrorResult(std::shared_ptr<Storage_> storage) : storage_(std::move(storage)) {}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Which() const {
+  return MainProtocolTwoWayAliasWithErrorResult::IndexToTag(storage_->index()).value();
+}
+
+size_t test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::TagToIndex(::fidl::internal::NaturalDecoder* decoder, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag tag) {
+  switch (tag) {
+    case ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kResponse:
+      return 1;
+    case ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kErr:
+      return 2;
+    default: {
+      decoder->SetError(::fidl::internal::kCodingErrorUnknownUnionTag);
+      return 0;
+    }
+  }
+}
+
+std::optional<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag> test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::IndexToTag(size_t index) {
+  switch (index) {
+    case 1:
+      return ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kResponse;
+    case 2:
+      return ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Tag::kErr;
+    default:
+      return std::nullopt;
+  }
+}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::MainProtocolTwoWayAliasWithErrorResult(const MainProtocolTwoWayAliasWithErrorResult& other) noexcept : MainProtocolTwoWayAliasWithErrorResult(other.CloneStorage_()) {}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult& test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::operator=(const MainProtocolTwoWayAliasWithErrorResult& other) noexcept {
+  if (this != &other) {
+    storage_ = other.CloneStorage_();
+  }
+  return *this;
+}
+
+bool test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::operator==(const MainProtocolTwoWayAliasWithErrorResult& other) const noexcept {
+  return *storage_ == *other.storage_;
+}
+bool test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::operator!=(const MainProtocolTwoWayAliasWithErrorResult& other) const noexcept {
+  return *storage_ != *other.storage_;
+}
+
+std::shared_ptr<::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Storage_> test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::CloneStorage_() const {
+  const Storage_& storage = *storage_;
+  switch (storage_->index()) {
+    case 1:
+      return std::make_shared<Storage_>(
+          std::in_place_index<1>,
+          ::fidl::internal::NaturalClone(std::get<1>(storage)));
+    case 2:
+      return std::make_shared<Storage_>(
+          std::in_place_index<2>,
+          ::fidl::internal::NaturalClone(std::get<2>(storage)));
+    default:
+      return std::make_shared<Storage_>();
+  }
+}
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::WithResponse(::test_protocolpayloads::LocalStructPayload val) {
+  return MainProtocolTwoWayAliasWithErrorResult(std::make_shared<Storage_>(
+      std::in_place_index_t<1>{},
+      std::move(val)));
+}
+
+const ::fidl::internal::UnionMemberView<1, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Storage_> test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::response() const {
+  return ::fidl::internal::UnionMemberView<1, Storage_>(storage_);
+}
+
+::fidl::internal::UnionMemberView<1, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Storage_> test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::response() {
+  return ::fidl::internal::UnionMemberView<1, Storage_>(storage_);
+}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult& test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::response(::test_protocolpayloads::LocalStructPayload value) {
+  storage_->emplace<1>(std::move(value));
+  return *this;
+}
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::WithErr(uint32_t val) {
+  return MainProtocolTwoWayAliasWithErrorResult(std::make_shared<Storage_>(
+      std::in_place_index_t<2>{},
+      std::move(val)));
+}
+
+const ::fidl::internal::UnionMemberView<2, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Storage_> test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::err() const {
+  return ::fidl::internal::UnionMemberView<2, Storage_>(storage_);
+}
+
+::fidl::internal::UnionMemberView<2, ::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::Storage_> test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::err() {
+  return ::fidl::internal::UnionMemberView<2, Storage_>(storage_);
+}
+
+::test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult& test_protocolpayloads::MainProtocolTwoWayAliasWithErrorResult::err(uint32_t value) {
+  storage_->emplace<2>(std::move(value));
+  return *this;
+}
+
 ::test_protocolpayloads::MainProtocolTwoWayAnonWithErrorResult::MainProtocolTwoWayAnonWithErrorResult(MainProtocolTwoWayAnonWithErrorResult&& other) noexcept : MainProtocolTwoWayAnonWithErrorResult(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag{}) {
   *storage_ = std::move(*other.storage_);
 }

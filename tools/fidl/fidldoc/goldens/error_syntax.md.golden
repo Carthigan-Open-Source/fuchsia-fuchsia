@@ -41,6 +41,50 @@
         </tr>
 </table>
 
+### CallWithParentFlexibleError {#ExampleUseOfErrorSyntax.CallWithParentFlexibleError}
+
+
+
+
+#### Request {#ExampleUseOfErrorSyntax.CallWithParentFlexibleError_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#ExampleUseOfErrorSyntax.CallWithParentFlexibleError_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result'>ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result</a></code>
+            </td>
+        </tr>
+</table>
+
+### CallWithParentStrictError {#ExampleUseOfErrorSyntax.CallWithParentStrictError}
+
+
+
+
+#### Request {#ExampleUseOfErrorSyntax.CallWithParentStrictError_Request}
+
+&lt;EMPTY&gt;
+
+
+#### Response {#ExampleUseOfErrorSyntax.CallWithParentStrictError_Response}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>payload</code></td>
+            <td>
+                <code><a class='link' href='#ExampleUseOfErrorSyntax_CallWithParentStrictError_Result'>ExampleUseOfErrorSyntax_CallWithParentStrictError_Result</a></code>
+            </td>
+        </tr>
+</table>
+
 ### ComposedCallWhichMayFail {#ExampleUseOfErrorSyntax.ComposedCallWhichMayFail}
 
 
@@ -89,6 +133,16 @@
         </tr>
 </table>
 
+### ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response  {#ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response data-text="ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response"}
+*Defined in [test.errorsyntax/child.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/error_syntax/child.test.fidl;l=17)*
+
+&lt;EMPTY&gt;
+
+### ExampleUseOfErrorSyntax_CallWithParentStrictError_Response  {#ExampleUseOfErrorSyntax_CallWithParentStrictError_Response data-text="ExampleUseOfErrorSyntax_CallWithParentStrictError_Response"}
+*Defined in [test.errorsyntax/child.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/error_syntax/child.test.fidl;l=16)*
+
+&lt;EMPTY&gt;
+
 
 
 
@@ -111,6 +165,50 @@
             <td><code>err</code></td>
             <td>
                 <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result data-text="ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result"}
+*Defined in [test.errorsyntax/child.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/error_syntax/child.test.fidl;l=17)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result.response">
+<td><h3 id="ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response'>ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result.err">
+<td><h3 id="ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code><a class='link' href='../test.errorsyntax.parent/'>test.errorsyntax.parent</a>/<a class='link' href='../test.errorsyntax.parent/#ParentFlexibleError'>ParentFlexibleError</a></code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+### ExampleUseOfErrorSyntax_CallWithParentStrictError_Result [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute}  {#ExampleUseOfErrorSyntax_CallWithParentStrictError_Result data-text="ExampleUseOfErrorSyntax_CallWithParentStrictError_Result"}
+*Defined in [test.errorsyntax/child.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/error_syntax/child.test.fidl;l=16)*
+<table>
+    <tr><th>Ordinal</th><th>Variant</th><th>Type</th><th>Description</th></tr>
+        <tr id="ExampleUseOfErrorSyntax_CallWithParentStrictError_Result.response">
+<td><h3 id="ExampleUseOfErrorSyntax_CallWithParentStrictError_Result.response" class="add-link hide-from-toc">1</h3></td>
+            <td><code>response</code></td>
+            <td>
+                <code><a class='link' href='#ExampleUseOfErrorSyntax_CallWithParentStrictError_Response'>ExampleUseOfErrorSyntax_CallWithParentStrictError_Response</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="ExampleUseOfErrorSyntax_CallWithParentStrictError_Result.err">
+<td><h3 id="ExampleUseOfErrorSyntax_CallWithParentStrictError_Result.err" class="add-link hide-from-toc">2</h3></td>
+            <td><code>err</code></td>
+            <td>
+                <code><a class='link' href='../test.errorsyntax.parent/'>test.errorsyntax.parent</a>/<a class='link' href='../test.errorsyntax.parent/#ParentStrictError'>ParentStrictError</a></code>
             </td>
             <td></td>
         </tr>

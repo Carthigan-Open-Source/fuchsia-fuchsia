@@ -76,9 +76,29 @@ class WireTestBase<::test_protocols::WithErrorSyntax> : public ::fidl::WireServe
       ErrorAsEnumCompleter::Sync& completer) override {
     NotImplemented_("ErrorAsEnum", completer);
   }
+  virtual void ErrorAsFlexibleEnum(
+      ErrorAsFlexibleEnumCompleter::Sync& completer) override {
+    NotImplemented_("ErrorAsFlexibleEnum", completer);
+  }
+  virtual void ErrorAsEmptyFlexibleEnum(
+      ErrorAsEmptyFlexibleEnumCompleter::Sync& completer) override {
+    NotImplemented_("ErrorAsEmptyFlexibleEnum", completer);
+  }
+  virtual void ErrorAsGeneratedNameEnum(
+      ErrorAsGeneratedNameEnumCompleter::Sync& completer) override {
+    NotImplemented_("ErrorAsGeneratedNameEnum", completer);
+  }
   virtual void HandleInResult(
       HandleInResultCompleter::Sync& completer) override {
     NotImplemented_("HandleInResult", completer);
+  }
+  virtual void ResourceTableInResult(
+      ResourceTableInResultCompleter::Sync& completer) override {
+    NotImplemented_("ResourceTableInResult", completer);
+  }
+  virtual void ResourceUnionInResult(
+      ResourceUnionInResultCompleter::Sync& completer) override {
+    NotImplemented_("ResourceUnionInResult", completer);
   }
 };
 
@@ -169,6 +189,56 @@ template <>
 class WireSyncEventHandlerTestBase<::test_protocols::PlatformServer> : public ::fidl::WireSyncEventHandler<::test_protocols::PlatformServer> {
  public:
   virtual ~WireSyncEventHandlerTestBase<::test_protocols::PlatformServer>() = default;
+  virtual void NotImplemented_(const std::string& name) = 0;
+};
+
+template <>
+class WireTestBase<::test_protocols::PlatformClient> : public ::fidl::WireServer<::test_protocols::PlatformClient> {
+ public:
+  virtual ~WireTestBase<::test_protocols::PlatformClient>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+};
+
+template <>
+class WireSyncEventHandlerTestBase<::test_protocols::PlatformClient> : public ::fidl::WireSyncEventHandler<::test_protocols::PlatformClient> {
+ public:
+  virtual ~WireSyncEventHandlerTestBase<::test_protocols::PlatformClient>() = default;
+  virtual void NotImplemented_(const std::string& name) = 0;
+};
+
+template <>
+class WireTestBase<::test_protocols::PlatformServerAndExternalClient> : public ::fidl::WireServer<::test_protocols::PlatformServerAndExternalClient> {
+ public:
+  virtual ~WireTestBase<::test_protocols::PlatformServerAndExternalClient>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+};
+
+template <>
+class WireSyncEventHandlerTestBase<::test_protocols::PlatformServerAndExternalClient> : public ::fidl::WireSyncEventHandler<::test_protocols::PlatformServerAndExternalClient> {
+ public:
+  virtual ~WireSyncEventHandlerTestBase<::test_protocols::PlatformServerAndExternalClient>() = default;
+  virtual void NotImplemented_(const std::string& name) = 0;
+};
+
+template <>
+class WireTestBase<::test_protocols::WithSelector> : public ::fidl::WireServer<::test_protocols::WithSelector> {
+ public:
+  virtual ~WireTestBase<::test_protocols::WithSelector>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+  virtual void FullSelector(
+      FullSelectorCompleter::Sync& completer) override {
+    NotImplemented_("FullSelector", completer);
+  }
+  virtual void ShortSelector(
+      ShortSelectorCompleter::Sync& completer) override {
+    NotImplemented_("ShortSelector", completer);
+  }
+};
+
+template <>
+class WireSyncEventHandlerTestBase<::test_protocols::WithSelector> : public ::fidl::WireSyncEventHandler<::test_protocols::WithSelector> {
+ public:
+  virtual ~WireSyncEventHandlerTestBase<::test_protocols::WithSelector>() = default;
   virtual void NotImplemented_(const std::string& name) = 0;
 };
 

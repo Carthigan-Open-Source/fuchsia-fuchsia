@@ -14,6 +14,9 @@ toc:
   - title: test.anonymous
     path: /test.anonymous
     version_added: ""
+  - title: test.arbitraryerrortypes
+    path: /test.arbitraryerrortypes
+    version_added: ""
   - title: test.arrays
     path: /test.arrays
     version_added: ""

@@ -16,6 +16,30 @@
     {
       "name": "test.errorsyntax.parent",
       "declarations": {
+        "test.errorsyntax.parent/ParentFlexibleError": {
+          "kind": "enum",
+          "type_shape_v2": {
+            "inline_size": 4,
+            "alignment": 4,
+            "depth": 0,
+            "max_handles": 0,
+            "max_out_of_line": 0,
+            "has_padding": false,
+            "has_flexible_envelope": false
+          }
+        },
+        "test.errorsyntax.parent/ParentStrictError": {
+          "kind": "enum",
+          "type_shape_v2": {
+            "inline_size": 4,
+            "alignment": 4,
+            "depth": 0,
+            "max_handles": 0,
+            "max_out_of_line": 0,
+            "has_padding": false,
+            "has_flexible_envelope": false
+          }
+        },
         "test.errorsyntax.parent/ParentUsesErrorSyntax": {
           "kind": "protocol"
         },
@@ -96,7 +120,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
-            "line": 8,
+            "line": 16,
             "column": 12,
             "length": 24
           },
@@ -232,6 +256,124 @@
               "has_flexible_envelope": false
             }
           }
+        },
+        {
+          "kind": "twoway",
+          "ordinal": 3398785530965869816,
+          "name": "CallWithParentStrictError",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+            "line": 16,
+            "column": 12,
+            "length": 25
+          },
+          "deprecated": false,
+          "has_request": true,
+          "has_response": true,
+          "maybe_response_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Result",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "is_composed": false,
+          "has_error": true,
+          "maybe_response_success_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "maybe_response_err_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax.parent/ParentStrictError",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          }
+        },
+        {
+          "kind": "twoway",
+          "ordinal": 3682426081548589097,
+          "name": "CallWithParentFlexibleError",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+            "line": 17,
+            "column": 12,
+            "length": 27
+          },
+          "deprecated": false,
+          "has_request": true,
+          "has_response": true,
+          "maybe_response_payload": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 16,
+              "alignment": 8,
+              "depth": 1,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": true,
+              "has_flexible_envelope": false
+            }
+          },
+          "is_composed": false,
+          "has_error": true,
+          "maybe_response_success_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "maybe_response_err_type": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax.parent/ParentFlexibleError",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          }
         }
       ]
     }
@@ -348,6 +490,62 @@
         "has_padding": false,
         "has_flexible_envelope": false
       }
+    },
+    {
+      "name": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response",
+      "naming_context": [
+        "ExampleUseOfErrorSyntax",
+        "CallWithParentFlexibleError",
+        "Response",
+        "response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+        "line": 17,
+        "column": 45,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [],
+      "resource": false,
+      "is_empty_success_struct": true,
+      "type_shape_v2": {
+        "inline_size": 1,
+        "alignment": 1,
+        "depth": 0,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Response",
+      "naming_context": [
+        "ExampleUseOfErrorSyntax",
+        "CallWithParentStrictError",
+        "Response",
+        "response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+        "line": 16,
+        "column": 43,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [],
+      "resource": false,
+      "is_empty_success_struct": true,
+      "type_shape_v2": {
+        "inline_size": 1,
+        "alignment": 1,
+        "depth": 0,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
+      }
     }
   ],
   "external_struct_declarations": [
@@ -360,7 +558,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
-        "line": 8,
+        "line": 16,
         "column": 37,
         "length": 32
       },
@@ -383,7 +581,7 @@
           "name": "s",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
-            "line": 9,
+            "line": 17,
             "column": 9,
             "length": 1
           },
@@ -416,7 +614,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
-        "line": 10,
+        "line": 18,
         "column": 12,
         "length": 35
       },
@@ -439,7 +637,7 @@
           "name": "value",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/error_syntax/parent.test.fidl",
-            "line": 11,
+            "line": 19,
             "column": 9,
             "length": 5
           },
@@ -542,6 +740,164 @@
         "has_padding": false,
         "has_flexible_envelope": false
       }
+    },
+    {
+      "name": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result",
+      "naming_context": [
+        "ExampleUseOfErrorSyntax",
+        "CallWithParentFlexibleError",
+        "Response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+        "line": 17,
+        "column": 45,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "response",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 13,
+            "column": 1,
+            "length": 8
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "err",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax.parent/ParentFlexibleError",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 14,
+            "column": 1,
+            "length": 3
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": false,
+      "is_result": true,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
+    },
+    {
+      "name": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Result",
+      "naming_context": [
+        "ExampleUseOfErrorSyntax",
+        "CallWithParentStrictError",
+        "Response"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/error_syntax/child.test.fidl",
+        "line": 16,
+        "column": 43,
+        "length": 2
+      },
+      "deprecated": false,
+      "members": [
+        {
+          "ordinal": 1,
+          "name": "response",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Response",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 1,
+              "alignment": 1,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 9,
+            "column": 1,
+            "length": 8
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 2,
+          "name": "err",
+          "type": {
+            "kind_v2": "identifier",
+            "identifier": "test.errorsyntax.parent/ParentStrictError",
+            "nullable": false,
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "generated",
+            "line": 10,
+            "column": 1,
+            "length": 3
+          },
+          "deprecated": false
+        }
+      ],
+      "strict": true,
+      "resource": false,
+      "is_result": true,
+      "type_shape_v2": {
+        "inline_size": 16,
+        "alignment": 8,
+        "depth": 1,
+        "max_handles": 0,
+        "max_out_of_line": 0,
+        "has_padding": true,
+        "has_flexible_envelope": false
+      }
     }
   ],
   "alias_declarations": [],
@@ -550,12 +906,20 @@
     "test.errorsyntax/ExampleUseOfErrorSyntaxCallWhichMayFailRequest",
     "test.errorsyntax/ExampleUseOfErrorSyntax_CallWhichMayFail_Response",
     "test.errorsyntax/ExampleUseOfErrorSyntax_CallWhichMayFail_Result",
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Response",
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Result",
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response",
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result",
     "test.errorsyntax/ExampleUseOfErrorSyntax"
   ],
   "declarations": {
     "test.errorsyntax/ExampleUseOfErrorSyntax": "protocol",
     "test.errorsyntax/ExampleUseOfErrorSyntaxCallWhichMayFailRequest": "struct",
     "test.errorsyntax/ExampleUseOfErrorSyntax_CallWhichMayFail_Response": "struct",
-    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWhichMayFail_Result": "union"
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Response": "struct",
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Response": "struct",
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWhichMayFail_Result": "union",
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentFlexibleError_Result": "union",
+    "test.errorsyntax/ExampleUseOfErrorSyntax_CallWithParentStrictError_Result": "union"
   }
 }

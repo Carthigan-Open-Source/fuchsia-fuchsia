@@ -468,6 +468,25 @@
   "consts": [],
   "enums": [
     {
+      "is_anonymous": true,
+      "identifier": "test.protocols/CustomErrorEnum",
+      "members": [
+        {
+          "name": "ERR_FOO",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ERR_FOO",
+            "start_offset": 1237,
+            "end_offset": 1244
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
       "is_anonymous": false,
       "identifier": "test.protocols/ErrorEnum",
       "location": {
@@ -505,6 +524,50 @@
           }
         }
       ]
+    },
+    {
+      "is_anonymous": false,
+      "identifier": "test.protocols/FlexibleErrorEnum",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "data": "FlexibleErrorEnum",
+        "start_offset": 675,
+        "end_offset": 692
+      },
+      "members": [
+        {
+          "name": "ERR_FOO",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ERR_FOO",
+            "start_offset": 715,
+            "end_offset": 722
+          },
+          "value": {
+            "type": "literal"
+          }
+        },
+        {
+          "name": "ERR_BAR",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ERR_BAR",
+            "start_offset": 732,
+            "end_offset": 739
+          },
+          "value": {
+            "type": "literal"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Error",
+      "members": []
     }
   ],
   "unions": [
@@ -515,8 +578,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "TheUnion",
-        "start_offset": 3525,
-        "end_offset": 3533
+        "start_offset": 4435,
+        "end_offset": 4443
       },
       "members": [
         {
@@ -526,11 +589,38 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "v",
-            "start_offset": 3560,
-            "end_offset": 3561
+            "start_offset": 4470,
+            "end_offset": 4471
           },
           "type": {
             "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
           }
         }
       ]
@@ -563,8 +653,8 @@
               "is_virtual": false,
               "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
               "data": "ErrorEnum",
-              "start_offset": 906,
-              "end_offset": 915
+              "start_offset": 985,
+              "end_offset": 994
             }
           }
         }
@@ -591,7 +681,140 @@
             "is_virtual": true
           },
           "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.protocols/FlexibleErrorEnum",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+              "data": "FlexibleErrorEnum",
+              "start_offset": 1041,
+              "end_offset": 1058
+            }
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
             "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "response",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "is_reserved": false,
+          "name": "err",
+          "location": {
+            "is_virtual": true
+          },
+          "type": {
+            "kind": "primitive"
+          }
+        }
+      ]
+    },
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "h",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "h",
+            "start_offset": 1526,
+            "end_offset": 1527
+          },
+          "type": {
+            "kind": "handle"
           }
         }
       ]
@@ -649,7 +872,27 @@
       ]
     }
   ],
-  "tables": [],
+  "tables": [
+    {
+      "is_anonymous": true,
+      "members": [
+        {
+          "is_reserved": false,
+          "name": "h",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "h",
+            "start_offset": 1416,
+            "end_offset": 1417
+          },
+          "type": {
+            "kind": "handle"
+          }
+        }
+      ]
+    }
+  ],
   "structs": [
     {
       "is_anonymous": true,
@@ -661,8 +904,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "a",
-            "start_offset": 1177,
-            "end_offset": 1178
+            "start_offset": 1728,
+            "end_offset": 1729
           },
           "type": {
             "kind": "primitive"
@@ -674,8 +917,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "b",
-            "start_offset": 1194,
-            "end_offset": 1195
+            "start_offset": 1745,
+            "end_offset": 1746
           },
           "type": {
             "kind": "primitive"
@@ -693,8 +936,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "a",
-            "start_offset": 1105,
-            "end_offset": 1106
+            "start_offset": 1656,
+            "end_offset": 1657
           },
           "type": {
             "kind": "primitive"
@@ -706,8 +949,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "b",
-            "start_offset": 1122,
-            "end_offset": 1123
+            "start_offset": 1673,
+            "end_offset": 1674
           },
           "type": {
             "kind": "primitive"
@@ -725,8 +968,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "a",
-            "start_offset": 1247,
-            "end_offset": 1248
+            "start_offset": 1798,
+            "end_offset": 1799
           },
           "type": {
             "kind": "primitive"
@@ -738,8 +981,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "b",
-            "start_offset": 1264,
-            "end_offset": 1265
+            "start_offset": 1815,
+            "end_offset": 1816
           },
           "type": {
             "kind": "primitive"
@@ -757,8 +1000,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "result",
-            "start_offset": 1301,
-            "end_offset": 1307
+            "start_offset": 1852,
+            "end_offset": 1858
           },
           "type": {
             "kind": "primitive"
@@ -776,8 +1019,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "a",
-            "start_offset": 1448,
-            "end_offset": 1449
+            "start_offset": 1999,
+            "end_offset": 2000
           },
           "type": {
             "kind": "handle"
@@ -795,8 +1038,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "b",
-            "start_offset": 1505,
-            "end_offset": 1506
+            "start_offset": 2056,
+            "end_offset": 2057
           },
           "type": {
             "kind": "handle"
@@ -814,8 +1057,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "h",
-            "start_offset": 1371,
-            "end_offset": 1372
+            "start_offset": 1922,
+            "end_offset": 1923
           },
           "type": {
             "kind": "handle"
@@ -833,8 +1076,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "h",
-            "start_offset": 2327,
-            "end_offset": 2328
+            "start_offset": 3237,
+            "end_offset": 3238
           },
           "type": {
             "kind": "handle"
@@ -852,8 +1095,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "h",
-            "start_offset": 2004,
-            "end_offset": 2005
+            "start_offset": 2914,
+            "end_offset": 2915
           },
           "type": {
             "kind": "handle"
@@ -871,8 +1114,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "h",
-            "start_offset": 2128,
-            "end_offset": 2129
+            "start_offset": 3038,
+            "end_offset": 3039
           },
           "type": {
             "kind": "handle"
@@ -890,8 +1133,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "h",
-            "start_offset": 2229,
-            "end_offset": 2230
+            "start_offset": 3139,
+            "end_offset": 3140
           },
           "type": {
             "kind": "handle"
@@ -909,8 +1152,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p1",
-            "start_offset": 3255,
-            "end_offset": 3257
+            "start_offset": 4165,
+            "end_offset": 4167
           },
           "type": {
             "kind": "primitive"
@@ -922,8 +1165,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p2",
-            "start_offset": 3272,
-            "end_offset": 3274
+            "start_offset": 4182,
+            "end_offset": 4184
           },
           "type": {
             "kind": "primitive"
@@ -935,8 +1178,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p3",
-            "start_offset": 3289,
-            "end_offset": 3291
+            "start_offset": 4199,
+            "end_offset": 4201
           },
           "type": {
             "kind": "primitive"
@@ -948,8 +1191,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p4",
-            "start_offset": 3306,
-            "end_offset": 3308
+            "start_offset": 4216,
+            "end_offset": 4218
           },
           "type": {
             "kind": "primitive"
@@ -961,8 +1204,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p5",
-            "start_offset": 3323,
-            "end_offset": 3325
+            "start_offset": 4233,
+            "end_offset": 4235
           },
           "type": {
             "kind": "primitive"
@@ -974,8 +1217,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p6",
-            "start_offset": 3340,
-            "end_offset": 3342
+            "start_offset": 4250,
+            "end_offset": 4252
           },
           "type": {
             "kind": "primitive"
@@ -987,8 +1230,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p7",
-            "start_offset": 3357,
-            "end_offset": 3359
+            "start_offset": 4267,
+            "end_offset": 4269
           },
           "type": {
             "kind": "primitive"
@@ -1000,8 +1243,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p8",
-            "start_offset": 3374,
-            "end_offset": 3376
+            "start_offset": 4284,
+            "end_offset": 4286
           },
           "type": {
             "kind": "primitive"
@@ -1013,8 +1256,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p9",
-            "start_offset": 3391,
-            "end_offset": 3393
+            "start_offset": 4301,
+            "end_offset": 4303
           },
           "type": {
             "kind": "primitive"
@@ -1026,8 +1269,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p10",
-            "start_offset": 3408,
-            "end_offset": 3411
+            "start_offset": 4318,
+            "end_offset": 4321
           },
           "type": {
             "kind": "primitive"
@@ -1039,8 +1282,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p11",
-            "start_offset": 3426,
-            "end_offset": 3429
+            "start_offset": 4336,
+            "end_offset": 4339
           },
           "type": {
             "kind": "primitive"
@@ -1052,8 +1295,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p12",
-            "start_offset": 3444,
-            "end_offset": 3447
+            "start_offset": 4354,
+            "end_offset": 4357
           },
           "type": {
             "kind": "primitive"
@@ -1065,8 +1308,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p13",
-            "start_offset": 3462,
-            "end_offset": 3465
+            "start_offset": 4372,
+            "end_offset": 4375
           },
           "type": {
             "kind": "primitive"
@@ -1078,8 +1321,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p14",
-            "start_offset": 3480,
-            "end_offset": 3483
+            "start_offset": 4390,
+            "end_offset": 4393
           },
           "type": {
             "kind": "primitive"
@@ -1091,8 +1334,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "p15",
-            "start_offset": 3498,
-            "end_offset": 3501
+            "start_offset": 4408,
+            "end_offset": 4411
           },
           "type": {
             "kind": "primitive"
@@ -1110,8 +1353,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "u",
-            "start_offset": 3648,
-            "end_offset": 3649
+            "start_offset": 4558,
+            "end_offset": 4559
           },
           "type": {
             "kind": "identifier",
@@ -1121,8 +1364,8 @@
               "is_virtual": false,
               "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
               "data": "TheUnion",
-              "start_offset": 3650,
-              "end_offset": 3658
+              "start_offset": 4560,
+              "end_offset": 4568
             }
           }
         }
@@ -1138,8 +1381,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "u",
-            "start_offset": 3688,
-            "end_offset": 3689
+            "start_offset": 4598,
+            "end_offset": 4599
           },
           "type": {
             "kind": "identifier",
@@ -1149,8 +1392,8 @@
               "is_virtual": false,
               "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
               "data": "TheUnion",
-              "start_offset": 3690,
-              "end_offset": 3698
+              "start_offset": 4600,
+              "end_offset": 4608
             }
           }
         }
@@ -1163,8 +1406,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "ProtocolEnds",
-        "start_offset": 2408,
-        "end_offset": 2420
+        "start_offset": 3318,
+        "end_offset": 3330
       },
       "members": [
         {
@@ -1173,8 +1416,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "client",
-            "start_offset": 2445,
-            "end_offset": 2451
+            "start_offset": 3355,
+            "end_offset": 3361
           },
           "type": {
             "kind": "endpoint"
@@ -1186,8 +1429,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "server",
-            "start_offset": 2489,
-            "end_offset": 2495
+            "start_offset": 3399,
+            "end_offset": 3405
           },
           "type": {
             "kind": "endpoint"
@@ -1199,8 +1442,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "client_opt",
-            "start_offset": 2533,
-            "end_offset": 2543
+            "start_offset": 3443,
+            "end_offset": 3453
           },
           "type": {
             "kind": "endpoint"
@@ -1212,8 +1455,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "server_opt",
-            "start_offset": 2593,
-            "end_offset": 2603
+            "start_offset": 3503,
+            "end_offset": 3513
           },
           "type": {
             "kind": "endpoint"
@@ -1231,8 +1474,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "a",
-            "start_offset": 1629,
-            "end_offset": 1630
+            "start_offset": 2180,
+            "end_offset": 2181
           },
           "type": {
             "kind": "primitive"
@@ -1244,8 +1487,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "b",
-            "start_offset": 1646,
-            "end_offset": 1647
+            "start_offset": 2197,
+            "end_offset": 2198
           },
           "type": {
             "kind": "primitive"
@@ -1369,7 +1612,22 @@
     },
     {
       "is_anonymous": true,
+      "identifier": "test.protocols/WithErrorSyntax_ErrorAsEmptyFlexibleEnum_Response",
+      "members": []
+    },
+    {
+      "is_anonymous": true,
       "identifier": "test.protocols/WithErrorSyntax_ErrorAsEnum_Response",
+      "members": []
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocols/WithErrorSyntax_ErrorAsFlexibleEnum_Response",
+      "members": []
+    },
+    {
+      "is_anonymous": true,
+      "identifier": "test.protocols/WithErrorSyntax_ErrorAsGeneratedNameEnum_Response",
       "members": []
     },
     {
@@ -1387,8 +1645,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "h",
-            "start_offset": 975,
-            "end_offset": 976
+            "start_offset": 1315,
+            "end_offset": 1316
           },
           "type": {
             "kind": "handle"
@@ -1406,8 +1664,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "a",
-            "start_offset": 755,
-            "end_offset": 756
+            "start_offset": 834,
+            "end_offset": 835
           },
           "type": {
             "kind": "primitive"
@@ -1419,8 +1677,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "b",
-            "start_offset": 772,
-            "end_offset": 773
+            "start_offset": 851,
+            "end_offset": 852
           },
           "type": {
             "kind": "primitive"
@@ -1432,8 +1690,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "c",
-            "start_offset": 789,
-            "end_offset": 790
+            "start_offset": 868,
+            "end_offset": 869
           },
           "type": {
             "kind": "primitive"
@@ -1451,8 +1709,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "in",
-            "start_offset": 2736,
-            "end_offset": 2738
+            "start_offset": 3646,
+            "end_offset": 3648
           },
           "type": {
             "kind": "endpoint"
@@ -1470,8 +1728,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "out",
-            "start_offset": 2809,
-            "end_offset": 2812
+            "start_offset": 3719,
+            "end_offset": 3722
           },
           "type": {
             "kind": "endpoint"
@@ -1489,8 +1747,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "in",
-            "start_offset": 2914,
-            "end_offset": 2916
+            "start_offset": 3824,
+            "end_offset": 3826
           },
           "type": {
             "kind": "endpoint"
@@ -1508,8 +1766,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "out",
-            "start_offset": 2999,
-            "end_offset": 3002
+            "start_offset": 3909,
+            "end_offset": 3912
           },
           "type": {
             "kind": "endpoint"
@@ -1527,8 +1785,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "in",
-            "start_offset": 3102,
-            "end_offset": 3104
+            "start_offset": 4012,
+            "end_offset": 4014
           },
           "type": {
             "kind": "identifier",
@@ -1538,8 +1796,8 @@
               "is_virtual": false,
               "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
               "data": "ProtocolEnds",
-              "start_offset": 3105,
-              "end_offset": 3117
+              "start_offset": 4015,
+              "end_offset": 4027
             }
           }
         }
@@ -1555,8 +1813,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "out",
-            "start_offset": 3156,
-            "end_offset": 3159
+            "start_offset": 4066,
+            "end_offset": 4069
           },
           "type": {
             "kind": "identifier",
@@ -1566,8 +1824,8 @@
               "is_virtual": false,
               "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
               "data": "ProtocolEnds",
-              "start_offset": 3160,
-              "end_offset": 3172
+              "start_offset": 4070,
+              "end_offset": 4082
             }
           }
         }
@@ -1581,8 +1839,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "AnotherDiscoverableProtocol",
-        "start_offset": 1809,
-        "end_offset": 1836
+        "start_offset": 2360,
+        "end_offset": 2387
       },
       "methods": [],
       "composed_protocols": []
@@ -1593,8 +1851,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "ChannelProtocol",
-        "start_offset": 1051,
-        "end_offset": 1066
+        "start_offset": 1602,
+        "end_offset": 1617
       },
       "methods": [
         {
@@ -1603,8 +1861,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "MethodA",
-            "start_offset": 1080,
-            "end_offset": 1087
+            "start_offset": 1631,
+            "end_offset": 1638
           },
           "request_type": {
             "kind": "identifier",
@@ -1617,8 +1875,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "EventA",
-            "start_offset": 1153,
-            "end_offset": 1159
+            "start_offset": 1704,
+            "end_offset": 1710
           },
           "response_type": {
             "kind": "identifier",
@@ -1631,8 +1889,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "MethodB",
-            "start_offset": 1222,
-            "end_offset": 1229
+            "start_offset": 1773,
+            "end_offset": 1780
           },
           "request_type": {
             "kind": "identifier",
@@ -1649,8 +1907,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "TakeHandle",
-            "start_offset": 1334,
-            "end_offset": 1344
+            "start_offset": 1885,
+            "end_offset": 1895
           },
           "request_type": {
             "kind": "identifier",
@@ -1663,8 +1921,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "MutateSocket",
-            "start_offset": 1409,
-            "end_offset": 1421
+            "start_offset": 1960,
+            "end_offset": 1972
           },
           "request_type": {
             "kind": "identifier",
@@ -1684,8 +1942,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "DiscoverableProtocol",
-        "start_offset": 1697,
-        "end_offset": 1717
+        "start_offset": 2248,
+        "end_offset": 2268
       },
       "methods": [
         {
@@ -1694,8 +1952,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "Method",
-            "start_offset": 1731,
-            "end_offset": 1737
+            "start_offset": 2282,
+            "end_offset": 2288
           }
         }
       ],
@@ -1707,8 +1965,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "HandleRightsProtocol",
-        "start_offset": 1927,
-        "end_offset": 1947
+        "start_offset": 2837,
+        "end_offset": 2857
       },
       "methods": [
         {
@@ -1717,8 +1975,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "NoResponseMethod",
-            "start_offset": 1961,
-            "end_offset": 1977
+            "start_offset": 2871,
+            "end_offset": 2887
           },
           "request_type": {
             "kind": "identifier",
@@ -1731,8 +1989,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "ResponseMethod",
-            "start_offset": 2087,
-            "end_offset": 2101
+            "start_offset": 2997,
+            "end_offset": 3011
           },
           "request_type": {
             "kind": "identifier",
@@ -1749,8 +2007,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "AnEvent",
-            "start_offset": 2293,
-            "end_offset": 2300
+            "start_offset": 3203,
+            "end_offset": 3210
           },
           "response_type": {
             "kind": "identifier",
@@ -1766,8 +2024,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "ManyParameters",
-        "start_offset": 3202,
-        "end_offset": 3216
+        "start_offset": 4112,
+        "end_offset": 4126
       },
       "methods": [
         {
@@ -1776,8 +2034,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "Fifteen",
-            "start_offset": 3230,
-            "end_offset": 3237
+            "start_offset": 4140,
+            "end_offset": 4147
           },
           "request_type": {
             "kind": "identifier",
@@ -1793,8 +2051,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "MethodWithUnion",
-        "start_offset": 3590,
-        "end_offset": 3605
+        "start_offset": 4500,
+        "end_offset": 4515
       },
       "methods": [
         {
@@ -1803,8 +2061,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "UnionMethod",
-            "start_offset": 3619,
-            "end_offset": 3630
+            "start_offset": 4529,
+            "end_offset": 4540
           },
           "request_type": {
             "kind": "identifier",
@@ -1819,13 +2077,37 @@
       "composed_protocols": []
     },
     {
+      "identifier": "test.protocols/PlatformClient",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "data": "PlatformClient",
+        "start_offset": 2511,
+        "end_offset": 2525
+      },
+      "methods": [],
+      "composed_protocols": []
+    },
+    {
       "identifier": "test.protocols/PlatformServer",
       "location": {
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "PlatformServer",
-        "start_offset": 1891,
-        "end_offset": 1905
+        "start_offset": 2442,
+        "end_offset": 2456
+      },
+      "methods": [],
+      "composed_protocols": []
+    },
+    {
+      "identifier": "test.protocols/PlatformServerAndExternalClient",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "data": "PlatformServerAndExternalClient",
+        "start_offset": 2608,
+        "end_offset": 2639
       },
       "methods": [],
       "composed_protocols": []
@@ -1836,8 +2118,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "SyscallProtocol",
-        "start_offset": 1575,
-        "end_offset": 1590
+        "start_offset": 2126,
+        "end_offset": 2141
       },
       "methods": [
         {
@@ -1846,8 +2128,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "MethodC",
-            "start_offset": 1604,
-            "end_offset": 1611
+            "start_offset": 2155,
+            "end_offset": 2162
           },
           "request_type": {
             "kind": "identifier",
@@ -1980,8 +2262,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "WithErrorSyntax",
-        "start_offset": 686,
-        "end_offset": 701
+        "start_offset": 765,
+        "end_offset": 780
       },
       "methods": [
         {
@@ -1990,8 +2272,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "ResponseAsStruct",
-            "start_offset": 715,
-            "end_offset": 731
+            "start_offset": 794,
+            "end_offset": 810
           },
           "response_type": {
             "kind": "identifier",
@@ -2004,8 +2286,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "ErrorAsPrimitive",
-            "start_offset": 830,
-            "end_offset": 846
+            "start_offset": 909,
+            "end_offset": 925
           },
           "response_type": {
             "kind": "identifier",
@@ -2018,8 +2300,50 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "ErrorAsEnum",
-            "start_offset": 880,
-            "end_offset": 891
+            "start_offset": 959,
+            "end_offset": 970
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "ErrorAsFlexibleEnum",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ErrorAsFlexibleEnum",
+            "start_offset": 1007,
+            "end_offset": 1026
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "ErrorAsEmptyFlexibleEnum",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ErrorAsEmptyFlexibleEnum",
+            "start_offset": 1071,
+            "end_offset": 1095
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "ErrorAsGeneratedNameEnum",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ErrorAsGeneratedNameEnum",
+            "start_offset": 1139,
+            "end_offset": 1163
           },
           "response_type": {
             "kind": "identifier",
@@ -2032,8 +2356,36 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "HandleInResult",
-            "start_offset": 928,
-            "end_offset": 942
+            "start_offset": 1268,
+            "end_offset": 1282
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "ResourceTableInResult",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ResourceTableInResult",
+            "start_offset": 1360,
+            "end_offset": 1381
+          },
+          "response_type": {
+            "kind": "identifier",
+            "is_anonymous": true
+          }
+        },
+        {
+          "identifier": "ResourceUnionInResult",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ResourceUnionInResult",
+            "start_offset": 1461,
+            "end_offset": 1482
           },
           "response_type": {
             "kind": "identifier",
@@ -2049,8 +2401,8 @@
         "is_virtual": false,
         "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
         "data": "WithProtocolEnds",
-        "start_offset": 2669,
-        "end_offset": 2685
+        "start_offset": 3579,
+        "end_offset": 3595
       },
       "methods": [
         {
@@ -2059,8 +2411,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "ClientEnds",
-            "start_offset": 2699,
-            "end_offset": 2709
+            "start_offset": 3609,
+            "end_offset": 3619
           },
           "request_type": {
             "kind": "identifier",
@@ -2077,8 +2429,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "ServerEnds",
-            "start_offset": 2877,
-            "end_offset": 2887
+            "start_offset": 3787,
+            "end_offset": 3797
           },
           "request_type": {
             "kind": "identifier",
@@ -2095,8 +2447,8 @@
             "is_virtual": false,
             "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
             "data": "StructContainingEnds",
-            "start_offset": 3055,
-            "end_offset": 3075
+            "start_offset": 3965,
+            "end_offset": 3985
           },
           "request_type": {
             "kind": "identifier",
@@ -2105,6 +2457,39 @@
           "response_type": {
             "kind": "identifier",
             "is_anonymous": true
+          }
+        }
+      ],
+      "composed_protocols": []
+    },
+    {
+      "identifier": "test.protocols/WithSelector",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+        "data": "WithSelector",
+        "start_offset": 2661,
+        "end_offset": 2673
+      },
+      "methods": [
+        {
+          "identifier": "FullSelector",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "FullSelector",
+            "start_offset": 2746,
+            "end_offset": 2758
+          }
+        },
+        {
+          "identifier": "ShortSelector",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/protocols.test.fidl",
+            "data": "ShortSelector",
+            "start_offset": 2800,
+            "end_offset": 2813
           }
         }
       ],

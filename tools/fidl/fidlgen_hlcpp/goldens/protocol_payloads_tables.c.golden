@@ -4,9 +4,9 @@
 
 #include <lib/fidl/internal.h>
 
+const struct FidlCodedStruct test_protocolpayloads_LocalStructPayloadTable;
 const struct FidlCodedStruct test_protocolpayloads_MainProtocol_TwoWayAnonWithError_ResponseTable;
 extern const struct FidlCodedStruct test_protocolpayloads_imported_ImportStructPayloadTable;
-const struct FidlCodedStruct test_protocolpayloads_LocalStructPayloadTable;
 
 const struct FidlCodedStruct test_protocolpayloads_LocalStructPayloadTable = {
     .tag = kFidlTypeStruct,
@@ -69,6 +69,29 @@ const struct FidlCodedStruct test_protocolpayloads_MainProtocol_TwoWayAnonWithEr
     .size_v2 = 8,
     .elements = NULL,
     .element_count = 0,
+};
+
+static const struct FidlUnionField Fields62test_protocolpayloads_MainProtocol_TwoWayAliasWithError_Result[] = {
+    {.type = (const fidl_type_t*)&test_protocolpayloads_LocalStructPayloadTable},
+    {.type = (const fidl_type_t*)&fidl_internal_kUint32Table},
+};
+const struct FidlCodedUnion test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocolpayloads/MainProtocol_TwoWayAliasWithError_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nonnullable,
+    .fields = Fields62test_protocolpayloads_MainProtocol_TwoWayAliasWithError_Result,
+    .field_count = 2,
+};
+const struct FidlCodedUnion test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultNullableRefTable = {
+    .tag = kFidlTypeUnion,
+    .name = "test.protocolpayloads/MainProtocol_TwoWayAliasWithError_Result",
+    .strictness = kFidlStrictness_Strict,
+    .is_resource = kFidlIsResource_NotResource,
+    .nullable = kFidlNullability_Nullable,
+    .fields = Fields62test_protocolpayloads_MainProtocol_TwoWayAliasWithError_Result,
+    .field_count = 2,
 };
 
 static const struct FidlUnionField Fields61test_protocolpayloads_MainProtocol_TwoWayAnonWithError_Result[] = {

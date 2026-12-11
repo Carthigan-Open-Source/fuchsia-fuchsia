@@ -250,6 +250,210 @@ void MainProtocol_TwoWayLocalWithError_Result::EnsureStorageInitialized(::fidl_u
   }
 }
 
+extern "C" const fidl_type_t test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable;
+const fidl_type_t* MainProtocol_TwoWayAliasWithError_Result::FidlType = &test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable;
+
+::std::unique_ptr<MainProtocol_TwoWayAliasWithError_Result> MainProtocol_TwoWayAliasWithError_Result::New() { return ::std::make_unique<MainProtocol_TwoWayAliasWithError_Result>(); }
+
+MainProtocol_TwoWayAliasWithError_Result::MainProtocol_TwoWayAliasWithError_Result() {}
+
+MainProtocol_TwoWayAliasWithError_Result::~MainProtocol_TwoWayAliasWithError_Result() {
+  Destroy();
+}
+
+MainProtocol_TwoWayAliasWithError_Result::MainProtocol_TwoWayAliasWithError_Result(MainProtocol_TwoWayAliasWithError_Result&& other) : tag_(other.tag_) {
+  switch (tag_) {
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse:
+      new (&response_)::test::protocolpayloads::LocalStructPayload();
+      response_ = std::move(other.response_);
+      break;
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr:
+      err_ = std::move(other.err_);
+      break;
+    case static_cast<fidl_union_tag_t>(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::Invalid):
+      break;
+  }
+}
+
+MainProtocol_TwoWayAliasWithError_Result& MainProtocol_TwoWayAliasWithError_Result::operator=(MainProtocol_TwoWayAliasWithError_Result&& other) {
+  if (this != &other) {
+    Destroy();
+    tag_ = other.tag_;
+    switch (tag_) {
+      case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse:
+        new (&response_)::test::protocolpayloads::LocalStructPayload();
+        response_ = std::move(other.response_);
+        break;
+      case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr:
+        err_ = std::move(other.err_);
+        break;
+      case static_cast<fidl_union_tag_t>(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::Invalid):
+        break;
+    }
+  }
+  return *this;
+}
+
+MainProtocol_TwoWayAliasWithError_Result MainProtocol_TwoWayAliasWithError_Result::WithResponse(::test::protocolpayloads::LocalStructPayload&& val) {
+  MainProtocol_TwoWayAliasWithError_Result result;
+  result.set_response(std::move(val));
+  return result;
+}
+MainProtocol_TwoWayAliasWithError_Result MainProtocol_TwoWayAliasWithError_Result::WithErr(uint32_t&& val) {
+  MainProtocol_TwoWayAliasWithError_Result result;
+  result.set_err(std::move(val));
+  return result;
+}
+
+void MainProtocol_TwoWayAliasWithError_Result::Encode(::fidl::Encoder* encoder, size_t offset,
+                                                      std::optional<::fidl::HandleInformation> maybe_handle_info) {
+  const size_t length_before = encoder->CurrentLength();
+  const size_t handles_before = encoder->CurrentHandleCount();
+
+  switch (Which()) {
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse: {
+      if (::fidl::EncodingInlineSize<::test::protocolpayloads::LocalStructPayload>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &response_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &response_,
+          encoder->Alloc(::fidl::EncodingInlineSize<::test::protocolpayloads::LocalStructPayload, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr: {
+      if (::fidl::EncodingInlineSize<uint32_t>(encoder) <= FIDL_ENVELOPE_INLINING_SIZE_THRESHOLD) {
+        ::fidl::Encode(encoder, &err_, offset + offsetof(fidl_union_t, envelope));
+
+        fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+        _union->tag = tag_;
+        _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+        _union->envelope.flags = FIDL_ENVELOPE_FLAGS_INLINING_MASK;
+        break;
+      }
+
+      ::fidl::Encode(
+          encoder,
+          &err_,
+          encoder->Alloc(::fidl::EncodingInlineSize<uint32_t, ::fidl::Encoder>(encoder)));
+
+      fidl_union_t* _union = encoder->GetPtr<fidl_union_t>(offset);
+      _union->tag = tag_;
+      _union->envelope.num_bytes = static_cast<uint32_t>(encoder->CurrentLength() - length_before);
+      _union->envelope.num_handles = static_cast<uint16_t>(encoder->CurrentHandleCount() - handles_before);
+      _union->envelope.flags = 0;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void MainProtocol_TwoWayAliasWithError_Result::Decode(::fidl::Decoder* _decoder, MainProtocol_TwoWayAliasWithError_Result* value, size_t offset) {
+  fidl_union_t* _union = _decoder->GetPtr<fidl_union_t>(offset);
+
+  if (_union->envelope.num_bytes == 0 &&
+      _union->envelope.num_handles == 0 &&
+      _union->envelope.flags == 0) {
+    value->EnsureStorageInitialized(static_cast<fidl_union_tag_t>(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::Invalid));
+    return;
+  }
+
+  value->EnsureStorageInitialized(_union->tag);
+
+  size_t value_offset = _decoder->EnvelopeValueOffset(&_union->envelope);
+
+  switch (value->tag_) {
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse: {
+      value->response_.~decltype(value->response_)();
+      new (&value->response_)::test::protocolpayloads::LocalStructPayload();
+      ::fidl::Decode(_decoder, &value->response_, value_offset);
+      break;
+    }
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr: {
+      ::fidl::Decode(_decoder, &value->err_, value_offset);
+      break;
+    }
+    default: {
+      break;
+    }
+  }
+}
+
+zx_status_t MainProtocol_TwoWayAliasWithError_Result::Clone(MainProtocol_TwoWayAliasWithError_Result* result) const {
+  result->Destroy();
+  result->tag_ = tag_;
+  switch (tag_) {
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::Invalid:
+      return ZX_OK;
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse:
+      new (&result->response_)::test::protocolpayloads::LocalStructPayload();
+      return ::fidl::Clone(response_, &result->response_);
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr:
+      return ::fidl::Clone(err_, &result->err_);
+    default:
+      return ZX_OK;
+  }
+}
+
+MainProtocol_TwoWayAliasWithError_Result& MainProtocol_TwoWayAliasWithError_Result::set_response(::test::protocolpayloads::LocalStructPayload value) {
+  EnsureStorageInitialized(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse);
+  response_ = std::move(value);
+  return *this;
+}
+
+MainProtocol_TwoWayAliasWithError_Result& MainProtocol_TwoWayAliasWithError_Result::set_err(uint32_t value) {
+  EnsureStorageInitialized(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr);
+  err_ = std::move(value);
+  return *this;
+}
+
+void MainProtocol_TwoWayAliasWithError_Result::Destroy() {
+  switch (tag_) {
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse:
+      response_.~decltype(response_)();
+      break;
+    case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr:
+      break;
+
+    default:
+      break;
+  }
+  tag_ = static_cast<fidl_union_tag_t>(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::Invalid);
+}
+
+void MainProtocol_TwoWayAliasWithError_Result::EnsureStorageInitialized(::fidl_union_tag_t tag) {
+  if (tag_ != tag) {
+    Destroy();
+    tag_ = tag;
+    switch (tag_) {
+      case static_cast<fidl_union_tag_t>(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::Invalid):
+        break;
+      case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse:
+        new (&response_)::test::protocolpayloads::LocalStructPayload();
+        break;
+      case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr:
+        new (&err_) uint32_t();
+        break;
+      default:
+        break;
+    }
+  }
+}
+
 extern "C" const fidl_type_t test_protocolpayloads_MainProtocolOneWayAnonRequestTable;
 const fidl_type_t* MainProtocolOneWayAnonRequest::FidlType = &test_protocolpayloads_MainProtocolOneWayAnonRequestTable;
 
@@ -877,6 +1081,8 @@ __LOCAL extern "C" const fidl_type_t test_protocolpayloads_LocalStructPayloadTab
 
 __LOCAL extern "C" const fidl_type_t test_protocolpayloads_MainProtocol_TwoWayLocalWithError_ResultTable;
 
+__LOCAL extern "C" const fidl_type_t test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable;
+
 __LOCAL extern "C" const fidl_type_t test_protocolpayloads_MainProtocol_TwoWayImportWithError_ResultTable;
 
 __LOCAL extern "C" const fidl_type_t test_protocolpayloads_MainProtocolOneWayAnonRequestTable;
@@ -923,6 +1129,11 @@ const fidl_type_t* ::test::protocolpayloads::MainProtocol_RequestDecoder::GetTyp
       return &::test::protocolpayloads::_internal::test_protocolpayloads_LocalStructPayloadTable;
       ;
     case ::test::protocolpayloads::internal::kMainProtocol_TwoWayLocalWithError_Ordinal:
+      *out_is_known = true;
+      *out_needs_response = true;
+      return &::test::protocolpayloads::_internal::test_protocolpayloads_LocalStructPayloadTable;
+      ;
+    case ::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_Ordinal:
       *out_is_known = true;
       *out_needs_response = true;
       return &::test::protocolpayloads::_internal::test_protocolpayloads_LocalStructPayloadTable;
@@ -976,6 +1187,9 @@ const fidl_type_t* MainProtocol_ResponseDecoder::GetType(uint64_t ordinal) {
       ;
     case ::test::protocolpayloads::internal::kMainProtocol_TwoWayLocalWithError_Ordinal:
       return &::test::protocolpayloads::_internal::test_protocolpayloads_MainProtocol_TwoWayLocalWithError_ResultTable;
+      ;
+    case ::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_Ordinal:
+      return &::test::protocolpayloads::_internal::test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable;
       ;
     case ::test::protocolpayloads::internal::kMainProtocol_OnLocal_Ordinal:
       return &::test::protocolpayloads::_internal::test_protocolpayloads_LocalStructPayloadTable;
@@ -1179,6 +1393,27 @@ void MainProtocol_Proxy::TwoWayLocalWithError(uint32_t a, uint32_t b, TwoWayLoca
   const fidl_type_t* req_type = &::test::protocolpayloads::_internal::test_protocolpayloads_LocalStructPayloadTable;
   controller_->Send(req_type, ::test::protocolpayloads::MainProtocol_RequestEncoder::TwoWayLocalWithError(&_encoder, &a, &b), MainProtocol_TwoWayLocalWithError_ResponseHandler(std::move(callback)));
 }
+namespace {
+
+::std::unique_ptr<::fidl::internal::SingleUseMessageHandler>
+MainProtocol_TwoWayAliasWithError_ResponseHandler(MainProtocol::TwoWayAliasWithErrorCallback&& callback) {
+  ZX_DEBUG_ASSERT_MSG(callback,
+                      "Callback must not be empty for MainProtocol::TwoWayAliasWithError\n");
+  return ::std::make_unique<::fidl::internal::SingleUseMessageHandler>(
+      [callback_ = std::move(callback)](::fidl::HLCPPIncomingMessage&& message) {
+        ::fidl::Decoder decoder(std::move(message));
+        callback_(::fidl::DecodeAs<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result>(&decoder, 0 + sizeof(fidl_message_header_t)));
+        return ZX_OK;
+      },
+      &::test::protocolpayloads::_internal::test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable);
+}
+
+}  // namespace
+void MainProtocol_Proxy::TwoWayAliasWithError(uint32_t a, uint32_t b, TwoWayAliasWithErrorCallback callback) {
+  ::fidl::MessageEncoder _encoder(::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_DynamicFlags);
+  const fidl_type_t* req_type = &::test::protocolpayloads::_internal::test_protocolpayloads_LocalStructPayloadTable;
+  controller_->Send(req_type, ::test::protocolpayloads::MainProtocol_RequestEncoder::TwoWayAliasWithError(&_encoder, &a, &b), MainProtocol_TwoWayAliasWithError_ResponseHandler(std::move(callback)));
+}
 void MainProtocol_Proxy::OneWayImport(int32_t a) {
   ::fidl::MessageEncoder _encoder(::test::protocolpayloads::internal::kMainProtocol_OneWayImport_Ordinal, ::test::protocolpayloads::internal::kMainProtocol_OneWayImport_DynamicFlags);
   const fidl_type_t* req_type = &::test::protocolpayloads::_internal::test_protocolpayloads_imported_ImportStructPayloadTable;
@@ -1342,6 +1577,21 @@ class MainProtocol_TwoWayLocalWithError_Responder final {
   ::fidl::internal::PendingResponse response_;
 };
 
+class MainProtocol_TwoWayAliasWithError_Responder final {
+ public:
+  MainProtocol_TwoWayAliasWithError_Responder(::fidl::internal::PendingResponse response)
+      : response_(std::move(response)) {}
+
+  void operator()(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result MainProtocol_TwoWayAliasWithError_Result) {
+    ::fidl::MessageEncoder _encoder(::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_DynamicFlags);
+    const fidl_type_t* resp_type = &::test::protocolpayloads::_internal::test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable;
+    response_.Send(resp_type, ::test::protocolpayloads::MainProtocol_ResponseEncoder::TwoWayAliasWithError(&_encoder, &MainProtocol_TwoWayAliasWithError_Result));
+  }
+
+ private:
+  ::fidl::internal::PendingResponse response_;
+};
+
 class MainProtocol_TwoWayImport_Responder final {
  public:
   MainProtocol_TwoWayImport_Responder(::fidl::internal::PendingResponse response)
@@ -1466,6 +1716,11 @@ zx_status_t MainProtocol_Stub::Dispatch_(
     case ::test::protocolpayloads::internal::kMainProtocol_TwoWayLocalWithError_Ordinal: {
       ::fidl::Decoder decoder(std::move(message));
       impl_->TwoWayLocalWithError(::fidl::DecodeAs<uint32_t>(&decoder, 0 + sizeof(fidl_message_header_t)), ::fidl::DecodeAs<uint32_t>(&decoder, 4 + sizeof(fidl_message_header_t)), MainProtocol_TwoWayLocalWithError_Responder(std::move(response)));
+      break;
+    }
+    case ::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_Ordinal: {
+      ::fidl::Decoder decoder(std::move(message));
+      impl_->TwoWayAliasWithError(::fidl::DecodeAs<uint32_t>(&decoder, 0 + sizeof(fidl_message_header_t)), ::fidl::DecodeAs<uint32_t>(&decoder, 4 + sizeof(fidl_message_header_t)), MainProtocol_TwoWayAliasWithError_Responder(std::move(response)));
       break;
     }
     case ::test::protocolpayloads::internal::kMainProtocol_OneWayImport_Ordinal: {
@@ -1598,6 +1853,20 @@ zx_status_t MainProtocol_SyncProxy::TwoWayLocalWithError(uint32_t a, uint32_t b,
     return status_;
   ::fidl::Decoder decoder_(std::move(response_));
   *out_MainProtocol_TwoWayLocalWithError_Result = ::fidl::DecodeAs<::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
+  return ZX_OK;
+}
+
+zx_status_t MainProtocol_SyncProxy::TwoWayAliasWithError(uint32_t a, uint32_t b, ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result* out_MainProtocol_TwoWayAliasWithError_Result) {
+  ::fidl::MessageEncoder _encoder(::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_Ordinal, ::test::protocolpayloads::internal::kMainProtocol_TwoWayAliasWithError_DynamicFlags);
+  ::fidl::IncomingMessageBuffer buffer_;
+  ::fidl::HLCPPIncomingMessage response_ = buffer_.CreateEmptyIncomingMessage();
+  const fidl_type_t* req_type = &::test::protocolpayloads::_internal::test_protocolpayloads_LocalStructPayloadTable;
+  const fidl_type_t* resp_type = &::test::protocolpayloads::_internal::test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable;
+  zx_status_t status_ = proxy_.Call(req_type, resp_type, ::test::protocolpayloads::MainProtocol_RequestEncoder::TwoWayAliasWithError(&_encoder, &a, &b), &response_);
+  if (status_ != ZX_OK)
+    return status_;
+  ::fidl::Decoder decoder_(std::move(response_));
+  *out_MainProtocol_TwoWayAliasWithError_Result = ::fidl::DecodeAs<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result>(&decoder_, 0 + sizeof(fidl_message_header_t));
   return ZX_OK;
 }
 

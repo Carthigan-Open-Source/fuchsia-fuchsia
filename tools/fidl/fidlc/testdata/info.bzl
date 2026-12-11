@@ -65,6 +65,18 @@ _RAW_FIDL_TESTDATA_INFO = [
         ],
     },
     {
+        "name": "arbitrary_error_types",
+        "target": "//tools/fidl/fidlc/testdata:test.arbitraryerrortypes",
+        "build_denylist": [
+            # HLCPP tries to copy move-only union error types into std::variant.
+            "fidlgen_hlcpp",
+        ],
+        "host_build_denylist": [
+            # TODO(https://fxbug.dev/42140981): Add ifdefs so that protocols compile on host.
+            "fidlgen_cpp",
+        ],
+    },
+    {
         "name": "arrays",
         "target": "//tools/fidl/fidlc/testdata:test.arrays",
     },
@@ -194,6 +206,10 @@ _RAW_FIDL_TESTDATA_INFO = [
     {
         "name": "error_syntax",
         "target": "//tools/fidl/fidlc/testdata/error_syntax:test.errorsyntax",
+        "denylist": [
+            # fidlgen_syzkaller panics on cross-library error enums.
+            "fidlgen_syzkaller",
+        ],
     },
     {
         "name": "escaping",

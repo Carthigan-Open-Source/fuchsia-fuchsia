@@ -41,6 +41,10 @@ struct fidl::ostream::Formatter<::test_protocols::ErrorEnum> {
   static std::ostream& Format(std::ostream& os, const ::test_protocols::ErrorEnum& value);
 };
 template <>
+struct fidl::ostream::Formatter<::test_protocols::FlexibleErrorEnum> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::FlexibleErrorEnum& value);
+};
+template <>
 struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResponseAsStructResponse> {
   static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResponseAsStructResponse& value);
 };
@@ -64,6 +68,38 @@ template <>
 struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEnumResult> {
   static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEnumResult& value);
 };
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_protocols::CustomErrorEnum> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::CustomErrorEnum& value);
+};
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult& value);
+};
 #if __FIDL_SUPPORT_HANDLES
 
 template <>
@@ -74,6 +110,26 @@ struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxHandleInResultR
 template <>
 struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxHandleInResultResult> {
   static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxHandleInResultResult& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceTableInResultResponse> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceTableInResultResponse& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceTableInResultResult> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceTableInResultResult& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceUnionInResultResponse> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::test_protocols::WithErrorSyntaxResourceUnionInResultResult> {
+  static std::ostream& Format(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceUnionInResultResult& value);
 };
 
 #endif  // __FIDL_SUPPORT_HANDLES
@@ -209,6 +265,8 @@ std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithAndWithou
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::ErrorEnum& value);
 
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::FlexibleErrorEnum& value);
+
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResponseAsStructResponse& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResponseAsStructResult& value);
@@ -221,11 +279,35 @@ std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSynt
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEnumResult& value);
 
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResponse& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsFlexibleEnumResult& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResponse& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResponse& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::CustomErrorEnum& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxErrorAsGeneratedNameEnumResult& value);
+
 #if __FIDL_SUPPORT_HANDLES
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxHandleInResultResponse& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxHandleInResultResult& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceTableInResultResponse& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceTableInResultResult& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceUnionInResultResponse& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_protocols::WithErrorSyntaxResourceUnionInResultResult& value);
 
 #endif  // __FIDL_SUPPORT_HANDLES
 
@@ -342,6 +424,33 @@ struct fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::PlatformServ
   static std::ostream& Format(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformServer>& value);
 };
 template <>
+struct fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::PlatformClient>> {
+  static std::ostream& Format(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformClient>& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::PlatformClient>> {
+  static std::ostream& Format(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformClient>& value);
+};
+template <>
+struct fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>> {
+  static std::ostream& Format(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>> {
+  static std::ostream& Format(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>& value);
+};
+template <>
+struct fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::WithSelector>> {
+  static std::ostream& Format(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::WithSelector>& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::fidl::ServerEnd<::test_protocols::WithSelector>> {
+  static std::ostream& Format(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::WithSelector>& value);
+};
+template <>
 struct fidl::ostream::Formatter<::fidl::ClientEnd<::test_protocols::HandleRightsProtocol>> {
   static std::ostream& Format(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::HandleRightsProtocol>& value);
 };
@@ -396,6 +505,15 @@ std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protoc
 std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformServer>& value);
 
 std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformServer>& value);
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformClient>& value);
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformClient>& value);
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::PlatformServerAndExternalClient>& value);
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient>& value);
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::WithSelector>& value);
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::WithSelector>& value);
 std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_protocols::HandleRightsProtocol>& value);
 
 std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_protocols::HandleRightsProtocol>& value);

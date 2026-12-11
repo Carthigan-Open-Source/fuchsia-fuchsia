@@ -1575,6 +1575,42 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
       static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEnum>, body) == sizeof(fidl_message_header_t));
 
   [[maybe_unused]]
+  constexpr uint64_t kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal = 1614733448227738611lu;
+
+  [[maybe_unused]]
+  constexpr ::fidl::MessageDynamicFlags kWithErrorSyntax_ErrorAsFlexibleEnum_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+      static_assert(sizeof(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>)
+          == ::fidl::TypeTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>>::kPrimarySize);
+      static_assert(sizeof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>)
+          == ::fidl::TypeTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>>::kPrimarySize);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, header) == 0);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, body) == sizeof(fidl_message_header_t));
+
+  [[maybe_unused]]
+  constexpr uint64_t kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal = 4503698643888014248lu;
+
+  [[maybe_unused]]
+  constexpr ::fidl::MessageDynamicFlags kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+      static_assert(sizeof(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>)
+          == ::fidl::TypeTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>>::kPrimarySize);
+      static_assert(sizeof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>)
+          == ::fidl::TypeTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>>::kPrimarySize);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, header) == 0);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, body) == sizeof(fidl_message_header_t));
+
+  [[maybe_unused]]
+  constexpr uint64_t kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal = 3991930318893888631lu;
+
+  [[maybe_unused]]
+  constexpr ::fidl::MessageDynamicFlags kWithErrorSyntax_ErrorAsGeneratedNameEnum_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+      static_assert(sizeof(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>)
+          == ::fidl::TypeTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>>::kPrimarySize);
+      static_assert(sizeof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>)
+          == ::fidl::TypeTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>>::kPrimarySize);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, header) == 0);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, body) == sizeof(fidl_message_header_t));
+
+  [[maybe_unused]]
   constexpr uint64_t kWithErrorSyntax_HandleInResult_Ordinal = 1371676333068455103lu;
 
   [[maybe_unused]]
@@ -1584,7 +1620,31 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
       static_assert(sizeof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::HandleInResult>)
           == ::fidl::TypeTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::HandleInResult>>::kPrimarySize);
       static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::HandleInResult>, header) == 0);
-      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::HandleInResult>, body) == sizeof(fidl_message_header_t));}  // namespace test_protocols
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::HandleInResult>, body) == sizeof(fidl_message_header_t));
+
+  [[maybe_unused]]
+  constexpr uint64_t kWithErrorSyntax_ResourceTableInResult_Ordinal = 8284949443789915839lu;
+
+  [[maybe_unused]]
+  constexpr ::fidl::MessageDynamicFlags kWithErrorSyntax_ResourceTableInResult_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+      static_assert(sizeof(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>)
+          == ::fidl::TypeTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>>::kPrimarySize);
+      static_assert(sizeof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>)
+          == ::fidl::TypeTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>>::kPrimarySize);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, header) == 0);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, body) == sizeof(fidl_message_header_t));
+
+  [[maybe_unused]]
+  constexpr uint64_t kWithErrorSyntax_ResourceUnionInResult_Ordinal = 4330480833517519014lu;
+
+  [[maybe_unused]]
+  constexpr ::fidl::MessageDynamicFlags kWithErrorSyntax_ResourceUnionInResult_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+      static_assert(sizeof(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>)
+          == ::fidl::TypeTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>>::kPrimarySize);
+      static_assert(sizeof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>)
+          == ::fidl::TypeTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>>::kPrimarySize);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, header) == 0);
+      static_assert(offsetof(::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, body) == sizeof(fidl_message_header_t));}  // namespace test_protocols
 
 ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResponseAsStruct>::WireResult(
     ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client,
@@ -1790,6 +1850,210 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
 
   ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsEnum>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsEnum>(result) {}
 
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireResult(
+    ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client,
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>* request
+) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+    ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>> handle_storage;
+    ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(
+        outgoing.Call(client.handle(), handle_storage.view(bytes_.view()), fidl::CallOptions{})
+    );
+    SetStatus(::fidl::internal::StatusFromResult(decoded));
+      if (ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+}
+
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(result) {}
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireUnownedResult(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>* request) {
+      constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>();
+      ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+      if (!allocation.is_ok()) {
+        SetStatus(allocation.error_value());
+        return;
+      }
+      uint8_t* buffer = allocation->data;constexpr uint32_t request_byte_capacity = ::fidl::MaxSizeInChannel<
+            ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::MessageDirection::kSending>();
+        uint8_t* request_bytes = buffer;
+        static_assert(buffer_size > request_byte_capacity);
+        uint32_t response_byte_capacity = buffer_size - request_byte_capacity;
+        uint8_t* response_bytes = &buffer[request_byte_capacity];
+
+      ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>> request_message(
+          request_bytes, request_byte_capacity, request);
+      auto& outgoing = request_message.GetOutgoingMessage();
+        ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>> handle_storage;
+        ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(
+            outgoing.Call(
+                client_end.handle(),
+                handle_storage.view(fidl::BufferSpan(response_bytes, response_byte_capacity))
+            )
+        );
+        SetStatus(::fidl::internal::StatusFromResult(decoded));
+          if (ok()) {
+            decoded_ = std::move(decoded.value());
+            ExtractValueFromDecoded(decoded_.pointer());
+          }
+    }
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireUnownedResult(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>* response)
+        : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(fidl::Status::Ok()), decoded_(response) {
+      ExtractValueFromDecoded(decoded_.pointer());
+    }
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireUnownedResult(
+        ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>>>&& decoded,
+        ::fidl::internal::MessageStorageViewBase* storage_view
+    ) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(::fidl::internal::StatusFromResult(decoded)) {
+      if (decoded.is_ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+    }
+
+  ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(result) {}
+
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireResult(
+    ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client,
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>* request
+) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+    ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>> handle_storage;
+    ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(
+        outgoing.Call(client.handle(), handle_storage.view(bytes_.view()), fidl::CallOptions{})
+    );
+    SetStatus(::fidl::internal::StatusFromResult(decoded));
+      if (ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+}
+
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(result) {}
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireUnownedResult(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>* request) {
+      constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>();
+      ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+      if (!allocation.is_ok()) {
+        SetStatus(allocation.error_value());
+        return;
+      }
+      uint8_t* buffer = allocation->data;constexpr uint32_t request_byte_capacity = ::fidl::MaxSizeInChannel<
+            ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::MessageDirection::kSending>();
+        uint8_t* request_bytes = buffer;
+        static_assert(buffer_size > request_byte_capacity);
+        uint32_t response_byte_capacity = buffer_size - request_byte_capacity;
+        uint8_t* response_bytes = &buffer[request_byte_capacity];
+
+      ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>> request_message(
+          request_bytes, request_byte_capacity, request);
+      auto& outgoing = request_message.GetOutgoingMessage();
+        ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>> handle_storage;
+        ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(
+            outgoing.Call(
+                client_end.handle(),
+                handle_storage.view(fidl::BufferSpan(response_bytes, response_byte_capacity))
+            )
+        );
+        SetStatus(::fidl::internal::StatusFromResult(decoded));
+          if (ok()) {
+            decoded_ = std::move(decoded.value());
+            ExtractValueFromDecoded(decoded_.pointer());
+          }
+    }
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireUnownedResult(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>* response)
+        : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(fidl::Status::Ok()), decoded_(response) {
+      ExtractValueFromDecoded(decoded_.pointer());
+    }
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireUnownedResult(
+        ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>>>&& decoded,
+        ::fidl::internal::MessageStorageViewBase* storage_view
+    ) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(::fidl::internal::StatusFromResult(decoded)) {
+      if (decoded.is_ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+    }
+
+  ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(result) {}
+
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireResult(
+    ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client,
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>* request
+) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+    ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>> handle_storage;
+    ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(
+        outgoing.Call(client.handle(), handle_storage.view(bytes_.view()), fidl::CallOptions{})
+    );
+    SetStatus(::fidl::internal::StatusFromResult(decoded));
+      if (ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+}
+
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(result) {}
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireUnownedResult(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>* request) {
+      constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>();
+      ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+      if (!allocation.is_ok()) {
+        SetStatus(allocation.error_value());
+        return;
+      }
+      uint8_t* buffer = allocation->data;constexpr uint32_t request_byte_capacity = ::fidl::MaxSizeInChannel<
+            ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::MessageDirection::kSending>();
+        uint8_t* request_bytes = buffer;
+        static_assert(buffer_size > request_byte_capacity);
+        uint32_t response_byte_capacity = buffer_size - request_byte_capacity;
+        uint8_t* response_bytes = &buffer[request_byte_capacity];
+
+      ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>> request_message(
+          request_bytes, request_byte_capacity, request);
+      auto& outgoing = request_message.GetOutgoingMessage();
+        ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>> handle_storage;
+        ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(
+            outgoing.Call(
+                client_end.handle(),
+                handle_storage.view(fidl::BufferSpan(response_bytes, response_byte_capacity))
+            )
+        );
+        SetStatus(::fidl::internal::StatusFromResult(decoded));
+          if (ok()) {
+            decoded_ = std::move(decoded.value());
+            ExtractValueFromDecoded(decoded_.pointer());
+          }
+    }
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireUnownedResult(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>* response)
+        : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(fidl::Status::Ok()), decoded_(response) {
+      ExtractValueFromDecoded(decoded_.pointer());
+    }
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireUnownedResult(
+        ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>>>&& decoded,
+        ::fidl::internal::MessageStorageViewBase* storage_view
+    ) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(::fidl::internal::StatusFromResult(decoded)) {
+      if (decoded.is_ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+    }
+
+  ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(result) {}
+
 ::fidl::WireResult<::test_protocols::WithErrorSyntax::HandleInResult>::WireResult(
     ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client,
     ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::HandleInResult>* request
@@ -1858,6 +2122,142 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
 
   ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::HandleInResult>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::HandleInResult>(result) {}
 
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireResult(
+    ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client,
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>* request
+) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+    ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>> handle_storage;
+    ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>(
+        outgoing.Call(client.handle(), handle_storage.view(bytes_.view()), fidl::CallOptions{})
+    );
+    SetStatus(::fidl::internal::StatusFromResult(decoded));
+      if (ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+}
+
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>(result) {}
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireUnownedResult(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>* request) {
+      constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ResourceTableInResult>();
+      ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+      if (!allocation.is_ok()) {
+        SetStatus(allocation.error_value());
+        return;
+      }
+      uint8_t* buffer = allocation->data;constexpr uint32_t request_byte_capacity = ::fidl::MaxSizeInChannel<
+            ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::MessageDirection::kSending>();
+        uint8_t* request_bytes = buffer;
+        static_assert(buffer_size > request_byte_capacity);
+        uint32_t response_byte_capacity = buffer_size - request_byte_capacity;
+        uint8_t* response_bytes = &buffer[request_byte_capacity];
+
+      ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>> request_message(
+          request_bytes, request_byte_capacity, request);
+      auto& outgoing = request_message.GetOutgoingMessage();
+        ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>> handle_storage;
+        ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>(
+            outgoing.Call(
+                client_end.handle(),
+                handle_storage.view(fidl::BufferSpan(response_bytes, response_byte_capacity))
+            )
+        );
+        SetStatus(::fidl::internal::StatusFromResult(decoded));
+          if (ok()) {
+            decoded_ = std::move(decoded.value());
+            ExtractValueFromDecoded(decoded_.pointer());
+          }
+    }
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireUnownedResult(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>* response)
+        : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>(fidl::Status::Ok()), decoded_(response) {
+      ExtractValueFromDecoded(decoded_.pointer());
+    }
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireUnownedResult(
+        ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>>>&& decoded,
+        ::fidl::internal::MessageStorageViewBase* storage_view
+    ) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>(::fidl::internal::StatusFromResult(decoded)) {
+      if (decoded.is_ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+    }
+
+  ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>(result) {}
+
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireResult(
+    ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client,
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>* request
+) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+    ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>> handle_storage;
+    ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(
+        outgoing.Call(client.handle(), handle_storage.view(bytes_.view()), fidl::CallOptions{})
+    );
+    SetStatus(::fidl::internal::StatusFromResult(decoded));
+      if (ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+}
+
+::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(result) {}
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireUnownedResult(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>* request) {
+      constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ResourceUnionInResult>();
+      ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+      if (!allocation.is_ok()) {
+        SetStatus(allocation.error_value());
+        return;
+      }
+      uint8_t* buffer = allocation->data;constexpr uint32_t request_byte_capacity = ::fidl::MaxSizeInChannel<
+            ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::MessageDirection::kSending>();
+        uint8_t* request_bytes = buffer;
+        static_assert(buffer_size > request_byte_capacity);
+        uint32_t response_byte_capacity = buffer_size - request_byte_capacity;
+        uint8_t* response_bytes = &buffer[request_byte_capacity];
+
+      ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>> request_message(
+          request_bytes, request_byte_capacity, request);
+      auto& outgoing = request_message.GetOutgoingMessage();
+        ::fidl::internal::IncomingMessageHandleStorage<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>> handle_storage;
+        ::fit::result decoded = ::fidl::internal::InplaceDecodeTransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(
+            outgoing.Call(
+                client_end.handle(),
+                handle_storage.view(fidl::BufferSpan(response_bytes, response_byte_capacity))
+            )
+        );
+        SetStatus(::fidl::internal::StatusFromResult(decoded));
+          if (ok()) {
+            decoded_ = std::move(decoded.value());
+            ExtractValueFromDecoded(decoded_.pointer());
+          }
+    }
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireUnownedResult(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>* response)
+        : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(fidl::Status::Ok()), decoded_(response) {
+      ExtractValueFromDecoded(decoded_.pointer());
+    }
+
+    ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireUnownedResult(
+        ::fit::result<::fidl::Error, ::fidl::DecodedValue<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>>>&& decoded,
+        ::fidl::internal::MessageStorageViewBase* storage_view
+    ) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(::fidl::internal::StatusFromResult(decoded)) {
+      if (decoded.is_ok()) {
+        decoded_ = std::move(decoded.value());
+        ExtractValueFromDecoded(decoded_.pointer());
+      }
+    }
+
+  ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(result) {}
+
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResponseAsStruct
 
   ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ResponseAsStruct> fidl::internal::WireWeakAsyncClientImpl<::test_protocols::WithErrorSyntax>::ResponseAsStruct() {
@@ -1888,6 +2288,36 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
 
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEnum:end
 
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum
+
+  ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> fidl::internal::WireWeakAsyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsFlexibleEnum() {
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> _request{  };
+    return ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>{
+        _client_base(), ::fidl::WriteOptions{}, ::fidl::internal::AllowUnownedInputRef{}, &_request};
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum
+
+  ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> fidl::internal::WireWeakAsyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsEmptyFlexibleEnum() {
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> _request{  };
+    return ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>{
+        _client_base(), ::fidl::WriteOptions{}, ::fidl::internal::AllowUnownedInputRef{}, &_request};
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum
+
+  ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> fidl::internal::WireWeakAsyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsGeneratedNameEnum() {
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> _request{  };
+    return ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>{
+        _client_base(), ::fidl::WriteOptions{}, ::fidl::internal::AllowUnownedInputRef{}, &_request};
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum:end
+
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult
 
   ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::HandleInResult> fidl::internal::WireWeakAsyncClientImpl<::test_protocols::WithErrorSyntax>::HandleInResult() {
@@ -1897,6 +2327,26 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
   }
 
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult
+
+  ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ResourceTableInResult> fidl::internal::WireWeakAsyncClientImpl<::test_protocols::WithErrorSyntax>::ResourceTableInResult() {
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult> _request{  };
+    return ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ResourceTableInResult>{
+        _client_base(), ::fidl::WriteOptions{}, ::fidl::internal::AllowUnownedInputRef{}, &_request};
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult
+
+  ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ResourceUnionInResult> fidl::internal::WireWeakAsyncClientImpl<::test_protocols::WithErrorSyntax>::ResourceUnionInResult() {
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult> _request{  };
+    return ::fidl::internal::WireThenable<::test_protocols::WithErrorSyntax::ResourceUnionInResult>{
+        _client_base(), ::fidl::WriteOptions{}, ::fidl::internal::AllowUnownedInputRef{}, &_request};
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult:end
 
 // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResponseAsStruct
 
@@ -1931,6 +2381,39 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
 
 // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEnum:end
 
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum
+
+::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> fidl::internal::WireWeakAsyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsFlexibleEnum() {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>();
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> _request{  };
+  return ::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>{
+      _client_base(), ::fidl::WriteOptions{}, _allocator(), _buffer_size, &_request};
+}
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum:end
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum
+
+::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> fidl::internal::WireWeakAsyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsEmptyFlexibleEnum() {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>();
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> _request{  };
+  return ::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>{
+      _client_base(), ::fidl::WriteOptions{}, _allocator(), _buffer_size, &_request};
+}
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum:end
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum
+
+::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> fidl::internal::WireWeakAsyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsGeneratedNameEnum() {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>();
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> _request{  };
+  return ::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>{
+      _client_base(), ::fidl::WriteOptions{}, _allocator(), _buffer_size, &_request};
+}
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum:end
+
 // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult
 
 ::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::HandleInResult> fidl::internal::WireWeakAsyncBufferClientImpl<::test_protocols::WithErrorSyntax>::HandleInResult() {
@@ -1941,6 +2424,28 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
 }
 
 // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult:end
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult
+
+::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ResourceTableInResult> fidl::internal::WireWeakAsyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ResourceTableInResult() {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ResourceTableInResult>();
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult> _request{  };
+  return ::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ResourceTableInResult>{
+      _client_base(), ::fidl::WriteOptions{}, _allocator(), _buffer_size, &_request};
+}
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult:end
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult
+
+::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ResourceUnionInResult> fidl::internal::WireWeakAsyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ResourceUnionInResult() {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_protocols::WithErrorSyntax::ResourceUnionInResult>();
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult> _request{  };
+  return ::fidl::internal::WireBufferThenable<::test_protocols::WithErrorSyntax::ResourceUnionInResult>{
+      _client_base(), ::fidl::WriteOptions{}, _allocator(), _buffer_size, &_request};
+}
+
+// api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult:end
 
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResponseAsStruct
 
@@ -1981,6 +2486,45 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
 
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEnum:end
 
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum
+
+  ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>
+  fidl::internal::WireWeakSyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsFlexibleEnum() {
+    return _client_base()->MakeSyncCallWith(
+        [&] (std::shared_ptr<::fidl::internal::AnyTransport> _transport) {
+          ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> _request{  };
+          return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport->get<::fidl::internal::ChannelTransport>()), &_request);
+        });
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum
+
+  ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>
+  fidl::internal::WireWeakSyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsEmptyFlexibleEnum() {
+    return _client_base()->MakeSyncCallWith(
+        [&] (std::shared_ptr<::fidl::internal::AnyTransport> _transport) {
+          ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> _request{  };
+          return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport->get<::fidl::internal::ChannelTransport>()), &_request);
+        });
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum
+
+  ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>
+  fidl::internal::WireWeakSyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsGeneratedNameEnum() {
+    return _client_base()->MakeSyncCallWith(
+        [&] (std::shared_ptr<::fidl::internal::AnyTransport> _transport) {
+          ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> _request{  };
+          return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport->get<::fidl::internal::ChannelTransport>()), &_request);
+        });
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum:end
+
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult
 
   ::fidl::WireResult<::test_protocols::WithErrorSyntax::HandleInResult>
@@ -1993,6 +2537,32 @@ fidl::OneWayStatus fidl::internal::WireBufferEventSender<::test_protocols::WithA
   }
 
   // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult
+
+  ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>
+  fidl::internal::WireWeakSyncClientImpl<::test_protocols::WithErrorSyntax>::ResourceTableInResult() {
+    return _client_base()->MakeSyncCallWith(
+        [&] (std::shared_ptr<::fidl::internal::AnyTransport> _transport) {
+          ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult> _request{  };
+          return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport->get<::fidl::internal::ChannelTransport>()), &_request);
+        });
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult:end
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult
+
+  ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>
+  fidl::internal::WireWeakSyncClientImpl<::test_protocols::WithErrorSyntax>::ResourceUnionInResult() {
+    return _client_base()->MakeSyncCallWith(
+        [&] (std::shared_ptr<::fidl::internal::AnyTransport> _transport) {
+          ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult> _request{  };
+          return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport->get<::fidl::internal::ChannelTransport>()), &_request);
+        });
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult:end
 
 ::fidl::internal::WireEventDispatcher<::test_protocols::WithErrorSyntax>::WireEventDispatcher(::fidl::internal::WireEventHandlerInterface<::test_protocols::WithErrorSyntax>* event_handler)
 : IncomingEventDispatcher(event_handler) {}
@@ -2050,6 +2620,51 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::t
         return ::fidl::Status::Ok();
       },
     },
+    { ::test_protocols::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal,
+      [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+         internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+        ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+            msg, metadata);
+        if (unlikely(!decoded.is_ok())) {
+          return decoded.error_value();
+        }
+        ::fidl::internal::WireCompleter<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::Sync completer(txn);
+        reinterpret_cast<::fidl::WireServer<::test_protocols::WithErrorSyntax>*>(interface)->ErrorAsFlexibleEnum(
+            completer
+        );
+        return ::fidl::Status::Ok();
+      },
+    },
+    { ::test_protocols::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal,
+      [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+         internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+        ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+            msg, metadata);
+        if (unlikely(!decoded.is_ok())) {
+          return decoded.error_value();
+        }
+        ::fidl::internal::WireCompleter<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::Sync completer(txn);
+        reinterpret_cast<::fidl::WireServer<::test_protocols::WithErrorSyntax>*>(interface)->ErrorAsEmptyFlexibleEnum(
+            completer
+        );
+        return ::fidl::Status::Ok();
+      },
+    },
+    { ::test_protocols::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal,
+      [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+         internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+        ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+            msg, metadata);
+        if (unlikely(!decoded.is_ok())) {
+          return decoded.error_value();
+        }
+        ::fidl::internal::WireCompleter<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::Sync completer(txn);
+        reinterpret_cast<::fidl::WireServer<::test_protocols::WithErrorSyntax>*>(interface)->ErrorAsGeneratedNameEnum(
+            completer
+        );
+        return ::fidl::Status::Ok();
+      },
+    },
     { ::test_protocols::kWithErrorSyntax_HandleInResult_Ordinal,
       [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
          internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
@@ -2065,10 +2680,40 @@ constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::t
         return ::fidl::Status::Ok();
       },
     },
+    { ::test_protocols::kWithErrorSyntax_ResourceTableInResult_Ordinal,
+      [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+         internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+        ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+            msg, metadata);
+        if (unlikely(!decoded.is_ok())) {
+          return decoded.error_value();
+        }
+        ::fidl::internal::WireCompleter<::test_protocols::WithErrorSyntax::ResourceTableInResult>::Sync completer(txn);
+        reinterpret_cast<::fidl::WireServer<::test_protocols::WithErrorSyntax>*>(interface)->ResourceTableInResult(
+            completer
+        );
+        return ::fidl::Status::Ok();
+      },
+    },
+    { ::test_protocols::kWithErrorSyntax_ResourceUnionInResult_Ordinal,
+      [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+         internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+        ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+            msg, metadata);
+        if (unlikely(!decoded.is_ok())) {
+          return decoded.error_value();
+        }
+        ::fidl::internal::WireCompleter<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::Sync completer(txn);
+        reinterpret_cast<::fidl::WireServer<::test_protocols::WithErrorSyntax>*>(interface)->ResourceUnionInResult(
+            completer
+        );
+        return ::fidl::Status::Ok();
+      },
+    },
 };
 
 const ::fidl::internal::MethodEntry* fidl::internal::WireServerDispatcher<::test_protocols::WithErrorSyntax>::entries_end_ =
-    &entries_[4];
+    &entries_[9];
 
 ::fidl::DispatchResult fidl::internal::WireServerDispatcher<::test_protocols::WithErrorSyntax>::TryDispatch(
     ::fidl::WireServer<::test_protocols::WithErrorSyntax>* impl, ::fidl::IncomingHeaderAndMessage& msg,
@@ -2328,6 +2973,228 @@ fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsEnum
   }
 
 void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::Reply(::fit::result<::test_protocols::wire::FlexibleErrorEnum> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::WithResponse({}));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult WithErrorSyntaxErrorAsFlexibleEnumResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> _response{ WithErrorSyntaxErrorAsFlexibleEnumResult };
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::ChannelTransport> _response_message{
+      ::fidl::internal::AllowUnownedInputRef{}, &_response};
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::ReplySuccess() {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::WithResponse({}));
+  }
+
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::ReplyError(::test_protocols::wire::FlexibleErrorEnum error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::Reply(::fit::result<::test_protocols::wire::FlexibleErrorEnum> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::WithResponse({}));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult WithErrorSyntaxErrorAsFlexibleEnumResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> _response{ WithErrorSyntaxErrorAsFlexibleEnumResult };
+  constexpr uint32_t _buffer_size = ::fidl::ServerReplyBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    ::fidl::OutgoingMessage _failure{_allocation.error_value()};
+    return _core()->SendReply(&_failure, ::fidl::internal::OutgoingTransportContext());
+  }
+  ::fidl::internal::UnownedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::ChannelTransport> _response_message(
+      _allocation->data, _buffer_size, &_response);
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply)
+: CompleterBase(transaction, owned, expects_reply),
+  WireCompleterImpl(this) {}
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireCompleterBase(WireCompleterBase&& other) noexcept
+    : CompleterBase(std::move(other)), WireCompleterImpl(this) {}
+
+::fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>& fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::operator=(WireCompleterBase&& other) noexcept {
+  CompleterBase::operator=(std::move(other));
+  WireCompleterImpl::_set_core(this);
+  return *this;
+}
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::ReplySuccess() {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::WithResponse({}));
+  }
+
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::ReplyError(::test_protocols::wire::FlexibleErrorEnum error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::Reply(::fit::result<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithResponse({}));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult WithErrorSyntaxErrorAsEmptyFlexibleEnumResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> _response{ WithErrorSyntaxErrorAsEmptyFlexibleEnumResult };
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::ChannelTransport> _response_message{
+      ::fidl::internal::AllowUnownedInputRef{}, &_response};
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::ReplySuccess() {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithResponse({}));
+  }
+
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::ReplyError(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::Reply(::fit::result<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithResponse({}));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult WithErrorSyntaxErrorAsEmptyFlexibleEnumResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> _response{ WithErrorSyntaxErrorAsEmptyFlexibleEnumResult };
+  constexpr uint32_t _buffer_size = ::fidl::ServerReplyBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    ::fidl::OutgoingMessage _failure{_allocation.error_value()};
+    return _core()->SendReply(&_failure, ::fidl::internal::OutgoingTransportContext());
+  }
+  ::fidl::internal::UnownedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::ChannelTransport> _response_message(
+      _allocation->data, _buffer_size, &_response);
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply)
+: CompleterBase(transaction, owned, expects_reply),
+  WireCompleterImpl(this) {}
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireCompleterBase(WireCompleterBase&& other) noexcept
+    : CompleterBase(std::move(other)), WireCompleterImpl(this) {}
+
+::fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>& fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::operator=(WireCompleterBase&& other) noexcept {
+  CompleterBase::operator=(std::move(other));
+  WireCompleterImpl::_set_core(this);
+  return *this;
+}
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::ReplySuccess() {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithResponse({}));
+  }
+
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::ReplyError(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumError error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::Reply(::fit::result<::test_protocols::wire::CustomErrorEnum> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithResponse({}));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult WithErrorSyntaxErrorAsGeneratedNameEnumResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> _response{ WithErrorSyntaxErrorAsGeneratedNameEnumResult };
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::ChannelTransport> _response_message{
+      ::fidl::internal::AllowUnownedInputRef{}, &_response};
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::ReplySuccess() {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithResponse({}));
+  }
+
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::ReplyError(::test_protocols::wire::CustomErrorEnum error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::Reply(::fit::result<::test_protocols::wire::CustomErrorEnum> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithResponse({}));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult WithErrorSyntaxErrorAsGeneratedNameEnumResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> _response{ WithErrorSyntaxErrorAsGeneratedNameEnumResult };
+  constexpr uint32_t _buffer_size = ::fidl::ServerReplyBufferSizeInChannel<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    ::fidl::OutgoingMessage _failure{_allocation.error_value()};
+    return _core()->SendReply(&_failure, ::fidl::internal::OutgoingTransportContext());
+  }
+  ::fidl::internal::UnownedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::ChannelTransport> _response_message(
+      _allocation->data, _buffer_size, &_response);
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply)
+: CompleterBase(transaction, owned, expects_reply),
+  WireCompleterImpl(this) {}
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireCompleterBase(WireCompleterBase&& other) noexcept
+    : CompleterBase(std::move(other)), WireCompleterImpl(this) {}
+
+::fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>& fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::operator=(WireCompleterBase&& other) noexcept {
+  CompleterBase::operator=(std::move(other));
+  WireCompleterImpl::_set_core(this);
+  return *this;
+}
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::ReplySuccess() {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithResponse({}));
+  }
+
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::ReplyError(::test_protocols::wire::CustomErrorEnum error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult::WithErr(std::move(error)));
+  }
+
+void
 fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::HandleInResult>::Reply(::fit::result<uint32_t, ::test_protocols::wire::WithErrorSyntaxHandleInResultResponse*> result) {
   if (result.is_ok()) {
     return MakeReply(::test_protocols::wire::WithErrorSyntaxHandleInResultResult::WithResponse(std::move(*result.value())));
@@ -2405,6 +3272,158 @@ return MakeReply(::test_protocols::wire::WithErrorSyntaxHandleInResultResult::Wi
   void
   fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::HandleInResult>::ReplyError(uint32_t error) {
     return MakeReply(::test_protocols::wire::WithErrorSyntaxHandleInResultResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ResourceTableInResult>::Reply(::fit::result<uint32_t, ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse*> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::WithResponse(::fidl::ObjectView<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse>::FromExternal(result.value())));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ResourceTableInResult>::MakeReply(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult WithErrorSyntaxResourceTableInResultResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult> _response{ std::move(WithErrorSyntaxResourceTableInResultResult) };
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::ChannelTransport> _response_message{
+      ::fidl::internal::AllowUnownedInputRef{}, &_response};
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ResourceTableInResult>::ReplySuccess(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse WithErrorSyntaxResourceTableInResultResponse) {
+    ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse _response = std::move(WithErrorSyntaxResourceTableInResultResponse);
+return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::WithResponse(::fidl::ObjectView<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse>::FromExternal(&_response)));
+  }
+
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ResourceTableInResult>::ReplyError(uint32_t error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ResourceTableInResult>::Reply(::fit::result<uint32_t, ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse*> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::WithResponse(::fidl::ObjectView<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse>::FromExternal(result.value())));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ResourceTableInResult>::MakeReply(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult WithErrorSyntaxResourceTableInResultResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult> _response{ std::move(WithErrorSyntaxResourceTableInResultResult) };
+  constexpr uint32_t _buffer_size = ::fidl::ServerReplyBufferSizeInChannel<::test_protocols::WithErrorSyntax::ResourceTableInResult>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    ::fidl::OutgoingMessage _failure{_allocation.error_value()};
+    return _core()->SendReply(&_failure, ::fidl::internal::OutgoingTransportContext());
+  }
+  ::fidl::internal::UnownedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::ChannelTransport> _response_message(
+      _allocation->data, _buffer_size, &_response);
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply)
+: CompleterBase(transaction, owned, expects_reply),
+  WireCompleterImpl(this) {}
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireCompleterBase(WireCompleterBase&& other) noexcept
+    : CompleterBase(std::move(other)), WireCompleterImpl(this) {}
+
+::fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ResourceTableInResult>& fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ResourceTableInResult>::operator=(WireCompleterBase&& other) noexcept {
+  CompleterBase::operator=(std::move(other));
+  WireCompleterImpl::_set_core(this);
+  return *this;
+}
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ResourceTableInResult>::ReplySuccess(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse WithErrorSyntaxResourceTableInResultResponse) {
+    ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse _response = std::move(WithErrorSyntaxResourceTableInResultResponse);
+return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::WithResponse(::fidl::ObjectView<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResponse>::FromExternal(&_response)));
+  }
+
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ResourceTableInResult>::ReplyError(uint32_t error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::Reply(::fit::result<uint32_t, ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse*> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::WithResponse(::fidl::ObjectView<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse>::FromExternal(result.value())));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::MakeReply(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult WithErrorSyntaxResourceUnionInResultResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult> _response{ std::move(WithErrorSyntaxResourceUnionInResultResult) };
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::ChannelTransport> _response_message{
+      ::fidl::internal::AllowUnownedInputRef{}, &_response};
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::ReplySuccess(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse WithErrorSyntaxResourceUnionInResultResponse) {
+    ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse _response = std::move(WithErrorSyntaxResourceUnionInResultResponse);
+return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::WithResponse(::fidl::ObjectView<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse>::FromExternal(&_response)));
+  }
+
+  void
+  fidl::internal::WireCompleterImpl<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::ReplyError(uint32_t error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::WithErr(std::move(error)));
+  }
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::Reply(::fit::result<uint32_t, ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse*> result) {
+  if (result.is_ok()) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::WithResponse(::fidl::ObjectView<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse>::FromExternal(result.value())));
+  }
+  return ReplyError(std::move(result.error_value()));
+}
+
+void
+fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::MakeReply(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult WithErrorSyntaxResourceUnionInResultResult) {
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult> _response{ std::move(WithErrorSyntaxResourceUnionInResultResult) };
+  constexpr uint32_t _buffer_size = ::fidl::ServerReplyBufferSizeInChannel<::test_protocols::WithErrorSyntax::ResourceUnionInResult>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    ::fidl::OutgoingMessage _failure{_allocation.error_value()};
+    return _core()->SendReply(&_failure, ::fidl::internal::OutgoingTransportContext());
+  }
+  ::fidl::internal::UnownedEncodedMessage<
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::ChannelTransport> _response_message(
+      _allocation->data, _buffer_size, &_response);
+  return _core()->SendReply(&_response_message.GetOutgoingMessage(),
+                            ::fidl::internal::OutgoingTransportContext());
+}
+
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireCompleterBase(::fidl::Transaction* transaction, bool owned, bool expects_reply)
+: CompleterBase(transaction, owned, expects_reply),
+  WireCompleterImpl(this) {}
+fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireCompleterBase(WireCompleterBase&& other) noexcept
+    : CompleterBase(std::move(other)), WireCompleterImpl(this) {}
+
+::fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ResourceUnionInResult>& fidl::internal::WireCompleterBase<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::operator=(WireCompleterBase&& other) noexcept {
+  CompleterBase::operator=(std::move(other));
+  WireCompleterImpl::_set_core(this);
+  return *this;
+}
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::ReplySuccess(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse WithErrorSyntaxResourceUnionInResultResponse) {
+    ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse _response = std::move(WithErrorSyntaxResourceUnionInResultResponse);
+return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::WithResponse(::fidl::ObjectView<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResponse>::FromExternal(&_response)));
+  }
+
+  void
+  fidl::internal::WireBufferCompleterImpl<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::ReplyError(uint32_t error) {
+    return MakeReply(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult::WithErr(std::move(error)));
   }
 
   ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResponseAsStruct>::TransactionalRequest() {
@@ -2602,6 +3621,201 @@ return MakeReply(::test_protocols::wire::WithErrorSyntaxHandleInResultResult::Wi
   template
   struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::TransactionalRequest() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsFlexibleEnum_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  }
+
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+    ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::WireResponse(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult WithErrorSyntaxErrorAsFlexibleEnumResult) : ::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult(WithErrorSyntaxErrorAsFlexibleEnumResult){}
+
+    ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::TransactionalResponse(::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult WithErrorSyntaxErrorAsFlexibleEnumResult)
+    : body(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(WithErrorSyntaxErrorAsFlexibleEnumResult)) {
+      ::fidl::InitTxnHeader(&this->header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsFlexibleEnum_DynamicFlags);
+    }
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>::TransactionalResponse() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsFlexibleEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsFlexibleEnum_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    internal::WireEncoder* encoder, ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+      encoder, value, position, recursion_depth);
+  }
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxErrorAsFlexibleEnumResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+      decoder, position, recursion_depth);
+  }
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, WireCodingConstraintEmpty, IsRecursive>::Encode(
+        encoder, &value->body, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::TransactionalRequest() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  }
+
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+    ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::WireResponse(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult WithErrorSyntaxErrorAsEmptyFlexibleEnumResult) : ::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult(WithErrorSyntaxErrorAsEmptyFlexibleEnumResult){}
+
+    ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::TransactionalResponse(::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult WithErrorSyntaxErrorAsEmptyFlexibleEnumResult)
+    : body(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(WithErrorSyntaxErrorAsEmptyFlexibleEnumResult)) {
+      ::fidl::InitTxnHeader(&this->header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_DynamicFlags);
+    }
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>::TransactionalResponse() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsEmptyFlexibleEnum_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    internal::WireEncoder* encoder, ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+      encoder, value, position, recursion_depth);
+  }
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxErrorAsEmptyFlexibleEnumResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+      decoder, position, recursion_depth);
+  }
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, WireCodingConstraintEmpty, IsRecursive>::Encode(
+        encoder, &value->body, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::TransactionalRequest() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsGeneratedNameEnum_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  }
+
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+    ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::WireResponse(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult WithErrorSyntaxErrorAsGeneratedNameEnumResult) : ::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult(WithErrorSyntaxErrorAsGeneratedNameEnumResult){}
+
+    ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::TransactionalResponse(::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult WithErrorSyntaxErrorAsGeneratedNameEnumResult)
+    : body(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(WithErrorSyntaxErrorAsGeneratedNameEnumResult)) {
+      ::fidl::InitTxnHeader(&this->header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsGeneratedNameEnum_DynamicFlags);
+    }
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>::TransactionalResponse() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ErrorAsGeneratedNameEnum_Ordinal, ::test_protocols::kWithErrorSyntax_ErrorAsGeneratedNameEnum_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    internal::WireEncoder* encoder, ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+      encoder, value, position, recursion_depth);
+  }
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxErrorAsGeneratedNameEnumResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+      decoder, position, recursion_depth);
+  }
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, WireCodingConstraintEmpty, IsRecursive>::Encode(
+        encoder, &value->body, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
   ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::HandleInResult>::TransactionalRequest() {
     ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_HandleInResult_Ordinal, ::test_protocols::kWithErrorSyntax_HandleInResult_DynamicFlags);
   }
@@ -2670,6 +3884,142 @@ return MakeReply(::test_protocols::wire::WithErrorSyntaxHandleInResultResult::Wi
   template
   struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::HandleInResult>, ::fidl::internal::WireCodingConstraintEmpty, false>;
 
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>::TransactionalRequest() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ResourceTableInResult_Ordinal, ::test_protocols::kWithErrorSyntax_ResourceTableInResult_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  }
+
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+    ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>::WireResponse(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult WithErrorSyntaxResourceTableInResultResult) : ::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult(std::move(WithErrorSyntaxResourceTableInResultResult)){}
+
+    ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>::TransactionalResponse(::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult WithErrorSyntaxResourceTableInResultResult)
+    : body(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>(std::move(WithErrorSyntaxResourceTableInResultResult))) {
+      ::fidl::InitTxnHeader(&this->header, 0, ::test_protocols::kWithErrorSyntax_ResourceTableInResult_Ordinal, ::test_protocols::kWithErrorSyntax_ResourceTableInResult_DynamicFlags);
+    }
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>::TransactionalResponse() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ResourceTableInResult_Ordinal, ::test_protocols::kWithErrorSyntax_ResourceTableInResult_DynamicFlags);
+  }
+    void ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>::_CloseHandles() {
+      body._CloseHandles();
+    }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    internal::WireEncoder* encoder, ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+      encoder, value, position, recursion_depth);
+  }
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxResourceTableInResultResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+      decoder, position, recursion_depth);
+  }
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, WireCodingConstraintEmpty, IsRecursive>::Encode(
+        encoder, &value->body, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceTableInResult>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::TransactionalRequest() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ResourceUnionInResult_Ordinal, ::test_protocols::kWithErrorSyntax_ResourceUnionInResult_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  }
+
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+    ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::WireResponse(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult WithErrorSyntaxResourceUnionInResultResult) : ::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult(std::move(WithErrorSyntaxResourceUnionInResultResult)){}
+
+    ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::TransactionalResponse(::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult WithErrorSyntaxResourceUnionInResultResult)
+    : body(::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(std::move(WithErrorSyntaxResourceUnionInResultResult))) {
+      ::fidl::InitTxnHeader(&this->header, 0, ::test_protocols::kWithErrorSyntax_ResourceUnionInResult_Ordinal, ::test_protocols::kWithErrorSyntax_ResourceUnionInResult_DynamicFlags);
+    }
+  ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::TransactionalResponse() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithErrorSyntax_ResourceUnionInResult_Ordinal, ::test_protocols::kWithErrorSyntax_ResourceUnionInResult_DynamicFlags);
+  }
+    void ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>::_CloseHandles() {
+      body._CloseHandles();
+    }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    internal::WireEncoder* encoder, ::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+      encoder, value, position, recursion_depth);
+  }
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    fidl::internal::WireCodingTraits<::test_protocols::wire::WithErrorSyntaxResourceUnionInResultResult, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+      decoder, position, recursion_depth);
+  }
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, WireCodingConstraintEmpty, IsRecursive>::Encode(
+        encoder, &value->body, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    WireCodingTraits<::fidl::WireResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + sizeof(fidl_message_header_t), recursion_depth);
+  }
+
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template
+  struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalResponse<::test_protocols::WithErrorSyntax::ResourceUnionInResult>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
       // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResponseAsStruct
 
       ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResponseAsStruct>
@@ -2736,6 +4086,72 @@ return MakeReply(::test_protocols::wire::WithErrorSyntaxHandleInResultResult::Wi
 
       // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEnum:end
 
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum
+
+      ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>
+      fidl::internal::WireSyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsFlexibleEnum() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> _request{  };
+        return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum
+
+      ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>
+      fidl::internal::WireSyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsFlexibleEnum() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum> _request{  };
+        return ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsFlexibleEnum>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsFlexibleEnum:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum
+
+      ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>
+      fidl::internal::WireSyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsEmptyFlexibleEnum() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> _request{  };
+        return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum
+
+      ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>
+      fidl::internal::WireSyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsEmptyFlexibleEnum() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum> _request{  };
+        return ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsEmptyFlexibleEnum>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsEmptyFlexibleEnum:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum
+
+      ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>
+      fidl::internal::WireSyncClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsGeneratedNameEnum() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> _request{  };
+        return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum
+
+      ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>
+      fidl::internal::WireSyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ErrorAsGeneratedNameEnum() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum> _request{  };
+        return ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ErrorAsGeneratedNameEnum>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ErrorAsGeneratedNameEnum:end
+
       // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult
 
       ::fidl::WireResult<::test_protocols::WithErrorSyntax::HandleInResult>
@@ -2757,6 +4173,50 @@ return MakeReply(::test_protocols::wire::WithErrorSyntaxHandleInResultResult::Wi
       }
 
       // api-coverage-fidl-name:test.protocols/WithErrorSyntax.HandleInResult:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult
+
+      ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>
+      fidl::internal::WireSyncClientImpl<::test_protocols::WithErrorSyntax>::ResourceTableInResult() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult> _request{  };
+        return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult
+
+      ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>
+      fidl::internal::WireSyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ResourceTableInResult() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceTableInResult> _request{  };
+        return ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceTableInResult>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceTableInResult:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult
+
+      ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>
+      fidl::internal::WireSyncClientImpl<::test_protocols::WithErrorSyntax>::ResourceUnionInResult() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult> _request{  };
+        return ::fidl::WireResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult:end
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult
+
+      ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>
+      fidl::internal::WireSyncBufferClientImpl<::test_protocols::WithErrorSyntax>::ResourceUnionInResult() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithErrorSyntax::ResourceUnionInResult> _request{  };
+        return ::fidl::WireUnownedResult<::test_protocols::WithErrorSyntax::ResourceUnionInResult>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithErrorSyntax>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithErrorSyntax.ResourceUnionInResult:end
 
   namespace test_protocols {
 
@@ -4129,6 +5589,389 @@ fidl::WireServer<::test_protocols::PlatformServer>::Handler fidl::WireServer<::t
       (void) ::fidl::BindServer(dispatcher, std::move(request), impl);
   };
 }
+
+::fidl::internal::WireEventDispatcher<::test_protocols::PlatformClient>::WireEventDispatcher(::fidl::internal::WireEventHandlerInterface<::test_protocols::PlatformClient>* event_handler)
+: IncomingEventDispatcher(event_handler) {}
+
+  ::fidl::Status fidl::WireSyncEventHandler<::test_protocols::PlatformClient>::HandleOneEvent(
+      ::fidl::UnownedClientEnd<::test_protocols::PlatformClient> client_end) {
+      ::fidl::internal::IncomingEventsStorage<::test_protocols::PlatformClient> event_storage;
+      fidl::internal::WireEventDispatcher<::test_protocols::PlatformClient> dispatcher{this};
+      return HandleOneEventImpl_(client_end.channel(), event_storage.view(), dispatcher);
+  }
+
+constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::test_protocols::PlatformClient>::entries_[] = {
+};
+
+const ::fidl::internal::MethodEntry* fidl::internal::WireServerDispatcher<::test_protocols::PlatformClient>::entries_end_ =
+    &entries_[0];
+
+::fidl::DispatchResult fidl::internal::WireServerDispatcher<::test_protocols::PlatformClient>::TryDispatch(
+    ::fidl::WireServer<::test_protocols::PlatformClient>* impl, ::fidl::IncomingHeaderAndMessage& msg,
+    internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+  return ::fidl::internal::TryDispatch(
+    impl, msg, storage_view, txn, entries_, entries_end_);
+}
+
+void fidl::internal::WireServerDispatcher<::test_protocols::PlatformClient>::Dispatch(::fidl::WireServer<::test_protocols::PlatformClient>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+    internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+  ::fidl::internal::Dispatch(impl, msg, storage_view, txn, entries_, entries_end_,
+  &unknown_method_handler_entry_);
+}
+
+void fidl::WireServer<::test_protocols::PlatformClient>::dispatch_message(
+    ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+    ::fidl::internal::MessageStorageViewBase* storage_view) {
+  ::fidl::internal::WireServerDispatcher<::test_protocols::PlatformClient>::Dispatch(this, std::move(msg), storage_view, txn);
+}
+
+fidl::WireServer<::test_protocols::PlatformClient>::Handler fidl::WireServer<::test_protocols::PlatformClient>::bind_handler(async_dispatcher_t* dispatcher) {
+  return [impl=this, dispatcher=dispatcher](::fidl::ServerEnd<::test_protocols::PlatformClient> request) {
+      (void) ::fidl::BindServer(dispatcher, std::move(request), impl);
+  };
+}
+
+::fidl::internal::WireEventDispatcher<::test_protocols::PlatformServerAndExternalClient>::WireEventDispatcher(::fidl::internal::WireEventHandlerInterface<::test_protocols::PlatformServerAndExternalClient>* event_handler)
+: IncomingEventDispatcher(event_handler) {}
+
+  ::fidl::Status fidl::WireSyncEventHandler<::test_protocols::PlatformServerAndExternalClient>::HandleOneEvent(
+      ::fidl::UnownedClientEnd<::test_protocols::PlatformServerAndExternalClient> client_end) {
+      ::fidl::internal::IncomingEventsStorage<::test_protocols::PlatformServerAndExternalClient> event_storage;
+      fidl::internal::WireEventDispatcher<::test_protocols::PlatformServerAndExternalClient> dispatcher{this};
+      return HandleOneEventImpl_(client_end.channel(), event_storage.view(), dispatcher);
+  }
+
+constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::test_protocols::PlatformServerAndExternalClient>::entries_[] = {
+};
+
+const ::fidl::internal::MethodEntry* fidl::internal::WireServerDispatcher<::test_protocols::PlatformServerAndExternalClient>::entries_end_ =
+    &entries_[0];
+
+::fidl::DispatchResult fidl::internal::WireServerDispatcher<::test_protocols::PlatformServerAndExternalClient>::TryDispatch(
+    ::fidl::WireServer<::test_protocols::PlatformServerAndExternalClient>* impl, ::fidl::IncomingHeaderAndMessage& msg,
+    internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+  return ::fidl::internal::TryDispatch(
+    impl, msg, storage_view, txn, entries_, entries_end_);
+}
+
+void fidl::internal::WireServerDispatcher<::test_protocols::PlatformServerAndExternalClient>::Dispatch(::fidl::WireServer<::test_protocols::PlatformServerAndExternalClient>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+    internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+  ::fidl::internal::Dispatch(impl, msg, storage_view, txn, entries_, entries_end_,
+  &unknown_method_handler_entry_);
+}
+
+void fidl::WireServer<::test_protocols::PlatformServerAndExternalClient>::dispatch_message(
+    ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+    ::fidl::internal::MessageStorageViewBase* storage_view) {
+  ::fidl::internal::WireServerDispatcher<::test_protocols::PlatformServerAndExternalClient>::Dispatch(this, std::move(msg), storage_view, txn);
+}
+
+fidl::WireServer<::test_protocols::PlatformServerAndExternalClient>::Handler fidl::WireServer<::test_protocols::PlatformServerAndExternalClient>::bind_handler(async_dispatcher_t* dispatcher) {
+  return [impl=this, dispatcher=dispatcher](::fidl::ServerEnd<::test_protocols::PlatformServerAndExternalClient> request) {
+      (void) ::fidl::BindServer(dispatcher, std::move(request), impl);
+  };
+}
+
+  namespace test_protocols {
+
+  [[maybe_unused]]
+  constexpr uint64_t kWithSelector_FullSelector_Ordinal = 8504140630278380232lu;
+
+  [[maybe_unused]]
+  constexpr ::fidl::MessageDynamicFlags kWithSelector_FullSelector_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+
+  [[maybe_unused]]
+  constexpr uint64_t kWithSelector_ShortSelector_Ordinal = 4757609132006600056lu;
+
+  [[maybe_unused]]
+  constexpr ::fidl::MessageDynamicFlags kWithSelector_ShortSelector_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;}  // namespace test_protocols
+
+::fidl::WireResult<::test_protocols::WithSelector::FullSelector>::WireResult(
+    ::fidl::UnownedClientEnd<::test_protocols::WithSelector> client,
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>* request
+) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+    outgoing.Write(client.handle());
+    SetStatus(outgoing);
+}
+
+::fidl::WireResult<::test_protocols::WithSelector::FullSelector>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithSelector::FullSelector>(result) {}
+
+    ::fidl::WireUnownedResult<::test_protocols::WithSelector::FullSelector>::WireUnownedResult(::fidl::UnownedClientEnd<::test_protocols::WithSelector> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>* request) {
+      constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_protocols::WithSelector::FullSelector>();
+      ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+      if (!allocation.is_ok()) {
+        SetStatus(allocation.error_value());
+        return;
+      }
+      uint8_t* buffer = allocation->data;
+        uint32_t request_byte_capacity = buffer_size;
+        uint8_t* request_bytes = buffer;
+
+      ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>> request_message(
+          request_bytes, request_byte_capacity, request);
+      auto& outgoing = request_message.GetOutgoingMessage();
+        outgoing.Write(client_end.handle());
+        SetStatus(outgoing);
+    }
+    ::fidl::WireUnownedResult<::test_protocols::WithSelector::FullSelector>::WireUnownedResult(
+        ::fit::result<::fidl::Error>&& decoded,
+        ::fidl::internal::MessageStorageViewBase* storage_view
+    ) : ::fidl::BaseWireResult<::test_protocols::WithSelector::FullSelector>(::fidl::internal::StatusFromResult(decoded)) {}
+
+  ::fidl::WireUnownedResult<::test_protocols::WithSelector::FullSelector>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithSelector::FullSelector>(result) {}
+
+::fidl::WireResult<::test_protocols::WithSelector::ShortSelector>::WireResult(
+    ::fidl::UnownedClientEnd<::test_protocols::WithSelector> client,
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>* request
+) {
+  __UNINITIALIZED
+  ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>, ::fidl::internal::ChannelTransport> request_message(
+      ::fidl::internal::AllowUnownedInputRef{}, request);
+  auto& outgoing = request_message.GetOutgoingMessage();
+    outgoing.Write(client.handle());
+    SetStatus(outgoing);
+}
+
+::fidl::WireResult<::test_protocols::WithSelector::ShortSelector>::WireResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithSelector::ShortSelector>(result) {}
+
+    ::fidl::WireUnownedResult<::test_protocols::WithSelector::ShortSelector>::WireUnownedResult(::fidl::UnownedClientEnd<::test_protocols::WithSelector> client_end, ::fidl::internal::AnyBufferAllocator& allocator, ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>* request) {
+      constexpr uint32_t buffer_size = ::fidl::SyncClientMethodBufferSizeInChannel<::test_protocols::WithSelector::ShortSelector>();
+      ::fit::result<::fidl::Error, ::fidl::BufferSpan> allocation = allocator.TryAllocate(buffer_size);
+      if (!allocation.is_ok()) {
+        SetStatus(allocation.error_value());
+        return;
+      }
+      uint8_t* buffer = allocation->data;
+        uint32_t request_byte_capacity = buffer_size;
+        uint8_t* request_bytes = buffer;
+
+      ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>> request_message(
+          request_bytes, request_byte_capacity, request);
+      auto& outgoing = request_message.GetOutgoingMessage();
+        outgoing.Write(client_end.handle());
+        SetStatus(outgoing);
+    }
+    ::fidl::WireUnownedResult<::test_protocols::WithSelector::ShortSelector>::WireUnownedResult(
+        ::fit::result<::fidl::Error>&& decoded,
+        ::fidl::internal::MessageStorageViewBase* storage_view
+    ) : ::fidl::BaseWireResult<::test_protocols::WithSelector::ShortSelector>(::fidl::internal::StatusFromResult(decoded)) {}
+
+  ::fidl::WireUnownedResult<::test_protocols::WithSelector::ShortSelector>::WireUnownedResult(const ::fidl::Status& result) : ::fidl::BaseWireResult<::test_protocols::WithSelector::ShortSelector>(result) {}
+
+  // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector
+
+  ::fidl::OneWayStatus fidl::internal::WireWeakOnewayClientImpl<::test_protocols::WithSelector>::FullSelector() {
+    __UNINITIALIZED
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector> _request_object{  };
+    ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>, ::fidl::internal::ChannelTransport> _request_message(
+        ::fidl::internal::AllowUnownedInputRef{}, &_request_object);
+    return _client_base()->SendOneWay(_request_message.GetOutgoingMessage());
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector:end
+
+  // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector
+
+  ::fidl::OneWayStatus fidl::internal::WireWeakOnewayClientImpl<::test_protocols::WithSelector>::ShortSelector() {
+    __UNINITIALIZED
+    ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector> _request_object{  };
+    ::fidl::internal::OwnedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>, ::fidl::internal::ChannelTransport> _request_message(
+        ::fidl::internal::AllowUnownedInputRef{}, &_request_object);
+    return _client_base()->SendOneWay(_request_message.GetOutgoingMessage());
+  }
+
+  // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector:end
+
+// api-coverage-fidl-name:test.protocols/WithSelector.FullSelector
+
+::fidl::OneWayStatus fidl::internal::WireWeakOnewayBufferClientImpl<::test_protocols::WithSelector>::FullSelector() {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_protocols::WithSelector::FullSelector>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    return ::fidl::OneWayStatus{_allocation.error_value()};
+  }
+
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector> _request{  };
+  ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>> _request_message(
+      _allocation->data, _buffer_size, &_request);
+  return _client_base()->SendOneWay(_request_message.GetOutgoingMessage());
+}
+
+// api-coverage-fidl-name:test.protocols/WithSelector.FullSelector:end
+
+// api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector
+
+::fidl::OneWayStatus fidl::internal::WireWeakOnewayBufferClientImpl<::test_protocols::WithSelector>::ShortSelector() {
+  constexpr uint32_t _buffer_size = ::fidl::AsyncClientMethodBufferSizeInChannel<::test_protocols::WithSelector::ShortSelector>();
+  ::fit::result<::fidl::Error, ::fidl::BufferSpan> _allocation =
+      _allocator().TryAllocate(_buffer_size);
+  if (!_allocation.is_ok()) {
+    return ::fidl::OneWayStatus{_allocation.error_value()};
+  }
+
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector> _request{  };
+  ::fidl::internal::UnownedEncodedMessage<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>> _request_message(
+      _allocation->data, _buffer_size, &_request);
+  return _client_base()->SendOneWay(_request_message.GetOutgoingMessage());
+}
+
+// api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector:end
+
+::fidl::internal::WireEventDispatcher<::test_protocols::WithSelector>::WireEventDispatcher(::fidl::internal::WireEventHandlerInterface<::test_protocols::WithSelector>* event_handler)
+: IncomingEventDispatcher(event_handler) {}
+
+  ::fidl::Status fidl::WireSyncEventHandler<::test_protocols::WithSelector>::HandleOneEvent(
+      ::fidl::UnownedClientEnd<::test_protocols::WithSelector> client_end) {
+      ::fidl::internal::IncomingEventsStorage<::test_protocols::WithSelector> event_storage;
+      fidl::internal::WireEventDispatcher<::test_protocols::WithSelector> dispatcher{this};
+      return HandleOneEventImpl_(client_end.channel(), event_storage.view(), dispatcher);
+  }
+
+constexpr ::fidl::internal::MethodEntry fidl::internal::WireServerDispatcher<::test_protocols::WithSelector>::entries_[] = {
+    { ::test_protocols::kWithSelector_FullSelector_Ordinal,
+      [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+         internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+        ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+            msg, metadata);
+        if (unlikely(!decoded.is_ok())) {
+          return decoded.error_value();
+        }
+        ::fidl::internal::WireCompleter<::test_protocols::WithSelector::FullSelector>::Sync completer(txn);
+        reinterpret_cast<::fidl::WireServer<::test_protocols::WithSelector>*>(interface)->FullSelector(
+            completer
+        );
+        return ::fidl::Status::Ok();
+      },
+    },
+    { ::test_protocols::kWithSelector_ShortSelector_Ordinal,
+      [](void* interface, ::fidl::EncodedMessage& msg, ::fidl::WireFormatMetadata metadata,
+         internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+        ::fit::result decoded = ::fidl::internal::DecodeTransactionalMessageWithoutBody(
+            msg, metadata);
+        if (unlikely(!decoded.is_ok())) {
+          return decoded.error_value();
+        }
+        ::fidl::internal::WireCompleter<::test_protocols::WithSelector::ShortSelector>::Sync completer(txn);
+        reinterpret_cast<::fidl::WireServer<::test_protocols::WithSelector>*>(interface)->ShortSelector(
+            completer
+        );
+        return ::fidl::Status::Ok();
+      },
+    },
+};
+
+const ::fidl::internal::MethodEntry* fidl::internal::WireServerDispatcher<::test_protocols::WithSelector>::entries_end_ =
+    &entries_[2];
+
+::fidl::DispatchResult fidl::internal::WireServerDispatcher<::test_protocols::WithSelector>::TryDispatch(
+    ::fidl::WireServer<::test_protocols::WithSelector>* impl, ::fidl::IncomingHeaderAndMessage& msg,
+    internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+  return ::fidl::internal::TryDispatch(
+    impl, msg, storage_view, txn, entries_, entries_end_);
+}
+
+void fidl::internal::WireServerDispatcher<::test_protocols::WithSelector>::Dispatch(::fidl::WireServer<::test_protocols::WithSelector>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+    internal::MessageStorageViewBase* storage_view, ::fidl::Transaction* txn) {
+  ::fidl::internal::Dispatch(impl, msg, storage_view, txn, entries_, entries_end_,
+  &unknown_method_handler_entry_);
+}
+
+void fidl::WireServer<::test_protocols::WithSelector>::dispatch_message(
+    ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+    ::fidl::internal::MessageStorageViewBase* storage_view) {
+  ::fidl::internal::WireServerDispatcher<::test_protocols::WithSelector>::Dispatch(this, std::move(msg), storage_view, txn);
+}
+
+fidl::WireServer<::test_protocols::WithSelector>::Handler fidl::WireServer<::test_protocols::WithSelector>::bind_handler(async_dispatcher_t* dispatcher) {
+  return [impl=this, dispatcher=dispatcher](::fidl::ServerEnd<::test_protocols::WithSelector> request) {
+      (void) ::fidl::BindServer(dispatcher, std::move(request), impl);
+  };
+}
+
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>::TransactionalRequest() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithSelector_FullSelector_Ordinal, ::test_protocols::kWithSelector_FullSelector_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  }
+
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+  ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>::TransactionalRequest() {
+    ::fidl::InitTxnHeader(&header, 0, ::test_protocols::kWithSelector_ShortSelector_Ordinal, ::test_protocols::kWithSelector_ShortSelector_DynamicFlags);
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(internal::WireEncoder* encoder,
+      ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+    *position.As<fidl_message_header_t>() = value->header;
+  }
+
+  template <bool IsRecursive>
+  void ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth) {
+  }
+
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>, ::fidl::internal::WireCodingConstraintEmpty, true>;
+  template struct ::fidl::internal::WireCodingTraits<::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector>, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+      // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector
+
+      ::fidl::OneWayStatus
+      fidl::internal::WireSyncClientImpl<::test_protocols::WithSelector>::FullSelector() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector> _request{  };
+        return ::fidl::WireResult<::test_protocols::WithSelector::FullSelector>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithSelector>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector:end
+
+      // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector
+
+      ::fidl::OneWayStatus
+      fidl::internal::WireSyncBufferClientImpl<::test_protocols::WithSelector>::FullSelector() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::FullSelector> _request{  };
+        return ::fidl::WireUnownedResult<::test_protocols::WithSelector::FullSelector>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithSelector>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithSelector.FullSelector:end
+
+      // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector
+
+      ::fidl::OneWayStatus
+      fidl::internal::WireSyncClientImpl<::test_protocols::WithSelector>::ShortSelector() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector> _request{  };
+        return ::fidl::WireResult<::test_protocols::WithSelector::ShortSelector>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithSelector>(_transport().get<::fidl::internal::ChannelTransport>()), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector:end
+
+      // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector
+
+      ::fidl::OneWayStatus
+      fidl::internal::WireSyncBufferClientImpl<::test_protocols::WithSelector>::ShortSelector() {
+        ::fidl::internal::TransactionalRequest<::test_protocols::WithSelector::ShortSelector> _request{  };
+        return ::fidl::WireUnownedResult<::test_protocols::WithSelector::ShortSelector>(
+          ::fidl::UnownedClientEnd<::test_protocols::WithSelector>(_transport().get<::fidl::internal::ChannelTransport>()), _allocator(), &_request);
+      }
+
+      // api-coverage-fidl-name:test.protocols/WithSelector.ShortSelector:end
 
   namespace test_protocols {
 

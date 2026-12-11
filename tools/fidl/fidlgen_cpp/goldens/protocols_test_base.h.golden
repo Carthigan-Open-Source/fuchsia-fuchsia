@@ -60,9 +60,29 @@ class TestBase<::test_protocols::WithErrorSyntax> : public ::fidl::Server<::test
       ErrorAsEnumCompleter::Sync& completer) {
     NotImplemented_("ErrorAsEnum", completer);
   }
+  virtual void ErrorAsFlexibleEnum(
+      ErrorAsFlexibleEnumCompleter::Sync& completer) {
+    NotImplemented_("ErrorAsFlexibleEnum", completer);
+  }
+  virtual void ErrorAsEmptyFlexibleEnum(
+      ErrorAsEmptyFlexibleEnumCompleter::Sync& completer) {
+    NotImplemented_("ErrorAsEmptyFlexibleEnum", completer);
+  }
+  virtual void ErrorAsGeneratedNameEnum(
+      ErrorAsGeneratedNameEnumCompleter::Sync& completer) {
+    NotImplemented_("ErrorAsGeneratedNameEnum", completer);
+  }
   virtual void HandleInResult(
       HandleInResultCompleter::Sync& completer) {
     NotImplemented_("HandleInResult", completer);
+  }
+  virtual void ResourceTableInResult(
+      ResourceTableInResultCompleter::Sync& completer) {
+    NotImplemented_("ResourceTableInResult", completer);
+  }
+  virtual void ResourceUnionInResult(
+      ResourceUnionInResultCompleter::Sync& completer) {
+    NotImplemented_("ResourceUnionInResult", completer);
   }
 };
 
@@ -112,6 +132,35 @@ class TestBase<::test_protocols::PlatformServer> : public ::fidl::Server<::test_
  public:
   virtual ~TestBase<::test_protocols::PlatformServer>() = default;
   virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+};
+
+template <>
+class TestBase<::test_protocols::PlatformClient> : public ::fidl::Server<::test_protocols::PlatformClient> {
+ public:
+  virtual ~TestBase<::test_protocols::PlatformClient>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+};
+
+template <>
+class TestBase<::test_protocols::PlatformServerAndExternalClient> : public ::fidl::Server<::test_protocols::PlatformServerAndExternalClient> {
+ public:
+  virtual ~TestBase<::test_protocols::PlatformServerAndExternalClient>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+};
+
+template <>
+class TestBase<::test_protocols::WithSelector> : public ::fidl::Server<::test_protocols::WithSelector> {
+ public:
+  virtual ~TestBase<::test_protocols::WithSelector>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+  virtual void FullSelector(
+      FullSelectorCompleter::Sync& completer) {
+    NotImplemented_("FullSelector", completer);
+  }
+  virtual void ShortSelector(
+      ShortSelectorCompleter::Sync& completer) {
+    NotImplemented_("ShortSelector", completer);
+  }
 };
 
 template <>

@@ -18,6 +18,8 @@ class LocalStructPayload;
 
 class MainProtocol_TwoWayLocalWithError_Result;
 
+class MainProtocol_TwoWayAliasWithError_Result;
+
 class MainProtocolOneWayAnonRequest;
 
 class MainProtocolTwoWayAnonRequest;
@@ -70,6 +72,8 @@ inline zx_status_t Clone(const ::test::protocolpayloads::LocalStructPayload& _va
 }
 
 using LocalStructPayloadPtr = ::std::unique_ptr<LocalStructPayload>;
+
+using LocalStructPayloadAlias = ::test::protocolpayloads::LocalStructPayload;
 
 class MainProtocol_TwoWayLocalWithError_Result final {
  public:
@@ -177,6 +181,113 @@ inline zx_status_t Clone(const ::test::protocolpayloads::MainProtocol_TwoWayLoca
 }
 
 using MainProtocol_TwoWayLocalWithError_ResultPtr = ::std::unique_ptr<MainProtocol_TwoWayLocalWithError_Result>;
+
+class MainProtocol_TwoWayAliasWithError_Result final {
+ public:
+  static const fidl_type_t* FidlType;
+
+  MainProtocol_TwoWayAliasWithError_Result();
+  ~MainProtocol_TwoWayAliasWithError_Result();
+
+  MainProtocol_TwoWayAliasWithError_Result(MainProtocol_TwoWayAliasWithError_Result&&);
+  MainProtocol_TwoWayAliasWithError_Result& operator=(MainProtocol_TwoWayAliasWithError_Result&&);
+
+  static MainProtocol_TwoWayAliasWithError_Result WithResponse(::test::protocolpayloads::LocalStructPayload&&);
+  static MainProtocol_TwoWayAliasWithError_Result WithErr(uint32_t&&);
+
+  enum __attribute__((enum_extensibility(closed))) Tag : fidl_union_tag_t {
+
+    kResponse = 1,  // 0x1
+    kErr = 2,       // 0x2
+    Invalid = ::std::numeric_limits<uint32_t>::max(),
+  };
+
+  static ::std::unique_ptr<MainProtocol_TwoWayAliasWithError_Result> New();
+
+  void Encode(::fidl::Encoder* encoder, size_t offset,
+              std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt);
+  static void Decode(::fidl::Decoder* _decoder, MainProtocol_TwoWayAliasWithError_Result* value, size_t offset);
+  zx_status_t Clone(MainProtocol_TwoWayAliasWithError_Result* result) const;
+
+  bool has_invalid_tag() const {
+    return tag_ == Invalid;
+  }
+
+  bool is_response() const { return tag_ == ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse; }
+
+  ::test::protocolpayloads::LocalStructPayload& response() {
+    EnsureStorageInitialized(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse);
+    return response_;
+  }
+
+  const ::test::protocolpayloads::LocalStructPayload& response() const {
+    ZX_ASSERT(is_response());
+    return response_;
+  }
+  MainProtocol_TwoWayAliasWithError_Result& set_response(::test::protocolpayloads::LocalStructPayload value);
+
+  bool is_err() const { return tag_ == ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr; }
+
+  uint32_t& err() {
+    EnsureStorageInitialized(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr);
+    return err_;
+  }
+
+  const uint32_t& err() const {
+    ZX_ASSERT(is_err());
+    return err_;
+  }
+  MainProtocol_TwoWayAliasWithError_Result& set_err(uint32_t value);
+
+  ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag Which() const {
+    return ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag(tag_);
+  }
+
+  // You probably want to use Which() method instead of Ordinal(). Use Ordinal() only when you need
+  // access to the raw integral ordinal value.
+  fidl_union_tag_t Ordinal() const {
+    return tag_;
+  }
+
+  friend ::fidl::Equality<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result>;
+  MainProtocol_TwoWayAliasWithError_Result(fpromise::ok_result<::std::tuple<uint32_t, uint32_t>>&& result) {
+    set_response(::test::protocolpayloads::LocalStructPayload{std::move(result.value)});
+  }
+  MainProtocol_TwoWayAliasWithError_Result(fpromise::error_result<uint32_t>&& result) {
+    set_err(std::move(result.error));
+  }
+  MainProtocol_TwoWayAliasWithError_Result(fpromise::result<::std::tuple<uint32_t, uint32_t>, uint32_t>&& result) {
+    ZX_ASSERT(!result.is_pending());
+    if (result.is_ok()) {
+      set_response(::test::protocolpayloads::LocalStructPayload{result.take_value()});
+    } else {
+      set_err(result.take_error());
+    }
+  }
+  operator fpromise::result<::std::tuple<uint32_t, uint32_t>, uint32_t>() && {
+    if (is_err()) {
+      return fpromise::error(err());
+    }
+    return fpromise::ok(std::move(response()));
+  }
+
+ private:
+  void Destroy();
+  void EnsureStorageInitialized(::fidl_union_tag_t tag);
+
+  ::fidl_union_tag_t tag_ = static_cast<fidl_union_tag_t>(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::Invalid);
+  union {
+    ::test::protocolpayloads::LocalStructPayload response_;
+    uint32_t err_;
+  };
+};
+
+inline zx_status_t Clone(const ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result& value,
+                         ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result* result) {
+  return value.Clone(result);
+}
+
+using MainProtocol_TwoWayAliasWithError_ResultPtr = ::std::unique_ptr<MainProtocol_TwoWayAliasWithError_Result>;
 
 class MainProtocolOneWayAnonRequest final {
  public:
@@ -576,6 +687,14 @@ class MainProtocol_RequestEncoder {
 
     return _encoder->GetMessage();
   }
+  static ::fidl::HLCPPOutgoingMessage TwoWayAliasWithError(::fidl::MessageEncoder* _encoder, uint32_t* a, uint32_t* b) {
+    _encoder->Alloc(8);
+    ::fidl::Encode(_encoder, a, 0 + sizeof(fidl_message_header_t));
+
+    ::fidl::Encode(_encoder, b, 4 + sizeof(fidl_message_header_t));
+
+    return _encoder->GetMessage();
+  }
   static ::fidl::HLCPPOutgoingMessage OneWayImport(::fidl::MessageEncoder* _encoder, int32_t* a) {
     _encoder->Alloc(4);
     ::fidl::Encode(_encoder, a, 0 + sizeof(fidl_message_header_t));
@@ -625,6 +744,8 @@ __LOCAL extern "C" const fidl_type_t test_protocolpayloads_imported_ComposedProt
 
 __LOCAL extern "C" const fidl_type_t test_protocolpayloads_MainProtocol_TwoWayLocalWithError_ResultTable;
 
+__LOCAL extern "C" const fidl_type_t test_protocolpayloads_MainProtocol_TwoWayAliasWithError_ResultTable;
+
 __LOCAL extern "C" const fidl_type_t test_protocolpayloads_MainProtocol_TwoWayImportWithError_ResultTable;
 
 __LOCAL extern "C" const fidl_type_t test_protocolpayloads_MainProtocolTwoWayAnonResponseTable;
@@ -666,6 +787,12 @@ class MainProtocol_ResponseEncoder {
   static ::fidl::HLCPPOutgoingMessage TwoWayLocalWithError(::fidl::MessageEncoder* _encoder, ::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result* MainProtocol_TwoWayLocalWithError_Result) {
     _encoder->Alloc(16);
     ::fidl::Encode(_encoder, MainProtocol_TwoWayLocalWithError_Result, 0 + sizeof(fidl_message_header_t));
+
+    return _encoder->GetMessage();
+  }
+  static ::fidl::HLCPPOutgoingMessage TwoWayAliasWithError(::fidl::MessageEncoder* _encoder, ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result* MainProtocol_TwoWayAliasWithError_Result) {
+    _encoder->Alloc(16);
+    ::fidl::Encode(_encoder, MainProtocol_TwoWayAliasWithError_Result, 0 + sizeof(fidl_message_header_t));
 
     return _encoder->GetMessage();
   }
@@ -800,6 +927,63 @@ struct Equality<::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Resu
       case ::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result::Tag::kResponse:
         return ::fidl::Equals(_lhs.response_, _rhs.response_);
       case ::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result::Tag::kErr:
+        return ::fidl::Equals(_lhs.err_, _rhs.err_);
+
+      default:
+        return false;
+    }
+  }
+};
+template <>
+struct IsFidlUnion<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result> : public std::true_type {};
+
+template <>
+struct CodingTraits<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result>
+    : public EncodableCodingTraits<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result, 16> {};
+
+template <>
+struct CodingTraits<std::unique_ptr<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result>> {
+  static constexpr size_t kInlineSize = 16;
+
+  static void Encode(Encoder* encoder, std::unique_ptr<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result>* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info = std::nullopt) {
+    auto&& p_union = *value;
+    if (p_union) {
+      p_union->Encode(encoder, offset);
+    }
+  }
+
+  static void Decode(Decoder* _decoder, std::unique_ptr<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result>* value, size_t offset) {
+    fidl_union_t* encoded = _decoder->GetPtr<fidl_union_t>(offset);
+    if (encoded->tag == 0) {
+      value->reset(nullptr);
+      return;
+    }
+
+    value->reset(new ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result);
+
+    ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Decode(_decoder, value->get(), offset);
+  }
+};
+
+inline zx_status_t Clone(const ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result& value,
+                         ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result* result) {
+  return ::test::protocolpayloads::Clone(value, result);
+}
+
+template <>
+struct Equality<::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result> {
+  bool operator()(const ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result& _lhs, const ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result& _rhs) const {
+    if (_lhs.Ordinal() != _rhs.Ordinal()) {
+      return false;
+    }
+
+    switch (_lhs.Ordinal()) {
+      case static_cast<fidl_union_tag_t>(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::Invalid):
+        return true;
+      case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kResponse:
+        return ::fidl::Equals(_lhs.response_, _rhs.response_);
+      case ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result::Tag::kErr:
         return ::fidl::Equals(_lhs.err_, _rhs.err_);
 
       default:
@@ -1119,6 +1303,10 @@ constexpr uint64_t kMainProtocol_TwoWayLocalWithError_Ordinal = 0x2839c029915cb8
 
 constexpr ::fidl::MessageDynamicFlags kMainProtocol_TwoWayLocalWithError_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
 
+constexpr uint64_t kMainProtocol_TwoWayAliasWithError_Ordinal = 0x3ed308a953d4f7blu;
+
+constexpr ::fidl::MessageDynamicFlags kMainProtocol_TwoWayAliasWithError_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+
 constexpr uint64_t kMainProtocol_OnLocal_Ordinal = 0x4745f7438cd80819lu;
 
 constexpr ::fidl::MessageDynamicFlags kMainProtocol_OnLocal_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
@@ -1185,6 +1373,10 @@ class MainProtocol {
       fit::function<void(::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result)>;
 
   virtual void TwoWayLocalWithError(uint32_t a, uint32_t b, TwoWayLocalWithErrorCallback callback) = 0;
+  using TwoWayAliasWithErrorCallback =
+      fit::function<void(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result)>;
+
+  virtual void TwoWayAliasWithError(uint32_t a, uint32_t b, TwoWayAliasWithErrorCallback callback) = 0;
   using OnLocalCallback =
       fit::function<void(uint32_t, uint32_t)>;
 
@@ -1224,6 +1416,7 @@ class MainProtocol_RequestDecoder {
   virtual void OneWayLocal(uint32_t a, uint32_t b) = 0;
   virtual void TwoWayLocal(uint32_t a, uint32_t b) = 0;
   virtual void TwoWayLocalWithError(uint32_t a, uint32_t b) = 0;
+  virtual void TwoWayAliasWithError(uint32_t a, uint32_t b) = 0;
   virtual void OneWayImport(int32_t a) = 0;
   virtual void TwoWayImport(int32_t a) = 0;
   virtual void TwoWayImportWithError(int32_t a) = 0;
@@ -1242,6 +1435,7 @@ class MainProtocol_ResponseDecoder {
   virtual void OnComposed(int32_t a) = 0;
   virtual void TwoWayLocal(uint32_t a, uint32_t b) = 0;
   virtual void TwoWayLocalWithError(::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result MainProtocol_TwoWayLocalWithError_Result) = 0;
+  virtual void TwoWayAliasWithError(::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result MainProtocol_TwoWayAliasWithError_Result) = 0;
   virtual void OnLocal(uint32_t a, uint32_t b) = 0;
   virtual void TwoWayImport(int32_t a) = 0;
   virtual void TwoWayImportWithError(::test::protocolpayloads::MainProtocol_TwoWayImportWithError_Result MainProtocol_TwoWayImportWithError_Result) = 0;
@@ -1270,6 +1464,7 @@ class MainProtocol_Sync {
   virtual zx_status_t OneWayLocal(uint32_t a, uint32_t b) = 0;
   virtual zx_status_t TwoWayLocal(uint32_t a, uint32_t b, uint32_t* out_a, uint32_t* out_b) = 0;
   virtual zx_status_t TwoWayLocalWithError(uint32_t a, uint32_t b, ::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result* out_MainProtocol_TwoWayLocalWithError_Result) = 0;
+  virtual zx_status_t TwoWayAliasWithError(uint32_t a, uint32_t b, ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result* out_MainProtocol_TwoWayAliasWithError_Result) = 0;
   virtual zx_status_t OneWayImport(int32_t a) = 0;
   virtual zx_status_t TwoWayImport(int32_t a, int32_t* out_a) = 0;
   virtual zx_status_t TwoWayImportWithError(int32_t a, ::test::protocolpayloads::MainProtocol_TwoWayImportWithError_Result* out_MainProtocol_TwoWayImportWithError_Result) = 0;
@@ -1297,6 +1492,8 @@ class MainProtocol_Proxy final : public ::fidl::internal::Proxy, public MainProt
   void TwoWayLocal(uint32_t a, uint32_t b, TwoWayLocalCallback callback) override;
   // cts-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError
   void TwoWayLocalWithError(uint32_t a, uint32_t b, TwoWayLocalWithErrorCallback callback) override;
+  // cts-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+  void TwoWayAliasWithError(uint32_t a, uint32_t b, TwoWayAliasWithErrorCallback callback) override;
   OnLocalCallback OnLocal;
   // cts-coverage-fidl-name:test.protocolpayloads/MainProtocol.OneWayImport
   void OneWayImport(int32_t a) override;
@@ -1353,6 +1550,8 @@ class MainProtocol_SyncProxy : public ::test::protocolpayloads::MainProtocol_Syn
   zx_status_t TwoWayLocal(uint32_t a, uint32_t b, uint32_t* out_a, uint32_t* out_b) override;
   // cts-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayLocalWithError
   zx_status_t TwoWayLocalWithError(uint32_t a, uint32_t b, ::test::protocolpayloads::MainProtocol_TwoWayLocalWithError_Result* out_MainProtocol_TwoWayLocalWithError_Result) override;
+  // cts-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayAliasWithError
+  zx_status_t TwoWayAliasWithError(uint32_t a, uint32_t b, ::test::protocolpayloads::MainProtocol_TwoWayAliasWithError_Result* out_MainProtocol_TwoWayAliasWithError_Result) override;
   // cts-coverage-fidl-name:test.protocolpayloads/MainProtocol.OneWayImport
   zx_status_t OneWayImport(int32_t a) override;
   // cts-coverage-fidl-name:test.protocolpayloads/MainProtocol.TwoWayImport

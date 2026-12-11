@@ -7,6 +7,8 @@ type LocalStructPayload = struct {
     b uint32;
 };
 
+alias LocalStructPayloadAlias = LocalStructPayload;
+
 closed protocol MainProtocol {
     // Tests composition of protocols with named payloads defined in the imported library.
     compose imp.ComposedProtocol;
@@ -15,6 +17,7 @@ closed protocol MainProtocol {
     strict OneWayLocal(LocalStructPayload);
     strict TwoWayLocal(LocalStructPayload) -> (LocalStructPayload);
     strict TwoWayLocalWithError(LocalStructPayload) -> (LocalStructPayload) error uint32;
+    strict TwoWayAliasWithError(LocalStructPayloadAlias) -> (LocalStructPayloadAlias) error uint32;
     strict -> OnLocal(LocalStructPayload);
 
     // Tests named payloads imported from another library.

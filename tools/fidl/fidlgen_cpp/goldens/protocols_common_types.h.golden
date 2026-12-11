@@ -36,10 +36,190 @@ constexpr inline auto ToUnderlying(::test_protocols::ErrorEnum value) -> uint32_
   return static_cast<uint32_t>(value);
 }
 
+}  // namespace fidl
+namespace test_protocols {
+
+class FlexibleErrorEnum final {
+ private:
+  enum class EnumForSwitching_ : uint32_t {
+
+    kErrFoo = 1u,
+
+    kErrBar = 2u,
+
+    _do_not_handle_this__write_a_default_case_instead = 0xffffffff,
+  };
+
+  constexpr explicit FlexibleErrorEnum(EnumForSwitching_ value) : value_(static_cast<uint32_t>(value)) {}
+
+ public:
+  constexpr FlexibleErrorEnum() : value_(static_cast<uint32_t>(Unknown())) {}
+  constexpr explicit FlexibleErrorEnum(uint32_t value) : value_(value) {}
+  constexpr operator EnumForSwitching_() const { return static_cast<EnumForSwitching_>(value_); }
+  constexpr explicit operator uint32_t() const { return value_; }
+
+  constexpr bool IsUnknown() const {
+    switch (value_) {
+      case 1u:
+
+      case 2u:
+
+        return false;
+    }
+    return true;
+  }
+
+  // Returns an enum corresponding to the member designated as @unknown in the
+  // FIDL schema if exists, or a compiler-reserved unknown value otherwise.
+  constexpr static FlexibleErrorEnum Unknown() {
+    return FlexibleErrorEnum(0xffffffff);
+  }
+
+  static const FlexibleErrorEnum kErrFoo;
+
+  static const FlexibleErrorEnum kErrBar;
+
+ private:
+  uint32_t value_;
+};
+constexpr const ::test_protocols::FlexibleErrorEnum FlexibleErrorEnum::kErrFoo =
+    ::test_protocols::FlexibleErrorEnum(1u);
+constexpr const ::test_protocols::FlexibleErrorEnum FlexibleErrorEnum::kErrBar =
+    ::test_protocols::FlexibleErrorEnum(2u);
+
+}  // namespace test_protocols
+
+template <>
+struct fidl::internal::DisplayError<::test_protocols::FlexibleErrorEnum> {
+  static size_t Format(const ::test_protocols::FlexibleErrorEnum& value, char* destination, size_t capacity);
+};
+
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_protocols::FlexibleErrorEnum value) -> uint32_t {
+  return static_cast<uint32_t>(value);
+}
+
+}  // namespace fidl
+namespace test_protocols {
+
+class WithErrorSyntaxErrorAsEmptyFlexibleEnumError final {
+ private:
+  enum class EnumForSwitching_ : uint32_t {
+
+    _do_not_handle_this__write_a_default_case_instead = 0xffffffff,
+  };
+
+  constexpr explicit WithErrorSyntaxErrorAsEmptyFlexibleEnumError(EnumForSwitching_ value) : value_(static_cast<uint32_t>(value)) {}
+
+ public:
+  constexpr WithErrorSyntaxErrorAsEmptyFlexibleEnumError() : value_(static_cast<uint32_t>(Unknown())) {}
+  constexpr explicit WithErrorSyntaxErrorAsEmptyFlexibleEnumError(uint32_t value) : value_(value) {}
+  constexpr operator EnumForSwitching_() const { return static_cast<EnumForSwitching_>(value_); }
+  constexpr explicit operator uint32_t() const { return value_; }
+
+  constexpr bool IsUnknown() const {
+    return true;
+  }
+
+  // Returns an enum corresponding to the member designated as @unknown in the
+  // FIDL schema if exists, or a compiler-reserved unknown value otherwise.
+  constexpr static WithErrorSyntaxErrorAsEmptyFlexibleEnumError Unknown() {
+    return WithErrorSyntaxErrorAsEmptyFlexibleEnumError(0xffffffff);
+  }
+
+ private:
+  uint32_t value_;
+};
+
+}  // namespace test_protocols
+
+template <>
+struct fidl::internal::DisplayError<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> {
+  static size_t Format(const ::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError& value, char* destination, size_t capacity);
+};
+
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError value) -> uint32_t {
+  return static_cast<uint32_t>(value);
+}
+
+}  // namespace fidl
+namespace test_protocols {
+
+class CustomErrorEnum final {
+ private:
+  enum class EnumForSwitching_ : uint32_t {
+
+    kErrFoo = 1u,
+
+    _do_not_handle_this__write_a_default_case_instead = 0xffffffff,
+  };
+
+  constexpr explicit CustomErrorEnum(EnumForSwitching_ value) : value_(static_cast<uint32_t>(value)) {}
+
+ public:
+  constexpr CustomErrorEnum() : value_(static_cast<uint32_t>(Unknown())) {}
+  constexpr explicit CustomErrorEnum(uint32_t value) : value_(value) {}
+  constexpr operator EnumForSwitching_() const { return static_cast<EnumForSwitching_>(value_); }
+  constexpr explicit operator uint32_t() const { return value_; }
+
+  constexpr bool IsUnknown() const {
+    switch (value_) {
+      case 1u:
+
+        return false;
+    }
+    return true;
+  }
+
+  // Returns an enum corresponding to the member designated as @unknown in the
+  // FIDL schema if exists, or a compiler-reserved unknown value otherwise.
+  constexpr static CustomErrorEnum Unknown() {
+    return CustomErrorEnum(0xffffffff);
+  }
+
+  static const CustomErrorEnum kErrFoo;
+
+ private:
+  uint32_t value_;
+};
+constexpr const ::test_protocols::CustomErrorEnum CustomErrorEnum::kErrFoo =
+    ::test_protocols::CustomErrorEnum(1u);
+
+}  // namespace test_protocols
+
+template <>
+struct fidl::internal::DisplayError<::test_protocols::CustomErrorEnum> {
+  static size_t Format(const ::test_protocols::CustomErrorEnum& value, char* destination, size_t capacity);
+};
+
+namespace fidl {
+
+constexpr inline auto ToUnderlying(::test_protocols::CustomErrorEnum value) -> uint32_t {
+  return static_cast<uint32_t>(value);
+}
+
 template <>
 struct IsFidlType<::test_protocols::ErrorEnum> : public std::true_type {};
 template <>
 struct ContainsHandle<::test_protocols::ErrorEnum> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_protocols::FlexibleErrorEnum> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_protocols::FlexibleErrorEnum> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_protocols::WithErrorSyntaxErrorAsEmptyFlexibleEnumError> : public std::false_type {};
+
+template <>
+struct IsFidlType<::test_protocols::CustomErrorEnum> : public std::true_type {};
+template <>
+struct ContainsHandle<::test_protocols::CustomErrorEnum> : public std::false_type {};
 
 #pragma clang diagnostic pop
 
