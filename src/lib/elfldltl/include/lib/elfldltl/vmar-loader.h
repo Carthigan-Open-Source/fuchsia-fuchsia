@@ -394,6 +394,8 @@ class VmarLoader {
     return load_info.VisitSegments(mapper);
   }
 
+  const zx::vmar& load_image_vmar() const { return load_image_vmar_; }
+
  private:
   using VmoName = std::array<char, ZX_MAX_NAME_LEN>;
 
@@ -488,6 +490,9 @@ class LocalVmarLoader : public VmarLoader {
   [[nodiscard]] bool Load(Diagnostics& diag, const LoadInfo& load_info, zx::unowned_vmo vmo) {
     if (!VmarLoader::Load<PartialPagePolicy::kCopyInProcess>(diag, load_info, vmo->borrow())) {
       return false;
+    }
+    if (!load_image_vmar()) [[unlikely]] {
+      return true;
     }
     const uintptr_t image = load_info.vaddr_start() + load_bias();
     memory_.set_image({reinterpret_cast<std::byte*>(image), load_info.vaddr_size()});
