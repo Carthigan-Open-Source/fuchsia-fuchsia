@@ -95,6 +95,14 @@ impl FileServerRegistry {
     }
 }
 
+/// Returns a handle implementing a `fuchsia.io.Node` delegating to the given `file` with
+/// connection rights derived from `file.flags()`.
+///
+/// Directory `FileObject`s served via this function never receive write rights: readable
+/// directories (`O_RDONLY`, `O_RDWR`) receive read-only (`R_STAR_DIR`) rights, while non-readable
+/// directories (`O_PATH`, `O_WRONLY`, `O_ACCMODE`) receive neither read nor write rights. Callers
+/// that intentionally expose a writable directory (such as a container's `fs_root`) should use
+/// [`serve_file_at_with_flags`].
 pub fn serve_file_tagged(
     current_task: &CurrentTask,
     file: &FileObject,
@@ -102,11 +110,44 @@ pub fn serve_file_tagged(
     tag: &'static str,
 ) -> Result<(ClientEnd<fio::NodeMarker>, execution_scope::ExecutionScope), Errno> {
     let (client_end, server_end) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
-    let scope = serve_file_at_tagged(server_end, current_task, file, credentials, tag)?;
+    // The TRUNC flag needs to be stripped as otherwise the VFS library will try and truncate
+    // the file when it creates the connection. For directories, strip RIGHT_WRITABLE and APPEND
+    // because Linux/Starnix permit `O_APPEND` on directory FDs whereas fuchsia.io rejects
+    // `APPEND` on directory connections with `INVALID_ARGS`, and internal directory `FileObject`s
+    // carrying write flags (such as `O_RDWR` or `O_WRONLY`) must not export writable directory
+    // rights or promote non-readable handles to `RIGHT_READABLE`.
+    let file_flags = file.flags();
+    let mut fidl_flags: fio::OpenFlags = (file_flags & !OpenFlags::TRUNC).into_fidl();
+    let reopen_flags = if file.node().is_dir() {
+        fidl_flags &= !(fio::OpenFlags::RIGHT_WRITABLE | fio::OpenFlags::APPEND);
+        if file_flags.can_read() {
+            OpenFlags::RDONLY | OpenFlags::DIRECTORY | (file_flags & OpenFlags::NOATIME)
+        } else {
+            OpenFlags::PATH | OpenFlags::DIRECTORY
+        }
+    } else {
+        file_flags
+    };
+    let scope = serve_file_at_internal(
+        server_end,
+        current_task,
+        file,
+        credentials,
+        fidl_flags,
+        reopen_flags,
+        tag,
+    )?;
     Ok((client_end, scope))
 }
 
-/// Returns a handle implementing a fuchsia.io.Node delegating to the given `file`.
+/// Returns a handle implementing a `fuchsia.io.Node` delegating to the given `file` with
+/// connection rights derived from `file.flags()`.
+///
+/// Directory `FileObject`s served via this function never receive write rights: readable
+/// directories (`O_RDONLY`, `O_RDWR`) receive read-only (`R_STAR_DIR`) rights, while non-readable
+/// directories (`O_PATH`, `O_WRONLY`, `O_ACCMODE`) receive neither read nor write rights. Callers
+/// that intentionally expose a writable directory (such as a container's `fs_root`) should use
+/// [`serve_file_at_with_flags`].
 pub fn serve_file(
     current_task: &CurrentTask,
     file: &FileObject,
@@ -115,20 +156,42 @@ pub fn serve_file(
     serve_file_tagged(current_task, file, credentials, "default")
 }
 
-pub fn serve_file_at_tagged(
+/// Validates directory/node open flags and returns the Linux `OpenFlags` needed to open or reopen
+/// a directory (`O_RDONLY | O_DIRECTORY` when `PERM_ENUMERATE` is requested, or
+/// `O_PATH | O_DIRECTORY` otherwise).
+fn try_directory_open_flags(flags: &impl ProtocolsExt) -> Result<OpenFlags, zx::Status> {
+    let needs_enumerate = if flags.is_node() {
+        flags.to_node_options(fio::DirentType::Directory)?;
+        false
+    } else {
+        let opts = flags.to_directory_options()?;
+        fio::Flags::from(&opts).contains(fio::Flags::PERM_ENUMERATE)
+    };
+    if needs_enumerate {
+        Ok(OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+    } else {
+        Ok(OpenFlags::PATH | OpenFlags::DIRECTORY)
+    }
+}
+
+fn serve_file_at_internal(
     server_end: ServerEnd<fio::NodeMarker>,
     current_task: &CurrentTask,
     file: &FileObject,
     credentials: Arc<Credentials>,
+    fidl_flags: impl ProtocolsExt + ToObjectRequest + Copy,
+    reopen_flags: OpenFlags,
     tag: &'static str,
 ) -> Result<execution_scope::ExecutionScope, Errno> {
     let kernel = current_task.kernel();
     let stats = FileServerRegistry::get(&kernel).get_stats(tag);
-    // The TRUNC flag needs to be stripped as otherwise the VFS library will try and truncate
-    // the file when it creates the connection.
-    let fidl_flags: fio::OpenFlags = (file.flags() & !OpenFlags::TRUNC).into_fidl();
-    let starnix_file =
-        StarnixNodeConnection::new(&kernel, file.to_file_handle(), credentials, stats.clone());
+    let starnix_file = StarnixNodeConnection::new(
+        &kernel,
+        file.to_file_handle(),
+        reopen_flags,
+        credentials,
+        stats.clone(),
+    );
     let scope = execution_scope::ExecutionScope::new();
     kernel.kthreads.spawn_future(
         {
@@ -165,13 +228,47 @@ pub fn serve_file_at_tagged(
     Ok(scope)
 }
 
-pub fn serve_file_at(
+/// Serves `file` at `server_end` using explicit `fuchsia.io` flags rather than deriving them from
+/// `file.flags()`.
+///
+/// This is intended for serving a root directory (such as a container's `fs_root`) where the
+/// underlying Linux `FileObject` must be opened `O_RDONLY`, while the Fuchsia `Directory` handle
+/// must grant writable rights so clients can open writable descendants.
+///
+/// Returns `ENOTDIR` if `file` is not a directory, `EBADF` if `fidl_flags` requests
+/// `PERM_ENUMERATE` on a non-readable directory `FileObject`, or an error mapped from `zx::Status`
+/// if `fidl_flags` are not valid for opening a directory or node (for example `EISDIR` for
+/// `PROTOCOL_FILE` or `EINVAL` for `FILE_TRUNCATE`, `FILE_APPEND`, or creation flags).
+pub fn serve_file_at_with_flags(
     server_end: ServerEnd<fio::NodeMarker>,
     current_task: &CurrentTask,
     file: &FileObject,
     credentials: Arc<Credentials>,
+    fidl_flags: fio::Flags,
 ) -> Result<execution_scope::ExecutionScope, Errno> {
-    serve_file_at_tagged(server_end, current_task, file, credentials, "default")
+    if !file.node().is_dir() {
+        return error!(ENOTDIR);
+    }
+    if fidl_flags.creation_mode() != vfs::common::CreationMode::Never {
+        return error!(EINVAL);
+    }
+    let mut reopen_flags =
+        try_directory_open_flags(&fidl_flags).map_err(|status| from_status_like_fdio!(status))?;
+    if !reopen_flags.contains(OpenFlags::PATH) {
+        if !file.flags().can_read() {
+            return error!(EBADF);
+        }
+        reopen_flags |= file.flags() & OpenFlags::NOATIME;
+    }
+    serve_file_at_internal(
+        server_end,
+        current_task,
+        file,
+        credentials,
+        fidl_flags,
+        reopen_flags,
+        "default",
+    )
 }
 
 #[async_trait::async_trait(?Send)]
@@ -248,13 +345,14 @@ async fn handle_file(
     current_task: &CurrentTask,
     credentials: Arc<Credentials>,
     file: FileHandle,
+    reopen_flags: OpenFlags,
     mut receiver: futures::channel::mpsc::UnboundedReceiver<Box<dyn Work>>,
 ) {
     // Run with the correct credentials
     current_task
         .override_creds_async(credentials.clone(), async || {
             // Reopen file object to not share state with the given FileObject.
-            let file = match file.name.open(current_task, OpenAccessCheck::skip(file.flags())) {
+            let file = match file.name.open(current_task, OpenAccessCheck::skip(reopen_flags)) {
                 Ok(file) => file,
                 Err(e) => {
                     log_error!("Unable to reopen file: {e:?}");
@@ -339,9 +437,12 @@ fn lookup_parent(
 }
 
 impl StarnixNodeConnection {
+    /// Creates a connection that reopens `file` inside its handler task with `reopen_flags` so it
+    /// does not share state with a caller-owned `FileObject`.
     fn new(
         kernel: &Kernel,
         file: FileHandle,
+        reopen_flags: OpenFlags,
         credentials: Arc<Credentials>,
         stats: Arc<FileServerStats>,
     ) -> Arc<Self> {
@@ -350,7 +451,7 @@ impl StarnixNodeConnection {
         let closure = {
             let credentials = credentials.clone();
             async move |current_task: &CurrentTask| {
-                handle_file(current_task, credentials, file, receiver).await;
+                handle_file(current_task, credentials, file, reopen_flags, receiver).await;
             }
         };
         let req = SpawnRequestBuilder::new().with_async_closure(closure).build();
@@ -397,13 +498,24 @@ impl StarnixNodeConnection {
 
     /// Reopen the current `StarnixNodeConnection` with the given `OpenFlags`. The new file will not share
     /// state. It is equivalent to opening the same file, not dup'ing the file descriptor.
-    fn reopen(&self, flags: &impl ProtocolsExt) -> Result<Arc<Self>, Errno> {
+    fn reopen(&self, open_flags: OpenFlags) -> Result<Arc<Self>, Errno> {
         let credentials = self.credentials.clone();
-        let flags = to_open_flags(flags);
         let stats = self.stats.clone();
         self.spawn_task(async move |current_task, file| {
-            let file = file.name.open(current_task, flags)?;
-            Ok(StarnixNodeConnection::new(&current_task.kernel(), file, credentials, stats))
+            let open_flags = if !open_flags.contains(OpenFlags::PATH) {
+                open_flags | (file.flags() & OpenFlags::NOATIME)
+            } else {
+                open_flags
+            };
+            let file = file.name.open(current_task, open_flags)?;
+            let reopen_flags = file.flags();
+            Ok(StarnixNodeConnection::new(
+                &current_task.kernel(),
+                file,
+                reopen_flags,
+                credentials,
+                stats,
+            ))
         })
     }
 
@@ -550,8 +662,16 @@ impl StarnixNodeConnection {
     ) -> Result<(), zx::Status> {
         if self.is_dir() {
             if path.is_dot() {
+                // Validate flags before spawning a reopen task and `StarnixNodeConnection` kthread
+                // so invalid directory flags (e.g. `PROTOCOL_FILE`, `FILE_TRUNCATE`, or
+                // `FILE_APPEND`) fail early. Linux directories are opened `O_PATH` when the
+                // Fuchsia handle does not need `ENUMERATE` (e.g. node references or cloning an
+                // `O_PATH` handle to a non-readable `0o111` directory), and `O_RDONLY` otherwise -
+                // even when the Fuchsia directory handle carries writable rights (e.g.
+                // `expose_root` on a read-only rootfs).
+                let open_flags = try_directory_open_flags(&flags)?;
                 // Reopen the current directory.
-                let dir = self.reopen(&flags)?;
+                let dir = self.reopen(open_flags)?;
                 object_request
                     .take()
                     .create_connection_sync::<MutableConnection<_>, _>(scope, dir, flags);
@@ -591,7 +711,13 @@ impl StarnixNodeConnection {
                         }
                         f => f?,
                     };
-                    Ok(StarnixNodeConnection::new(&current_task.kernel(), file, credentials, stats))
+                    Ok(StarnixNodeConnection::new(
+                        &current_task.kernel(),
+                        file,
+                        OpenFlags::PATH,
+                        credentials,
+                        stats,
+                    ))
                 }
             })?;
 
@@ -607,7 +733,7 @@ impl StarnixNodeConnection {
         if !path.is_dot() {
             return Err(zx::Status::NOT_DIR);
         }
-        let file = self.reopen(&flags)?;
+        let file = self.reopen(to_open_flags(&flags))?;
         object_request
             .take()
             .create_connection_sync::<file::RawIoConnection<_>, _>(scope, file, flags);
@@ -1025,8 +1151,9 @@ mod tests {
     use crate::vfs::fs_node::DEFAULT_BYTES_PER_BLOCK;
     use crate::vfs::inotify_hook::{InotifyWatchers, NotifyHook};
     use crate::vfs::{
-        DirEntry, FileOps, FsNode, FsNodeAttrFlags, FsNodeInfo, FsNodeOps, FsString, MountInfo,
-        Namespace, StatxFlags, WdNumber, XattrOp, fs_node_impl_not_dir, new_memfd,
+        DirEntry, FileOps, FsNode, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsString,
+        MemoryDirectoryFile, MountInfo, Namespace, StatxFlags, WdNumber, WhatToMount, XattrOp,
+        fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir, new_memfd,
     };
     use crate::{fileops_impl_dataless, fileops_impl_nonseekable, fileops_impl_noop_sync};
     use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, WriteProofToken};
@@ -1054,15 +1181,31 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    fn serve_writable_dir(
+        current_task: &CurrentTask,
+        file: &FileObject,
+        credentials: Arc<Credentials>,
+    ) -> (ClientEnd<fio::NodeMarker>, execution_scope::ExecutionScope) {
+        let (client_end, server_end) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+        let scope = serve_file_at_with_flags(
+            server_end,
+            current_task,
+            file,
+            credentials,
+            fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
+        .expect("serve_file_at_with_flags");
+        (client_end, scope)
+    }
+
     #[::fuchsia::test]
     async fn access_file_system() {
         spawn_kernel_and_run(async |current_task| {
             let kernel = current_task.kernel();
             let fs = TmpFs::new_fs(&kernel);
 
-            let file = &fs.root().open_anonymous(current_task, OpenFlags::RDWR).expect("open");
-            let (root_handle, scope) =
-                serve_file(current_task, file, Credentials::root()).expect("serve");
+            let file = &fs.root().open_anonymous(current_task, OpenFlags::RDONLY).expect("open");
+            let (root_handle, scope) = serve_writable_dir(current_task, file, Credentials::root());
 
             // Capture information from the filesystem in the main thread. The filesystem must not be
             // transferred to the other thread.
@@ -1335,10 +1478,9 @@ mod tests {
 
             let file = &fs
                 .root()
-                .open_anonymous(current_task, OpenFlags::RDWR)
+                .open_anonymous(current_task, OpenFlags::RDONLY)
                 .expect("open_anonymous failed");
-            let (root_handle, scope) =
-                serve_file(current_task, file, Credentials::root()).expect("serve_file failed");
+            let (root_handle, scope) = serve_writable_dir(current_task, file, Credentials::root());
 
             std::thread::spawn(move || {
                 let root_zxio =
@@ -1422,7 +1564,7 @@ mod tests {
 
             let file = &fs
                 .root()
-                .open_anonymous(current_task, OpenFlags::RDWR)
+                .open_anonymous(current_task, OpenFlags::RDONLY)
                 .expect("open_anonymous failed");
             // Create a file as root.
             let ns = Namespace::new(fs);
@@ -1439,8 +1581,7 @@ mod tests {
             creds.fsuid = 1;
             creds.cap_effective = Capabilities::empty();
 
-            let (root_handle, scope) =
-                serve_file(current_task, file, creds.into()).expect("serve_file failed");
+            let (root_handle, scope) = serve_writable_dir(current_task, file, creds.into());
 
             std::thread::spawn(move || {
                 let root_zxio =
@@ -1477,7 +1618,7 @@ mod tests {
 
             let file = &fs
                 .root()
-                .open_anonymous(current_task, OpenFlags::RDWR)
+                .open_anonymous(current_task, OpenFlags::RDONLY)
                 .expect("open_anonymous failed");
 
             let ns = Namespace::new(fs);
@@ -1641,6 +1782,21 @@ mod tests {
         fileops_impl_noop_sync!();
     }
 
+    async fn with_served_proxy<P, F>(
+        client: ClientEnd<fio::NodeMarker>,
+        scope: execution_scope::ExecutionScope,
+        f: F,
+    ) where
+        P: fidl::endpoints::ProtocolMarker,
+        F: AsyncFnOnce(&P::Proxy),
+    {
+        let proxy = ClientEnd::<P>::new(client.into_channel()).into_proxy();
+        f(&proxy).await;
+        drop(proxy);
+        scope.shutdown();
+        scope.wait().await;
+    }
+
     async fn with_proxy<P, F>(
         current_task: &CurrentTask,
         file: &FileObject,
@@ -1651,11 +1807,7 @@ mod tests {
         F: AsyncFnOnce(&P::Proxy),
     {
         let (client, scope) = serve_file(current_task, file, credentials).expect("serve file");
-        let proxy = ClientEnd::<P>::new(client.into_channel()).into_proxy();
-        f(&proxy).await;
-        drop(proxy);
-        scope.shutdown();
-        scope.wait().await;
+        with_served_proxy::<P, _>(client, scope, f).await;
     }
 
     async fn with_writable_dir_proxy<F>(
@@ -1666,26 +1818,8 @@ mod tests {
     ) where
         F: AsyncFnOnce(&fio::DirectoryProxy),
     {
-        let kernel = current_task.kernel();
-        let stats = FileServerRegistry::get(&kernel).get_stats("default");
-        let starnix_file =
-            StarnixNodeConnection::new(&kernel, file.to_file_handle(), credentials, stats);
-        let (client, server_end) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
-        let scope = execution_scope::ExecutionScope::new();
-        let fidl_flags = fio::OpenFlags::RIGHT_READABLE | fio::OpenFlags::RIGHT_WRITABLE;
-        fidl_flags.to_object_request(server_end).handle(|object_request| {
-            object_request.take().create_connection_sync::<MutableConnection<_>, _>(
-                scope.clone(),
-                starnix_file,
-                fidl_flags,
-            );
-            Ok(())
-        });
-        let proxy = ClientEnd::<fio::DirectoryMarker>::new(client.into_channel()).into_proxy();
-        f(&proxy).await;
-        drop(proxy);
-        scope.shutdown();
-        scope.wait().await;
+        let (client, scope) = serve_writable_dir(current_task, file, credentials);
+        with_served_proxy::<fio::DirectoryMarker, _>(client, scope, f).await;
     }
 
     async fn update_file_attrs(
@@ -2069,13 +2203,14 @@ mod tests {
                     DeviceId::NONE,
                 )
                 .expect("create regular");
-            let dir_file =
-                root.open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR)).expect("open dir");
+            let dir_file = root
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open dir");
             let reg_file = file_node
                 .open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR))
                 .expect("open regular");
 
-            with_proxy::<fio::DirectoryMarker, _>(
+            with_writable_dir_proxy(
                 current_task,
                 &dir_file,
                 Credentials::root(),
@@ -2624,7 +2759,7 @@ mod tests {
             );
 
             let dir_file = dir_node
-                .open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR))
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
                 .expect("open dir");
             let dir_watch_key = WeakKey::from(&dir_file);
             dir_node.entry.node.ensure_watchers().add(
@@ -2717,49 +2852,44 @@ mod tests {
             .await;
 
             // Directory `UpdateAttributes` must enforce SELinux `setattr` identically.
-            with_proxy::<fio::DirectoryMarker, _>(
-                current_task,
-                &dir_file,
-                owner_creds,
-                async |dir_proxy| {
-                    // Synchronize while permissive so `handle_file` completes its initial open
-                    // before switching back to enforcing mode.
-                    dir_proxy
-                        .get_attributes(fio::NodeAttributesQuery::MODE)
-                        .await
-                        .expect("sync dir get_attributes fidl")
-                        .map_err(zx::Status::err_from_raw)
-                        .expect("sync dir get_attributes");
+            with_writable_dir_proxy(current_task, &dir_file, owner_creds, async |dir_proxy| {
+                // Synchronize while permissive so `handle_file` completes its initial open
+                // before switching back to enforcing mode.
+                dir_proxy
+                    .get_attributes(fio::NodeAttributesQuery::MODE)
+                    .await
+                    .expect("sync dir get_attributes fidl")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("sync dir get_attributes");
 
-                    security_server.set_enforcing(true);
-                    assert_eq!(
-                        update_dir_attrs(
-                            dir_proxy,
-                            &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
-                        )
-                        .await,
-                        Err(zx::Status::ACCESS_DENIED)
-                    );
-                    assert_eq!(
-                        dir_node.entry.node.info().mode,
-                        FileMode::IFDIR | FileMode::from_bits(0o755)
-                    );
-                    assert!(inotify_events.try_recv().is_err());
-
-                    security_server.set_enforcing(false);
+                security_server.set_enforcing(true);
+                assert_eq!(
                     update_dir_attrs(
                         dir_proxy,
                         &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
                     )
-                    .await
-                    .expect("permissive dir mode update");
-                    assert_eq!(
-                        dir_node.entry.node.info().mode,
-                        FileMode::IFDIR | FileMode::from_bits(0o700)
-                    );
-                    assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
-                },
-            )
+                    .await,
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+                assert_eq!(
+                    dir_node.entry.node.info().mode,
+                    FileMode::IFDIR | FileMode::from_bits(0o755)
+                );
+                assert!(inotify_events.try_recv().is_err());
+
+                security_server.set_enforcing(false);
+                update_dir_attrs(
+                    dir_proxy,
+                    &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+                )
+                .await
+                .expect("permissive dir mode update");
+                assert_eq!(
+                    dir_node.entry.node.info().mode,
+                    FileMode::IFDIR | FileMode::from_bits(0o700)
+                );
+                assert_eq!(inotify_events.try_recv(), Ok(InotifyMask::ATTRIB));
+            })
             .await;
 
             dir_node.entry.node.ensure_watchers().remove(&dir_watch_key);
@@ -3341,6 +3471,1128 @@ mod tests {
                     .expect("permissive dir get_attributes");
             })
             .await;
+        })
+        .await;
+    }
+
+    async fn assert_node_closed_with(
+        node_proxy: fio::NodeProxy,
+        expected: zx::Status,
+        context: &str,
+    ) {
+        let mut events = node_proxy.take_event_stream();
+        let err = events.next().await.expect("event").expect_err("expected epitaph");
+        assert!(
+            matches!(
+                err,
+                fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(Err(status)),
+                    ..
+                } if status == expected
+            ),
+            "expected {expected:?} for {context}, got {err:?}"
+        );
+    }
+
+    async fn assert_open_fails(
+        dir_proxy: &fio::DirectoryProxy,
+        path: &str,
+        flags: fio::Flags,
+        expected: zx::Status,
+    ) {
+        let (node_proxy, node_server) = fidl::endpoints::create_proxy::<fio::NodeMarker>();
+        dir_proxy
+            .open(
+                path,
+                flags | fio::Flags::FLAG_SEND_REPRESENTATION,
+                &fio::Options::default(),
+                node_server.into_channel(),
+            )
+            .expect("open fidl");
+        assert_node_closed_with(node_proxy, expected, &format!("open({path:?}, {flags:?})")).await;
+    }
+
+    async fn assert_dir_is_read_only(dir_proxy: &fio::DirectoryProxy, child: &str) {
+        assert_eq!(
+            update_dir_attrs(
+                dir_proxy,
+                &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+            )
+            .await,
+            Err(zx::Status::BAD_HANDLE)
+        );
+        assert_eq!(
+            dir_proxy
+                .unlink(child, &fio::UnlinkOptions::default())
+                .await
+                .expect("unlink fidl")
+                .map_err(zx::Status::err_from_raw),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+        for disallowed_flags in [
+            fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+            fio::Flags::PERM_UPDATE_ATTRIBUTES | fio::Flags::PROTOCOL_FILE,
+        ] {
+            assert_open_fails(dir_proxy, child, disallowed_flags, zx::Status::ACCESS_DENIED).await;
+        }
+    }
+
+    async fn get_dir_mode(dir_proxy: &fio::DirectoryProxy) -> u32 {
+        let (mutable, _) = dir_proxy
+            .get_attributes(fio::NodeAttributesQuery::MODE)
+            .await
+            .expect("get_attributes fidl")
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_attributes");
+        mutable.mode.expect("mode")
+    }
+
+    async fn create_and_verify_file(dir_proxy: &fio::DirectoryProxy, path: &str, data: &[u8]) {
+        let (file_proxy, file_server) = fidl::endpoints::create_proxy::<fio::FileMarker>();
+        dir_proxy
+            .open(
+                path,
+                fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::FLAG_MUST_CREATE
+                    | fio::Flags::PROTOCOL_FILE,
+                &fio::Options::default(),
+                file_server.into_channel(),
+            )
+            .expect("open file fidl");
+        let written = file_proxy
+            .write(data)
+            .await
+            .expect("write fidl")
+            .map_err(zx::Status::err_from_raw)
+            .expect("write file");
+        assert_eq!(written, data.len() as u64);
+        file_proxy
+            .seek(fio::SeekOrigin::Start, 0)
+            .await
+            .expect("seek fidl")
+            .map_err(zx::Status::err_from_raw)
+            .expect("seek file");
+        let contents = file_proxy
+            .read(data.len() as u64 + 16)
+            .await
+            .expect("read fidl")
+            .map_err(zx::Status::err_from_raw)
+            .expect("read file");
+        assert_eq!(contents, data);
+    }
+
+    #[::fuchsia::test]
+    async fn rdonly_directory_rejects_write_and_update_attributes() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            root.create_node(
+                current_task,
+                "child".into(),
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                DeviceId::NONE,
+            )
+            .expect("create child");
+
+            let dir_file = root
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open rdonly dir");
+            with_proxy::<fio::DirectoryMarker, _>(
+                current_task,
+                &dir_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    // Reading attributes, flags, and listing entries succeed on an O_RDONLY
+                    // directory handle without granting writable rights.
+                    assert_eq!(
+                        get_dir_mode(dir_proxy).await,
+                        (FileMode::IFDIR | FileMode::from_bits(0o1777)).bits()
+                    );
+                    let flags = dir_proxy
+                        .get_flags()
+                        .await
+                        .expect("get_flags fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("get_flags");
+                    assert!(
+                        flags.contains(fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE),
+                        "expected readable directory flags, got {flags:?}"
+                    );
+                    assert!(
+                        !flags.intersects(
+                            fio::Flags::PERM_WRITE_BYTES
+                                | fio::Flags::PERM_MODIFY_DIRECTORY
+                                | fio::Flags::PERM_UPDATE_ATTRIBUTES
+                        ),
+                        "O_RDONLY directory handle must not carry writable flags: {flags:?}"
+                    );
+
+                    assert!(
+                        fuchsia_fs::directory::dir_contains(dir_proxy, "child")
+                            .await
+                            .expect("dir_contains")
+                    );
+
+                    // Cloning an O_RDONLY directory handle preserves PERM_READABLE / enumeration
+                    // while rejecting writes and UPDATE_ATTRIBUTES.
+                    let (cloned_proxy, cloned_server) =
+                        fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                    dir_proxy.clone(cloned_server.into_channel().into()).expect("clone fidl");
+                    let cloned_flags = cloned_proxy
+                        .get_flags()
+                        .await
+                        .expect("cloned get_flags fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("cloned get_flags");
+                    assert!(
+                        cloned_flags.contains(fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE),
+                        "expected readable cloned directory flags, got {cloned_flags:?}"
+                    );
+                    assert!(
+                        !cloned_flags.intersects(
+                            fio::Flags::PERM_WRITE_BYTES
+                                | fio::Flags::PERM_MODIFY_DIRECTORY
+                                | fio::Flags::PERM_UPDATE_ATTRIBUTES
+                        ),
+                        "cloned O_RDONLY directory must not carry writable flags: {cloned_flags:?}"
+                    );
+                    assert!(
+                        fuchsia_fs::directory::dir_contains(&cloned_proxy, "child")
+                            .await
+                            .expect("cloned dir_contains")
+                    );
+                    assert_dir_is_read_only(&cloned_proxy, "child").await;
+
+                    // Opening a child with readable rights succeeds, while UpdateAttributes,
+                    // Unlink, and writable/UPDATE_ATTRIBUTES child opens must be rejected.
+                    let (child_ro, child_ro_server) =
+                        fidl::endpoints::create_proxy::<fio::FileMarker>();
+                    dir_proxy
+                        .open(
+                            "child",
+                            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                            &fio::Options::default(),
+                            child_ro_server.into_channel(),
+                        )
+                        .expect("open fidl");
+                    assert!(
+                        child_ro
+                            .get_attributes(fio::NodeAttributesQuery::MODE)
+                            .await
+                            .expect("child get_attributes fidl")
+                            .is_ok()
+                    );
+                    assert_dir_is_read_only(dir_proxy, "child").await;
+
+                    // PERM_INHERIT_WRITE must be stripped on an O_RDONLY directory handle
+                    // (directory connections expand PERM_INHERIT_WRITE when the parent has write
+                    // rights).
+                    let (dir_inherit, dir_inherit_server) =
+                        fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                    dir_proxy
+                        .open(
+                            ".",
+                            fio::PERM_READABLE
+                                | fio::Flags::PERM_INHERIT_WRITE
+                                | fio::Flags::PROTOCOL_DIRECTORY,
+                            &fio::Options::default(),
+                            dir_inherit_server.into_channel(),
+                        )
+                        .expect("open fidl");
+                    assert_dir_is_read_only(&dir_inherit, "child").await;
+                },
+            )
+            .await;
+
+            std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn rdonly_directory_serve_file_strips_write_and_preserves_non_readable() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            root.create_node(
+                current_task,
+                "child".into(),
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                DeviceId::NONE,
+            )
+            .expect("create child");
+
+            // Readable directory FileObjects carrying internal write/append flags (e.g. O_RDWR)
+            // must be exported with strictly read-only (`R_STAR_DIR`) rights via `serve_file`.
+            for write_flags in [OpenFlags::RDWR, OpenFlags::RDWR | OpenFlags::APPEND] {
+                let dir_file = root
+                    .open(current_task, OpenAccessCheck::skip(write_flags))
+                    .expect("open dir with write flags");
+                with_proxy::<fio::DirectoryMarker, _>(
+                    current_task,
+                    &dir_file,
+                    Credentials::root(),
+                    async |dir_proxy| {
+                        let _ = get_dir_mode(dir_proxy).await;
+                        let flags = dir_proxy
+                            .get_flags()
+                            .await
+                            .expect("get_flags fidl")
+                            .map_err(zx::Status::err_from_raw)
+                            .expect("get_flags");
+                        assert!(
+                            flags.contains(fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE),
+                            "expected readable directory flags for {write_flags:?}, got {flags:?}"
+                        );
+                        assert!(
+                            !flags.intersects((fio::Flags::PERM_WRITE_BYTES | fio::Flags::PERM_MODIFY_DIRECTORY | fio::Flags::PERM_UPDATE_ATTRIBUTES) | fio::Flags::FILE_APPEND),
+                            "expected write/append stripped for {write_flags:?}, got {flags:?}"
+                        );
+                        assert!(
+                            fuchsia_fs::directory::dir_contains(dir_proxy, "child")
+                                .await
+                                .expect("dir_contains")
+                        );
+                        assert_dir_is_read_only(dir_proxy, "child").await;
+                    },
+                )
+                .await;
+            }
+
+            // Non-readable directory FileObjects (O_WRONLY, O_ACCMODE, O_PATH) must not gain
+            // read or write rights when served.
+            for non_readable_flags in [
+                OpenFlags::WRONLY | OpenFlags::DIRECTORY,
+                OpenFlags::ACCESS_MASK | OpenFlags::DIRECTORY,
+                OpenFlags::PATH,
+                OpenFlags::PATH | OpenFlags::DIRECTORY,
+                OpenFlags::PATH | OpenFlags::RDWR | OpenFlags::DIRECTORY | OpenFlags::APPEND,
+            ] {
+                let dir_file = root
+                    .open(current_task, OpenAccessCheck::skip(non_readable_flags))
+                    .expect("open non-readable dir");
+                with_proxy::<fio::DirectoryMarker, _>(
+                    current_task,
+                    &dir_file,
+                    Credentials::root(),
+                    async |dir_proxy| {
+                        let _ = get_dir_mode(dir_proxy).await;
+                        let flags = dir_proxy
+                            .get_flags()
+                            .await
+                            .expect("get_flags fidl")
+                            .map_err(zx::Status::err_from_raw)
+                            .expect("get_flags");
+                        assert!(
+                            !flags.intersects(
+                                fio::Flags::PERM_ENUMERATE
+                                    | fio::Flags::PERM_READ_BYTES
+                                    | fio::Flags::PERM_WRITE_BYTES
+                                    | fio::Flags::PERM_MODIFY_DIRECTORY
+                                    | fio::Flags::PERM_UPDATE_ATTRIBUTES
+                                    | fio::Flags::FILE_APPEND
+                            ),
+                            "expected non-readable directory flags for {non_readable_flags:?}, got {flags:?}"
+                        );
+                        let (status, _) =
+                            dir_proxy.read_dirents(fio::MAX_BUF).await.expect("read_dirents fidl");
+                        assert_eq!(
+                            zx::Status::ok(status),
+                            Err(zx::Status::ACCESS_DENIED),
+                            "expected ACCESS_DENIED for read_dirents with {non_readable_flags:?}"
+                        );
+                        assert_dir_is_read_only(dir_proxy, "child").await;
+                        assert_open_fails(
+                            dir_proxy,
+                            "child",
+                            fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE,
+                            zx::Status::ACCESS_DENIED,
+                        )
+                        .await;
+                    },
+                )
+                .await;
+            }
+
+            std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn opath_directory_clone_and_reopen_on_non_readable_dir() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let exec_only_mode = FileMode::IFDIR | FileMode::from_bits(0o111);
+            let exec_only = root
+                .create_node(current_task, "exec_only".into(), exec_only_mode, DeviceId::NONE)
+                .expect("create exec_only");
+            assert_eq!(exec_only.entry.node.info().mode, exec_only_mode);
+
+            let creds = Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+            let dir_file = exec_only
+                .open(current_task, OpenFlags::PATH | OpenFlags::DIRECTORY)
+                .expect("open O_PATH dir");
+            with_proxy::<fio::DirectoryMarker, _>(
+                current_task,
+                &dir_file,
+                creds,
+                async |dir_proxy| {
+                    // `Directory::Clone` on an `O_PATH` handle to a mode `0o111` directory does
+                    // not request `ENUMERATE` and must reopen with `O_PATH` so it succeeds under
+                    // unprivileged credentials without granting enumeration rights.
+                    let (cloned_proxy, cloned_server) =
+                        fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                    dir_proxy.clone(cloned_server.into_channel().into()).expect("clone fidl");
+                    assert_eq!(get_dir_mode(&cloned_proxy).await, exec_only_mode.bits());
+                    let (status, _) = cloned_proxy
+                        .read_dirents(fio::MAX_BUF)
+                        .await
+                        .expect("cloned read_dirents fidl");
+                    assert_eq!(zx::Status::ok(status), Err(zx::Status::ACCESS_DENIED));
+
+                    // Reopening "." as a directory without `ENUMERATE` and as a node reference
+                    // must also succeed via `O_PATH`.
+                    let (reopened_proxy, reopened_server) =
+                        fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                    dir_proxy
+                        .open(
+                            ".",
+                            fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_GET_ATTRIBUTES,
+                            &fio::Options::default(),
+                            reopened_server.into_channel(),
+                        )
+                        .expect("reopen dir fidl");
+                    assert_eq!(get_dir_mode(&reopened_proxy).await, exec_only_mode.bits());
+                    let (status, _) = reopened_proxy
+                        .read_dirents(fio::MAX_BUF)
+                        .await
+                        .expect("reopened read_dirents");
+                    assert_eq!(zx::Status::ok(status), Err(zx::Status::ACCESS_DENIED));
+
+                    let (node_proxy, node_server) =
+                        fidl::endpoints::create_proxy::<fio::NodeMarker>();
+                    dir_proxy
+                        .open(
+                            ".",
+                            fio::Flags::PROTOCOL_NODE | fio::Flags::PERM_GET_ATTRIBUTES,
+                            &fio::Options::default(),
+                            node_server.into_channel(),
+                        )
+                        .expect("reopen node fidl");
+                    let (mutable, _) = node_proxy
+                        .get_attributes(fio::NodeAttributesQuery::MODE)
+                        .await
+                        .expect("node get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("node get_attributes");
+                    assert_eq!(mutable.mode, Some(exec_only_mode.bits()));
+
+                    assert_open_fails(
+                        dir_proxy,
+                        ".",
+                        fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_ENUMERATE,
+                        zx::Status::ACCESS_DENIED,
+                    )
+                    .await;
+                },
+            )
+            .await;
+
+            std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn serve_file_at_with_flags_exposes_writable_root() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            root.create_node(
+                current_task,
+                "target".into(),
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                DeviceId::NONE,
+            )
+            .expect("create target");
+
+            // Open root O_RDONLY (as Linux requires for directories) and serve it with explicit
+            // rw* rights, matching `expose_root`.
+            let root_file =
+                root.open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            with_writable_dir_proxy(
+                current_task,
+                &root_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    update_dir_attrs(
+                        dir_proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o755), ..Default::default() },
+                    )
+                    .await
+                    .expect("root update_attributes");
+
+                    let (file_proxy, file_server) =
+                        fidl::endpoints::create_proxy::<fio::FileMarker>();
+                    dir_proxy
+                        .open(
+                            "target",
+                            fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                            &fio::Options::default(),
+                            file_server.into_channel(),
+                        )
+                        .expect("open fidl");
+                    let written = file_proxy
+                        .write(b"ok")
+                        .await
+                        .expect("write fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("write");
+                    assert_eq!(written, 2);
+
+                    update_file_attrs(
+                        &file_proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o600), ..Default::default() },
+                    )
+                    .await
+                    .expect("target update_attributes");
+                },
+            )
+            .await;
+
+            std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn serve_file_at_with_flags_validates_directory_and_readability() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let reg_node = root
+                .create_node(
+                    current_task,
+                    "regular".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create regular");
+
+            // Serving a non-directory with `serve_file_at_with_flags` fails with ENOTDIR.
+            for flags in [OpenFlags::RDONLY, OpenFlags::RDWR] {
+                let reg_file = reg_node.open(current_task, flags).expect("open regular");
+                let (_client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+                let err = serve_file_at_with_flags(
+                    server,
+                    current_task,
+                    &reg_file,
+                    Credentials::root(),
+                    fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE,
+                )
+                .expect_err("expected ENOTDIR for regular file");
+                assert_eq!(err, errno!(ENOTDIR));
+            }
+
+            // Serving a non-readable directory with flags expanding to PERM_ENUMERATE fails with
+            // EBADF.
+            for non_readable_flags in [
+                OpenFlags::PATH,
+                OpenFlags::PATH | OpenFlags::DIRECTORY,
+                OpenFlags::WRONLY | OpenFlags::DIRECTORY,
+                OpenFlags::ACCESS_MASK | OpenFlags::DIRECTORY,
+            ] {
+                let dir_file = root
+                    .open(current_task, OpenAccessCheck::skip(non_readable_flags))
+                    .expect("open non-readable dir");
+                for enum_flags in [
+                    fio::PERM_READABLE,
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_ENUMERATE,
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_INHERIT_WRITE,
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE | fio::PERM_WRITABLE,
+                ] {
+                    let (_client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+                    let err = serve_file_at_with_flags(
+                        server,
+                        current_task,
+                        &dir_file,
+                        Credentials::root(),
+                        enum_flags,
+                    )
+                    .expect_err("expected EBADF for PERM_ENUMERATE on non-readable dir");
+                    assert_eq!(
+                        err,
+                        errno!(EBADF),
+                        "expected EBADF for {non_readable_flags:?} with {enum_flags:?}"
+                    );
+                }
+
+                // Non-enumerating flags on a non-readable directory still succeed.
+                let (client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+                let scope = serve_file_at_with_flags(
+                    server,
+                    current_task,
+                    &dir_file,
+                    Credentials::root(),
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_GET_ATTRIBUTES,
+                )
+                .expect("non-enumerating dir serve should succeed");
+                with_served_proxy::<fio::DirectoryMarker, _>(client, scope, async |dir_proxy| {
+                    let _ = get_dir_mode(dir_proxy).await;
+                    let (status, _) =
+                        dir_proxy.read_dirents(fio::MAX_BUF).await.expect("read_dirents fidl");
+                    assert_eq!(zx::Status::ok(status), Err(zx::Status::ACCESS_DENIED));
+                })
+                .await;
+
+                let (node_client, node_server) =
+                    fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+                let node_scope = serve_file_at_with_flags(
+                    node_server,
+                    current_task,
+                    &dir_file,
+                    Credentials::root(),
+                    fio::Flags::PROTOCOL_NODE | fio::Flags::PERM_GET_ATTRIBUTES,
+                )
+                .expect("PROTOCOL_NODE serve should succeed");
+                with_served_proxy::<fio::NodeMarker, _>(
+                    node_client,
+                    node_scope,
+                    async |node_proxy| {
+                        assert!(
+                            node_proxy
+                                .get_attributes(fio::NodeAttributesQuery::MODE)
+                                .await
+                                .expect("node get_attributes fidl")
+                                .is_ok()
+                        );
+                    },
+                )
+                .await;
+            }
+
+            // Serving a directory with invalid directory/node flags fails synchronously before
+            // spawning a connection, regardless of whether the underlying handle is readable.
+            let readable_dir = root
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open readable dir");
+            let path_dir = root
+                .open(current_task, OpenAccessCheck::skip(OpenFlags::PATH | OpenFlags::DIRECTORY))
+                .expect("open path dir");
+            for dir_file in [&readable_dir, &path_dir] {
+                for (invalid_flags, expected_errno) in [
+                    (fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE, errno!(EISDIR)),
+                    (fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FILE_TRUNCATE, errno!(EINVAL)),
+                    (fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FILE_APPEND, errno!(EINVAL)),
+                    (
+                        fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FLAG_MAYBE_CREATE,
+                        errno!(EINVAL),
+                    ),
+                    (fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FLAG_MUST_CREATE, errno!(EINVAL)),
+                    (fio::Flags::PROTOCOL_NODE | fio::Flags::FILE_TRUNCATE, errno!(EINVAL)),
+                    (fio::Flags::PROTOCOL_NODE | fio::Flags::FILE_APPEND, errno!(EINVAL)),
+                ] {
+                    let (_client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+                    let err = serve_file_at_with_flags(
+                        server,
+                        current_task,
+                        dir_file,
+                        Credentials::root(),
+                        invalid_flags,
+                    )
+                    .expect_err("expected error for invalid directory/node flags");
+                    assert_eq!(
+                        err, expected_errno,
+                        "unexpected errno for invalid flags {invalid_flags:?}"
+                    );
+                }
+            }
+
+            std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn expose_root_clone_and_reopen_on_readonly_root_mount() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let rw_setup_ns = Namespace::new(root_fs.clone());
+            rw_setup_ns
+                .root()
+                .create_node(
+                    current_task,
+                    "rw_mount".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create rw_mount");
+            rw_setup_ns
+                .root()
+                .create_node(
+                    current_task,
+                    "ro_file".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create ro_file");
+
+            // Mount the root filesystem read-only (modeling a read-only container rootfs such as
+            // `remote_bundle` `/`) with a writable submount underneath it.
+            let ro_ns = Namespace::new_with_flags(root_fs, MountpointFlags::RDONLY);
+            let ro_root = ro_ns.root();
+            let submount_point = ro_root
+                .lookup_child(current_task, &mut LookupContext::default(), "rw_mount".into())
+                .expect("lookup rw_mount");
+            let rw_subfs = TmpFs::new_fs(&kernel);
+            submount_point
+                .mount(WhatToMount::Fs(rw_subfs), MountpointFlags::empty())
+                .expect("mount writable subfs");
+
+            let root_file = ro_root
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open ro root");
+            with_writable_dir_proxy(
+                current_task,
+                &root_file,
+                Credentials::root(),
+                async |root_proxy| {
+                    // `Directory::Clone`, `open(".", PERM_READABLE | PERM_WRITABLE)`,
+                    // `open(".", PROTOCOL_DIRECTORY | PERM_INHERIT_WRITE)`, and
+                    // `open(".", PROTOCOL_NODE | PERM_GET_ATTRIBUTES)` must succeed on the
+                    // read-only root mount, and directory handles must retain enumeration rights.
+                    let (cloned_proxy, cloned_server) =
+                        fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                    root_proxy.clone(cloned_server.into_channel().into()).expect("clone fidl");
+                    let _ = get_dir_mode(&cloned_proxy).await;
+                    assert!(
+                        fuchsia_fs::directory::dir_contains(&cloned_proxy, "rw_mount")
+                            .await
+                            .expect("cloned dir_contains")
+                    );
+
+                    let (reopened_proxy, reopened_server) =
+                        fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                    root_proxy
+                        .open(
+                            ".",
+                            fio::PERM_READABLE | fio::PERM_WRITABLE,
+                            &fio::Options::default(),
+                            reopened_server.into_channel(),
+                        )
+                        .expect("reopen dot fidl");
+                    let _ = get_dir_mode(&reopened_proxy).await;
+                    assert!(
+                        fuchsia_fs::directory::dir_contains(&reopened_proxy, "rw_mount")
+                            .await
+                            .expect("reopened dir_contains")
+                    );
+
+                    let (inherit_proxy, inherit_server) =
+                        fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                    root_proxy
+                        .open(
+                            ".",
+                            fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_INHERIT_WRITE,
+                            &fio::Options::default(),
+                            inherit_server.into_channel(),
+                        )
+                        .expect("reopen dot inherit_write fidl");
+                    assert!(
+                        fuchsia_fs::directory::dir_contains(&inherit_proxy, "rw_mount")
+                            .await
+                            .expect("inherit_write dir_contains")
+                    );
+                    let inherit_flags = inherit_proxy
+                        .get_flags()
+                        .await
+                        .expect("inherit_write get_flags fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("inherit_write get_flags");
+                    assert!(
+                        inherit_flags.contains(
+                            fio::Flags::PERM_MODIFY_DIRECTORY
+                                | fio::Flags::PERM_WRITE_BYTES
+                                | fio::Flags::PERM_UPDATE_ATTRIBUTES
+                        ),
+                        "expected inherited write flags, got {inherit_flags:?}"
+                    );
+
+                    // Reopening `.` with `PERM_READABLE | PERM_INHERIT_WRITE` grants `TRAVERSE`
+                    // plus inherited write rights, allowing writes inside the writable submount.
+                    let (rw_inherit_proxy, rw_inherit_server) =
+                        fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+                    root_proxy
+                        .open(
+                            ".",
+                            fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::PERM_READABLE
+                                | fio::Flags::PERM_INHERIT_WRITE,
+                            &fio::Options::default(),
+                            rw_inherit_server.into_channel(),
+                        )
+                        .expect("reopen dot readable inherit_write fidl");
+                    create_and_verify_file(&rw_inherit_proxy, "rw_mount/inherit_out", b"ok").await;
+
+                    for (invalid_flags, expected_status) in [
+                        (fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE, zx::Status::NOT_FILE),
+                        (
+                            fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FILE_TRUNCATE,
+                            zx::Status::INVALID_ARGS,
+                        ),
+                        (
+                            fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FILE_APPEND,
+                            zx::Status::INVALID_ARGS,
+                        ),
+                        (
+                            fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_FILE,
+                            zx::Status::NOT_FILE,
+                        ),
+                        (
+                            fio::Flags::PROTOCOL_NODE | fio::Flags::FILE_TRUNCATE,
+                            zx::Status::INVALID_ARGS,
+                        ),
+                        (
+                            fio::Flags::PROTOCOL_NODE | fio::Flags::FILE_APPEND,
+                            zx::Status::INVALID_ARGS,
+                        ),
+                    ] {
+                        assert_open_fails(root_proxy, ".", invalid_flags, expected_status).await;
+                    }
+
+                    let (node_proxy, node_server) =
+                        fidl::endpoints::create_proxy::<fio::NodeMarker>();
+                    root_proxy
+                        .open(
+                            ".",
+                            fio::Flags::PROTOCOL_NODE | fio::Flags::PERM_GET_ATTRIBUTES,
+                            &fio::Options::default(),
+                            node_server.into_channel(),
+                        )
+                        .expect("reopen dot as node fidl");
+                    assert!(
+                        node_proxy
+                            .get_attributes(fio::NodeAttributesQuery::MODE)
+                            .await
+                            .expect("node get_attributes fidl")
+                            .is_ok()
+                    );
+
+                    // Mutating the RO root or opening an RO file for writing still fails with
+                    // ACCESS_DENIED.
+                    assert_eq!(
+                        update_dir_attrs(
+                            &cloned_proxy,
+                            &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+                        )
+                        .await,
+                        Err(zx::Status::ACCESS_DENIED)
+                    );
+                    assert_open_fails(
+                        &cloned_proxy,
+                        "ro_file",
+                        fio::PERM_WRITABLE | fio::Flags::PROTOCOL_FILE,
+                        zx::Status::ACCESS_DENIED,
+                    )
+                    .await;
+
+                    // Creating and writing a file inside the writable submount via the cloned root
+                    // proxy succeeds.
+                    create_and_verify_file(&cloned_proxy, "rw_mount/out", b"ok").await;
+                },
+            )
+            .await;
+
+            std::mem::drop(ro_ns);
+            std::mem::drop(rw_setup_ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn serve_file_strips_append_for_directory() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let reg_node = root
+                .create_node(
+                    current_task,
+                    "child".into(),
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create child");
+
+            // Exporting a directory opened with O_RDONLY | O_APPEND (or with O_APPEND later set
+            // via fcntl(F_SETFL)) must succeed as a read-only directory instead of failing with
+            // INVALID_ARGS.
+            let dir_open_append = root
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::APPEND)
+                .expect("open dir with O_APPEND");
+            assert!(dir_open_append.flags().contains(OpenFlags::APPEND));
+            with_proxy::<fio::DirectoryMarker, _>(
+                current_task,
+                &dir_open_append,
+                Credentials::root(),
+                async |dir_proxy| {
+                    let _ = get_dir_mode(dir_proxy).await;
+                    assert_dir_is_read_only(dir_proxy, "child").await;
+                },
+            )
+            .await;
+
+            // Also verify `to_handle` after setting O_APPEND via `update_file_flags` (F_SETFL).
+            let dir_setfl_append = root
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open dir");
+            dir_setfl_append.update_file_flags(OpenFlags::APPEND, OpenFlags::APPEND);
+            let handle =
+                dir_setfl_append.to_handle(current_task).expect("to_handle").expect("handle");
+            let dir_proxy = ClientEnd::<fio::DirectoryMarker>::new(handle.into()).into_proxy();
+            let _ = get_dir_mode(&dir_proxy).await;
+            assert_dir_is_read_only(&dir_proxy, "child").await;
+            let _ = dir_proxy.close().await;
+            drop(dir_proxy);
+
+            // Regular files must retain O_APPEND when served via `serve_file`.
+            let init_file = reg_node.open(current_task, OpenFlags::RDWR).expect("open init");
+            init_file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write init");
+            drop(init_file);
+
+            let append_file = reg_node
+                .open(current_task, OpenFlags::RDWR | OpenFlags::APPEND)
+                .expect("open append");
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &append_file,
+                Credentials::root(),
+                async |file_proxy| {
+                    let flags = file_proxy
+                        .get_flags()
+                        .await
+                        .expect("get_flags fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("get_flags");
+                    assert!(
+                        flags.contains(fio::Flags::FILE_APPEND),
+                        "expected FILE_APPEND in file flags, got {flags:?}"
+                    );
+                    let written = file_proxy
+                        .write(b" world")
+                        .await
+                        .expect("write fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("write append");
+                    assert_eq!(written, 6);
+                    file_proxy
+                        .seek(fio::SeekOrigin::Start, 0)
+                        .await
+                        .expect("seek fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("seek");
+                    let contents = file_proxy
+                        .read(16)
+                        .await
+                        .expect("read fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("read");
+                    assert_eq!(contents, b"hello world");
+                },
+            )
+            .await;
+
+            std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn serve_directory_reopens_with_safe_flags() {
+        spawn_kernel_and_run(async |current_task| {
+            // Custom directory node that records the `OpenFlags` passed to `create_file_ops` and
+            // rejects writable opens (like a locked encrypted `RemoteNode` directory returning
+            // `ENOKEY`).
+            struct RecordingDirOps {
+                recorded_flags: Arc<starnix_sync::Mutex<Vec<OpenFlags>>>,
+            }
+
+            impl FsNodeOps for RecordingDirOps {
+                fs_node_impl_dir_readonly_ops!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    if flags.can_write() {
+                        return error!(ENOKEY);
+                    }
+                    self.recorded_flags.lock().push(flags);
+                    Ok(Box::new(MemoryDirectoryFile::new()))
+                }
+
+                fn lookup(
+                    &self,
+                    _entry: &DirEntry,
+                    _current_task: &CurrentTask,
+                    _name: &FsStr,
+                ) -> Result<FsNodeHandle, Errno> {
+                    error!(ENOENT)
+                }
+            }
+
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let recorded_flags = Arc::new(starnix_sync::Mutex::new(Vec::new()));
+            let dir_node = fs.create_node(
+                fs.allocate_ino(),
+                RecordingDirOps { recorded_flags: recorded_flags.clone() },
+                FsNodeInfo::new(
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    current_task.current_fscred(),
+                ),
+            );
+            let dir_ns =
+                NamespaceNode::new_anonymous(DirEntry::new(dir_node, None, "rec_dir".into()));
+
+            // 1. Exporting an `O_RDWR` directory via `serve_file` must reopen inside `handle_file`
+            // with `RDONLY | DIRECTORY` rather than `O_RDWR` (so `create_file_ops` never sees
+            // `can_write() == true`).
+            let rdwr_file = FileObject::new(
+                current_task,
+                Box::new(MemoryDirectoryFile::new()),
+                dir_ns.clone(),
+                OpenFlags::RDWR | OpenFlags::DIRECTORY,
+            )
+            .expect("FileObject::new O_RDWR dir");
+            recorded_flags.lock().clear();
+            with_proxy::<fio::DirectoryMarker, _>(
+                current_task,
+                &rdwr_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    assert!(
+                        dir_proxy
+                            .get_attributes(fio::NodeAttributesQuery::MODE)
+                            .await
+                            .expect("get_attributes fidl")
+                            .is_ok()
+                    );
+                    let (status, _) =
+                        dir_proxy.read_dirents(fio::MAX_BUF).await.expect("read_dirents fidl");
+                    zx::Status::ok(status).expect("read_dirents");
+                },
+            )
+            .await;
+            assert_eq!(*recorded_flags.lock(), vec![OpenFlags::RDONLY | OpenFlags::DIRECTORY]);
+
+            // 2. Exporting a non-readable directory (`O_WRONLY | O_DIRECTORY`) via `serve_file`
+            // must reopen with `O_PATH` (never calling `create_file_ops` or passing write flags).
+            let wronly_file = FileObject::new(
+                current_task,
+                Box::new(MemoryDirectoryFile::new()),
+                dir_ns.clone(),
+                OpenFlags::WRONLY | OpenFlags::DIRECTORY,
+            )
+            .expect("FileObject::new O_WRONLY dir");
+            recorded_flags.lock().clear();
+            with_proxy::<fio::DirectoryMarker, _>(
+                current_task,
+                &wronly_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    assert!(
+                        dir_proxy
+                            .get_attributes(fio::NodeAttributesQuery::MODE)
+                            .await
+                            .expect("get_attributes fidl")
+                            .is_ok()
+                    );
+                },
+            )
+            .await;
+            assert!(
+                recorded_flags.lock().is_empty(),
+                "non-readable directory export should reopen with O_PATH without create_file_ops"
+            );
+
+            // 3. `serve_file_at_with_flags` on an `O_RDONLY` directory with non-enumerating flags
+            // (`PROTOCOL_DIRECTORY | PERM_GET_ATTRIBUTES` or `PROTOCOL_NODE | PERM_GET_ATTRIBUTES`)
+            // reopens with `O_PATH` (skipping `create_file_ops`), whereas writable enumerating
+            // exports reopen with `RDONLY | DIRECTORY`.
+            let rdonly_file = dir_ns
+                .open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY)
+                .expect("open rdonly dir");
+            for non_enum_flags in [
+                fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_GET_ATTRIBUTES,
+                fio::Flags::PROTOCOL_NODE | fio::Flags::PERM_GET_ATTRIBUTES,
+            ] {
+                recorded_flags.lock().clear();
+                let (client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+                let scope = serve_file_at_with_flags(
+                    server,
+                    current_task,
+                    &rdonly_file,
+                    Credentials::root(),
+                    non_enum_flags,
+                )
+                .expect("serve non-enumerating dir");
+                with_served_proxy::<fio::NodeMarker, _>(client, scope, async |node_proxy| {
+                    assert!(
+                        node_proxy
+                            .get_attributes(fio::NodeAttributesQuery::MODE)
+                            .await
+                            .expect("get_attributes fidl")
+                            .is_ok()
+                    );
+                })
+                .await;
+                assert!(
+                    recorded_flags.lock().is_empty(),
+                    "non-enumerating export {non_enum_flags:?} should reopen with O_PATH"
+                );
+            }
+
+            recorded_flags.lock().clear();
+            with_writable_dir_proxy(
+                current_task,
+                &rdonly_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    assert!(
+                        dir_proxy
+                            .get_attributes(fio::NodeAttributesQuery::MODE)
+                            .await
+                            .expect("get_attributes fidl")
+                            .is_ok()
+                    );
+                },
+            )
+            .await;
+            assert_eq!(*recorded_flags.lock(), vec![OpenFlags::RDONLY | OpenFlags::DIRECTORY]);
         })
         .await;
     }
