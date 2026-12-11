@@ -31,8 +31,14 @@ When editing any Fuchsia documentation file, enforce the following standards:
 ### 2. 80-Character Line Limit
 
 - Wrap all prose lines at a maximum length of **80 characters**.
-- **Exception**: Long URLs and reference link definitions should remain on a
-  single line without wrapping.
+- **Exception**: Keep long URLs, reference link definitions, and standalone
+  outline/TOC list items (such as `1.` or `*` items with no trailing prose) on a
+  single line without wrapping (`fx mdlint` exempts URL destinations and
+  line-leading link items, but still warns on mid-line link text or trailing
+  punctuation past column 80).
+- **Never split before `#anchor`**: Convert long anchor links in body prose to
+  reference-style links (`[link text][reference-id]`), and follow the
+  [single-line outline rule][outline-single-line] instead of breaking after `(`.
 
 ### 3. Reference-Style Links & Link Formatting
 
@@ -190,6 +196,9 @@ When editing any Fuchsia documentation file, enforce the following standards:
 - Use **bulleted list items** (`* [Section title](#anchor)`) for non-sequential
   topics, such as an index page, overview, or reference document. Do NOT include
   "The steps are:" when the sections are non-sequential.
+- Follow the [single-line outline rule][outline-single-line]: keep every
+  outline/TOC item on a single line even past 80 characters, never breaking
+  directly before `#anchor`.
 
     Top-level outline example (sequential procedure):
 
@@ -255,7 +264,8 @@ When editing any Fuchsia documentation file, enforce the following standards:
     the user does not like the edits performed by the skill.
 
 2.  **Inspect Target Document**: Scan target Markdown file for violations:
-    - Lines exceeding 80 characters (excluding top-level YAML frontmatter).
+    - Prose lines exceeding 80 characters (excluding top-level YAML frontmatter,
+      URLs, reference link definitions, and standalone outline/TOC list items).
     - Header titles using Title Case instead of sentence case.
     - Page or section titles (`#`, `##`, `###`, ...) containing backticks.
     - Main title (`# ...`) containing custom anchor, or section headers using
@@ -264,12 +274,14 @@ When editing any Fuchsia documentation file, enforce the following standards:
     - File links using `file://` scheme instead of full paths in the codebase.
     - Top-level outline list containing redundant nested sub-section items.
     - Missing top-level outline navigation list or sub-section step lists.
+    - Outline/TOC list items or inline `#anchor` links wrapped across lines
+      (especially splitting right before `#anchor`).
     - Bad callout box syntax (e.g., `> [!NOTE]`, `**Note:**`, `_Note:_`).
     - Presence of `---` horizontal rules / separators.
     - Bulleted or numbered lists without empty lines before their start or after
       their end.
-    - Inline links instead of reference-style links, or reference link
-      definitions containing `{:.external}`.
+    - Inline links in body prose instead of reference-style links, or reference
+      link definitions containing `{:.external}`.
     - Shell code blocks using `sh` or hardcoded `$` prompts instead of
       `posix-terminal`.
     - Code blocks without empty lines before or after them.
@@ -286,7 +298,8 @@ When editing any Fuchsia documentation file, enforce the following standards:
       plain text.
     - Add a top-level outline navigation list after the intro (listing major
       sections without redundant sub-section nesting), and sub-section lists
-      under major section headings.
+      under major section headings; collapse any wrapped outline/TOC links back
+      onto single lines.
     - Replace any `file://` link URLs with the full path in the codebase.
     - Replace any `mailto:` links for email addresses/usernames with plain text
       or code.
@@ -296,15 +309,21 @@ When editing any Fuchsia documentation file, enforce the following standards:
     - Add empty lines before the start and after the end of lists (do not force
       empty lines between every single item in concise lists).
     - Surround all code blocks with empty lines before and after.
-    - Wrap prose lines at 80 characters while preserving single-line URLs.
-    - Convert inline links to reference links at the end of the file (do NOT add
+    - Wrap prose lines at 80 characters while keeping URLs, reference link
+      definitions, and standalone outline/TOC list items on a single line
+      (convert long inline `#anchor` links in prose to reference links; never
+      split directly before `#anchor`).
+    - Convert inline links in body prose to reference links at the end of the
+      file (keep standalone outline/TOC `#anchor` links inline, and do NOT add
       `{:.external}` to reference link definitions).
     - Update shell code blocks to `posix-terminal` syntax.
     - Replace non-descriptive image alt text after inspecting the image file
       (see section 11).
 
 4.  **Validate & Review**:
-    - Verify line lengths (all prose <= 80 chars).
+    - Verify line lengths (all prose <= 80 chars, while keeping URLs, reference
+      definitions, and standalone outline/TOC list items on one line) and check
+      that no link splits directly before `#anchor`.
     - Ensure all link reference tags match their definitions at the bottom.
     - For documentation in `fuchsia.git` (`//docs`), run automated documentation
       checks before finishing:
@@ -351,3 +370,4 @@ When editing any Fuchsia documentation file, enforce the following standards:
     desired (for example, `cp /tmp/<backup_file> <target_doc_path>`).
 
 [alt-text]: /docs/contribute/docs/adding-diagrams.md#alt-text
+[outline-single-line]: /docs/contribute/docs/documentation-style-guide.md#keep-outline-links-on-a-single-line
