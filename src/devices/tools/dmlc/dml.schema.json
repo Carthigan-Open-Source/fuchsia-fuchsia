@@ -416,7 +416,6 @@
                 "goldfish-pipe",
                 "goldfish-sync",
                 "gpio",
-                "gpu",
                 "hrtimer",
                 "i2c",
                 "input",
