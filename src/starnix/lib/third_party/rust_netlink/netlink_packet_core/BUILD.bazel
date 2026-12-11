@@ -27,6 +27,7 @@ rustc_library(
     edition = "2024",
     visibility = [
         "//src/connectivity/network/netlink:__subpackages__",
+        "//src/connectivity/wlan/drivers/wlan-virtio-hwsim:__pkg__",
         "//src/connectivity/wlan/wlanix:__pkg__",
         "//src/starnix:__subpackages__",
     ],
