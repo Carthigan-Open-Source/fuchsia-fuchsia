@@ -4,25 +4,31 @@
 
 import asyncio
 import atexit
+import contextlib
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-import typing
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
+from typing import Any, Callable, TextIO
 
+import daemon_manager
+import environment
+import event
 import portpicker
 import test_list_file
-from daemon_manager import DaemonManager
-from event import EventRecorder
+
+_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+_TERMINATE_REAP_TIMEOUT_SECONDS = 2.0
 
 
 async def _start_zxdb_daemon(
-    recorder: EventRecorder | None, port: int
-) -> DaemonManager:
+    recorder: event.EventRecorder | None, port: int
+) -> daemon_manager.DaemonManager:
     try:
-        manager = DaemonManager(
+        manager = daemon_manager.DaemonManager(
             port=port,
             connect_to_existing=True,
             reuse_existing_daemon=False,
@@ -45,14 +51,58 @@ async def _start_zxdb_daemon(
     return manager
 
 
+def _open_fifo_writer(fifo_path: str) -> TextIO:
+    fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.set_blocking(fd, True)
+        return os.fdopen(
+            fd, "w", buffering=1, encoding="utf-8", errors="replace"
+        )
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _isolated_pgid(proc: subprocess.Popen[bytes]) -> int | None:
+    if proc.pid <= 0:
+        return None
+    try:
+        candidate_pgid = os.getpgid(proc.pid)
+    except OSError:
+        return None
+    if candidate_pgid == proc.pid and candidate_pgid != os.getpgrp():
+        return candidate_pgid
+    return None
+
+
+def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
+    pgid = _isolated_pgid(proc)
+    if pgid is not None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGTERM)
+    else:
+        proc.terminate()
+
+    try:
+        proc.wait(timeout=_TERMINATE_REAP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        if pgid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pgid, signal.SIGKILL)
+        else:
+            proc.kill()
+        proc.wait()
+
+
 def spawn(
-    tests: list[test_list_file.Test],
-    on_debugger_ready: typing.Callable[[], Awaitable[typing.Any]],
-    recorder: EventRecorder | None = None,
+    tests: Sequence[test_list_file.Test],
+    on_debugger_ready: Callable[[], Awaitable[Any]],
+    recorder: event.EventRecorder | None = None,
     break_on_failure: bool = False,
     enable_debug_adapter: bool = False,
     debug_adapter_port: int | None = None,
-    breakpoints: list[str] | None = None,
+    breakpoints: Sequence[str] | None = None,
+    exec_env: environment.ExecutionEnvironment | None = None,
 ) -> subprocess.Popen[bytes]:
     """Spawn zxdb in a subprocess.
 
@@ -64,189 +114,270 @@ def spawn(
     output from the spawned process.
 
     Args:
-        tests (list[test_list_file.Test]): List of tests selected to be executed.
-        on_debugger_ready (typing.Callable): An async closure to be issued when the debugger is
-                                             ready for processes to be spawned.
-        recorder (event.EventRecorder | None): Recorder for events. Defaults to None.
-        break_on_failure (bool): Whether or not we are in break-on-failure mode.
-        enable_debug_adapter (bool): Enables zxdb's DebugAdapter server.
-        debug_adapter_port (int | None): Sets the port for the DebugAdapter server. If None, a
-                                         random one is assigned.
-        breakpoints (list[str]): List of breakpoint locations to install. Note: this may slow down
-                                 test execution significantly.
+        tests: Sequence of tests selected to be executed.
+        on_debugger_ready: An async closure to be issued when the debugger is
+            ready for processes to be spawned.
+        recorder: Recorder for events. Defaults to None.
+        break_on_failure: Whether or not we are in break-on-failure mode.
+        enable_debug_adapter: Enables zxdb's DebugAdapter server.
+        debug_adapter_port: Port for the DebugAdapter server (`1..65535`). If
+            None, a random unused port is assigned.
+        breakpoints: Breakpoint locations to install. Note: this may slow down
+            test execution significantly.
+        exec_env: Optional execution environment used to construct the `ffx`
+            command line via `fx_cmd_line`.
 
     Returns:
-        subprocess.Popen: process handle for the zxdb process group.
-
-        Note: The caller is responsible for killing the process group associated with the returned
-        process.
+        Process handle for the zxdb process group.
     """
-    breakpoints = breakpoints or []
+    if (
+        enable_debug_adapter
+        and debug_adapter_port is not None
+        and (
+            isinstance(debug_adapter_port, bool)
+            or not isinstance(debug_adapter_port, int)
+            or not (1 <= debug_adapter_port <= 65535)
+        )
+    ):
+        raise ValueError(
+            "debug_adapter_port must be an integer between 1 and 65535, "
+            f"got {debug_adapter_port!r}"
+        )
+
+    loop = asyncio.get_running_loop()
+    original_stdout = sys.stdout
+    resolved_breakpoints = tuple(breakpoints) if breakpoints else ()
+
     fifo_dir = tempfile.mkdtemp(prefix="zxdb-")
     fifo = os.path.join(fifo_dir, "zxdbpipe")
 
-    os.mkfifo(fifo)
+    debugger_process: subprocess.Popen[bytes] | None = None
+    active_daemon: daemon_manager.DaemonManager | None = None
+    fifo_stream: TextIO | None = None
+    init_task: asyncio.Task[None] | None = None
+    cleaned_up = False
+    sigusr1_registered = False
 
-    attach_args = []
-    for test in tests:
+    try:
+        os.mkfifo(fifo)
+
         # If there are no explicit breakpoints, then we can weakly attach to all tests. Explicit
         # breakpoints require us to load symbols proactively.
-        if not breakpoints:
-            attach_args.extend(
-                ["--execute", f"attach --weak --recursive {test.name()}"]
-            )
-        else:
-            attach_args.extend(
-                ["--execute", f"attach --recursive {test.name()}"]
-            )
-
-    # If only --breakpoint was specified on the command line (we won't get here if neither
-    # debug option was specified), we want to output a more general message than "test
-    # failure". Zxdb will default to filling in the type of exception in this slot if it's
-    # unspecified, so we don't need to specify any additional text. If both options are
-    # specified, it is impossible to know which one will happen first, so use the more specific
-    # text.
-    embedded_mode_context_args = []
-    if break_on_failure:
-        embedded_mode_context_args = ["--embedded-mode-context", "test failure"]
-
-    port: int | None = None
-    debug_adapter_args = []
-
-    # |enable_debug_adapter| means we're always going to spawn a zxdb-daemon process now.
-    # zxdb-daemon will connect to the zxdb that we create below.
-    if enable_debug_adapter:
-        port = (
-            debug_adapter_port
-            if debug_adapter_port is not None
-            else portpicker.pick_unused_port()
+        attach_prefix = (
+            "attach --recursive"
+            if resolved_breakpoints
+            else "attach --weak --recursive"
+        )
+        attach_args = tuple(
+            arg
+            for test in tests
+            for arg in ("--execute", f"{attach_prefix} {test.name()}")
         )
 
-        debug_adapter_args = ["--enable-debug-adapter"]
+        # If only --breakpoint was specified on the command line (we won't get here if neither
+        # debug option was specified), we want to output a more general message than "test
+        # failure". Zxdb will default to filling in the type of exception in this slot if it's
+        # unspecified, so we don't need to specify any additional text. If both options are
+        # specified, it is impossible to know which one will happen first, so use the more specific
+        # text.
+        embedded_mode_context_args = (
+            ("--embedded-mode-context", "test failure")
+            if break_on_failure
+            else ()
+        )
 
-        debug_adapter_args.append("--debug-adapter-port")
-        debug_adapter_args.append(f"{port}")
+        # |enable_debug_adapter| means we're always going to spawn a zxdb-daemon process now.
+        # zxdb-daemon will connect to the zxdb that we create below.
+        port: int | None
+        debug_adapter_args: Sequence[str]
+        if enable_debug_adapter:
+            port = (
+                debug_adapter_port
+                if debug_adapter_port is not None
+                else portpicker.pick_unused_port()
+            )
+            debug_adapter_args = (
+                "--enable-debug-adapter",
+                "--debug-adapter-port",
+                str(port),
+            )
+        else:
+            port = None
+            debug_adapter_args = ()
 
-    zxdb_args = [
-        "fx",
-        "ffx",
-        "debug",
-        "connect",
-        "--new-agent",
-        "--",
-        *attach_args,
-        "--console-mode",
-        "embedded",
-        *embedded_mode_context_args,
-        "--stream-file",
-        fifo,
-        "--signal-when-ready",
-        str(os.getpid()),
-        *debug_adapter_args,
-    ]
+        breakpoint_args = tuple(
+            arg
+            for bp in resolved_breakpoints
+            for arg in ("--execute", f"break {bp}")
+        )
+        ffx_debug_cmd = (
+            tuple(exec_env.fx_cmd_line("ffx", "debug", "connect"))
+            if exec_env is not None
+            else ("fx", "ffx", "debug", "connect")
+        )
 
-    # Add the requested breakpoints.
-    for bp in breakpoints:
-        zxdb_args += ["--execute", f"break {bp}"]
+        zxdb_args = (
+            *ffx_debug_cmd,
+            "--new-agent",
+            "--",
+            *attach_args,
+            "--console-mode",
+            "embedded",
+            *embedded_mode_context_args,
+            "--stream-file",
+            fifo,
+            "--signal-when-ready",
+            str(os.getpid()),
+            *debug_adapter_args,
+            *breakpoint_args,
+        )
 
-    # Use os.setpgrp instead of start_new_session=True, because we're going to explicitly handoff
-    # control of the foreground terminal to zxdb (and take it back during _cleanup below). Using
-    # start_new_session=True would create the process in a separate session, which will raise EPERM
-    # if we try to give it our TTY.
-    debugger_process = subprocess.Popen(
-        args=zxdb_args, preexec_fn=os.setpgrp, stderr=subprocess.STDOUT
-    )
+        # Use os.setpgrp instead of start_new_session=True, because we're going to explicitly handoff
+        # control of the foreground terminal to zxdb (and take it back during _cleanup below). Using
+        # start_new_session=True would create the process in a separate session, which will raise EPERM
+        # if we try to give it our TTY.
+        spawned_process = subprocess.Popen(
+            args=zxdb_args, preexec_fn=os.setpgrp, stderr=subprocess.STDOUT
+        )
+        debugger_process = spawned_process
 
-    # Give control of the tty to zxdb. This lets zxdb know that it has control of the TTY that we
-    # started with.
-    #
-    # Note that we do NOT need to set this back to our pgrp since our output will be routed through
-    # zxdb until the very end. If we try to call tcsetpgrp again during shutdown, we'll race with
-    # the shell and could leave a job suspended while waiting on an unnecessary SIGTTOU. This has no
-    # effect when running in debug_adapter mode since zxdb will not make use of terminal features in
-    # this mode.
-    try:
-        if hasattr(sys.stdin, "fileno") and os.isatty(sys.stdin.fileno()):
-            os.tcsetpgrp(sys.stdin.fileno(), debugger_process.pid)
-    except (OSError, Exception):
-        pass
-
-    daemon_manager: DaemonManager | None = None
-
-    async def init_debugger() -> None:
-        nonlocal daemon_manager
+        # Give control of the tty to zxdb. This lets zxdb know that it has control of the TTY that we
+        # started with.
+        #
+        # Note that we do NOT need to set this back to our pgrp since our output will be routed through
+        # zxdb until the very end. If we try to call tcsetpgrp again during shutdown, we'll race with
+        # the shell and could leave a job suspended while waiting on an unnecessary SIGTTOU. This has no
+        # effect when running in debug_adapter mode since zxdb will not make use of terminal features in
+        # this mode.
         try:
-            if enable_debug_adapter and port is not None:
-                daemon_manager = await _start_zxdb_daemon(recorder, port)
-        except Exception as e:
-            if recorder is not None:
-                recorder.emit_warning_message(
-                    f"Failed to start zxdb-daemon: {e}"
-                )
-        await on_debugger_ready()
-
-    def on_sigusr1() -> None:
-        # Remove the signal handler immediately so it doesn't fire again.
-        loop.remove_signal_handler(signal.SIGUSR1)
-
-        asyncio.create_task(init_debugger())
-
-        # Replace stdout with the named pipe we created and enable line buffering.
-        # Note: 1 == line buffered. See https://docs.python.org/3/library/functions.html#open.
-        sys.stdout = open(fifo, "w", buffering=1)
-
-    # zxdb will send us a SIGUSR1 when it has successfully connected to DebugAgent and is ready to
-    # stream output.
-    loop = asyncio.get_running_loop()
-    loop.add_signal_handler(signal.SIGUSR1, on_sigusr1)
-
-    def _cleanup() -> None:
-        # Close stdout. This may have already been done at the end of all the tests in main.py, but
-        # we do it again here to catch the ctrl+c case and still try to cleanly restore the terminal
-        # and clean up the socket to DebugAgent.
-        try:
-            sys.stdout.close()
-        except Exception:
-            pass
-        sys.stdout = open(os.devnull, "w")
-
-        try:
-            os.remove(fifo)
-        except (FileNotFoundError, OSError):
-            # The tests for this don't actually create a file for the fifo, and we don't want to
-            # throw an exception, since we were trying to remove the file anyway.
+            if hasattr(sys.stdin, "fileno") and os.isatty(sys.stdin.fileno()):
+                os.tcsetpgrp(sys.stdin.fileno(), spawned_process.pid)
+        except (OSError, ValueError):
             pass
 
-        try:
-            os.rmdir(fifo_dir)
-        except (FileNotFoundError, OSError):
-            pass
-
-        # Clean up daemon process if it was running
-        if daemon_manager is not None:
+        async def init_debugger() -> None:
+            nonlocal active_daemon, fifo_stream
+            stream: TextIO | None = None
             try:
-                daemon_manager.stop_sync(timeout=5.0)
-            except BaseException:
-                pass
+                stream = _open_fifo_writer(fifo)
+            except OSError as e:
+                if recorder is not None:
+                    recorder.emit_warning_message(
+                        f"Failed to open zxdb stream pipe: {e}"
+                    )
+                with contextlib.suppress(OSError):
+                    stream = open(
+                        os.devnull, "w", encoding="utf-8", errors="replace"
+                    )
+            if stream is not None:
+                fifo_stream = stream
+                sys.stdout = stream
 
+            if enable_debug_adapter and port is not None:
+                try:
+                    started_daemon = await _start_zxdb_daemon(recorder, port)
+                except Exception as e:
+                    if recorder is not None:
+                        recorder.emit_warning_message(
+                            f"Failed to start zxdb-daemon: {e}"
+                        )
+                else:
+                    if cleaned_up:
+                        with contextlib.suppress(Exception):
+                            started_daemon.stop_sync(
+                                timeout=_SHUTDOWN_TIMEOUT_SECONDS
+                            )
+                        return
+                    active_daemon = started_daemon
+
+            if not cleaned_up:
+                try:
+                    await on_debugger_ready()
+                except Exception as e:
+                    if recorder is not None:
+                        recorder.emit_warning_message(
+                            f"Failed to run on_debugger_ready callback: {e}"
+                        )
+
+        def on_sigusr1() -> None:
+            nonlocal init_task, sigusr1_registered
+            # Remove the signal handler immediately so it doesn't fire again.
+            sigusr1_registered = False
+            loop.remove_signal_handler(signal.SIGUSR1)
+            if not cleaned_up:
+                init_task = asyncio.create_task(init_debugger())
+
+        # zxdb will send us a SIGUSR1 when it has successfully connected to DebugAgent and is ready to
+        # stream output.
+        loop.add_signal_handler(signal.SIGUSR1, on_sigusr1)
+        sigusr1_registered = True
+
+        def _cleanup() -> None:
+            nonlocal cleaned_up, sigusr1_registered
+            if cleaned_up:
+                return
+            cleaned_up = True
+            atexit.unregister(_cleanup)
+
+            if init_task is not None and not init_task.done():
+                init_task.cancel()
+
+            if fifo_stream is not None:
+                with contextlib.suppress(OSError):
+                    fifo_stream.close()
+
+            current_stdout = sys.stdout
+            if (
+                current_stdout is not None
+                and current_stdout is not original_stdout
+                and current_stdout is not fifo_stream
+            ):
+                with contextlib.suppress(OSError):
+                    current_stdout.close()
+            sys.stdout = original_stdout
+
+            try:
+                try:
+                    shutil.rmtree(fifo_dir, ignore_errors=True)
+                    if active_daemon is not None:
+                        with contextlib.suppress(Exception):
+                            active_daemon.stop_sync(
+                                timeout=_SHUTDOWN_TIMEOUT_SECONDS
+                            )
+                finally:
+                    try:
+                        # Give zxdb a chance to gracefully shutdown, in the normal case this should return
+                        # immediately, but when handling ctrl+c in embedded mode we wait some time to run
+                        # cleanup routines.
+                        spawned_process.wait(_SHUTDOWN_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired as e:
+                        sys.stderr.write(f"{e}\n")
+                        sys.stderr.flush()
+                    finally:
+                        # zxdb should have gracefully exited by now, if it hasn't forcefully terminate and
+                        # inform the user that they may need to reset their terminal.
+                        if spawned_process.poll() is None:
+                            sys.stderr.write(
+                                "⚠️  Warning: zxdb did not exit normally. `reset` will fix your terminal ⚠️\n"
+                            )
+                            sys.stderr.flush()
+                            _terminate_and_reap(spawned_process)
+            finally:
+                if sigusr1_registered:
+                    sigusr1_registered = False
+                    with contextlib.suppress(RuntimeError):
+                        loop.remove_signal_handler(signal.SIGUSR1)
+
+        atexit.register(_cleanup)
+        return spawned_process
+    except BaseException:
         try:
-            # Give zxdb a chance to gracefully shutdown, in the normal case this should return
-            # immediately, but when handling ctrl+c in embedded mode we wait some time to run
-            # cleanup routines.
-            debugger_process.wait(5)
-        except subprocess.TimeoutExpired as e:
-            sys.stderr.write(f"{e}\n")
-            sys.stderr.flush()
+            if debugger_process is not None:
+                _terminate_and_reap(debugger_process)
         finally:
-            # zxdb should have gracefully exited by now, if it hasn't forcefully terminate and
-            # inform the user that they may need to reset their terminal.
-            if debugger_process.poll() is None:
-                sys.stderr.write(
-                    "⚠️  Warning: zxdb did not exit normally. `reset` will fix your terminal ⚠️\n"
-                )
-                sys.stderr.flush()
-                debugger_process.terminate()
-
-    atexit.register(_cleanup)
-
-    return debugger_process
+            if sigusr1_registered:
+                sigusr1_registered = False
+                with contextlib.suppress(RuntimeError):
+                    loop.remove_signal_handler(signal.SIGUSR1)
+            shutil.rmtree(fifo_dir, ignore_errors=True)
+        raise
