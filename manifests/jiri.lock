@@ -196,23 +196,23 @@
     },
     {
         "package": "fuchsia/starnix/tests/syscalls/linux-amd64",
-        "version": "g3-revision:fuchsia_starnix_tests_20261210_02_RC00",
-        "instance_id": "RoLUoWjaScpwrVVKoHpogzRfb6QHHLQQUrBxZXYEDYYC"
+        "version": "g3-revision:fuchsia_starnix_tests_20261211_01_RC00",
+        "instance_id": "-p-pk9NSzqPduFYk5ZY5r7BJ-M0kVWp867fifnHuTCQC"
     },
     {
         "package": "fuchsia/starnix/tests/syscalls/linux-arm64",
-        "version": "g3-revision:fuchsia_starnix_tests_20261210_02_RC00",
-        "instance_id": "DgZPApLiLbPpt8t5jiDOjp7dgpBhYap2Q_cU6hW9Gf8C"
+        "version": "g3-revision:fuchsia_starnix_tests_20261211_01_RC00",
+        "instance_id": "ThGHpGmcODzI1wKm6xJqtyD2hQnB1flzzWvmCbtkjLEC"
     },
     {
         "package": "fuchsia/starnix/tests/syscalls/linux-debug-symbols-amd64",
-        "version": "g3-revision:fuchsia_starnix_tests_20261210_02_RC00",
-        "instance_id": "CpeJmqNeYD1fXRgBjVKCdq3xqVFFIk8gG4-FItL-kzoC"
+        "version": "g3-revision:fuchsia_starnix_tests_20261211_01_RC00",
+        "instance_id": "QtB1TZX90HpGZx3xa51f0xKyqUuENZfV8MMv7sGh7WwC"
     },
     {
         "package": "fuchsia/starnix/tests/syscalls/linux-debug-symbols-arm64",
-        "version": "g3-revision:fuchsia_starnix_tests_20261210_02_RC00",
-        "instance_id": "ZbyDct1ZF9dWTIr0D2AdpTfES7Fxz5Rw0oE7KrkIbwsC"
+        "version": "g3-revision:fuchsia_starnix_tests_20261211_01_RC00",
+        "instance_id": "6K0MVLVv4LoEv9GUJjlW5_HYJiCFGESSVl8mm45d3VIC"
     },
     {
         "package": "fuchsia/test_data/debug/rust_test_data",

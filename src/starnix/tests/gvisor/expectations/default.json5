@@ -1078,6 +1078,9 @@
                 "NetdeviceTest.Netmask",
                 "NetdeviceTest.EthtoolGetTSInfo",
 
+                // TODO(https://fxbug.dev/596002655): Preserve trailing ifr_name bytes on SIOCGIFNAME.
+                "NetdeviceTest.InterfaceName",
+
                 // socket_netlink_route_test
                 // TODO(https://fxbug.dev/564917704)
                 "NetlinkRouteTest.BridgeAddUnnamed",
@@ -1152,6 +1155,13 @@
                 "NetlinkRouteTest.NewRouteUnsupportedType",
                 "NetlinkRouteTest.NewRouteWithDestinationGatewayFamily",
                 "NetlinkRouteTest.NewRouteWithDestinationUnsupportedFamily",
+
+                // TODO(https://fxbug.dev/596003026): Support RTM_NEWADDR IFA_LABEL validation, IFA_LOCAL checks, and peer addresses.
+                "NetlinkRouteTest.NewAddrLabelLength",
+                "NetlinkRouteTest.NewAddrIPv6EmptyLocal",
+                "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrWithoutLocal/0",
+                "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrLocalAndPeer/0",
+                "NetlinkRouteIpv4AndIpv6Tests/NetlinkRouteIpInvariantTest.NewAddrLocalAndPeer/1",
 
                 // socket_netlink_uevent
                 "NetlinkUeventTest.AttachFilter",
@@ -1315,6 +1325,9 @@
 
                 // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
                 "XattrTest.TrustedNamespaceWithCapSysAdminInNewUserns",
+
+                // TODO(https://fxbug.dev/596003817): Stop resolving after magic link to O_PATH symlink in getxattr.
+                "XattrTest.XattrOnSymlinkThroughMagicLink",
 
                 // fuse_test
                 "FuseTest.CloneDevice",
