@@ -17,8 +17,8 @@ use wlan_common::bss::Protection;
 use wlan_common::channel;
 use wlan_common::ie::fake_ies::{fake_ht_cap_bytes, fake_vht_cap_bytes};
 use wlan_fcg_crypto::sae::PweMethod;
-use wlan_rsn::rsna::UpdateSink;
-use wlan_rsn::{Error, auth, format_rsn_err, psk};
+use wlan_rsn::rsna::{SecAssocUpdate, UpdateSink};
+use wlan_rsn::{Error, MichaelMicFailureOutcome, auth, format_rsn_err, psk};
 
 pub fn fake_serving_ap_info() -> ServingApInfo {
     ServingApInfo {
@@ -152,12 +152,22 @@ fn mock_supplicant(auth_cfg: auth::Config) -> (MockSupplicant, MockSupplicantCon
     let on_sae_timeout_sink = Arc::new(Mutex::new(Ok(UpdateSink::default())));
     let initiate_owe_sink = Arc::new(Mutex::new(Ok(UpdateSink::default())));
     let on_owe_public_key_rx_sink = Arc::new(Mutex::new(Ok(UpdateSink::default())));
+    let on_michael_mic_failure = Arc::new(Mutex::new(Ok((
+        MichaelMicFailureOutcome::Reported,
+        vec![SecAssocUpdate::TxEapolKeyFrame {
+            frame: crate::test_utils::eapol_key_frame(),
+            expect_response: false,
+        }],
+    ))));
+    let michael_mic_failure_key_types = Arc::new(Mutex::new(vec![]));
     let on_eapol_frame_cb = Arc::new(Mutex::new(None));
     let supplicant = MockSupplicant {
         started: started.clone(),
         start_failure: start_failure.clone(),
         start: start_sink.clone(),
         on_eapol_frame: on_eapol_frame_sink.clone(),
+        on_michael_mic_failure: on_michael_mic_failure.clone(),
+        michael_mic_failure_key_types: michael_mic_failure_key_types.clone(),
         on_rsna_retransmission_timeout: on_rsna_retransmission_timeout.clone(),
         on_rsna_response_timeout: on_rsna_response_timeout.clone(),
         on_rsna_completion_timeout: on_rsna_completion_timeout.clone(),
@@ -176,6 +186,8 @@ fn mock_supplicant(auth_cfg: auth::Config) -> (MockSupplicant, MockSupplicantCon
         start_failure,
         mock_start: start_sink,
         mock_on_eapol_frame: on_eapol_frame_sink,
+        mock_on_michael_mic_failure: on_michael_mic_failure,
+        michael_mic_failure_key_types,
         mock_on_rsna_retransmission_timeout: on_rsna_retransmission_timeout,
         mock_on_rsna_response_timeout: on_rsna_response_timeout,
         mock_on_rsna_completion_timeout: on_rsna_completion_timeout,
@@ -233,6 +245,9 @@ pub struct MockSupplicant {
     start_failure: Arc<Mutex<Option<anyhow::Error>>>,
     start: Arc<Mutex<Result<UpdateSink, anyhow::Error>>>,
     on_eapol_frame: Arc<Mutex<Result<UpdateSink, anyhow::Error>>>,
+    on_michael_mic_failure:
+        Arc<Mutex<Result<(MichaelMicFailureOutcome, UpdateSink), anyhow::Error>>>,
+    michael_mic_failure_key_types: Arc<Mutex<Vec<eapol::KeyType>>>,
     on_eapol_frame_cb: Arc<Mutex<Option<Box<Cb>>>>,
     on_rsna_retransmission_timeout: Arc<Mutex<Result<UpdateSink, anyhow::Error>>>,
     on_rsna_response_timeout: Arc<Mutex<Option<EstablishRsnaFailureReason>>>,
@@ -293,6 +308,22 @@ impl Supplicant for MockSupplicant {
     ) -> Result<(), Error> {
         // TODO(https://fxbug.dev/42147479): Implement once this does something for a real supplicant.
         Ok(())
+    }
+
+    fn on_michael_mic_failure(
+        &mut self,
+        update_sink: &mut UpdateSink,
+        key_type: eapol::KeyType,
+    ) -> Result<MichaelMicFailureOutcome, Error> {
+        self.michael_mic_failure_key_types.lock().push(key_type);
+        self.on_michael_mic_failure
+            .lock()
+            .as_ref()
+            .map(|(outcome, updates)| {
+                update_sink.extend(updates.iter().cloned());
+                *outcome
+            })
+            .map_err(|e| format_rsn_err!("{:?}", e))
     }
 
     fn on_rsna_retransmission_timeout(
@@ -368,6 +399,9 @@ pub struct MockSupplicantController {
     start_failure: Arc<Mutex<Option<anyhow::Error>>>,
     mock_start: Arc<Mutex<Result<UpdateSink, anyhow::Error>>>,
     mock_on_eapol_frame: Arc<Mutex<Result<UpdateSink, anyhow::Error>>>,
+    mock_on_michael_mic_failure:
+        Arc<Mutex<Result<(MichaelMicFailureOutcome, UpdateSink), anyhow::Error>>>,
+    michael_mic_failure_key_types: Arc<Mutex<Vec<eapol::KeyType>>>,
     mock_on_rsna_retransmission_timeout: Arc<Mutex<Result<UpdateSink, anyhow::Error>>>,
     mock_on_rsna_response_timeout: Arc<Mutex<Option<EstablishRsnaFailureReason>>>,
     mock_on_rsna_completion_timeout: Arc<Mutex<Option<EstablishRsnaFailureReason>>>,
@@ -463,5 +497,16 @@ impl MockSupplicantController {
 
     pub fn set_on_eapol_frame_failure(&self, error: anyhow::Error) {
         *self.mock_on_eapol_frame.lock() = Err(error);
+    }
+
+    pub fn set_on_michael_mic_failure_result(
+        &self,
+        result: Result<(MichaelMicFailureOutcome, UpdateSink), anyhow::Error>,
+    ) {
+        *self.mock_on_michael_mic_failure.lock() = result;
+    }
+
+    pub fn michael_mic_failure_key_types(&self) -> Vec<eapol::KeyType> {
+        self.michael_mic_failure_key_types.lock().clone()
     }
 }
