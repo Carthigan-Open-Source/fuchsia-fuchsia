@@ -1053,8 +1053,6 @@ async fn create_container(
     }
     let scheduler_manager = SchedulerManager::new(task_mappings);
 
-    let crash_reporter = connect_to_protocol::<CrashReporterMarker>().unwrap();
-
     let node = inspect::component::inspector().root().create_child("container");
     let kernel_node = node.create_child("kernel");
     kernel_node.record_int("created_at", zx::MonotonicInstant::get().into_nanos());
@@ -1088,13 +1086,14 @@ async fn create_container(
         std::mem::take(&mut features.system_limits),
         start_info.container_namespace.try_clone()?,
         scheduler_manager,
-        Some(crash_reporter),
         kernel_node,
         security_state,
         time_adjustment_proxy,
         device_tree,
     )
     .with_source_context(|| format!("creating Kernel: {}", start_info.program.name))?;
+    let crash_reporter = connect_to_protocol::<CrashReporterMarker>().unwrap();
+    starnix_syscall_loop::init_crash_reporter(&kernel, Some(crash_reporter));
     let init_pid = kernel.pids.lock().allocate_pid().source_context("allocating init pid")?;
     let init_tid = init_pid.id;
     // Lots of software assumes that the pid for the init process is 1.

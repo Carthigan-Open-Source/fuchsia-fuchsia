@@ -2,19 +2,53 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::signals::SignalInfo;
-use crate::task::CurrentTask;
 use crash_throttling::{CrashThrottler, PendingCrashReport};
 use fidl_fuchsia_feedback::{
     Annotation, CrashReport, CrashReporterProxy, MAX_ANNOTATION_VALUE_LENGTH,
     MAX_CRASH_SIGNATURE_LENGTH, NativeCrashReport, SpecificCrashReport,
 };
 use fuchsia_inspect::Node;
+use starnix_core::signals::SignalInfo;
+use starnix_core::task::{CurrentTask, Kernel};
 use starnix_logging::{
     CATEGORY_STARNIX, CoreDumpInfo, CoreDumpList, log_error, log_info, log_warn,
 };
+use std::sync::{Arc, OnceLock};
 
-pub struct CrashReporter {
+const CRASH_LOOP_AGE_OUT: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(8);
+
+#[derive(Default)]
+struct CrashReporterSlot(OnceLock<Arc<CrashReporter>>);
+
+/// Initializes the per-kernel `CrashReporter` in `kernel.expando` with the provided feedback
+/// proxy.
+///
+/// Panics if `CrashReporter` has already been initialized for `kernel`.
+pub fn init_crash_reporter(kernel: &Kernel, proxy: Option<CrashReporterProxy>) {
+    let mut initialized = false;
+    let _ = kernel.expando.get::<CrashReporterSlot>().0.get_or_init(|| {
+        initialized = true;
+        Arc::new(CrashReporter::new(
+            &kernel.inspect_node,
+            proxy,
+            CRASH_LOOP_AGE_OUT,
+            kernel.features.crash_report_throttling,
+        ))
+    });
+    assert!(initialized, "CrashReporter was already initialized in kernel.expando");
+}
+
+/// Returns the per-kernel [`CrashReporter`] if [`init_crash_reporter`] has been called.
+pub(crate) fn get_crash_reporter(kernel: &Kernel) -> Option<Arc<CrashReporter>> {
+    kernel.expando.peek::<CrashReporterSlot>().and_then(|slot| slot.0.get().cloned())
+}
+
+#[cfg(test)]
+pub(crate) fn remove_crash_reporter_for_test(kernel: &Kernel) {
+    let _ = kernel.expando.remove::<CrashReporterSlot>();
+}
+
+pub(crate) struct CrashReporter {
     /// Diagnostics information about crashed tasks.
     core_dumps: CoreDumpList,
 
@@ -26,7 +60,7 @@ pub struct CrashReporter {
 }
 
 impl CrashReporter {
-    pub fn new(
+    fn new(
         inspect_node: &Node,
         proxy: Option<CrashReporterProxy>,
         crash_loop_age_out: zx::MonotonicDuration,
@@ -41,7 +75,10 @@ impl CrashReporter {
 
     /// Returns a PendingCrashReport if the crash report should be reported. Otherwise, returns
     /// None.
-    pub fn begin_crash_report(&self, current_task: &CurrentTask) -> Option<PendingCrashReport> {
+    pub(crate) fn begin_crash_report(
+        &self,
+        current_task: &CurrentTask,
+    ) -> Option<PendingCrashReport> {
         let argv = current_task
             .read_argv(MAX_ANNOTATION_VALUE_LENGTH as usize)
             .unwrap_or_else(|_| vec!["<unknown>".into()])
@@ -57,7 +94,7 @@ impl CrashReporter {
     }
 
     /// Callers should first check whether the crash should be reported via begin_crash_report.
-    pub fn handle_core_dump(
+    pub(crate) fn handle_core_dump(
         &self,
         current_task: &CurrentTask,
         signal_info: &SignalInfo,
@@ -217,5 +254,47 @@ mod tests {
         truncate_with_ellipsis(&mut s, 8);
         assert_eq!(s.len(), 7, "may end up shorter than provided max length w/ multi-byte chars");
         assert_eq!(s, "ææ...", "truncate must remove whole characters and add ellipsis");
+    }
+
+    #[::fuchsia::test]
+    async fn init_crash_reporter_stores_singleton_in_expando() {
+        let (proxy, _server_end) =
+            fidl::endpoints::create_proxy::<fidl_fuchsia_feedback::CrashReporterMarker>();
+        let kernel = starnix_core::testing::spawn_kernel_and_run(async |current_task| {
+            current_task.kernel().clone()
+        })
+        .await;
+        assert!(kernel.expando.peek::<CrashReporterSlot>().is_none());
+        assert!(get_crash_reporter(&kernel).is_none());
+
+        init_crash_reporter(&kernel, Some(proxy));
+
+        assert!(
+            kernel
+                .expando
+                .peek::<CrashReporterSlot>()
+                .and_then(|slot| slot.0.get().cloned())
+                .is_some()
+        );
+        {
+            let first = get_crash_reporter(&kernel).expect("crash reporter should be initialized");
+            assert!(first.proxy.is_some());
+            let second = get_crash_reporter(&kernel).expect("crash reporter should be initialized");
+            assert!(Arc::ptr_eq(&first, &second));
+        }
+        // Drop the test proxy before the test executor exits, since background kernel threads
+        // may still hold an `Arc<Kernel>`.
+        remove_crash_reporter_for_test(&kernel);
+    }
+
+    #[::fuchsia::test(logging = false)]
+    #[should_panic(expected = "CrashReporter was already initialized in kernel.expando")]
+    async fn init_crash_reporter_panics_on_duplicate_init() {
+        let kernel = starnix_core::testing::spawn_kernel_and_run(async |current_task| {
+            current_task.kernel().clone()
+        })
+        .await;
+        init_crash_reporter(&kernel, None);
+        init_crash_reporter(&kernel, None);
     }
 }

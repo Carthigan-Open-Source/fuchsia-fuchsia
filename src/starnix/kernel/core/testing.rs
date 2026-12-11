@@ -293,7 +293,6 @@ fn create_test_kernel(options: TestKernelOptions) -> Arc<Kernel> {
         SystemLimits::default(),
         options.container_namespace,
         options.scheduler,
-        None,
         inspect_node,
         security_state,
         /* time_adjustment_proxy=*/ None,

@@ -32,6 +32,7 @@ fx_cc_library(
 rustc_library(
     name = "starnix_syscall_loop",
     srcs = [
+        "src/crash_reporter.rs",
         "src/lib.rs",
         "src/table.rs",
     ],
@@ -41,10 +42,13 @@ rustc_library(
     proc_macro_deps = ["//third_party/rust_crates/vendor:paste"],
     visibility = ["//src/starnix/kernel/runner:__pkg__"],
     deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
         "//sdk/rust/zx",
         "//src/lib/debug/rust",
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
         "//src/lib/trace/rust:trace",
         "//src/starnix/kernel/core",
+        "//src/starnix/lib/crash_throttling",
         "//src/starnix/lib/extended_pstate:lib",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_registers",
@@ -71,6 +75,11 @@ rustc_test(
         "hwasan",
     ],
     lint_config = "//src/starnix/build:kernel_library_config",
+    deps = [
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+    ],
 )
 
 fx_packaged_binary(
