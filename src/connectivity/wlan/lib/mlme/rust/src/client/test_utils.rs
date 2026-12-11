@@ -192,12 +192,13 @@ impl BoundClient<'_, FakeDevice> {
     }
 
     pub async fn close_controlled_port(&mut self) {
-        self.handle_mlme_request(wlan_sme::MlmeRequest::SetCtrlPort(
-            fidl_mlme::SetControlledPortRequest {
+        self.handle_mlme_request(wlan_sme::MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
                 peer_sta_address: BSSID.to_array(),
                 state: fidl_mlme::ControlledPortState::Closed,
             },
-        ))
+            wake_lease: None,
+        })
         .await;
     }
 }

@@ -192,7 +192,7 @@ impl<D: DeviceOps> MlmeMainLoop<D> {
             }
             SetKeys(req) => self.handle_mlme_set_keys_request(req)?,
             Eapol(req) => self.device.eapol_tx(mlme_to_fullmac::convert_eapol_request(req))?,
-            SetCtrlPort(req) => self.set_link_state(req.state)?,
+            SetCtrlPort { req, wake_lease: _ } => self.set_link_state(req.state)?,
             QueryDeviceInfo(responder) => {
                 let device_info =
                     fullmac_to_mlme::convert_device_info(self.device.query_device_info()?)?;
@@ -995,10 +995,13 @@ mod handle_mlme_request_tests {
                 TestHelper::set_up_with_link_state(fidl_mlme::ControlledPortState::Open)
             }
         };
-        let fidl_req = wlan_sme::MlmeRequest::SetCtrlPort(fidl_mlme::SetControlledPortRequest {
-            peer_sta_address: [1u8; 6],
-            state: controlled_port_state,
-        });
+        let fidl_req = wlan_sme::MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
+                peer_sta_address: [1u8; 6],
+                state: controlled_port_state,
+            },
+            wake_lease: None,
+        };
 
         h.mlme.handle_mlme_request(fidl_req, &fidl_common::WlanMacRole::Client).unwrap();
 

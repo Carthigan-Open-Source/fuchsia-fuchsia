@@ -366,7 +366,7 @@ impl<D: DeviceOps> Ap<D> {
                     .handle_mlme_disassoc_req(&mut self.ctx, req)
                     .await
             }
-            Req::SetCtrlPort(req) => {
+            Req::SetCtrlPort { req, wake_lease: _wake_lease } => {
                 self.bss.as_mut().ok_or_bss_err()?.handle_mlme_set_controlled_port_req(req)
             }
             Req::Eapol(req) => {
@@ -1214,12 +1214,13 @@ mod tests {
         .await
         .expect("expected Ap::handle_mlme_msg(fidl_mlme::MlmeRequest::AssociateResp) ok");
 
-        ap.handle_mlme_req(wlan_sme::MlmeRequest::SetCtrlPort(
-            fidl_mlme::SetControlledPortRequest {
+        ap.handle_mlme_req(wlan_sme::MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
                 peer_sta_address: CLIENT_ADDR.to_array(),
                 state: fidl_mlme::ControlledPortState::Open,
             },
-        ))
+            wake_lease: None,
+        })
         .await
         .expect("expected Ap::handle_mlme_msg(fidl_mlme::MlmeRequest::SetControlledPort) ok");
     }

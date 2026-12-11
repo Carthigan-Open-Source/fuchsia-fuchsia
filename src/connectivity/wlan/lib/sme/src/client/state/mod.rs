@@ -2856,12 +2856,21 @@ mod tests {
         // (mlme->sme) Send an EapolInd, mock supplicant with completion status
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
+        // The connecting wake lease is forwarded to both SetCtrlPort and OnConnectResult.
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let set_ctrl_port_lease = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
+        assert!(set_ctrl_port_lease.is_some());
         assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
+        // Still held by SetCtrlPort after OnConnectResult is consumed.
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        drop(set_ctrl_port_lease);
         assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
         assert_data_tree!(@executor h.executor, h.inspector, root: contains {
@@ -2947,7 +2956,11 @@ mod tests {
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let _ = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
         assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
@@ -3015,7 +3028,11 @@ mod tests {
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let _ = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
         assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
@@ -3255,7 +3272,11 @@ mod tests {
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
 
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let _ = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
         assert_matches!(connect_txn_stream.try_recv(), Ok(ConnectTransactionEvent::OnConnectResult { result, is_reconnect: false, wake_lease: Some(_) }) => {
             assert_eq!(result, ConnectResult::Success);
         });
@@ -6779,7 +6800,11 @@ mod tests {
         // 4. Handshake complete -> LinkUp
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
-        expect_set_ctrl_port(&mut h.mlme_stream, bss.bssid, fidl_mlme::ControlledPortState::Open);
+        let _ = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
 
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
@@ -6977,20 +7002,24 @@ mod tests {
 
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let state = on_eapol_ind(state, &mut h, selected_bssid, &suppl_mock, vec![update]);
-        expect_set_ctrl_port(
-            &mut h.mlme_stream,
-            selected_bssid,
-            fidl_mlme::ControlledPortState::Open,
-        );
 
         assert_matches!(&state, ClientState::Associated(state) => {
             assert_matches!(&state.link_state, LinkState::LinkUp { .. });
         });
+        // The roaming wake lease is forwarded to both SetCtrlPort and OnRoamResult.
         assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+        let set_ctrl_port_lease = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            selected_bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
+        assert!(set_ctrl_port_lease.is_some());
         assert_matches!(
             connect_txn_stream.try_recv(),
             Ok(ConnectTransactionEvent::OnRoamResult { wake_lease: Some(_), .. })
         );
+        assert!(!h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
+        drop(set_ctrl_port_lease);
         assert!(h.fake_power_manager.is_lease_dropped(ROAMING_WAKE_LEASE));
     }
 
@@ -7302,10 +7331,17 @@ mod tests {
         );
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
 
-        // Completing RSNA still forwards a duplicate of SME's own lease on OnConnectResult.
+        // Completing RSNA transfers SME's own lease to SetCtrlPort and forwards a duplicate on
+        // OnConnectResult.
         let update = SecAssocUpdate::Status(SecAssocStatus::EssSaEstablished);
         let _state = on_eapol_ind(state, &mut h, bss.bssid, &suppl_mock, vec![update]);
         assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        let set_ctrl_port_lease = expect_set_ctrl_port(
+            &mut h.mlme_stream,
+            bss.bssid,
+            fidl_mlme::ControlledPortState::Open,
+        );
+        assert!(set_ctrl_port_lease.is_some());
         assert_matches!(
             connect_txn_stream.try_recv(),
             Ok(ConnectTransactionEvent::OnConnectResult {
@@ -7314,6 +7350,8 @@ mod tests {
                 wake_lease: Some(_),
             })
         );
+        assert!(!h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        drop(set_ctrl_port_lease);
         assert!(h.fake_power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
     }
 
@@ -7559,11 +7597,12 @@ mod tests {
         mlme_stream: &mut MlmeStream,
         bssid: Bssid,
         state: fidl_mlme::ControlledPortState,
-    ) {
-        assert_matches!(mlme_stream.try_recv(), Ok(MlmeRequest::SetCtrlPort(req)) => {
+    ) -> Option<wlan_power_manager::WakeLease> {
+        assert_matches!(mlme_stream.try_recv(), Ok(MlmeRequest::SetCtrlPort { req, wake_lease }) => {
             assert_eq!(&req.peer_sta_address, bssid.as_array());
             assert_eq!(req.state, state);
-        });
+            wake_lease
+        })
     }
 
     fn expect_deauth_req(

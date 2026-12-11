@@ -1324,12 +1324,13 @@ mod tests {
         assert_eq!(m.fake_device_state.lock().link_status, LinkStatus::DOWN);
 
         // Send a request to open controlled port
-        me.handle_mlme_request(wlan_sme::MlmeRequest::SetCtrlPort(
-            fidl_mlme::SetControlledPortRequest {
+        me.handle_mlme_request(wlan_sme::MlmeRequest::SetCtrlPort {
+            req: fidl_mlme::SetControlledPortRequest {
                 peer_sta_address: BSSID.to_array(),
                 state: fidl_mlme::ControlledPortState::Open,
             },
-        ))
+            wake_lease: None,
+        })
         .await
         .expect("expect sending msg to succeed");
 

@@ -149,12 +149,16 @@ impl EstablishingRsna {
     }
 
     /// Establish the RSNA if all conditions are met.
-    fn try_establish(self, bss: &BssDescription, context: &mut Context) -> RsnaProgressed {
+    fn try_establish(mut self, bss: &BssDescription, context: &mut Context) -> RsnaProgressed {
         if self.handshake_complete && self.pending_key_ids.is_empty() {
-            context.mlme_sink.send(MlmeRequest::SetCtrlPort(fidl_mlme::SetControlledPortRequest {
-                peer_sta_address: bss.bssid.to_array(),
-                state: fidl_mlme::ControlledPortState::Open,
-            }));
+            let wake_lease = self.wake_lease.take();
+            context.mlme_sink.send(MlmeRequest::SetCtrlPort {
+                req: fidl_mlme::SetControlledPortRequest {
+                    peer_sta_address: bss.bssid.to_array(),
+                    state: fidl_mlme::ControlledPortState::Open,
+                },
+                wake_lease,
+            });
 
             let now = now();
             RsnaProgressed::Complete(LinkUp { protection: self.into_protection(), since: now })
