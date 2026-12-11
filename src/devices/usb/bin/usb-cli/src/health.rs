@@ -35,23 +35,39 @@ fn format_function_status(
     }
 }
 
+fn first_peripheral(report: &usb_policy::HealthReport) -> Option<&usb_policy::PeripheralHealth> {
+    report.controllers.as_deref()?.iter().find_map(|c| match c.details.as_ref() {
+        Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+        _ => None,
+    })
+}
+
 pub fn format_dashboard(report: &usb_policy::HealthReport) -> String {
     let mut out = String::new();
     out.push_str("=========================== USB HEALTH DASHBOARD ===========================\n");
 
-    let cable_tag = match report.cable_status {
+    let cable_status =
+        report.ports.as_deref().and_then(|ports| ports.first()).and_then(|p| p.cable_status);
+    let cable_tag = match cable_status {
         Some(usb_policy::CableStatus::Connected) => "[CONNECTED]  ",
         Some(usb_policy::CableStatus::Disconnected) => "[DISCONN]    ",
         Some(_) | None => "[UNKNOWN]    ",
     };
-    let cable_desc = match report.cable_status {
+    let cable_desc = match cable_status {
         Some(usb_policy::CableStatus::Connected) => "Connected (VBUS present)",
         Some(usb_policy::CableStatus::Disconnected) => "Disconnected",
         Some(_) | None => "Unknown",
     };
     out.push_str(&format!("  {}  Cable:          {}\n", cable_tag, cable_desc));
 
-    let ctrl_tag = match report.state {
+    let peripheral = first_peripheral(report);
+    let state = peripheral.and_then(|p| p.state);
+    let address = peripheral.and_then(|p| p.address);
+    let adb = peripheral.and_then(|p| p.adb.as_ref());
+    let cdc_ethernet = peripheral.and_then(|p| p.cdc_ethernet.as_ref());
+    let vsock = peripheral.and_then(|p| p.vsock.as_ref());
+
+    let ctrl_tag = match state {
         Some(fpolicy::DeviceState::Configured) => "[CONNECTED]  ",
         Some(fpolicy::DeviceState::Address) => "[ADDRESS]    ",
         Some(
@@ -64,37 +80,29 @@ pub fn format_dashboard(report: &usb_policy::HealthReport) -> String {
         _ => "[UNKNOWN]    ",
     };
 
-    let ctrl_state_str = report
-        .state
+    let ctrl_state_str = state
         .map(|s| DisplayableDeviceState(s).to_string())
         .unwrap_or_else(|| "Unknown".to_string());
-    let addr_str = report.address.map(|a| a.to_string()).unwrap_or_else(|| "None".to_string());
+    let addr_str = address.map(|a| a.to_string()).unwrap_or_else(|| "None".to_string());
     out.push_str(&format!(
         "  {}  USB Controller: State: {}, Address: {}\n",
         ctrl_tag, ctrl_state_str, addr_str
     ));
 
-    let (adb_tag, _) = format_function_status(report.adb.as_ref().and_then(|a| a.status));
-    let mut adb_desc =
-        report.adb.as_ref().and_then(|a| a.details.as_deref()).unwrap_or("Unknown").to_string();
-    if let Some(state) = report.adb.as_ref().and_then(|a| a.driver_state.as_deref()) {
+    let (adb_tag, _) = format_function_status(adb.and_then(|a| a.status));
+    let mut adb_desc = adb.and_then(|a| a.details.as_deref()).unwrap_or("Unknown").to_string();
+    if let Some(state) = adb.and_then(|a| a.driver_state.as_deref()) {
         adb_desc = format!("{} (State: {})", adb_desc, state);
     }
     out.push_str(&format!("  {}  ADB:            {}\n", adb_tag, adb_desc));
 
-    let (cdc_tag, _) = format_function_status(report.cdc_ethernet.as_ref().and_then(|c| c.status));
-    let cdc_desc = report
-        .cdc_ethernet
-        .as_ref()
-        .and_then(|c| c.details.as_deref())
-        .unwrap_or("Unknown")
-        .to_string();
+    let (cdc_tag, _) = format_function_status(cdc_ethernet.and_then(|c| c.status));
+    let cdc_desc = cdc_ethernet.and_then(|c| c.details.as_deref()).unwrap_or("Unknown").to_string();
     out.push_str(&format!("  {}  CDC Ethernet:   {}\n", cdc_tag, cdc_desc));
 
-    let (vsock_tag, _) = format_function_status(report.vsock.as_ref().and_then(|v| v.status));
-    let mut vsock_desc =
-        report.vsock.as_ref().and_then(|v| v.details.as_deref()).unwrap_or("Unknown").to_string();
-    if let Some(channels) = report.vsock.as_ref().and_then(|v| v.active_channels) {
+    let (vsock_tag, _) = format_function_status(vsock.and_then(|v| v.status));
+    let mut vsock_desc = vsock.and_then(|v| v.details.as_deref()).unwrap_or("Unknown").to_string();
+    if let Some(channels) = vsock.and_then(|v| v.active_channels) {
         vsock_desc = format!("{} (Channels: {})", vsock_desc, channels);
     }
     out.push_str(&format!("  {}  VSOCK:          {}\n", vsock_tag, vsock_desc));
@@ -107,8 +115,10 @@ pub fn format_verbose(report: &usb_policy::HealthReport) -> String {
     let mut out = String::new();
     out.push_str("======================= USB HEALTH REPORT (VERBOSE) ========================\n");
 
+    let cable_status =
+        report.ports.as_deref().and_then(|ports| ports.first()).and_then(|p| p.cable_status);
     out.push_str("► Cable & Physical Layer\n");
-    let cable_str = match report.cable_status {
+    let cable_str = match cable_status {
         Some(usb_policy::CableStatus::Connected) => "Connected (VBUS present)",
         Some(usb_policy::CableStatus::Disconnected) => "Disconnected",
         Some(_) | None => "Unknown",
@@ -116,55 +126,59 @@ pub fn format_verbose(report: &usb_policy::HealthReport) -> String {
 
     out.push_str(&format!("  • Connection:        {}\n\n", cable_str));
 
+    let peripheral = first_peripheral(report);
+    let state = peripheral.and_then(|p| p.state);
+    let address = peripheral.and_then(|p| p.address);
+    let adb = peripheral.and_then(|p| p.adb.as_ref());
+    let cdc_ethernet = peripheral.and_then(|p| p.cdc_ethernet.as_ref());
+    let vsock = peripheral.and_then(|p| p.vsock.as_ref());
+
     out.push_str("► USB Controller Subsystem\n");
-    let state_str = report
-        .state
+    let state_str = state
         .map(|s| DisplayableDeviceState(s).to_string())
         .unwrap_or_else(|| "Unknown".to_string());
     out.push_str(&format!("  • Device State:      {}\n", state_str));
-    let addr_str = report.address.map(|a| a.to_string()).unwrap_or_else(|| "None".to_string());
+    let addr_str = address.map(|a| a.to_string()).unwrap_or_else(|| "None".to_string());
     out.push_str(&format!("  • Device Address:    {}\n\n", addr_str));
 
     out.push_str("► ADB Subsystem\n");
-    let (_, adb_status_str) = format_function_status(report.adb.as_ref().and_then(|a| a.status));
+    let (_, adb_status_str) = format_function_status(adb.and_then(|a| a.status));
     out.push_str(&format!("  • Status:            {}\n", adb_status_str));
-    if let Some(state) = report.adb.as_ref().and_then(|a| a.driver_state.as_deref()) {
+    if let Some(state) = adb.and_then(|a| a.driver_state.as_deref()) {
         out.push_str(&format!("  • Driver State:      {}\n", state));
     }
-    if let Some(online) = report.adb.as_ref().and_then(|a| a.online) {
+    if let Some(online) = adb.and_then(|a| a.online) {
         out.push_str(&format!("  • Online:            {}\n", online));
     }
-    if let Some(details) = report.adb.as_ref().and_then(|a| a.details.as_deref()) {
+    if let Some(details) = adb.and_then(|a| a.details.as_deref()) {
         out.push_str(&format!("  • Details:           {}\n", details));
     }
     out.push('\n');
 
     out.push_str("► CDC Ethernet Subsystem\n");
-    let (_, cdc_status_str) =
-        format_function_status(report.cdc_ethernet.as_ref().and_then(|c| c.status));
+    let (_, cdc_status_str) = format_function_status(cdc_ethernet.and_then(|c| c.status));
     out.push_str(&format!("  • Status:            {}\n", cdc_status_str));
-    if let Some(online) = report.cdc_ethernet.as_ref().and_then(|c| c.online) {
+    if let Some(online) = cdc_ethernet.and_then(|c| c.online) {
         out.push_str(&format!("  • Online:            {}\n", online));
     }
-    if let Some(details) = report.cdc_ethernet.as_ref().and_then(|c| c.details.as_deref()) {
+    if let Some(details) = cdc_ethernet.and_then(|c| c.details.as_deref()) {
         out.push_str(&format!("  • Details:           {}\n", details));
     }
     out.push('\n');
 
     out.push_str("► VSOCK Subsystem\n");
-    let (_, vsock_status_str) =
-        format_function_status(report.vsock.as_ref().and_then(|v| v.status));
+    let (_, vsock_status_str) = format_function_status(vsock.and_then(|v| v.status));
     out.push_str(&format!("  • Status:            {}\n", vsock_status_str));
-    if let Some(state) = report.vsock.as_ref().and_then(|v| v.driver_state.as_deref()) {
+    if let Some(state) = vsock.and_then(|v| v.driver_state.as_deref()) {
         out.push_str(&format!("  • Driver State:      {}\n", state));
     }
-    if let Some(online) = report.vsock.as_ref().and_then(|v| v.online) {
+    if let Some(online) = vsock.and_then(|v| v.online) {
         out.push_str(&format!("  • Online:            {}\n", online));
     }
-    if let Some(channels) = report.vsock.as_ref().and_then(|v| v.active_channels) {
+    if let Some(channels) = vsock.and_then(|v| v.active_channels) {
         out.push_str(&format!("  • Active Channels:   {}\n", channels));
     }
-    if let Some(details) = report.vsock.as_ref().and_then(|v| v.details.as_deref()) {
+    if let Some(details) = vsock.and_then(|v| v.details.as_deref()) {
         out.push_str(&format!("  • Details:           {}\n", details));
     }
 
@@ -176,34 +190,52 @@ pub fn format_verbose(report: &usb_policy::HealthReport) -> String {
 mod tests {
     use super::*;
 
+    fn make_peripheral_report(
+        cable_status: Option<usb_policy::CableStatus>,
+        peripheral: usb_policy::PeripheralHealth,
+    ) -> usb_policy::HealthReport {
+        usb_policy::HealthReport {
+            ports: cable_status.map(|status| {
+                vec![usb_policy::PortHealth { cable_status: Some(status), ..Default::default() }]
+            }),
+            controllers: Some(vec![usb_policy::ControllerHealth {
+                details: Some(usb_policy::ControllerDetails::Peripheral(peripheral)),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_format_dashboard_configured() {
-        let report = usb_policy::HealthReport {
-            state: Some(fpolicy::DeviceState::Configured),
-            address: Some(22),
-            cable_status: Some(usb_policy::CableStatus::Connected),
-            adb: Some(usb_policy::AdbHealth {
-                status: Some(usb_policy::FunctionStatus::Connected),
-                details: Some("Active and connected".to_string()),
-                driver_state: Some("Online".to_string()),
-                online: Some(true),
+        let report = make_peripheral_report(
+            Some(usb_policy::CableStatus::Connected),
+            usb_policy::PeripheralHealth {
+                state: Some(fpolicy::DeviceState::Configured),
+                address: Some(22),
+                adb: Some(usb_policy::AdbHealth {
+                    status: Some(usb_policy::FunctionStatus::Connected),
+                    details: Some("Active and connected".to_string()),
+                    driver_state: Some("Online".to_string()),
+                    online: Some(true),
+                    ..Default::default()
+                }),
+                cdc_ethernet: Some(usb_policy::CdcEthernetHealth {
+                    status: Some(usb_policy::FunctionStatus::Connected),
+                    details: Some("Active and connected".to_string()),
+                    online: Some(true),
+                    ..Default::default()
+                }),
+                vsock: Some(usb_policy::VsockHealth {
+                    status: Some(usb_policy::FunctionStatus::Connected),
+                    details: Some("Active and connected".to_string()),
+                    active_channels: Some(1),
+                    online: Some(true),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            cdc_ethernet: Some(usb_policy::CdcEthernetHealth {
-                status: Some(usb_policy::FunctionStatus::Connected),
-                details: Some("Active and connected".to_string()),
-                online: Some(true),
-                ..Default::default()
-            }),
-            vsock: Some(usb_policy::VsockHealth {
-                status: Some(usb_policy::FunctionStatus::Connected),
-                details: Some("Active and connected".to_string()),
-                active_channels: Some(1),
-                online: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
 
         let dashboard = format_dashboard(&report);
         assert!(dashboard.contains("[CONNECTED]    Cable:          Connected (VBUS present)"));
@@ -222,27 +254,29 @@ mod tests {
 
     #[test]
     fn test_format_dashboard_disconnected() {
-        let report = usb_policy::HealthReport {
-            state: Some(fpolicy::DeviceState::NotAttached),
-            address: Some(0),
-            cable_status: Some(usb_policy::CableStatus::Disconnected),
-            adb: Some(usb_policy::AdbHealth {
-                status: Some(usb_policy::FunctionStatus::Disconnected),
-                details: Some("Cable disconnected".to_string()),
+        let report = make_peripheral_report(
+            Some(usb_policy::CableStatus::Disconnected),
+            usb_policy::PeripheralHealth {
+                state: Some(fpolicy::DeviceState::NotAttached),
+                address: Some(0),
+                adb: Some(usb_policy::AdbHealth {
+                    status: Some(usb_policy::FunctionStatus::Disconnected),
+                    details: Some("Cable disconnected".to_string()),
+                    ..Default::default()
+                }),
+                cdc_ethernet: Some(usb_policy::CdcEthernetHealth {
+                    status: Some(usb_policy::FunctionStatus::Disconnected),
+                    details: Some("Cable disconnected".to_string()),
+                    ..Default::default()
+                }),
+                vsock: Some(usb_policy::VsockHealth {
+                    status: Some(usb_policy::FunctionStatus::Disconnected),
+                    details: Some("Cable disconnected".to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            cdc_ethernet: Some(usb_policy::CdcEthernetHealth {
-                status: Some(usb_policy::FunctionStatus::Disconnected),
-                details: Some("Cable disconnected".to_string()),
-                ..Default::default()
-            }),
-            vsock: Some(usb_policy::VsockHealth {
-                status: Some(usb_policy::FunctionStatus::Disconnected),
-                details: Some("Cable disconnected".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
 
         let dashboard = format_dashboard(&report);
         assert!(dashboard.contains("[DISCONN]      Cable:          Disconnected"));
@@ -254,17 +288,19 @@ mod tests {
 
     #[test]
     fn test_format_dashboard_enumerating() {
-        let report = usb_policy::HealthReport {
-            state: Some(fpolicy::DeviceState::Default),
-            address: Some(0),
-            cable_status: Some(usb_policy::CableStatus::Connected),
-            adb: Some(usb_policy::AdbHealth {
-                status: Some(usb_policy::FunctionStatus::Disconnected),
-                details: Some("Enumerating / Waiting for host configuration".to_string()),
+        let report = make_peripheral_report(
+            Some(usb_policy::CableStatus::Connected),
+            usb_policy::PeripheralHealth {
+                state: Some(fpolicy::DeviceState::Default),
+                address: Some(0),
+                adb: Some(usb_policy::AdbHealth {
+                    status: Some(usb_policy::FunctionStatus::Disconnected),
+                    details: Some("Enumerating / Waiting for host configuration".to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
 
         let dashboard = format_dashboard(&report);
         assert!(dashboard.contains("[CONNECTED]    Cable:          Connected (VBUS present)"));
@@ -276,22 +312,24 @@ mod tests {
 
     #[test]
     fn test_format_dashboard_disabled_and_error() {
-        let report = usb_policy::HealthReport {
-            state: Some(fpolicy::DeviceState::Configured),
-            address: Some(5),
-            cable_status: Some(usb_policy::CableStatus::Connected),
-            adb: Some(usb_policy::AdbHealth {
-                status: Some(usb_policy::FunctionStatus::Disabled),
-                details: Some("Not configured".to_string()),
+        let report = make_peripheral_report(
+            Some(usb_policy::CableStatus::Connected),
+            usb_policy::PeripheralHealth {
+                state: Some(fpolicy::DeviceState::Configured),
+                address: Some(5),
+                adb: Some(usb_policy::AdbHealth {
+                    status: Some(usb_policy::FunctionStatus::Disabled),
+                    details: Some("Not configured".to_string()),
+                    ..Default::default()
+                }),
+                vsock: Some(usb_policy::VsockHealth {
+                    status: Some(usb_policy::FunctionStatus::Error),
+                    details: Some("Endpoint error".to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            vsock: Some(usb_policy::VsockHealth {
-                status: Some(usb_policy::FunctionStatus::Error),
-                details: Some("Endpoint error".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
 
         let dashboard = format_dashboard(&report);
         assert!(dashboard.contains("[DISABLED]     ADB:            Not configured"));
@@ -308,33 +346,35 @@ mod tests {
 
     #[test]
     fn test_format_verbose_complete() {
-        let report = usb_policy::HealthReport {
-            state: Some(fpolicy::DeviceState::Configured),
-            address: Some(22),
-            cable_status: Some(usb_policy::CableStatus::Connected),
-            adb: Some(usb_policy::AdbHealth {
-                status: Some(usb_policy::FunctionStatus::Connected),
-                details: Some("Active and connected".to_string()),
-                driver_state: Some("Online".to_string()),
-                online: Some(true),
+        let report = make_peripheral_report(
+            Some(usb_policy::CableStatus::Connected),
+            usb_policy::PeripheralHealth {
+                state: Some(fpolicy::DeviceState::Configured),
+                address: Some(22),
+                adb: Some(usb_policy::AdbHealth {
+                    status: Some(usb_policy::FunctionStatus::Connected),
+                    details: Some("Active and connected".to_string()),
+                    driver_state: Some("Online".to_string()),
+                    online: Some(true),
+                    ..Default::default()
+                }),
+                cdc_ethernet: Some(usb_policy::CdcEthernetHealth {
+                    status: Some(usb_policy::FunctionStatus::Connected),
+                    details: Some("Link Up".to_string()),
+                    online: Some(true),
+                    ..Default::default()
+                }),
+                vsock: Some(usb_policy::VsockHealth {
+                    status: Some(usb_policy::FunctionStatus::Connected),
+                    active_channels: Some(2),
+                    details: Some("Active and connected".to_string()),
+                    driver_state: Some("Configured".to_string()),
+                    online: Some(true),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            cdc_ethernet: Some(usb_policy::CdcEthernetHealth {
-                status: Some(usb_policy::FunctionStatus::Connected),
-                details: Some("Link Up".to_string()),
-                online: Some(true),
-                ..Default::default()
-            }),
-            vsock: Some(usb_policy::VsockHealth {
-                status: Some(usb_policy::FunctionStatus::Connected),
-                active_channels: Some(2),
-                details: Some("Active and connected".to_string()),
-                driver_state: Some("Configured".to_string()),
-                online: Some(true),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
 
         let verbose = format_verbose(&report);
         assert!(verbose.contains("► Cable & Physical Layer"));

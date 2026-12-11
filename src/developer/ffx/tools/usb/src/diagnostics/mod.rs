@@ -547,13 +547,28 @@ pub(crate) async fn query_usb_health(
         .context("Calling get_report on HealthProxy")?
         .map_err(|status| anyhow::anyhow!("get_report returned ZX_STATUS {status}"))?;
 
-    let cable_status = match report_res.cable_status {
+    let cable_status = match report_res
+        .ports
+        .as_deref()
+        .and_then(|ports| ports.first())
+        .and_then(|p| p.cable_status)
+    {
         Some(usb_policy::CableStatus::Connected) => Some("Connected".to_string()),
         Some(usb_policy::CableStatus::Disconnected) => Some("Disconnected".to_string()),
         Some(_) | None => None,
     };
 
-    let adb = report_res.adb.map(|a| SubsystemHealthReport {
+    let peripheral = report_res
+        .controllers
+        .into_iter()
+        .flatten()
+        .find_map(|c| match c.details {
+            Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let adb = peripheral.adb.map(|a| SubsystemHealthReport {
         status: map_function_status(a.status),
         details: a.details,
         mac_address: None,
@@ -562,7 +577,7 @@ pub(crate) async fn query_usb_health(
         active_channels: None,
     });
 
-    let cdc_ethernet = report_res.cdc_ethernet.map(|c| SubsystemHealthReport {
+    let cdc_ethernet = peripheral.cdc_ethernet.map(|c| SubsystemHealthReport {
         status: map_function_status(c.status),
         details: c.details,
         mac_address: None,
@@ -571,7 +586,7 @@ pub(crate) async fn query_usb_health(
         active_channels: None,
     });
 
-    let vsock = report_res.vsock.map(|v| SubsystemHealthReport {
+    let vsock = peripheral.vsock.map(|v| SubsystemHealthReport {
         status: map_function_status(v.status),
         details: v.details,
         mac_address: None,
@@ -581,8 +596,8 @@ pub(crate) async fn query_usb_health(
     });
 
     Ok(UsbHealthReport {
-        controller_state: device_state_to_str(report_res.state).to_string(),
-        address: report_res.address,
+        controller_state: device_state_to_str(peripheral.state).to_string(),
+        address: peripheral.address,
         cable_status,
         adb,
         cdc_ethernet,

@@ -261,8 +261,18 @@ async fn test_usb_policy() -> Result<(), Error> {
     let health_proxy: usb_policy::HealthProxy =
         instance.root.connect_to_protocol_at_exposed_dir()?;
     let report = health_proxy.get_report().await?.expect("Failed to get report");
-    assert_eq!(report.state, Some(fpolicy::DeviceState::Configured));
-    assert_eq!(report.address, Some(42));
+    let peripheral = report
+        .controllers
+        .as_deref()
+        .and_then(|controllers| {
+            controllers.iter().find_map(|c| match c.details.as_ref() {
+                Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                _ => None,
+            })
+        })
+        .expect("expected peripheral controller health");
+    assert_eq!(peripheral.state, Some(fpolicy::DeviceState::Configured));
+    assert_eq!(peripheral.address, Some(42));
 
     let data = read_policy_inspect(instance.root.child_name()).await?;
     assert_data_tree!(data, root: contains {
@@ -309,7 +319,13 @@ async fn test_usb_policy_delayed() -> Result<(), Error> {
     let health_proxy: usb_policy::HealthProxy =
         instance.root.connect_to_protocol_at_exposed_dir()?;
     let report = health_proxy.get_report().await?.expect("Failed to get report");
-    assert_eq!(report.state, None);
+    let initial_state = report.controllers.as_deref().and_then(|controllers| {
+        controllers.iter().find_map(|c| match c.details.as_ref() {
+            Some(usb_policy::ControllerDetails::Peripheral(p)) => p.state,
+            _ => None,
+        })
+    });
+    assert_eq!(initial_state, None);
 
     // Unblock mock service
     let _ = tx.send(());
@@ -329,7 +345,13 @@ async fn test_usb_policy_delayed() -> Result<(), Error> {
 
     // Verify Health is now ready
     let report = health_proxy.get_report().await?.expect("Failed to get report");
-    assert_eq!(report.state, Some(fpolicy::DeviceState::Configured));
+    let ready_state = report.controllers.as_deref().and_then(|controllers| {
+        controllers.iter().find_map(|c| match c.details.as_ref() {
+            Some(usb_policy::ControllerDetails::Peripheral(p)) => p.state,
+            _ => None,
+        })
+    });
+    assert_eq!(ready_state, Some(fpolicy::DeviceState::Configured));
 
     Ok(())
 }

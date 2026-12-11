@@ -1013,15 +1013,22 @@ async fn build_health_report(shared_state: &Arc<UsbPolicySharedState>) -> usb_po
         }
     };
 
-    usb_policy::HealthReport {
-        state: dev_state,
-        address,
-        cable_status,
-        adb: Some(adb),
-        cdc_ethernet: Some(cdc_ethernet),
-        vsock: Some(vsock),
+    let ports = cable_status.map(|status| {
+        vec![usb_policy::PortHealth { cable_status: Some(status), ..Default::default() }]
+    });
+    let controllers = Some(vec![usb_policy::ControllerHealth {
+        details: Some(usb_policy::ControllerDetails::Peripheral(usb_policy::PeripheralHealth {
+            state: dev_state,
+            address,
+            adb: Some(adb),
+            cdc_ethernet: Some(cdc_ethernet),
+            vsock: Some(vsock),
+            ..Default::default()
+        })),
         ..Default::default()
-    }
+    }]);
+
+    usb_policy::HealthReport { ports, controllers, ..Default::default() }
 }
 
 async fn run_health_server(
@@ -1584,12 +1591,27 @@ mod tests {
             Ok(r) => r,
             Err(e) => return Err(format_err!("Health report error: {:?}", e)),
         };
-        assert_eq!(report.state, Some(DeviceState::Attached));
-        assert_eq!(report.address, Some(42));
-        assert_eq!(report.cable_status, Some(usb_policy::CableStatus::Connected));
-        assert!(report.adb.is_some());
-        assert!(report.cdc_ethernet.is_some());
-        assert!(report.vsock.is_some());
+        let port = report
+            .ports
+            .as_deref()
+            .and_then(|ports| ports.first())
+            .ok_or_else(|| format_err!("expected port health"))?;
+        let peripheral = report
+            .controllers
+            .as_deref()
+            .and_then(|controllers| {
+                controllers.iter().find_map(|c| match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+        assert_eq!(peripheral.state, Some(DeviceState::Attached));
+        assert_eq!(peripheral.address, Some(42));
+        assert_eq!(port.cable_status, Some(usb_policy::CableStatus::Connected));
+        assert!(peripheral.adb.is_some());
+        assert!(peripheral.cdc_ethernet.is_some());
+        assert!(peripheral.vsock.is_some());
         Ok(())
     }
 
@@ -1613,9 +1635,24 @@ mod tests {
             Ok(r) => r,
             Err(e) => return Err(format_err!("Health report error: {:?}", e)),
         };
-        assert_eq!(report.state, Some(DeviceState::Configured));
-        assert_eq!(report.address, Some(22));
-        assert_eq!(report.cable_status, Some(usb_policy::CableStatus::Connected));
+        let port = report
+            .ports
+            .as_deref()
+            .and_then(|ports| ports.first())
+            .ok_or_else(|| format_err!("expected port health"))?;
+        let peripheral = report
+            .controllers
+            .as_deref()
+            .and_then(|controllers| {
+                controllers.iter().find_map(|c| match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+        assert_eq!(peripheral.state, Some(DeviceState::Configured));
+        assert_eq!(peripheral.address, Some(22));
+        assert_eq!(port.cable_status, Some(usb_policy::CableStatus::Connected));
         Ok(())
     }
 
@@ -1639,9 +1676,24 @@ mod tests {
             Ok(r) => r,
             Err(e) => return Err(format_err!("Health report error: {:?}", e)),
         };
-        assert_eq!(report.state, Some(DeviceState::NotAttached));
-        assert_eq!(report.address, Some(0));
-        assert_eq!(report.cable_status, Some(usb_policy::CableStatus::Disconnected));
+        let port = report
+            .ports
+            .as_deref()
+            .and_then(|ports| ports.first())
+            .ok_or_else(|| format_err!("expected port health"))?;
+        let peripheral = report
+            .controllers
+            .as_deref()
+            .and_then(|controllers| {
+                controllers.iter().find_map(|c| match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+        assert_eq!(peripheral.state, Some(DeviceState::NotAttached));
+        assert_eq!(peripheral.address, Some(0));
+        assert_eq!(port.cable_status, Some(usb_policy::CableStatus::Disconnected));
         Ok(())
     }
 
@@ -1684,9 +1736,19 @@ mod tests {
             Ok(r) => r,
             Err(e) => return Err(format_err!("Health report error: {:?}", e)),
         };
-        assert_eq!(report.state, None);
-        assert_eq!(report.address, None);
-        assert_eq!(report.cable_status, None);
+        let peripheral = report
+            .controllers
+            .as_deref()
+            .and_then(|controllers| {
+                controllers.iter().find_map(|c| match c.details.as_ref() {
+                    Some(usb_policy::ControllerDetails::Peripheral(p)) => Some(p),
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| format_err!("expected peripheral controller health"))?;
+        assert_eq!(peripheral.state, None);
+        assert_eq!(peripheral.address, None);
+        assert_eq!(report.ports, None);
         Ok(())
     }
 
