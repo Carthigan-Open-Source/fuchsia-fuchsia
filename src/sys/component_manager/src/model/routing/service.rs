@@ -16,7 +16,7 @@ use fuchsia_async::{DurationExt, TimeoutExt};
 use fuchsia_fs::directory::WatcherCreateError;
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
-use futures::future::{BoxFuture, join_all};
+use futures::future::{BoxFuture, FutureExt, Shared, join_all};
 use futures::stream::TryStreamExt;
 use hooks::{Event, EventPayload, EventType, Hook, HooksRegistration};
 use log::{error, warn};
@@ -150,10 +150,13 @@ impl AnonymizedServiceRoute {
 }
 
 enum WatcherEntry {
-    /// The watcher has not reached idle yet. The inner sender option will be used by the watcher
-    /// to notify when it does transition to the ReachedIdle state if one exists.
-    WaitingForIdle(Option<oneshot::Sender<()>>),
-    /// The watcher transitions to this state when it has seen at least one idle event.
+    /// The watcher has not reached idle yet. If tasks are waiting for the watcher to reach idle,
+    /// the inner option holds the sender that the watcher uses to notify them when it transitions
+    /// to the ReachedIdle state, along with a receiver that additional tasks can clone to wait for
+    /// that notification.
+    WaitingForIdle(Option<(Shared<oneshot::Receiver<()>>, oneshot::Sender<()>)>),
+    /// The watcher transitions to this state when it has seen at least one idle event, or when it
+    /// stops without having seen one (for example, because it failed to initialize).
     ReachedIdle,
 }
 
@@ -163,7 +166,7 @@ impl WatcherEntry {
     fn transition_to_idle(&mut self) {
         match self {
             WatcherEntry::WaitingForIdle(sender_option) => {
-                if let Some(sender) = sender_option.take() {
+                if let Some((_receiver, sender)) = sender_option.take() {
                     // Ignore the send result since we still transition to
                     // ReachedIdle.
                     let _send_result = sender.send(());
@@ -284,6 +287,7 @@ impl AnonymizedAggregateServiceDir {
                 // We will use this oneshot channel to know when we have reached the idle state
                 // on the directory watcher that is collecting service instances.
                 let (idle_sender, idle_receiver) = oneshot::channel::<()>();
+                let mut idle_receiver = idle_receiver.shared();
 
                 // We don't want the inner lock to be held while doing an await on the
                 // idle_receiver so we do our state checking and modification while holding the
@@ -299,7 +303,10 @@ impl AnonymizedAggregateServiceDir {
                                 // initially in |on_started_async|, so add one now.
                                 inner.watchers_spawned.insert(
                                     instance.clone(),
-                                    WatcherEntry::WaitingForIdle(Some(idle_sender)),
+                                    WatcherEntry::WaitingForIdle(Some((
+                                        idle_receiver.clone(),
+                                        idle_sender,
+                                    ))),
                                 );
 
                                 // Since we put in our idle_sender, we will want to do a wait.
@@ -309,10 +316,13 @@ impl AnonymizedAggregateServiceDir {
                                 // Since the watcher has already reached idle, don't wait.
                                 false
                             }
-                            WatcherEntry::WaitingForIdle(Some(_)) => {
-                                // This should be impossible as there is no concurrent entry into
-                                // this code for the same instance.
-                                unreachable!();
+                            WatcherEntry::WaitingForIdle(Some((existing_idle_receiver, _))) => {
+                                // A watcher is already running, and an idle_sender has been
+                                // created for it. We must have raced with another entry into this
+                                // code. Let's wait for the other watcher task to finish, instead
+                                // of populating our own idle_sender.
+                                idle_receiver = existing_idle_receiver.clone();
+                                true
                             }
                         }
                     } else {
@@ -320,7 +330,10 @@ impl AnonymizedAggregateServiceDir {
                         // We will insert the entry with our idle_sender and spawn the watcher.
                         inner.watchers_spawned.insert(
                             instance.clone(),
-                            WatcherEntry::WaitingForIdle(Some(idle_sender)),
+                            WatcherEntry::WaitingForIdle(Some((
+                                idle_receiver.clone(),
+                                idle_sender,
+                            ))),
                         );
                         self.spawn_instance_watcher_task(
                             instance.clone(),
@@ -377,52 +390,66 @@ impl AnonymizedAggregateServiceDir {
         let scope = &self.parent.upgrade()?.execution_scope;
         let self_clone = self.clone();
         let instance_watcher_task = async move {
-            let service_name = self_clone.route.service_name.as_str();
+            let res = async {
+                let service_name = self_clone.route.service_name.as_str();
 
-            // The CapabilitySource must be for a service capability. This is normally detected
-            // by the caller before we get here.
-            if source.type_name() != Some(CapabilityTypeName::Service) {
-                let type_string = source
-                    .type_name()
-                    .map(|t| t.to_string())
-                    .unwrap_or_else(|| "<unknown>".to_string());
-                error!(
-                    component:% = instance,
-                    service_name:% = service_name;
-                    "The CapabilitySource has an invalid type: '{}'.",
-                    type_string,
-                );
-                return;
+                // The CapabilitySource must be for a service capability. This is normally detected
+                // by the caller before we get here.
+                if source.type_name() != Some(CapabilityTypeName::Service) {
+                    let type_string = source
+                        .type_name()
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "<unknown>".to_string());
+                    error!(
+                        component:% = instance,
+                        service_name:% = service_name;
+                        "The CapabilitySource has an invalid type: '{}'.",
+                        type_string,
+                    );
+                    return Err(());
+                }
+
+                let result = self_clone.wait_for_service_directory(&instance, &source).await;
+                if let Err(err) = result {
+                    warn!(
+                        component:% = instance,
+                        service_name:% = service_name,
+                        error:% = err;
+                        "Failed to wait_for_service_directory.",
+                    );
+                    return Err(());
+                }
+
+                let (proxy, watcher) =
+                    match self_clone.create_instance_watcher(&instance, &router).await {
+                        Ok(val) => val,
+                        Err(err) => {
+                            error!(
+                                component:% = instance,
+                                service_name:% = service_name,
+                                error:% = err;
+                                "Failed to create_instance_watcher.",
+                            );
+                            return Err(());
+                        }
+                    };
+                Ok((proxy, watcher))
+            };
+            if let Ok((proxy, watcher)) = res.await {
+                // This is a long running watcher that is alive until the source component
+                // removes the service directory.
+                self_clone.run_instance_watcher(watcher, &proxy, &instance).await;
             }
 
-            let result = self_clone.wait_for_service_directory(&instance, &source).await;
-            if let Err(err) = result {
-                warn!(
-                    component:% = instance,
-                    service_name:% = service_name,
-                    error:% = err;
-                    "Failed to wait_for_service_directory.",
-                );
-                return;
+            // Either we encountered some issue setting up the instance watcher (perhaps a peer
+            // closed), or the instance watcher exited, possibly before it saw an idle event (for
+            // example, because the service directory was deleted or its channel was closed). To
+            // unblock any tasks waiting for the instance watcher to reach idle, mark the watcher
+            // for this instance as idle (if there is such a watcher). This is a no-op if the
+            // watcher already reached idle.
+            if let Some(watcher) = self_clone.inner.lock().watchers_spawned.get_mut(&instance) {
+                watcher.transition_to_idle();
             }
-
-            let (proxy, watcher) =
-                match self_clone.create_instance_watcher(&instance, &router).await {
-                    Ok(val) => val,
-                    Err(err) => {
-                        error!(
-                            component:% = instance,
-                            service_name:% = service_name,
-                            error:% = err;
-                            "Failed to create_instance_watcher.",
-                        );
-                        return;
-                    }
-                };
-
-            // This is a long running watcher that is alive until the source component
-            // removes the service directory.
-            self_clone.run_instance_watcher(watcher, &proxy, &instance).await;
         };
 
         scope.spawn(instance_watcher_task);
@@ -838,7 +865,15 @@ impl AnonymizedAggregateServiceDir {
                 }
             }
             inner.entries.retain(|key, _| !matches!(&key.source_id, AggregateInstance::Child(n) if n == target_child_moniker));
-            inner.watchers_spawned.remove(&AggregateInstance::Child(target_child_moniker.into()));
+            if let Some(mut watcher) = inner
+                .watchers_spawned
+                .remove(&AggregateInstance::Child(target_child_moniker.into()))
+            {
+                // Unblock any tasks waiting for this watcher to reach idle. Dropping the entry
+                // without doing so would drop their idle sender, causing them to fail. The
+                // watcher task exits on its own once it notices that its entry has been removed.
+                watcher.transition_to_idle();
+            }
         }
         Ok(())
     }
@@ -951,22 +986,28 @@ mod tests {
     use crate::model::component::StartReason;
     use crate::model::routing::service::AnonymizedAggregateServiceDir;
     use crate::model::start::Start;
+    use crate::model::testing::mocks::HostFn;
     use crate::model::testing::out_dir::OutDir;
     use crate::model::testing::routing_test_helpers::{RoutingTest, RoutingTestBuilder};
     use ::routing::bedrock::request_metadata::service_metadata;
     use ::routing::component_instance::ComponentInstanceInterface;
     use ::routing::error::{RouteVerb, RoutingError};
     use ::routing::intermediate_router::{IntermediateRouter, RouteRequest};
+    use assert_matches::assert_matches;
     use capability_source::ComponentCapability;
     use cm_rust::offer::*;
     use cm_rust::*;
     use cm_rust_testing::*;
+    use fidl::endpoints::ServerEnd;
+    use fuchsia_async as fasync;
     use maplit::hashmap;
     use proptest::prelude::*;
     use rand::SeedableRng as _;
     use router_error::RouterError;
     use runtime_capabilities::{Routable, WeakInstanceToken};
     use std::collections::HashSet;
+    use std::pin::pin;
+    use vfs::remote::remote_dir;
     use vfs::{ExecutionScope, pseudo_directory};
 
     #[derive(Clone)]
@@ -1242,6 +1283,55 @@ mod tests {
 
         root.hooks.install(dir.hooks());
         (test, dir)
+    }
+
+    /// Creates a test realm with an anonymized aggregate service directory whose only member is
+    /// the dynamic child "coll1:foo", whose outgoing directory is served by `foo_outgoing_host_fn`.
+    ///
+    /// Returns the test realm, the aggregate service directory, and the aggregate instance for
+    /// "foo". No hooks are installed for the aggregate service directory, so its watchers are only
+    /// spawned by calls to `add_entries_from_instance`.
+    async fn create_single_child_test_realm(
+        foo_outgoing_host_fn: HostFn,
+    ) -> (RoutingTest, Arc<AnonymizedAggregateServiceDir>, AggregateInstance) {
+        let test = RoutingTestBuilder::new("root", create_test_component_decls())
+            .set_component_outgoing_host_fn("foo", foo_outgoing_host_fn)
+            .build()
+            .await;
+        test.create_dynamic_child(&Moniker::root(), "coll1", ChildBuilder::new().name("foo")).await;
+        let root = test.model.root();
+        let foo_component =
+            root.find_and_maybe_resolve(&"coll1:foo".parse().unwrap()).await.unwrap();
+
+        let foo_instance = AggregateInstance::Child("coll1:foo".try_into().unwrap());
+        let provider = MockAnonymizedCapabilityProvider {
+            instances: Arc::new(Mutex::new(hashmap! {
+                foo_instance.clone() => foo_component.as_weak(),
+            })),
+        };
+        let route = AnonymizedServiceRoute {
+            source_moniker: Moniker::root(),
+            members: vec![AggregateMember::Collection("coll1".parse().unwrap())],
+            service_name: "my.service.Service".parse().unwrap(),
+        };
+        let dir =
+            Arc::new(AnonymizedAggregateServiceDir::new(root.as_weak(), route, Box::new(provider)));
+        (test, dir, foo_instance)
+    }
+
+    /// Returns an outgoing directory that serves "my.service.Service" with a single service
+    /// instance.
+    fn single_service_instance_out_dir() -> OutDir {
+        let mut out_dir = OutDir::new();
+        out_dir.add_entry(
+            "/svc/my.service.Service".parse().unwrap(),
+            pseudo_directory! {
+                "default" => pseudo_directory! {
+                    "member" => pseudo_directory! {},
+                },
+            },
+        );
+        out_dir
     }
 
     #[fuchsia::test]
@@ -2067,6 +2157,112 @@ mod tests {
         for instance in instance_names {
             assert!(is_instance_id(&instance), "{}", instance);
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_anonymized_service_directory_concurrent_add_entries_from_instance() {
+        let (_test, dir, foo_instance) =
+            create_single_child_test_realm(single_service_instance_out_dir().host_fn()).await;
+
+        // The first caller spawns the instance watcher and waits for it to reach idle. Since this
+        // test runs on a single-threaded executor, the watcher can't make progress until this task
+        // yields, so it is still waiting for idle when the second caller arrives.
+        let mut first_add_entries = pin!(dir.add_entries_from_instance(&foo_instance));
+        assert!(futures::poll!(first_add_entries.as_mut()).is_pending());
+        assert!(matches!(
+            dir.inner.lock().watchers_spawned.get(&foo_instance),
+            Some(WatcherEntry::WaitingForIdle(Some(_)))
+        ));
+
+        // The second caller should wait for the same watcher to reach idle.
+        let mut second_add_entries = pin!(dir.add_entries_from_instance(&foo_instance));
+        assert!(futures::poll!(second_add_entries.as_mut()).is_pending());
+
+        let (first_result, second_result) = futures::join!(first_add_entries, second_add_entries);
+        assert_matches!(first_result, Ok(()));
+        assert_matches!(second_result, Ok(()));
+        assert!(matches!(
+            dir.inner.lock().watchers_spawned.get(&foo_instance),
+            Some(WatcherEntry::ReachedIdle)
+        ));
+        assert_eq!(dir.entries().len(), 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_anonymized_service_directory_watcher_init_failure_unblocks_waiters() {
+        // Close the outgoing directory of "foo" as soon as it starts, so that the instance watcher
+        // fails to initialize.
+        let (_test, dir, foo_instance) = create_single_child_test_realm(Box::new(
+            |outgoing_dir: ServerEnd<fio::DirectoryMarker>| drop(outgoing_dir),
+        ))
+        .await;
+
+        // The watcher can't make progress until this task yields, so both callers wait for it.
+        let mut first_add_entries = pin!(dir.add_entries_from_instance(&foo_instance));
+        assert!(futures::poll!(first_add_entries.as_mut()).is_pending());
+        let mut second_add_entries = pin!(dir.add_entries_from_instance(&foo_instance));
+        assert!(futures::poll!(second_add_entries.as_mut()).is_pending());
+
+        // Both callers should be unblocked when the watcher fails to initialize.
+        let (first_result, second_result) = futures::join!(first_add_entries, second_add_entries);
+        assert_matches!(first_result, Ok(()));
+        assert_matches!(second_result, Ok(()));
+        assert!(matches!(
+            dir.inner.lock().watchers_spawned.get(&foo_instance),
+            Some(WatcherEntry::ReachedIdle)
+        ));
+        assert!(dir.entries().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_anonymized_service_directory_watcher_exit_before_idle_unblocks_waiters() {
+        // Serve the service directory of "foo" with a fake directory server that acknowledges the
+        // watch request, and then closes the watcher channel without sending an idle event.
+        let (service_dir, mut service_dir_requests) =
+            fidl::endpoints::create_proxy_and_stream::<fio::DirectoryMarker>();
+        let _service_dir_server = fasync::Task::spawn(async move {
+            while let Ok(Some(request)) = service_dir_requests.try_next().await {
+                let fio::DirectoryRequest::Open { object, .. } = request else {
+                    continue;
+                };
+                let mut connection_requests =
+                    ServerEnd::<fio::DirectoryMarker>::new(object).into_stream();
+                while let Ok(Some(request)) = connection_requests.try_next().await {
+                    if let fio::DirectoryRequest::Watch { watcher, responder, .. } = request {
+                        drop(watcher);
+                        responder.send(zx::sys::ZX_OK).unwrap();
+                    }
+                }
+            }
+        });
+        let mut out_dir = OutDir::new();
+        out_dir.add_entry("/svc/my.service.Service".parse().unwrap(), remote_dir(service_dir));
+        let (_test, dir, foo_instance) = create_single_child_test_realm(out_dir.host_fn()).await;
+
+        // The caller should be unblocked when the watcher exits, even though the watcher never saw
+        // an idle event.
+        assert_matches!(dir.add_entries_from_instance(&foo_instance).await, Ok(()));
+        assert!(matches!(
+            dir.inner.lock().watchers_spawned.get(&foo_instance),
+            Some(WatcherEntry::ReachedIdle)
+        ));
+        assert!(dir.entries().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_anonymized_service_directory_component_stopped_before_idle_unblocks_waiters() {
+        let (_test, dir, foo_instance) =
+            create_single_child_test_realm(single_service_instance_out_dir().host_fn()).await;
+
+        let mut add_entries = pin!(dir.add_entries_from_instance(&foo_instance));
+        assert!(futures::poll!(add_entries.as_mut()).is_pending());
+
+        // Simulate "foo" stopping before its watcher reaches idle, which removes its watcher
+        // entry. This should unblock the caller instead of causing it to fail.
+        dir.on_stopped_async(&"coll1:foo".parse().unwrap()).await.unwrap();
+        assert!(!dir.inner.lock().watchers_spawned.contains_key(&foo_instance));
+        assert_matches!(add_entries.await, Ok(()));
+        assert!(dir.entries().is_empty());
     }
 
     #[fuchsia::test]
