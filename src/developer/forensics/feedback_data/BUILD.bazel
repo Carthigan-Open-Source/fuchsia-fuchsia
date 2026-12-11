@@ -20,6 +20,39 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# Uses Fuchsia FIDL C++ bindings (<fidl/...>) and Fuchsia-only headers.
+fx_cc_library(
+    name = "data_provider",
+    srcs = ["data_provider.cc"],
+    hdrs = ["data_provider.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:archive",
+        "//src/lib/uuid",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":inspect_budget",
+        ":metadata",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/vfs/cpp",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/fsl",
+        "//src/lib/timekeeper:system",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
 fx_cc_library(
     name = "errors",
     hdrs = ["errors.h"],
@@ -48,16 +81,34 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# Uses Fuchsia FIDL C++ bindings (<fidl/...>) and <lib/zx/time.h>.
+fx_cc_library(
+    name = "log_buffer",
+    srcs = ["log_buffer.cc"],
+    hdrs = ["log_buffer.h"],
+    implementation_deps = [
+        ":constants",
+        "//sdk/lib/fit",
+        "//src/developer/forensics/utils:logs",
+        "//src/lib/fxl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/utils:storage_size",
+        "//src/developer/forensics/utils/redact",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
 # Uses Fuchsia FIDL C++ bindings (<fidl/...>) and fidl_log_message_parser.
 fx_cc_library(
     name = "log_source",
     srcs = ["log_source.cc"],
     hdrs = ["log_source.h"],
-    # TODO(https://fxbug.dev/570694755): log_source.h includes log_message.h
-    # which uses angled workspace-root `#include <src/...>`, resolved via `-I.`
-    # in GN while Bazel only adds `-iquote .`.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         ":constants",
         "//sdk/lib/fit",
@@ -72,6 +123,32 @@ fx_cc_library(
         "//sdk/lib/fit-promise",
         "//sdk/lib/sys/cpp",
         "//src/lib/diagnostics/fidl_log_message_parser",
+    ],
+    alwayslink = True,
+)
+
+# Uses Fuchsia-only headers (<lib/zx/...>) and Fuchsia-only deps.
+fx_cc_library(
+    name = "metadata",
+    srcs = ["metadata.cc"],
+    hdrs = [
+        "metadata.h",
+        "metadata_schema.h",
+    ],
+    implementation_deps = [
+        ":constants",
+        ":errors",
+        "//src/developer/forensics/utils:errors",
+        "//third_party/rapidjson",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//src/developer/forensics/feedback/annotations",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/utils:utc_time_provider",
+        "//src/developer/forensics/utils/redact",
     ],
     alwayslink = True,
 )

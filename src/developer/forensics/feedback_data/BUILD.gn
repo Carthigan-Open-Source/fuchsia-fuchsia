@@ -2,97 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-###############################################################################
-# SOURCES
-###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback/annotations:annotations, //src/developer/forensics/feedback/attachments:attachments, //src/developer/forensics/utils/redact:redact migrate
-source_set("data_provider") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  public = [ "data_provider.h" ]
-
-  sources = [
-    "data_provider.cc",
-    "data_provider.h",
-  ]
-
-  public_deps = [
-    ":inspect_budget",
-    ":metadata",
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/sys/cpp",
-    "//sdk/lib/vfs/cpp",
-    "//src/developer/forensics/feedback/annotations",
-    "//src/developer/forensics/feedback/attachments",
-    "//src/developer/forensics/utils/cobalt",
-    "//src/developer/forensics/utils/redact",
-    "//src/lib/timekeeper:system",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    ":constants",
-    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/utils:archive",
-    "//src/lib/fsl",
-    "//src/lib/uuid",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/utils/redact:redact migrate
-source_set("log_buffer") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "log_buffer.cc",
-    "log_buffer.h",
-  ]
-
-  public_deps = [
-    "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
-    "//sdk/lib/fit-promise",
-    "//src/developer/forensics/utils:storage_size",
-    "//src/developer/forensics/utils/redact",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    ":constants",
-    "//sdk/lib/fit",
-    "//src/developer/forensics/utils:logs",
-    "//src/lib/fxl",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback/annotations:annotations, //src/developer/forensics/feedback/attachments:attachments, //src/developer/forensics/utils/redact:redact migrate
-source_set("metadata") {
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "metadata.cc",
-    "metadata.h",
-    "metadata_schema.h",
-  ]
-
-  public_deps = [
-    "//sdk/lib/fit-promise",
-    "//src/developer/forensics/feedback/attachments",
-    "//src/developer/forensics/utils:utc_time_provider",
-    "//src/developer/forensics/utils/redact",
-  ]
-
-  deps = [
-    ":constants",
-    ":errors",
-    "//src/developer/forensics/feedback/annotations",
-    "//src/developer/forensics/utils:errors",
-    "//third_party/rapidjson",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -129,6 +38,39 @@ source_set("constants") {
     "//src/developer/forensics/utils/cobalt",
   ]
 }
+if (is_fuchsia) {
+  source_set("data_provider") {
+    sources = [ "data_provider.cc" ]
+    public = [ "data_provider.h" ]
+    deps = [
+      ":constants",
+      "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/utils:archive",
+      "//src/lib/uuid",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      ":inspect_budget",
+      ":metadata",
+      "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+      "//sdk/lib/async:async-cpp",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/sys/cpp",
+      "//sdk/lib/vfs/cpp",
+      "//src/developer/forensics/feedback/annotations",
+      "//src/developer/forensics/feedback/attachments",
+      "//src/developer/forensics/utils/cobalt",
+      "//src/developer/forensics/utils/redact",
+      "//src/lib/fsl",
+      "//src/lib/timekeeper:system",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
 
 source_set("errors") {
   public = [ "errors.h" ]
@@ -157,6 +99,29 @@ source_set("inspect_budget") {
   ]
 }
 if (is_fuchsia) {
+  source_set("log_buffer") {
+    sources = [ "log_buffer.cc" ]
+    public = [ "log_buffer.h" ]
+    deps = [
+      ":constants",
+      "//sdk/lib/fit",
+      "//src/developer/forensics/utils:logs",
+      "//src/lib/fxl",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+      "//sdk/lib/fit-promise",
+      "//src/developer/forensics/utils:storage_size",
+      "//src/developer/forensics/utils/redact",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
   source_set("log_source") {
     sources = [ "log_source.cc" ]
     public = [ "log_source.h" ]
@@ -176,6 +141,32 @@ if (is_fuchsia) {
       "//sdk/lib/fit-promise",
       "//sdk/lib/sys/cpp",
       "//src/lib/diagnostics/fidl_log_message_parser",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("metadata") {
+    sources = [ "metadata.cc" ]
+    public = [
+      "metadata.h",
+      "metadata_schema.h",
+    ]
+    deps = [
+      ":constants",
+      ":errors",
+      "//src/developer/forensics/utils:errors",
+      "//third_party/rapidjson",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      "//sdk/lib/fit-promise",
+      "//src/developer/forensics/feedback/annotations",
+      "//src/developer/forensics/feedback/attachments",
+      "//src/developer/forensics/utils:utc_time_provider",
+      "//src/developer/forensics/utils/redact",
     ]
   }
 }
