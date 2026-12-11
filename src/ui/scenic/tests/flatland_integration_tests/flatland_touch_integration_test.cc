@@ -1706,6 +1706,169 @@ TEST_F(FlatlandTouchIntegrationTest, InfiniteHitRegion_CapturesTouch) {
   }
 }
 
+// Verifies that hit-region, translation, and clip updates in a leaf view reach hit testing when
+// only that leaf view presents, without waiting for a parent or viewport session to present.
+//
+// Scene: `root_session_` embeds full-screen `parent` (injection target), which embeds two
+// full-screen leaf views: `bottom` (default infinite hit region) behind `top` (hit-testing only
+// through child `kHitTransform`, initially {0, 0, 100, 100}). Neither root nor parent presents
+// after setup. Coordinates are display-space {x, y, width, height}.
+TEST_F(FlatlandTouchIntegrationTest, LeafViewUpdatesHitRegionsAndTransformsWithoutParentPresent) {
+  // The taps below land at up to (260, 260).
+  ASSERT_GT(display_width_, 300.f);
+  ASSERT_GT(display_height_, 300.f);
+
+  const TransformId kTopViewportTransform(3);
+  const ContentId kTopViewportContentId(2);
+  const TransformId kHitTransform(2);
+
+  // Create the parent view, which has no `TouchSource`, and attach it to `root_session_`.
+  auto parent_session = std::make_unique<FlatlandClientWithEventHandler>(
+      ConnectIntoRealm<fuc::Flatland>(), dispatcher());
+  {
+    auto [child_token, parent_token] = scenic::cpp::ViewCreationTokenPair::New();
+    ConnectChildView(*root_session_, std::move(parent_token), FullScreenSize(), kViewportTransform,
+                     kRootContentId);
+
+    auto [parent_viewport_watcher_client_end, parent_viewport_watcher_server_end] =
+        fidl::CreateEndpoints<fuc::ParentViewportWatcher>().value();
+    auto identity = scenic::cpp::NewViewIdentityOnCreation();
+    auto parent_view_ref = scenic::cpp::CloneViewRef(identity.view_ref());
+    EXPECT_TRUE((*parent_session)
+                    ->CreateView2({{.token = std::move(child_token),
+                                    .view_identity = std::move(identity),
+                                    .protocols = {},
+                                    .parent_viewport_watcher =
+                                        std::move(parent_viewport_watcher_server_end)}})
+                    .is_ok());
+    EXPECT_TRUE((*parent_session)->CreateTransform({{.transform_id = kRootTransform}}).is_ok());
+    EXPECT_TRUE((*parent_session)->SetRootTransform({{.transform_id = kRootTransform}}).is_ok());
+    BlockingPresent(this, *parent_session);
+
+    // The injector hit-tests within the parent view, so a tap goes to the front-most leaf view
+    // whose hit region contains it.
+    RegisterInjector(scenic::cpp::CloneViewRef(root_view_ref_),
+                     scenic::cpp::CloneViewRef(parent_view_ref),
+                     DispatchPolicy::kTopHitAndAncestorsInTarget);
+  }
+
+  // Creates a full-screen leaf view in `session`, embedded by `parent_session`, which sends its
+  // touch events to `touch_source_server_end`. The caller presents `session`.
+  const auto create_leaf_view =
+      [this, &parent_session](FlatlandClientWithEventHandler& session,
+                              fidl::ServerEnd<fup::TouchSource> touch_source_server_end,
+                              TransformId viewport_transform_id, ContentId viewport_content_id) {
+        auto [child_token, parent_token] = scenic::cpp::ViewCreationTokenPair::New();
+        ConnectChildView(*parent_session, std::move(parent_token), FullScreenSize(),
+                         viewport_transform_id, viewport_content_id);
+
+        auto [parent_viewport_watcher_client_end, parent_viewport_watcher_server_end] =
+            fidl::CreateEndpoints<fuc::ParentViewportWatcher>().value();
+        ViewBoundProtocols protocols;
+        protocols.touch_source(std::move(touch_source_server_end));
+        EXPECT_TRUE(session
+                        ->CreateView2({{.token = std::move(child_token),
+                                        .view_identity = scenic::cpp::NewViewIdentityOnCreation(),
+                                        .protocols = std::move(protocols),
+                                        .parent_viewport_watcher =
+                                            std::move(parent_viewport_watcher_server_end)}})
+                        .is_ok());
+        EXPECT_TRUE(session->CreateTransform({{.transform_id = kRootTransform}}).is_ok());
+        EXPECT_TRUE(session->SetRootTransform({{.transform_id = kRootTransform}}).is_ok());
+      };
+
+  // Create the bottom view, which keeps its root transform's default infinite hit region.
+  auto bottom_session = std::make_unique<FlatlandClientWithEventHandler>(
+      ConnectIntoRealm<fuc::Flatland>(), dispatcher());
+  auto [bottom_touch_source_client_end, bottom_touch_source_server_end] =
+      fidl::CreateEndpoints<fup::TouchSource>().value();
+  SimpleWatcherClient<fup::TouchSource> bottom_touch_source(
+      std::move(bottom_touch_source_client_end), dispatcher(), FailOnClose("Touch source closed"));
+  create_leaf_view(*bottom_session, std::move(bottom_touch_source_server_end), kViewportTransform,
+                   kRootContentId);
+  BlockingPresent(this, *bottom_session);
+
+  // Create the top view, which hit-tests only through `kHitTransform`.
+  auto top_session = std::make_unique<FlatlandClientWithEventHandler>(
+      ConnectIntoRealm<fuc::Flatland>(), dispatcher());
+  auto [top_touch_source_client_end, top_touch_source_server_end] =
+      fidl::CreateEndpoints<fup::TouchSource>().value();
+  SimpleWatcherClient<fup::TouchSource> top_touch_source(
+      std::move(top_touch_source_client_end), dispatcher(), FailOnClose("Touch source closed"));
+  create_leaf_view(*top_session, std::move(top_touch_source_server_end), kTopViewportTransform,
+                   kTopViewportContentId);
+  EXPECT_TRUE(
+      (*top_session)->SetHitRegions({{.transform_id = kRootTransform, .regions = {}}}).is_ok());
+  EXPECT_TRUE((*top_session)->CreateTransform({{.transform_id = kHitTransform}}).is_ok());
+  EXPECT_TRUE((*top_session)
+                  ->SetHitRegions({{.transform_id = kHitTransform,
+                                    .regions = {HitRegion(RectF(0, 0, 100, 100),
+                                                          HitTestInteraction::kDefault)}}})
+                  .is_ok());
+  EXPECT_TRUE(
+      (*top_session)
+          ->AddChild({{.parent_transform_id = kRootTransform, .child_transform_id = kHitTransform}})
+          .is_ok());
+  BlockingPresent(this, *top_session);
+
+  // Listen for input events.
+  std::vector<TouchEvent> bottom_events;
+  StartWatchLoop(bottom_touch_source, bottom_events);
+  std::vector<TouchEvent> top_events;
+  StartWatchLoop(top_touch_source, top_events);
+
+  // Taps (`x`, `y`) and verifies only `hit_view_events` receives the Add/Remove samples. Because
+  // one of the two leaf views always receives the tap, the wait exits immediately if
+  // `other_view_events` receives an event instead of timing out.
+  const auto tap_and_expect_hit =
+      [this](float x, float y, const std::vector<TouchEvent>& hit_view_events,
+             const std::vector<TouchEvent>& other_view_events, uint32_t line_number) {
+        const size_t expected_hit_view_event_count = hit_view_events.size() + 2;
+        const size_t other_view_event_count = other_view_events.size();
+        Inject(x, y, fupi::EventPhase::kAdd);
+        Inject(x, y, fupi::EventPhase::kRemove);
+        RunLoopUntil([&hit_view_events, expected_hit_view_event_count, &other_view_events,
+                      other_view_event_count] {
+          return hit_view_events.size() >= expected_hit_view_event_count ||
+                 other_view_events.size() > other_view_event_count;
+        });
+        EXPECT_EQ(other_view_events.size(), other_view_event_count, "Line: %d", line_number);
+        ASSERT_EQ(hit_view_events.size(), expected_hit_view_event_count, "Line: %d", line_number);
+        const auto& viewport_to_view_transform =
+            hit_view_events[0].view_parameters()->viewport_to_view_transform();
+        ExpectEqualPointer(hit_view_events[expected_hit_view_event_count - 2].pointer_sample(),
+                           viewport_to_view_transform, EventPhase::kAdd, x, y, line_number);
+      };
+
+  // `kHitTransform`'s hit region initially covers {0, 0, 100, 100}.
+  ASSERT_NO_FATAL_FAILURE(tap_and_expect_hit(50, 50, top_events, bottom_events, __LINE__));
+
+  // Translating `kHitTransform` moves its hit region to {200, 200, 100, 100}.
+  EXPECT_TRUE((*top_session)
+                  ->SetTranslation({{.transform_id = kHitTransform, .translation = Vec(200, 200)}})
+                  .is_ok());
+  BlockingPresent(this, *top_session);
+  ASSERT_NO_FATAL_FAILURE(tap_and_expect_hit(50, 50, bottom_events, top_events, __LINE__));
+  ASSERT_NO_FATAL_FAILURE(tap_and_expect_hit(250, 250, top_events, bottom_events, __LINE__));
+
+  // Clipping `kHitTransform` to its local {0, 0, 40, 40} shrinks its hit area to
+  // {200, 200, 40, 40}.
+  const Rect clip(0, 0, 40, 40);
+  EXPECT_TRUE(
+      (*top_session)
+          ->SetClipBoundary({{.transform_id = kHitTransform, .rect = std::make_unique<Rect>(clip)}})
+          .is_ok());
+  BlockingPresent(this, *top_session);
+  ASSERT_NO_FATAL_FAILURE(tap_and_expect_hit(260, 260, bottom_events, top_events, __LINE__));
+  ASSERT_NO_FATAL_FAILURE(tap_and_expect_hit(220, 220, top_events, bottom_events, __LINE__));
+
+  // Clearing `kHitTransform`'s hit regions leaves `top` with none.
+  EXPECT_TRUE(
+      (*top_session)->SetHitRegions({{.transform_id = kHitTransform, .regions = {}}}).is_ok());
+  BlockingPresent(this, *top_session);
+  ASSERT_NO_FATAL_FAILURE(tap_and_expect_hit(220, 220, bottom_events, top_events, __LINE__));
+}
+
 TEST_F(FlatlandTouchIntegrationTest, ExclusiveMode_TargetDisconnectedMidStream_ShouldCancelStream) {
   std::unique_ptr<FlatlandClientWithEventHandler> child_session;
   auto [child_touch_source_client_end, child_touch_source_server_end] =

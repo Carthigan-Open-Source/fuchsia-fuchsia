@@ -24,9 +24,11 @@
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_set>
 
 #include <gtest/gtest.h>
@@ -84,6 +86,7 @@ using fuchsia_math::SizeU;
 using fuchsia_ui_composition::ChildViewStatus;
 using fuchsia_ui_composition::ChildViewWatcher;
 using fuchsia_ui_composition::FlatlandError;
+using fuchsia_ui_composition::HitTestInteraction;
 using fuchsia_ui_composition::ImageProperties;
 using fuchsia_ui_composition::LayoutInfo;
 using fuchsia_ui_composition::Orientation;
@@ -282,6 +285,63 @@ class UnbindRecordingEventHandler : public flatland::EventHandler {
   std::optional<fidl::UnbindInfo> unbind_info_;
 };
 
+// Creates a child viewport without connecting its peer view. Callers keep the returned token alive
+// for as long as the viewport link should remain valid.
+ViewCreationToken CreateUnconnectedViewport(Flatland& flatland, ContentId viewport_id) {
+  auto [view_token, viewport_token] = scenic::cpp::ViewCreationTokenPair::New();
+  fidl::Arena arena;
+  auto props = fuchsia_ui_composition::wire::ViewportProperties::Builder(arena)
+                   .logical_size({100, 100})
+                   .Build();
+  auto [watcher_client, watcher_server] = fidl::Endpoints<ChildViewWatcher>::Create();
+  flatland.CreateViewport(viewport_id, flatland::ToWire(std::move(viewport_token)), props,
+                          std::move(watcher_server));
+  return std::move(view_token);
+}
+
+// Creates a view without connecting its peer viewport. Callers keep the returned token alive for
+// as long as the parent link should remain valid.
+ViewportCreationToken CreateUnconnectedView(Flatland& flatland) {
+  auto [view_token, viewport_token] = scenic::cpp::ViewCreationTokenPair::New();
+  auto [watcher_client, watcher_server] = fidl::Endpoints<ParentViewportWatcher>::Create();
+  flatland.CreateView2(flatland::ToWire(std::move(view_token)),
+                       flatland::NewWireViewIdentityOnCreation(), NoViewProtocols(),
+                       std::move(watcher_server));
+  return std::move(viewport_token);
+}
+
+struct DirtySignalCase {
+  const char* name;
+  std::function<void()> mutate;
+  bool expect_view_tree_dirty = false;
+  bool expect_scene_state_dirty = false;
+  // Expected increment to `Flatland::view_tree_diff_count_for_test()` for this case, overriding
+  // the default passed to `RunDirtySignalCases()`.
+  std::optional<uint64_t> expect_view_tree_diff_delta = std::nullopt;
+  // Runs after the case's `Present()`, if set.
+  std::function<void()> verify = nullptr;
+};
+
+void RunDirtySignalCases(FlatlandTest& test, flatland::UberStructSystem& uber_struct_system,
+                         Flatland& flatland, std::span<const DirtySignalCase> cases,
+                         uint64_t default_view_tree_diff_delta = 0) {
+  for (const auto& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    const uint64_t diff_count_before = flatland.view_tree_diff_count_for_test();
+    test_case.mutate();
+    test.Present(&flatland, true);
+    EXPECT_EQ(uber_struct_system.MustRecomputeViewTree(), test_case.expect_view_tree_dirty);
+    EXPECT_FALSE(uber_struct_system.MustRecomputeViewTree());
+    EXPECT_EQ(uber_struct_system.MustRecomputeSceneState(), test_case.expect_scene_state_dirty);
+    EXPECT_FALSE(uber_struct_system.MustRecomputeSceneState());
+    EXPECT_EQ(flatland.view_tree_diff_count_for_test(),
+              diff_count_before +
+                  test_case.expect_view_tree_diff_delta.value_or(default_view_tree_diff_delta));
+    if (test_case.verify) {
+      test_case.verify();
+    }
+  }
+}
 }  // namespace
 
 namespace flatland::test {
@@ -16168,7 +16228,7 @@ TEST_F(FlatlandTest, LinkReleaseMutatorsSetViewTreeDirtySignal) {
   };
 
   // 1. Releasing the last child viewport empties `links_to_children_` before `Present()`, so
-  // `ReleaseViewport()` must explicitly set `view_tree_dirty_`.
+  // `ReleaseViewport()` must explicitly mark `ViewTreeDirtyState::kDirty`.
   create_viewport(kViewportId1);
   create_viewport(kViewportId2);
   Present(flatland, true);
@@ -16182,7 +16242,7 @@ TEST_F(FlatlandTest, LinkReleaseMutatorsSetViewTreeDirtySignal) {
   EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
 
   // Releasing the session's last child viewport empties `links_to_children_` before `Present()`,
-  // relying on `view_tree_dirty_` set by `ReleaseViewport()`.
+  // relying on `ViewTreeDirtyState::kDirty` set by `ReleaseViewport()`.
   flatland->ReleaseViewport(kViewportId2, [](auto) {});
   Present(flatland, true);
   EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
@@ -16192,7 +16252,7 @@ TEST_F(FlatlandTest, LinkReleaseMutatorsSetViewTreeDirtySignal) {
   Present(flatland, true);
   EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
 
-  // 2. Releasing a leaf view (with no child viewports) sets `view_tree_dirty_`.
+  // 2. Releasing a leaf view (with no child viewports) sets `ViewTreeDirtyState::kDirty`.
   create_view();
   Present(flatland, true);
   EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
@@ -16206,8 +16266,8 @@ TEST_F(FlatlandTest, LinkReleaseMutatorsSetViewTreeDirtySignal) {
   EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
   EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
 
-  // 3. `Clear()` sets `view_tree_dirty_` only when clearing a view or child viewport; an empty
-  // `Clear()` leaves `MustRecomputeViewTree()` false.
+  // 3. `Clear()` sets `ViewTreeDirtyState::kDirty` only when clearing a view or child viewport;
+  // an empty `Clear()` leaves `MustRecomputeViewTree()` false.
   flatland->Clear();
   Present(flatland, true);
   EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
@@ -16231,6 +16291,1080 @@ TEST_F(FlatlandTest, LinkReleaseMutatorsSetViewTreeDirtySignal) {
   Present(flatland, true);
   EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
   EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+
+  // 4. Upgrading `kMaybeDirty` to `kDirty` in the same frame forces recomputation without running
+  // the leaf diff (which does not compare `view_ref`).
+  const TransformId kRoot{1};
+  const TransformId kChild{2};
+  create_view();
+  flatland->CreateTransform(kRoot);
+  flatland->CreateTransform(kChild);
+  flatland->AddChild(kRoot, kChild);
+  flatland->SetRootTransform(kRoot);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+
+  const uint64_t diff_count_before_upgrade = flatland->view_tree_diff_count_for_test();
+  // Moving a child under the default root hit region is unobservable on its own (`kMaybeDirty`),
+  // so `ReleaseView()` must upgrade the state to `kDirty`.
+  flatland->SetTranslation(kChild, {1, 2});
+  flatland->ReleaseView();
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), diff_count_before_upgrade);
+}
+
+// Verifies that attaching and detaching an existing child viewport with `SetContent()` publishes a
+// `ViewTree` recomputation. `SetContent()` does not call `Flatland::MarkViewTreeDirty()`, so this
+// relies on `Present()` requesting a recomputation whenever the session has child viewports.
+TEST_F(FlatlandTest, ViewportContentChangesRecomputeViewTree) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  const TransformId kTransform{1};
+  const ContentId kViewportId{1};
+  flatland->CreateTransform(kTransform);
+  flatland->SetRootTransform(kTransform);
+
+  // Keep `view_token` alive so the viewport link stays valid across the presents below.
+  auto view_token = CreateUnconnectedViewport(*flatland, kViewportId);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 0u);
+
+  flatland->SetContent(kTransform, kViewportId);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 0u);
+
+  flatland->SetContent(kTransform, kInvalidContentId);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 0u);
+}
+
+// Verifies the root-only hit-region shortcut in `Flatland::LeafViewTreeInputsChanged()` for leaf
+// sessions: edits to non-root transforms, detached transforms, and an unclipped infinite root
+// matrix skip `ViewTree` recomputation, while root clip, root hit-region, and clipped/finite root
+// matrix changes trigger recomputation. Also verifies that a no-diff `kMaybeDirty` `Present()`
+// replaces `last_uber_struct_` so the superseded `UberStruct` expires.
+TEST_F(FlatlandTest, LeafSessionRootOnlyHitRegionShortcut) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  const TransformId kRoot{1};
+  const TransformId kChild1{2};
+  const TransformId kChild2{3};
+  const TransformId kDetached{4};
+
+  const fuchsia_ui_composition::wire::HitRegion kRegionA = {
+      .region = {.x = 0, .y = 0, .width = 10, .height = 10},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_ui_composition::wire::HitRegion kRegionB = {
+      .region = {.x = 0, .y = 0, .width = 20, .height = 20},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_ui_composition::wire::HitRegion kRegionBOffset = {
+      .region = {.x = 5, .y = 5, .width = 20, .height = 20},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_ui_composition::wire::HitRegion kRegionBOffsetSemanticallyInvisible = {
+      .region = {.x = 5, .y = 5, .width = 20, .height = 20},
+      .hit_test = HitTestInteraction::kSemanticallyInvisible};
+  const fuchsia_math::wire::Rect kClipA{0, 0, 100, 100};
+  const fuchsia_math::wire::Rect kClipB{0, 0, 200, 200};
+  const fuchsia_math::wire::Rect kClipBOffset{10, 10, 200, 200};
+
+  auto viewport_token = CreateUnconnectedView(*flatland);
+  flatland->CreateTransform(kRoot);
+  flatland->CreateTransform(kChild1);
+  flatland->CreateTransform(kChild2);
+  flatland->CreateTransform(kDetached);
+  flatland->AddChild(kRoot, kChild1);
+  flatland->SetRootTransform(kRoot);
+
+  // Initial Present consumes startup dirty flags (`CreateView2()` marks `kDirty`, bypassing diff).
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 0u);
+
+  // No-op Present leaves both signals clear without diffing.
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 0u);
+
+  std::weak_ptr<const UberStruct> prev_uber_before_nodiff;
+  const std::vector<DirtySignalCase> cases = {
+      // Only `kRoot` has a hit region (the default infinite one) and nothing is clipped.
+      {.name = "Child1_SetTranslation_NoHitRegions",
+       .mutate = [&] {
+         prev_uber_before_nodiff = GetUberStruct(flatland.get());
+         flatland->SetTranslation(kChild1, {10, 20});
+       },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true,
+       .verify = [&] { EXPECT_TRUE(prev_uber_before_nodiff.expired()); }},
+      {.name = "Child1_SetOrientation_NoHitRegions",
+       .mutate = [&] { flatland->SetOrientation(kChild1, Orientation::kCcw90Degrees); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetScale_NoHitRegions",
+       .mutate = [&] { flatland->SetScale(kChild1, {2.f, 3.f}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetClipBoundary_NoHitRegions",
+       .mutate = [&] { flatland->SetClipBoundary(kChild1, kClipA); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_ClearClipBoundary_NoHitRegions",
+       .mutate = [&] { flatland->SetClipBoundary(kChild1, std::nullopt); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Detached_SetTranslation_RootOnly",
+       .mutate = [&] { flatland->SetTranslation(kDetached, {1, 2}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Detached_SetClipBoundary_RootOnly",
+       .mutate = [&] { flatland->SetClipBoundary(kDetached, kClipA); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Detached_ClearClipBoundary_RootOnly",
+       .mutate = [&] { flatland->SetClipBoundary(kDetached, std::nullopt); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "AddChild_NoHitRegions",
+       .mutate = [&] { flatland->AddChild(kRoot, kChild2); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "RemoveChild_NoHitRegions",
+       .mutate = [&] { flatland->RemoveChild(kRoot, kChild2); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "ReplaceChildren_NoHitRegions",
+       .mutate = [&] { flatland->ReplaceChildren(kRoot, {kChild2, kChild1}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetTranslation_UnclippedInfiniteRegion",
+       .mutate = [&] { flatland->SetTranslation(kRoot, {5, 6}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetOrientation_UnclippedInfiniteRegion",
+       .mutate = [&] { flatland->SetOrientation(kRoot, Orientation::kCcw90Degrees); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetScale_UnclippedInfiniteRegion",
+       .mutate = [&] { flatland->SetScale(kRoot, {2.f, 2.f}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+
+      // A clip on `kRoot` bounds its infinite region, and `kRoot`'s matrix places that clip.
+      {.name = "Root_SetClipBoundary",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, kClipA); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetClipBoundary_SameRect",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, kClipA); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetClipBoundary_DifferentSize",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, kClipB); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetClipBoundary_DifferentOrigin",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, kClipBOffset); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetTranslation_MovesClip",
+       .mutate = [&] { flatland->SetTranslation(kRoot, {7, 8}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetTranslation_BelowClippedRoot",
+       .mutate = [&] { flatland->SetTranslation(kChild1, {11, 21}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_ClearClipBoundary",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, std::nullopt); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+
+      // Explicitly setting the default infinite region over the implicit default changes nothing.
+      {.name = "Root_SetInfiniteHitRegion_MatchesDefault",
+       .mutate = [&] { flatland->SetInfiniteHitRegion(kRoot, HitTestInteraction::kDefault); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false},
+
+      // Finite regions on `kRoot` stay on the root-only shortcut: geometry, interaction, list
+      // order, and `kRoot`'s matrix are observable, while descendant edits remain ignored.
+      {.name = "Root_SetHitRegions_Finite",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionA}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetHitRegions_SameList",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionA}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetHitRegions_DifferentSize",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionB}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetHitRegions_DifferentOrigin",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionBOffset}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetHitRegions_DifferentInteraction",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionBOffsetSemanticallyInvisible}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetHitRegions_Multiple",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionA, kRegionB}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetHitRegions_MultipleReordered",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionB, kRegionA}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetHitRegions_MultipleSameList",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionB, kRegionA}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetHitRegions_RemoveSecond",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionB}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetTranslation_FiniteRegion",
+       .mutate = [&] { flatland->SetTranslation(kRoot, {17, 18}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetOrientation_FiniteRegion",
+       .mutate = [&] { flatland->SetOrientation(kRoot, Orientation::kCcw180Degrees); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetScale_FiniteRegion",
+       .mutate = [&] { flatland->SetScale(kRoot, {3.f, 3.f}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetTranslation_SameValue",
+       .mutate = [&] { flatland->SetTranslation(kRoot, {17, 18}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetTranslation_BelowFiniteRoot",
+       .mutate = [&] { flatland->SetTranslation(kChild1, {12, 22}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+
+      // Region kind and interaction transitions on `kRoot`.
+      {.name = "Root_SetInfiniteHitRegion_ReplacesFiniteRegion",
+       .mutate = [&] { flatland->SetInfiniteHitRegion(kRoot, HitTestInteraction::kDefault); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetInfiniteHitRegion_SameInteraction",
+       .mutate = [&] { flatland->SetInfiniteHitRegion(kRoot, HitTestInteraction::kDefault); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetInfiniteHitRegion_SemanticallyInvisible",
+       .mutate = [&] {
+         flatland->SetInfiniteHitRegion(kRoot, HitTestInteraction::kSemanticallyInvisible);
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+  };
+
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases,
+                      /*default_view_tree_diff_delta=*/1);
+
+  // A subsequent no-op Present leaves both signals clear without diffing.
+  const uint64_t diff_count_after_cases = flatland->view_tree_diff_count_for_test();
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), diff_count_after_cases);
+}
+
+// Verifies the empty-hit-regions shortcut in `Flatland::LeafViewTreeInputsChanged()`: once a leaf
+// session clears its default root hit region and has no other hit regions, transform, clip, and
+// detached-node edits skip `ViewTree` recomputation.
+TEST_F(FlatlandTest, LeafSessionEmptyHitRegionsShortcut) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  const TransformId kRoot{1};
+  const TransformId kDetached{2};
+  const fuchsia_math::wire::Rect kClipA{0, 0, 100, 100};
+
+  auto viewport_token = CreateUnconnectedView(*flatland);
+  flatland->CreateTransform(kRoot);
+  flatland->CreateTransform(kDetached);
+  flatland->SetRootTransform(kRoot);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
+
+  const std::vector<DirtySignalCase> cases = {
+      {.name = "Root_SetHitRegions_Empty",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false,
+       .verify = [&] {
+         EXPECT_TRUE(GetUberStruct(flatland.get())->local_hit_regions_map.empty());
+       }},
+      {.name = "Root_SetClipBoundary_WithoutHitRegions",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, kClipA); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetTranslation_WithoutHitRegions",
+       .mutate = [&] { flatland->SetTranslation(kRoot, {9, 10}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Detached_SetTranslation_WithoutHitRegions",
+       .mutate = [&] { flatland->SetTranslation(kDetached, {3, 4}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Detached_SetClipBoundary_WithoutHitRegions",
+       .mutate = [&] { flatland->SetClipBoundary(kDetached, kClipA); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Detached_ClearClipBoundary_WithoutHitRegions",
+       .mutate = [&] { flatland->SetClipBoundary(kDetached, std::nullopt); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_ClearClipBoundary_WithoutHitRegions",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, std::nullopt); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+  };
+
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases,
+                      /*default_view_tree_diff_delta=*/1);
+}
+
+// Verifies the non-root `full_diff` fallback in `Flatland::LeafViewTreeInputsChanged()`, including
+// root<->child hit-region transfers, in-place non-root hit-region edits, adding a third
+// hit-testable transform, ignoring empty `{}` entries on unconfigured transforms, and
+// short-circuiting `!scene_state_dirty_` frames paired with releasing an unattached transform.
+TEST_F(FlatlandTest, LeafSessionNonRootHitRegionsFullDiff) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  const TransformId kRoot{1};
+  const TransformId kChild1{2};
+  const TransformId kChild2{3};
+  const TransformId kUnattached{4};
+
+  const fuchsia_ui_composition::wire::HitRegion kRegionA = {
+      .region = {.x = 0, .y = 0, .width = 10, .height = 10},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_ui_composition::wire::HitRegion kRegionB = {
+      .region = {.x = 0, .y = 0, .width = 20, .height = 20},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_ui_composition::wire::HitRegion kRegionC = {
+      .region = {.x = 0, .y = 0, .width = 30, .height = 30},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_math::wire::Rect kClipA{0, 0, 100, 100};
+  const fuchsia_math::wire::Rect kClipB{0, 0, 200, 200};
+
+  auto viewport_token = CreateUnconnectedView(*flatland);
+  flatland->CreateTransform(kRoot);
+  flatland->CreateTransform(kChild1);
+  flatland->CreateTransform(kChild2);
+  flatland->CreateTransform(kUnattached);
+  flatland->AddChild(kRoot, kChild2);
+  flatland->AddChild(kRoot, kChild1);
+  flatland->SetRootTransform(kRoot);
+  flatland->SetHitRegions(kRoot, {kRegionA});
+  // Give `kUnattached` matrix and clip entries so releasing it later exercises the
+  // `!scene_state_dirty_` short-circuit in `full_diff`.
+  flatland->SetTranslation(kUnattached, {5, 5});
+  flatland->SetClipBoundary(kUnattached, kClipA);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
+
+  const std::vector<DirtySignalCase> cases = {
+      // Transferring an identical hit-region list between `kRoot` and `kChild1` keeps
+      // `local_hit_regions_map.size() == 1` with matching vectors on both frames, exercising both
+      // sides of the `root_transform_` guard in the root-only shortcut.
+      {.name = "TransferIdenticalHitRegions_RootToChild1",
+       .mutate = [&] {
+         flatland->SetHitRegions(kRoot, {});
+         flatland->SetHitRegions(kChild1, {kRegionA});
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "TransferIdenticalHitRegions_Child1ToRoot",
+       .mutate = [&] {
+         flatland->SetHitRegions(kChild1, {});
+         flatland->SetHitRegions(kRoot, {kRegionA});
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+
+      // Adding hit regions to a non-root transform (`kChild1`) enters `full_diff`.
+      {.name = "Child1_SetHitRegions_Finite",
+       .mutate = [&] { flatland->SetHitRegions(kChild1, {kRegionB}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Child1_SetTranslation_FiniteRegion",
+       .mutate = [&] { flatland->SetTranslation(kChild1, {30, 40}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetOrientation_FiniteRegion",
+       .mutate = [&] { flatland->SetOrientation(kChild1, Orientation::kCcw270Degrees); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetScale_FiniteRegion",
+       .mutate = [&] { flatland->SetScale(kChild1, {4.f, 5.f}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetClipBoundary_FiniteRegion",
+       .mutate = [&] { flatland->SetClipBoundary(kChild1, kClipA); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_ClearClipBoundary_FiniteRegion",
+       .mutate = [&] { flatland->SetClipBoundary(kChild1, std::nullopt); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetTranslation_AncestorOfFiniteRegion",
+       .mutate = [&] { flatland->SetTranslation(kRoot, {19, 20}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetHitRegions_EmptyBeforeAncestorClip",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+
+      // `kChild1` is now the sole hit-testable transform (`size == 1`). Setting `{}` on an
+      // unconfigured transform must be omitted from `local_hit_regions_map` and skip recomputation,
+      // while editing `kChild1`'s region in place must recompute.
+      {.name = "UnconfiguredChild2_SetHitRegions_Empty",
+       .mutate = [&] { flatland->SetHitRegions(kChild2, {}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false,
+       .verify = [&] {
+         EXPECT_EQ(GetUberStruct(flatland.get())->local_hit_regions_map.size(), 1u);
+       }},
+      {.name = "Child1_EditHitRegionsInPlace_SoleNonRoot",
+       .mutate = [&] { flatland->SetHitRegions(kChild1, {kRegionA}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_SetClipBoundary_AncestorOfFiniteRegion",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, kClipB); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetClipBoundary_AncestorChangedRect",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, kClipA); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "RemoveChild_WithHitRegions",
+       .mutate = [&] { flatland->RemoveChild(kRoot, kChild1); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "AddChild_WithHitRegions",
+       .mutate = [&] { flatland->AddChild(kRoot, kChild1); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "RemoveChildThenAddChild_SamePresent",
+       .mutate = [&] {
+         flatland->RemoveChild(kRoot, kChild1);
+         flatland->AddChild(kRoot, kChild1);
+       },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+
+      // Two hit-testable transforms (`kChild1` and `kChild2`): in-place edits and adding a third
+      // hit-testable transform (`kRoot`) must recompute.
+      {.name = "Child2_SetHitRegions_Finite",
+       .mutate = [&] { flatland->SetHitRegions(kChild2, {kRegionC}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Child2_EditHitRegionsInPlace_TwoNonRoot",
+       .mutate = [&] { flatland->SetHitRegions(kChild2, {kRegionA}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_AddThirdHitTestableTransform",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {kRegionA}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "Root_ClearThirdHitTestableTransform",
+       .mutate = [&] { flatland->SetHitRegions(kRoot, {}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+
+      // Pairing `ReleaseTransform()` of an unattached transform carrying a matrix and clip with a
+      // no-op `SetHitRegions()` leaves `scene_state_dirty_` false, so `full_diff` short-circuits
+      // without falsely rebuilding on the dead-entry erasures.
+      {.name = "ReleaseUnattachedWithNoOpHitRegions_FullDiff",
+       .mutate = [&] {
+         flatland->ReleaseTransform(kUnattached);
+         flatland->SetHitRegions(kChild1, {kRegionA});
+       },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false},
+
+      {.name = "ReplaceChildren_SwapsOrder",
+       .mutate = [&] { flatland->ReplaceChildren(kRoot, {kChild1, kChild2}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "ReplaceChildren_SameOrder",
+       .mutate = [&] { flatland->ReplaceChildren(kRoot, {kChild1, kChild2}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetTranslation_SameValue_FullDiff",
+       .mutate = [&] { flatland->SetTranslation(kChild1, {30, 40}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Root_SetClipBoundary_SameRect_FullDiff",
+       .mutate = [&] { flatland->SetClipBoundary(kRoot, kClipA); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Child1_SetTranslation_ChangedBack",
+       .mutate = [&] {
+         flatland->SetTranslation(kChild1, {99, 99});
+         flatland->SetTranslation(kChild1, {30, 40});
+       },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "Child2_SetHitRegions_ChangedBack",
+       .mutate = [&] {
+         flatland->SetHitRegions(kChild2, {});
+         flatland->SetHitRegions(kChild2, {kRegionA});
+       },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false},
+      {.name = "Child1AndChild2_SetHitRegions_Empty",
+       .mutate = [&] {
+         flatland->SetHitRegions(kChild1, {});
+         flatland->SetHitRegions(kChild2, {});
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+  };
+
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases,
+                      /*default_view_tree_diff_delta=*/1);
+}
+
+// Verifies root-transform transitions and missing-vs-identity matrix matching in
+// `Flatland::LeafViewTreeInputsChanged()` without shared leftover state between cases:
+// - swapping between two untouched default roots;
+// - clearing a default-infinite root (`1 -> 0`) and restoring hit-testable vs empty-hit-region
+//   roots;
+// - promoting/clearing a detached transform carrying the session's only explicit hit regions
+//   (`last_root_transform_` guard);
+// - fresh clipped and fresh finite-hit-region roots with no prior `matrices_` entry receiving both
+//   identity (`{0, 0}` -> false) and non-identity (true) transforms.
+TEST_F(FlatlandTest, LeafSessionRootTransformTransitionsAndMissingMatrix) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  const TransformId kUntouchedRoot1{1};
+  const TransformId kUntouchedRoot2{2};
+  const TransformId kEmptyRoot{3};
+  const TransformId kDetached{4};
+  const TransformId kFreshClippedIdentity{5};
+  const TransformId kFreshClippedMoved{6};
+  const TransformId kFreshFiniteIdentity{7};
+  const TransformId kFreshFiniteScaled{8};
+
+  const fuchsia_ui_composition::wire::HitRegion kRegionA = {
+      .region = {.x = 0, .y = 0, .width = 10, .height = 10},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_math::wire::Rect kClipA{0, 0, 100, 100};
+
+  auto viewport_token = CreateUnconnectedView(*flatland);
+  for (TransformId id :
+       {kUntouchedRoot1, kUntouchedRoot2, kEmptyRoot, kDetached, kFreshClippedIdentity,
+        kFreshClippedMoved, kFreshFiniteIdentity, kFreshFiniteScaled}) {
+    flatland->CreateTransform(id);
+  }
+  flatland->SetRootTransform(kUntouchedRoot1);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
+
+  const std::vector<DirtySignalCase> cases = {
+      // Swap between two untouched default-infinite roots (neither clipped nor transformed).
+      {.name = "SetRootTransform_SwapsIdenticalDefaultRootHandle",
+       .mutate = [&] { flatland->SetRootTransform(kUntouchedRoot2); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "SetRootTransform_SameTransform",
+       .mutate = [&] { flatland->SetRootTransform(kUntouchedRoot2); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+
+      // Clearing a default-infinite root drops hit regions `1 -> 0`; restoring a default root adds
+      // them `0 -> 1`, whereas switching to an empty-hit-region root stays `0 -> 0`.
+      {.name = "SetRootTransform_NoneDropsDefaultRoot",
+       .mutate = [&] { flatland->SetRootTransform(kInvalidTransformId); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "SetRootTransform_RestoresEmptyHitRegionRoot",
+       .mutate = [&] {
+         flatland->SetHitRegions(kEmptyRoot, {});
+         flatland->SetRootTransform(kEmptyRoot);
+       },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "SetRootTransform_NoneFromEmptyRoot",
+       .mutate = [&] { flatland->SetRootTransform(kInvalidTransformId); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "SetRootTransform_RestoresHitTestableDefaultRoot",
+       .mutate = [&] { flatland->SetRootTransform(kUntouchedRoot1); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "SetRootTransform_ClearBeforeDetachedPromotion",
+       .mutate = [&] { flatland->SetRootTransform(kInvalidTransformId); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+
+      // Promoting an unattached transform carrying the session's only explicit hit regions must
+      // bypass the root-only shortcut (`last_root_transform_` guard) and recompute.
+      {.name = "Detached_SetHitRegions_WhileUnattached",
+       .mutate = [&] { flatland->SetHitRegions(kDetached, {kRegionA}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "SetRootTransform_PromotesDetachedWithExplicitHitRegions",
+       .mutate = [&] { flatland->SetRootTransform(kDetached); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "SetRootTransform_NoneWhileKeepingExplicitHitRegions",
+       .mutate = [&] { flatland->SetRootTransform(kInvalidTransformId); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "SetRootTransform_PromotesDetachedFromNone",
+       .mutate = [&] { flatland->SetRootTransform(kDetached); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Detached_SetHitRegions_Empty",
+       .mutate = [&] { flatland->SetHitRegions(kDetached, {}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+
+      // Fresh clipped root without a prior `matrices_` entry: identity matches missing (false),
+      // non-identity differs from missing (true).
+      {.name = "FreshClippedIdentity_SetRootAndClip",
+       .mutate = [&] {
+         flatland->SetRootTransform(kFreshClippedIdentity);
+         flatland->SetClipBoundary(kFreshClippedIdentity, kClipA);
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "FreshClippedIdentity_SetTranslation_IdentityMatchesMissingMatrix",
+       .mutate = [&] { flatland->SetTranslation(kFreshClippedIdentity, {0, 0}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "FreshClippedMoved_SetRootAndClip",
+       .mutate = [&] {
+         flatland->SetRootTransform(kFreshClippedMoved);
+         flatland->SetClipBoundary(kFreshClippedMoved, kClipA);
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "FreshClippedMoved_SetTranslation_NonIdentityFromMissingMatrix",
+       .mutate = [&] { flatland->SetTranslation(kFreshClippedMoved, {5, 6}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+
+      // Fresh finite-hit-region root without a prior `matrices_` entry: identity matches missing
+      // (false), non-identity differs from missing (true).
+      {.name = "FreshFiniteIdentity_SetRootAndHitRegion",
+       .mutate = [&] {
+         flatland->SetRootTransform(kFreshFiniteIdentity);
+         flatland->SetHitRegions(kFreshFiniteIdentity, {kRegionA});
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "FreshFiniteIdentity_SetTranslation_IdentityMatchesMissingMatrix",
+       .mutate = [&] { flatland->SetTranslation(kFreshFiniteIdentity, {0, 0}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "FreshFiniteScaled_SetRootAndHitRegion",
+       .mutate = [&] {
+         flatland->SetHitRegions(kFreshFiniteIdentity, {});
+         flatland->SetRootTransform(kFreshFiniteScaled);
+         flatland->SetHitRegions(kFreshFiniteScaled, {kRegionA});
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "FreshFiniteScaled_SetScale_NonIdentityFromMissingMatrix",
+       .mutate = [&] { flatland->SetScale(kFreshFiniteScaled, {2.f, 2.f}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+  };
+
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases,
+                      /*default_view_tree_diff_delta=*/1);
+}
+
+// Verifies `SetDebugName()` diffing in `Flatland::LeafViewTreeInputsChanged()`.
+TEST_F(FlatlandTest, LeafSessionSetDebugName) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  auto viewport_token = CreateUnconnectedView(*flatland);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
+
+  const std::vector<DirtySignalCase> cases = {
+      {.name = "SetDebugName",
+       .mutate = [&] { flatland->SetDebugName("test_client"); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "SetDebugName_SameName",
+       .mutate = [&] { flatland->SetDebugName("test_client"); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false},
+      {.name = "SetDebugName_Cleared",
+       .mutate = [&] { flatland->SetDebugName(""); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "SetDebugName_ClearedAgain",
+       .mutate = [&] { flatland->SetDebugName(""); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = false},
+  };
+
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases,
+                      /*default_view_tree_diff_delta=*/1);
+}
+
+// Verifies that `Clear()` updates the `last_uber_struct_` baseline so restoring an earlier value
+// afterwards (such as `debug_name`, unlike post-`Clear()` transforms which get new handles)
+// triggers a `ViewTree` recomputation.
+TEST_F(FlatlandTest, ClearUpdatesViewTreeDiffBaseline) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  const TransformId kRoot{1};
+  const fuchsia_ui_composition::wire::HitRegion kRegion = {
+      .region = {.x = 0, .y = 0, .width = 10, .height = 10},
+      .hit_test = HitTestInteraction::kDefault};
+
+  auto viewport_token = CreateUnconnectedView(*flatland);
+  flatland->SetDebugName("test_client");
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+
+  // Tearing down the link and creating a new one each force a recomputation, whatever the session
+  // presents.
+  flatland->Clear();
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  viewport_token = CreateUnconnectedView(*flatland);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+
+  // The `ViewTree` now holds the new view with the empty name that `Clear()` left, so restoring
+  // the name must reach it.
+  flatland->SetDebugName("test_client");
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->SetHitRegions(kRoot, {kRegion});
+  flatland->SetTranslation(kRoot, {1, 2});
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+
+  // Sending the same content again changes nothing.
+  flatland->SetDebugName("test_client");
+  flatland->SetRootTransform(kRoot);
+  flatland->SetHitRegions(kRoot, {kRegion});
+  flatland->SetTranslation(kRoot, {1, 2});
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+
+  // Unlinked `Clear()` with non-empty hit-test state must still request a recomputation because
+  // the presented `UberStruct` becomes empty; repeating `Clear()` on empty state requests none,
+  // and restoring the debug name afterwards requests one.
+  flatland->ReleaseView();
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+
+  flatland->Clear();
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  flatland->Clear();
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  flatland->SetDebugName("test_client");
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+
+  // `Clear()` while a child viewport exists empties child links and updates `last_uber_struct_` to
+  // empty, so restoring the pre-viewport debug name afterwards must request a recomputation.
+  auto child_view_token = CreateUnconnectedViewport(*flatland, ContentId{1});
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+
+  flatland->Clear();
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  flatland->SetDebugName("test_client");
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  flatland->SetDebugName("test_client");
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+}
+
+// Verifies that releasing the last child viewport uses the latest presented `UberStruct` as the
+// leaf diff baseline rather than the pre-viewport state, and skips diffing while child viewports
+// exist.
+TEST_F(FlatlandTest, ReleasingLastViewportUsesLatestPresentedState) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  const TransformId kRoot{1};
+  const ContentId kViewportId1{1};
+  const ContentId kViewportId2{2};
+  const fuchsia_ui_composition::wire::HitRegion kRegionA = {
+      .region = {.x = 0, .y = 0, .width = 10, .height = 10},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_ui_composition::wire::HitRegion kRegionB = {
+      .region = {.x = 0, .y = 0, .width = 20, .height = 20},
+      .hit_test = HitTestInteraction::kDefault};
+
+  flatland->CreateTransform(kRoot);
+  flatland->SetRootTransform(kRoot);
+  flatland->SetHitRegions(kRoot, {kRegionA});
+  flatland->SetTranslation(kRoot, {1, 2});
+  flatland->SetDebugName("before_viewport");
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+
+  auto view_token1 = CreateUnconnectedViewport(*flatland, kViewportId1);
+  auto view_token2 = CreateUnconnectedViewport(*flatland, kViewportId2);
+  flatland->SetContent(kRoot, kViewportId1);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+
+  // With child viewports, every present requests a recomputation without running the leaf diff,
+  // while still replacing `last_uber_struct_` so the superseded `UberStruct` expires.
+  std::weak_ptr<const UberStruct> prev_uber = GetUberStruct(flatland.get());
+  flatland->SetTranslation(kRoot, {3, 4});
+  flatland->SetHitRegions(kRoot, {kRegionB});
+  flatland->SetDebugName("with_two_viewports");
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+  EXPECT_TRUE(prev_uber.expired());
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+
+  // Releasing a non-last viewport leaves another child link active, so diffing stays skipped while
+  // mutations continue.
+  flatland->ReleaseViewport(kViewportId1, [](auto) {});
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+  flatland->SetDebugName("with_one_viewport");
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+
+  // Releasing the last viewport marks `kDirty` (forcing recomputation without running the leaf
+  // diff) and updates `last_uber_struct_` to the latest state.
+  flatland->ReleaseViewport(kViewportId2, [](auto) {});
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 1u);
+
+  // The state set while the viewports existed is the baseline: re-sending it changes nothing, and
+  // returning any input to its pre-viewport value is a change.
+  flatland->SetDebugName("with_one_viewport");
+  flatland->SetHitRegions(kRoot, {kRegionB});
+  flatland->SetTranslation(kRoot, {3, 4});
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 2u);
+  flatland->SetDebugName("before_viewport");
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 3u);
+  flatland->SetHitRegions(kRoot, {kRegionA});
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 4u);
+  flatland->SetTranslation(kRoot, {1, 2});
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_EQ(flatland->view_tree_diff_count_for_test(), 5u);
+}
+
+// Verifies that a hit-testable transform attached under two parents triggers recomputation when
+// changing, reordering, or detaching either parent, stays clear on no-op reorders, and returns to
+// the empty-hit-regions shortcut once its hit regions are cleared.
+TEST_F(FlatlandTest, LeafSessionTracksHitRegionsUnderEveryParent) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+
+  const TransformId kRoot{1};
+  const TransformId kParentA{2};
+  const TransformId kParentB{3};
+  const TransformId kShared{4};
+
+  const fuchsia_ui_composition::wire::HitRegion kRegion = {
+      .region = {.x = 0, .y = 0, .width = 10, .height = 10},
+      .hit_test = HitTestInteraction::kDefault};
+  const fuchsia_math::wire::Rect kClipA{0, 0, 100, 100};
+  const fuchsia_math::wire::Rect kClipB{0, 0, 200, 200};
+
+  flatland->CreateTransform(kRoot);
+  flatland->CreateTransform(kParentA);
+  flatland->CreateTransform(kParentB);
+  flatland->CreateTransform(kShared);
+  flatland->AddChild(kRoot, kParentA);
+  flatland->AddChild(kRoot, kParentB);
+  flatland->AddChild(kParentA, kShared);
+  flatland->AddChild(kParentB, kShared);
+  flatland->SetRootTransform(kRoot);
+  // Only `kShared` has hit regions, so it accounts for every recomputation requested below.
+  flatland->SetHitRegions(kRoot, {});
+  flatland->SetHitRegions(kShared, {kRegion});
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
+  Present(flatland, true);
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+
+  const std::vector<DirtySignalCase> cases = {
+      {.name = "ParentA_SetTranslation",
+       .mutate = [&] { flatland->SetTranslation(kParentA, {10, 0}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "ParentB_SetTranslation",
+       .mutate = [&] { flatland->SetTranslation(kParentB, {0, 10}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "ParentA_SetClipBoundary",
+       .mutate = [&] { flatland->SetClipBoundary(kParentA, kClipA); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "ParentB_SetClipBoundary",
+       .mutate = [&] { flatland->SetClipBoundary(kParentB, kClipB); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "Shared_SetTranslation",
+       .mutate = [&] { flatland->SetTranslation(kShared, {1, 1}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      // The two parents have different translations and clips, so swapping their order changes
+      // which occurrence of `kShared` is front-most.
+      {.name = "ReplaceChildren_SwapsParentOrder",
+       .mutate = [&] { flatland->ReplaceChildren(kRoot, {kParentB, kParentA}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "ReplaceChildren_SameParentOrder",
+       .mutate = [&] { flatland->ReplaceChildren(kRoot, {kParentB, kParentA}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "RemoveChild_FromParentA",
+       .mutate = [&] { flatland->RemoveChild(kParentA, kShared); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "ParentB_SetTranslation_WithShared",
+       .mutate = [&] { flatland->SetTranslation(kParentB, {0, 20}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "RemoveChild_FromParentB",
+       .mutate = [&] { flatland->RemoveChild(kParentB, kShared); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      // Clearing `kShared`'s hit regions leaves the session without hit regions, re-enabling the
+      // empty-hit-regions shortcut.
+      {.name = "Shared_SetHitRegions_Empty",
+       .mutate = [&] { flatland->SetHitRegions(kShared, {}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = false},
+      {.name = "ParentB_SetTranslation_WithoutHitRegions",
+       .mutate = [&] { flatland->SetTranslation(kParentB, {0, 30}); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+  };
+
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases,
+                      /*default_view_tree_diff_delta=*/1);
+}
+
+// Verifies that Flatland1 opacity and content mutators set `scene_state_dirty_` without requesting
+// a `ViewTree` recomputation or running the leaf diff (so per-frame swapchain `SetContent()`
+// calls stay on the `kClean` fast path). Remaining mutators are covered by
+// `LayerMutatorsLeaveDirtySignalClear`.
+TEST_F(FlatlandTest, NonViewTreeMutatorsLeaveViewTreeDirtySignalClear) {
+  std::shared_ptr<Flatland> flatland = CreateFlatland();
+  std::shared_ptr<Allocator> allocator = CreateAllocator();
+
+  const TransformId kRootTransform{1};
+  const TransformId kChildTransform{2};
+  const ContentId kImageId{10};
+  const ContentId kRectId{11};
+
+  flatland->CreateTransform(kRootTransform);
+  flatland->CreateTransform(kChildTransform);
+  flatland->AddChild(kRootTransform, kChildTransform);
+  flatland->SetRootTransform(kRootTransform);
+
+  CreateImage(flatland.get(), allocator.get(), kImageId, BufferCollectionImportExportTokens::New(),
+              ImageProperties{{.size = SizeU{100, 100}}});
+  flatland->CreateFilledRect(kRectId);
+  flatland->SetSolidFill(kRectId, {1.f, 0.f, 0.f, 1.f}, {50, 50});
+
+  flatland->SetContent(kRootTransform, kImageId);
+  flatland->SetContent(kChildTransform, kRectId);
+
+  // Initial Present consumes the startup dirty flags.
+  Present(flatland, true);
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+
+  std::weak_ptr<const UberStruct> prev_uber_before_clean;
+  const std::vector<DirtySignalCase> cases = {
+      {.name = "SetOpacity",
+       .mutate = [&] { flatland->SetOpacity(kChildTransform, 0.5f); },
+       .expect_scene_state_dirty = true},
+      {.name = "SetContent_ClearRect",
+       .mutate = [&] {
+         prev_uber_before_clean = GetUberStruct(flatland.get());
+         flatland->SetContent(kChildTransform, kInvalidContentId);
+       },
+       .expect_scene_state_dirty = true,
+       .verify = [&] { EXPECT_TRUE(prev_uber_before_clean.expired()); }},
+      {.name = "SetContent_AttachRect",
+       .mutate = [&] { flatland->SetContent(kChildTransform, kRectId); },
+       .expect_scene_state_dirty = true},
+      {.name = "SetContent_ClearImage",
+       .mutate = [&] { flatland->SetContent(kRootTransform, kInvalidContentId); },
+       .expect_scene_state_dirty = true},
+      {.name = "SetContent_AttachImage",
+       .mutate = [&] { flatland->SetContent(kRootTransform, kImageId); },
+       .expect_scene_state_dirty = true},
+  };
+
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases);
+
+  // The Flatland destructor releases the image.
+  EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(1);
 }
 
 TEST_F(FlatlandTest, PresentExecutesLinkOperationsBeforeScheduleUpdateForSession) {
@@ -16387,7 +17521,9 @@ TEST_F(FlatlandTest, DestructorDestroysLinksBeforeRemoveSession) {
 
 // Verifies that every mutator in the "Leaves it clear" classification table leaves
 // `Flatland::scene_state_dirty_` clear (`MustRecomputeSceneState() == false`) on an
-// otherwise-unchanged transform graph.
+// otherwise-unchanged transform graph. Every case also verifies the `ViewTree` signal
+// (`MustRecomputeViewTree()`): it stays clear, except for the hit region and debug name cases,
+// which change what the `ViewTree` reads from the session.
 TEST_F(FlatlandTest, LayerMutatorsLeaveDirtySignalClear) {
   std::shared_ptr<Flatland> flatland = CreateFlatland();
   std::shared_ptr<Allocator> allocator = CreateAllocator();
@@ -16428,18 +17564,14 @@ TEST_F(FlatlandTest, LayerMutatorsLeaveDirtySignalClear) {
   flatland->SetContent(kRootTransform, kAttachedImageId);
   flatland->SetContent(kChildTransform, kAttachedRectId);
 
-  // Initial Present consumes the startup dirty flag.
+  // Initial Present consumes the startup dirty flags.
   Present(flatland, true);
   EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
   EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
 
-  struct Case {
-    const char* name;
-    std::function<void()> mutate;
-    // Runs after the case's `Present()`, if set.
-    std::function<void()> verify = nullptr;
-  };
-  const std::vector<Case> cases = {
+  const std::vector<DirtySignalCase> cases = {
       {.name = "SetImageDestinationSize",
        .mutate = [&] { flatland->SetImageDestinationSize(kAttachedImageId, {64, 64}); }},
       {.name = "SetImageSampleRegion", .mutate = [&] {
@@ -16494,35 +17626,37 @@ TEST_F(FlatlandTest, LayerMutatorsLeaveDirtySignalClear) {
          EXPECT_FALSE(uber_struct->local_clip_regions.contains(unattached_handle));
          EXPECT_FALSE(uber_struct->local_hit_regions_map.contains(unattached_handle));
        }},
-      {.name = "SetHitRegions", .mutate = [&] {
-         flatland->SetHitRegions(
-             kRootTransform, {{.region = {.x = 0, .y = 0, .width = 10, .height = 10},
-                               .hit_test = fuchsia_ui_composition::HitTestInteraction::kDefault}});
-       }},
-      {.name = "SetInfiniteHitRegion", .mutate = [&] {
-         flatland->SetInfiniteHitRegion(kRootTransform,
-                                        fuchsia_ui_composition::HitTestInteraction::kDefault);
-       }},
-      {.name = "SetDebugName", .mutate = [&] { flatland->SetDebugName("test_client"); }},
+      {.name = "SetHitRegions",
+       .mutate = [&] {
+         flatland->SetHitRegions(kRootTransform,
+                                 {{.region = {.x = 0, .y = 0, .width = 10, .height = 10},
+                                   .hit_test = HitTestInteraction::kDefault}});
+       },
+       .expect_view_tree_dirty = true,
+       .expect_view_tree_diff_delta = 1},
+      {.name = "SetInfiniteHitRegion",
+       .mutate = [&] {
+         flatland->SetInfiniteHitRegion(kRootTransform, HitTestInteraction::kDefault);
+       },
+       .expect_view_tree_dirty = true,
+       .expect_view_tree_diff_delta = 1},
+      {.name = "SetDebugName",
+       .mutate = [&] { flatland->SetDebugName("test_client"); },
+       .expect_view_tree_dirty = true,
+       .expect_view_tree_diff_delta = 1},
   };
 
-  for (const auto& test_case : cases) {
-    SCOPED_TRACE(test_case.name);
-    test_case.mutate();
-    Present(flatland, true);
-    EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
-    if (test_case.verify) {
-      test_case.verify();
-    }
-  }
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases);
 
   // Clean up remaining attached image when flatland is destroyed.
   EXPECT_CALL(*mock_image_importer_, ReleaseImageMock(_)).Times(1);
 }
 
-// Verifies that the Flatland2 mutators that change a transform's priority child or mutate
-// viewports set `Flatland::scene_state_dirty_` and publish `recompute_scene_state = true` through
-// `UberStructSystem::MustRecomputeSceneState()`.
+// Verifies that the Flatland2 mutators that change a transform's opacity or priority child or
+// mutate viewports set `Flatland::scene_state_dirty_` and publish `recompute_scene_state = true`
+// through `UberStructSystem::MustRecomputeSceneState()`. Without a child viewport they request no
+// `ViewTree` recomputation; every change made while a child viewport exists, and releasing it,
+// publishes `recompute_view_tree = true`.
 TEST_F(Flatland2Test, TransformGraphMutatorsSetDirtySignal) {
   std::optional<std::string> error_log;
   auto flatland = CreateFlatland2(&error_log);
@@ -16541,51 +17675,74 @@ TEST_F(Flatland2Test, TransformGraphMutatorsSetDirtySignal) {
   // `SetViewportProperties2` runs.
   fuchsia_ui_views::wire::ViewCreationToken view_token;
 
-  // Initial Present consumes the startup dirty flag.
+  // Initial Present consumes the startup dirty flags.
   Present(flatland, true);
   EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
   EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
 
-  struct Case {
-    const char* name;
-    std::function<void()> mutate;
-  };
-  const std::vector<Case> cases = {
+  // While the session has a child viewport, `Present()` requests a `ViewTree` recomputation through
+  // `!links_to_children_.empty()` even when `ViewTreeDirtyState::kDirty` is not set, as in
+  // `ClearTransformContent_DetachViewport`. None of these cases run `LeafViewTreeInputsChanged()`.
+  const std::vector<DirtySignalCase> cases = {
+      {.name = "SetOpacity",
+       .mutate = [&] { flatland->SetOpacity(kRoot, 0.5f); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
       {.name = "SetTransformContent_Attach",
-       .mutate = [&] { flatland->SetTransformContent(kRoot, kStackA); }},
+       .mutate = [&] { flatland->SetTransformContent(kRoot, kStackA); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
       {.name = "SetTransformContent_Swap",
-       .mutate = [&] { flatland->SetTransformContent(kRoot, kStackB); }},
-      {.name = "ClearTransformContent", .mutate = [&] { flatland->ClearTransformContent(kRoot); }},
-      {.name = "CreateViewport2", .mutate = [&] {
+       .mutate = [&] { flatland->SetTransformContent(kRoot, kStackB); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "ClearTransformContent",
+       .mutate = [&] { flatland->ClearTransformContent(kRoot); },
+       .expect_view_tree_dirty = false,
+       .expect_scene_state_dirty = true},
+      {.name = "CreateViewport2",
+       .mutate = [&] {
          std::tie(view_token, std::ignore) = CreateViewport2(flatland.get(), kViewport);
-       }},
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
       {.name = "SetTransformContent_AttachViewport",
-       .mutate = [&] { flatland->SetTransformContent(kRoot, kViewport); }},
-      {.name = "SetViewportProperties2", .mutate = [&] {
+       .mutate = [&] { flatland->SetTransformContent(kRoot, kViewport); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "SetViewportProperties2",
+       .mutate = [&] {
          fidl::Arena arena;
          auto props = fuchsia_ui_composition::wire::ViewportProperties::Builder(arena)
                           .logical_size({200, 200})
                           .Build();
          flatland->SetViewportProperties2(kViewport, props);
-       }},
+       },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      {.name = "ClearTransformContent_DetachViewport",
+       .mutate = [&] { flatland->ClearTransformContent(kRoot); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
+      // Releasing the only viewport empties the session's child links before `Present()`, so only
+      // `DeferLinkDestruction()`, called from `ReleaseViewportHelper()`, can set the signal.
       {.name = "ReleaseViewport2",
-       .mutate = [&] { flatland->ReleaseViewport2(kViewport, [](auto) {}); }},
+       .mutate = [&] { flatland->ReleaseViewport2(kViewport, [](auto) {}); },
+       .expect_view_tree_dirty = true,
+       .expect_scene_state_dirty = true},
   };
 
-  for (const auto& test_case : cases) {
-    SCOPED_TRACE(test_case.name);
-    test_case.mutate();
-    Present(flatland, true);
-    EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
-    EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
-  }
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases);
   EXPECT_FALSE(error_log.has_value());
 }
 
 // Verifies that the Flatland2 image, layer, and layer stack mutators leave
 // `Flatland::scene_state_dirty_` clear (`MustRecomputeSceneState() == false`): the layer stage
 // reads stack membership, order, and every layer property fresh, so none of them is a
-// transform-graph change.
+// transform-graph change. None of them changes a `ViewTree` input either, so they also request no
+// `ViewTree` recomputation.
 TEST_F(Flatland2Test, LayerMutatorsLeaveDirtySignalClear) {
   std::optional<std::string> error_log;
   auto flatland = CreateFlatland2(&error_log);
@@ -16625,16 +17782,14 @@ TEST_F(Flatland2Test, LayerMutatorsLeaveDirtySignalClear) {
   flatland->SetTransformContent(kRoot, kStackA);
   flatland->CreateLayerStack(kUnattachedStack);
 
-  // Initial Present consumes the startup dirty flag.
+  // Initial Present consumes the startup dirty flags.
   Present(flatland, true);
   EXPECT_TRUE(uber_struct_system_->MustRecomputeSceneState());
   EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+  EXPECT_TRUE(uber_struct_system_->MustRecomputeViewTree());
+  EXPECT_FALSE(uber_struct_system_->MustRecomputeViewTree());
 
-  struct Case {
-    const char* name;
-    std::function<void()> mutate;
-  };
-  const std::vector<Case> cases = {
+  const std::vector<DirtySignalCase> cases = {
       {.name = "CreateImage2", .mutate = [&] {
          EXPECT_CALL(*mock_image_importer_, ImportImageMock(_, _))
              .WillOnce(ReturnPromise(fpromise::ok()));
@@ -16678,12 +17833,7 @@ TEST_F(Flatland2Test, LayerMutatorsLeaveDirtySignalClear) {
       {.name = "ReleaseImage2_Bound", .mutate = [&] { flatland->ReleaseImage2(kImage1); }},
   };
 
-  for (const auto& test_case : cases) {
-    SCOPED_TRACE(test_case.name);
-    test_case.mutate();
-    Present(flatland, true);
-    EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
-  }
+  RunDirtySignalCases(*this, *uber_struct_system_, *flatland, cases);
   EXPECT_FALSE(error_log.has_value());
 
   // The Flatland destructor releases the first image.

@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <zircon/errors.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -396,6 +397,105 @@ bool Flatland::IsLayerSampleRectValidForPresent(const LayerObject& layer_obj) co
   return true;
 }
 
+bool Flatland::LeafViewTreeInputsChanged(const UberStruct& uber_struct, bool trace_enabled) const {
+  if (trace_enabled) {
+    TRACE_DURATION_BEGIN("gfx", "Flatland::LeafViewTreeInputsChanged");
+  }
+
+  const auto finish = [trace_enabled](bool changed, const char* path) {
+    if (trace_enabled) {
+      TRACE_DURATION_END("gfx", "Flatland::LeafViewTreeInputsChanged", "changed", TA_BOOL(changed),
+                         "path", TA_STRING(path));
+    }
+    return changed;
+  };
+
+  if (!last_uber_struct_) {
+    return finish(true, "no_baseline");
+  }
+
+  const UberStruct& prev = *last_uber_struct_;
+  if (prev.debug_name != uber_struct.debug_name) {
+    return finish(true, "debug_name");
+  }
+
+  // `Present()` omits empty hit-region vectors from `UberStruct::local_hit_regions_map`, so every
+  // entry here is non-empty and `empty()`/`size()`/`begin()` classify hit-testable transforms in
+  // O(1).
+  const auto& prev_hits = prev.local_hit_regions_map;
+  const auto& curr_hits = uber_struct.local_hit_regions_map;
+
+  if (prev_hits.empty() && curr_hits.empty()) {
+    return finish(false, "empty_hit_regions");
+  }
+
+  // Because `Present()` rejects cyclic graphs before calling this, `root_transform_` appears once
+  // directly under `local_root_`, and neither `local_root_` nor
+  // `link_to_parent_->child_transform_handle` is in `transforms_` (so neither can carry a matrix
+  // or clip). Thus `root_transform_` has no client ancestors, and when it is the session's only
+  // hit-testable transform (including the default infinite root hit region), edits to other
+  // transforms (such as an animated cursor) cannot affect hit testing.
+  if (root_transform_.GetInstanceId() != 0 && root_transform_ == last_root_transform_ &&
+      prev_hits.size() == 1 && curr_hits.size() == 1 &&
+      prev_hits.begin()->first == root_transform_ && curr_hits.begin()->first == root_transform_) {
+    if (prev_hits.begin()->second != curr_hits.begin()->second) {
+      return finish(true, "root_only");
+    }
+
+    // `!scene_state_dirty_` guarantees unchanged `local_topology` and reachable clips and matrices
+    // (matching `Engine::FindStaleSceneStateInput()`), so hit-region-only frames need not inspect
+    // clip or matrix state.
+    if (!scene_state_dirty_) {
+      return finish(false, "root_only");
+    }
+
+    const auto prev_clip = prev.local_clip_regions.find(root_transform_);
+    const auto curr_clip = uber_struct.local_clip_regions.find(root_transform_);
+    const bool prev_clipped = prev_clip != prev.local_clip_regions.end();
+    const bool curr_clipped = curr_clip != uber_struct.local_clip_regions.end();
+    if (prev_clipped != curr_clipped || (curr_clipped && prev_clip->second != curr_clip->second)) {
+      return finish(true, "root_only");
+    }
+
+    // Infinite hit regions ignore transform matrices (per `Flatland.SetInfiniteHitRegion()`), so
+    // `root_transform_`'s matrix is observable only when `root_transform_` is clipped or carries a
+    // finite hit region.
+    if (curr_clipped ||
+        std::ranges::any_of(curr_hits.begin()->second, &flatland::HitRegion::is_finite)) {
+      const auto root_matrix = [this](const UberStruct& us) {
+        const auto it = us.local_matrices.find(root_transform_);
+        return it != us.local_matrices.end() ? it->second : glm::mat3(1.f);
+      };
+      if (root_matrix(prev) != root_matrix(uber_struct)) {
+        return finish(true, "root_only");
+      }
+    }
+
+    return finish(false, "root_only");
+  }
+
+  // Check hit regions before topology/clips/matrices so hit-region-only edits short-circuit and
+  // `!scene_state_dirty_` frames can exit immediately without scanning scene state.
+  if (prev_hits.size() != curr_hits.size() ||
+      (prev_hits.size() == 1 ? (prev_hits.begin()->first != curr_hits.begin()->first ||
+                                prev_hits.begin()->second != curr_hits.begin()->second)
+                             : prev_hits != curr_hits)) {
+    return finish(true, "full_diff");
+  }
+
+  // `!scene_state_dirty_` guarantees unchanged `local_topology` and reachable clips and matrices
+  // (matching `Engine::FindStaleSceneStateInput()`), so hit-region-only frames (including those
+  // paired with `ReleaseTransform()` of an unattached transform) can skip comparing them.
+  if (!scene_state_dirty_) {
+    return finish(false, "full_diff");
+  }
+
+  const bool changed = prev.local_topology != uber_struct.local_topology ||
+                       prev.local_clip_regions != uber_struct.local_clip_regions ||
+                       prev.local_matrices != uber_struct.local_matrices;
+  return finish(changed, "full_diff");
+}
+
 void Flatland::Present(PresentRequestView request, PresentCompleter::Sync& completer) {
   Present(request->args);
 }
@@ -492,7 +592,7 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
   }
 
   auto root_handle = GetRoot();
-  auto uber_struct = std::make_unique<UberStruct>();
+  auto uber_struct = std::make_shared<UberStruct>();
 
   // TODO(https://fxbug.dev/42116832): Decide on a proper limit on compute time for topological
   // sorting.
@@ -563,10 +663,16 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
     uber_struct->local_clip_regions.reserve(clip_regions_.size());
     uber_struct->local_clip_regions.insert(clip_regions_.begin(), clip_regions_.end());
 
-    // + 1 for optional full screen hit region
+    // + 1 for optional full screen hit region. Omit empty vectors from `local_hit_regions_map`
+    // (while keeping them in `hit_regions_` so `SetHitRegions(root, {})` still suppresses the
+    // default infinite root hit region below) because downstream consumers treat empty vectors
+    // identically to absent keys and `LeafViewTreeInputsChanged()` relies on every entry being
+    // non-empty.
     uber_struct->local_hit_regions_map.reserve(hit_regions_.size() + 1);
     for (const auto& [handle, regions] : hit_regions_) {
-      uber_struct->local_hit_regions_map[handle].assign(regions.begin(), regions.end());
+      if (!regions.empty()) {
+        uber_struct->local_hit_regions_map[handle].assign(regions.begin(), regions.end());
+      }
     }
 
     // As per the default hit region policy, if the client has not explicitly set a hit region on
@@ -665,14 +771,35 @@ void Flatland::Present(fuchsia_ui_composition::wire::PresentArgs& args) {
                           TA_UINT64(session_id_), "present_id", TA_UINT64(present_id));
   }
 
-  // Decide whether this present requires recomputation of the view tree.  The current heuristic can
-  // result in false positives (for example, just because a session has viewports doesn't mean that
-  // this presentation affects those child views), but it works well in practice:
-  // - components like window managers don't present often, and when they do they often do affect
-  //   the view tree
-  // - "leaf node" applications typically don't have child views
-  const bool recompute_view_tree = !links_to_children_.empty() || view_tree_dirty_;
-  view_tree_dirty_ = false;
+  // Request a `ViewTree` recomputation if:
+  // - The session has child viewports (conservative, since embedders present less often and
+  //   frequently affect child views).
+  // - A link changed since the last `Present()` (`ViewTreeDirtyState::kDirty`).
+  // - This is a leaf session whose `ViewTree`-observable inputs changed since `last_uber_struct_`
+  //   (`ViewTreeDirtyState::kMaybeDirty`).
+  // Replacing `last_uber_struct_` on every successful `Present()` keeps the baseline current
+  // across viewport and content-only frames without retaining stale `UberStruct`s.
+  // TODO(https://fxbug.dev/592307144): Diff `ViewTree` inputs for viewport sessions too, and ignore
+  // content handles in `local_topology` so Flatland1 leaf sessions combining `SetContent()` with a
+  // `kMaybeDirty` mutator on non-root hit regions do not fall through to recomputation.
+  const bool has_child_links = !links_to_children_.empty();
+  const ViewTreeDirtyState dirty_state =
+      std::exchange(view_tree_dirty_state_, ViewTreeDirtyState::kClean);
+  bool view_tree_inputs_changed = false;
+  if (!has_child_links && dirty_state == ViewTreeDirtyState::kMaybeDirty) {
+    ++view_tree_diff_count_for_test_;
+    view_tree_inputs_changed = LeafViewTreeInputsChanged(*uber_struct, trace_enabled);
+  }
+  const bool recompute_view_tree =
+      has_child_links || dirty_state == ViewTreeDirtyState::kDirty || view_tree_inputs_changed;
+  if (recompute_view_tree && trace_enabled) {
+    TRACE_INSTANT("gfx", "Flatland::Present[recompute_view_tree]", TRACE_SCOPE_THREAD, "session_id",
+                  TA_UINT64(session_id_), "has_child_links", TA_BOOL(has_child_links),
+                  "links_changed", TA_BOOL(dirty_state == ViewTreeDirtyState::kDirty),
+                  "inputs_changed", TA_BOOL(view_tree_inputs_changed));
+  }
+  last_uber_struct_ = uber_struct;
+  last_root_transform_ = root_transform_;
   const bool recompute_scene_state = scene_state_dirty_;
   scene_state_dirty_ = false;
 
@@ -876,7 +1003,7 @@ void Flatland::CreateViewHelper(
   }
   link_to_parent_ = std::move(new_link_to_parent);
 
-  view_tree_dirty_ = true;
+  MarkViewTreeDirty(ViewTreeDirtyState::kDirty);
   scene_state_dirty_ = true;
 }
 
@@ -997,6 +1124,9 @@ void Flatland::Clear() {
   }
 
   debug_name_.clear();
+  // Mark `kMaybeDirty` since all `ViewTree` inputs were cleared; preserves `kDirty` if links were
+  // torn down above.
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -1051,6 +1181,7 @@ void Flatland::SetTranslation(TransformId transform_id, fuchsia_math::wire::Vec 
   }
 
   matrices_[transform_kv->second].SetTranslation(translation);
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -1080,6 +1211,7 @@ void Flatland::SetOrientation(TransformId transform_id,
   }
 
   matrices_[transform_kv->second].SetOrientation(orientation);
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -1124,6 +1256,7 @@ void Flatland::SetScale(TransformId transform_id, fuchsia_math::wire::VecF scale
   }
 
   matrices_[transform_kv->second].SetScale(scale);
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -1199,6 +1332,7 @@ void Flatland::SetClipBoundary(TransformId transform_id,
     FLATLAND_VERBOSE_LOG << "Flatland::SetClipBoundary() session_id=" << session_id_
                          << "  transform_id=" << transform_id << "  ... clearing clip region";
     clip_regions_.erase(transform_kv->second);
+    MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
     scene_state_dirty_ = true;
     return;
   }
@@ -1226,6 +1360,7 @@ void Flatland::SetClipBoundaryInternal(TransformHandle handle, TransformClipRegi
   }
 
   clip_regions_[handle] = bounds;
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -1246,8 +1381,9 @@ void Flatland::ClearFlatland2State() {
 
 void Flatland::ProcessDeadTransforms(const TransformGraph::TopologyData& data) {
   for (const auto& dead_handle : data.dead_transforms) {
-    // No `scene_state_dirty_` here: a dead transform is unreachable, so the transform stage never
-    // read these entries, and whatever made it unreachable set the flag when it happened.
+    // No `scene_state_dirty_` or `MarkViewTreeDirty()` here: a dead transform is unreachable, so
+    // neither the transform stage nor `ViewTree` read these entries, and whatever made it
+    // unreachable already set the dirty state when it happened.
     matrices_.erase(dead_handle);
     opacity_values_.erase(dead_handle);
     clip_regions_.erase(dead_handle);
@@ -1300,6 +1436,7 @@ void Flatland::AddChild(TransformId parent_transform_id, TransformId child_trans
     CloseConnection(FlatlandError::kBadOperation);
     return;
   }
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -1342,6 +1479,7 @@ void Flatland::RemoveChild(TransformId parent_transform_id, TransformId child_tr
     CloseConnection(FlatlandError::kBadOperation);
     return;
   }
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -1418,6 +1556,7 @@ void Flatland::ReplaceChildren(TransformId parent_transform_id,
     CloseConnection(FlatlandError::kBadOperation);
     return;
   }
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -1431,6 +1570,7 @@ void Flatland::SetRootTransform(TransformId transform_id) {
   if (transform_id == kInvalidTransformId) {
     transform_graph_.ClearChildren(local_root_);
     root_transform_ = TransformHandle(0, 0);
+    MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
     scene_state_dirty_ = true;
     return;
   }
@@ -1453,6 +1593,7 @@ void Flatland::SetRootTransform(TransformId transform_id) {
   FX_DCHECK(added);
 
   root_transform_ = global_kv->second;
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
   scene_state_dirty_ = true;
 }
 
@@ -2323,6 +2464,7 @@ void Flatland::SetHitRegions(TransformId transform_id,
     list.emplace_back(types::RectangleF::From(region.region), region.hit_test);
   }
   hit_regions_[transform_kv->second] = std::move(list);
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
 }
 
 void Flatland::SetInfiniteHitRegion(SetInfiniteHitRegionRequestView request,
@@ -2347,6 +2489,7 @@ void Flatland::SetInfiniteHitRegion(TransformId transform_id,
   }
 
   hit_regions_[transform_kv->second] = {flatland::HitRegion::Infinite(hit_test)};
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
 }
 
 void Flatland::SetContent(SetContentRequestView request, SetContentCompleter::Sync& completer) {
@@ -2376,6 +2519,8 @@ void Flatland::SetContent(TransformId transform_id, ContentId content_id) {
 
   if (content_id == kInvalidContentId) {
     transform_graph_.ClearPriorityChild(transform_kv->second);
+    // No `MarkViewTreeDirty()`: content handles cannot affect a leaf session's `ViewTree`, and
+    // detaching a viewport is covered by `!links_to_children_.empty()` in `Present()`.
     scene_state_dirty_ = true;
     FLATLAND_VERBOSE_LOG << "Flatland::SetContent() session_id=" << session_id_
                          << "  client_transform_id=" << transform_id
@@ -2398,6 +2543,9 @@ void Flatland::SetContent(TransformId transform_id, ContentId content_id) {
                        << "  content=" << content_kv->second;
 
   transform_graph_.SetPriorityChild(transform_kv->second, content_kv->second);
+  // No `MarkViewTreeDirty()`: content handles cannot affect a leaf session's `ViewTree`, and
+  // attaching a viewport is covered by `!links_to_children_.empty()` in `Present()`. Swapchains
+  // call this every frame, so it must not trigger `ViewTree` rebuilds.
   scene_state_dirty_ = true;
 }
 
@@ -2476,6 +2624,8 @@ void Flatland::SetTransformContent(TransformId transform_id, LayerStackId layer_
   // Attaching, detaching, or swapping a stack changes the topology and rebuilds the global
   // transform state; swapping the image on a stable layer (`SetLayerImage()`) does not. Clients
   // that change content every frame should do the latter.
+  // No `MarkViewTreeDirty()`: layer stacks cannot affect a leaf session's `ViewTree`, and
+  // replacing a viewport with a stack is covered by `!links_to_children_.empty()` in `Present()`.
   scene_state_dirty_ = true;
 }
 
@@ -2522,8 +2672,9 @@ void Flatland::SetTransformContent(TransformId transform_id, ViewportId viewport
                        << "  content=" << viewport_it->second;
 
   transform_graph_.SetPriorityChild(transform_kv->second, viewport_it->second);
-  // Attaching, detaching, or swapping a viewport changes the topology and rebuilds the global
-  // transform state.
+  // Attaching or swapping a viewport changes the topology and rebuilds the global transform state.
+  // No `MarkViewTreeDirty()`: attaching or swapping a viewport is covered by
+  // `!links_to_children_.empty()` in `Present()`.
   scene_state_dirty_ = true;
 }
 
@@ -2548,6 +2699,8 @@ void Flatland::ClearTransformContent(TransformId transform_id) {
   }
 
   transform_graph_.ClearPriorityChild(transform_kv->second);
+  // No `MarkViewTreeDirty()`: content handles cannot affect a leaf session's `ViewTree`, and
+  // detaching a viewport is covered by `!links_to_children_.empty()` in `Present()`.
   scene_state_dirty_ = true;
   FLATLAND_VERBOSE_LOG << "Flatland::SetTransformContent() session_id=" << session_id_
                        << "  client_transform_id=" << transform_id << " ... cleared content.";
@@ -2927,6 +3080,7 @@ void Flatland::SetDebugName(std::string name) {
 
   error_reporter_->SetPrefix(stream.str());
   debug_name_ = std::move(name);
+  MarkViewTreeDirty(ViewTreeDirtyState::kMaybeDirty);
 }
 
 void Flatland::ReleaseImageImmediately2(ReleaseImageImmediately2RequestView request,

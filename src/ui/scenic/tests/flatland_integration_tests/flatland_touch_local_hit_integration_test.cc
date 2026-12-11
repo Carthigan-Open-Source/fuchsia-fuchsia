@@ -477,10 +477,6 @@ TEST_F(FlatlandTouchLocalHitIntegrationTest,
                                    .hit_test = fuc::HitTestInteraction::kSemanticallyInvisible}})
           .is_ok());
   BlockingPresent(this, *child_instance);
-  // `SetInfiniteHitRegion()` does not set `Flatland::view_tree_dirty_`, so a leaf session
-  // (`links_to_children_.empty()`) presenting alone does not recompute the `ViewTree` snapshot;
-  // present `parent_instance` to trigger recomputation.
-  BlockingPresent(this, *parent_instance);
 
   auto parent_touch_source = UpgradeTouchSource(std::move(parent_touch_source_client_end));
   ASSERT_NE(parent_touch_source, nullptr);

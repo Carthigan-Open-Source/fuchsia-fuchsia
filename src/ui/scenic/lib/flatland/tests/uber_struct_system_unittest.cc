@@ -788,5 +788,35 @@ TEST(UberStructSystemTest, LookupCacheReusesCachedEntryUntilEvicted) {
   EXPECT_EQ(cache.Find(1), us_one_replacement.get());
 }
 
+TEST(UberStructSystemTest, PushSharedPtrPreservesObjectIdentity) {
+  UberStructSystem system;
+  const scheduling::SessionId kSession = 1;
+  auto queue = system.AllocateQueueForSession(kSession);
+
+  auto first = std::make_shared<UberStruct>();
+  first->debug_name = "first";
+  const UberStruct* first_ptr = first.get();
+
+  queue->Push(1, first);
+  system.UpdateInstances({{kSession, 1}});
+
+  auto iter = system.Snapshot().map.find(kSession);
+  ASSERT_NE(iter, system.Snapshot().map.end());
+  ASSERT_EQ(iter->second.get(), first_ptr);
+  EXPECT_EQ(iter->second->debug_name, "first");
+
+  auto second = std::make_shared<UberStruct>();
+  second->debug_name = "second";
+  const UberStruct* second_ptr = second.get();
+
+  queue->Push(2, second);
+  system.ForceUpdateAllSessions();
+
+  iter = system.Snapshot().map.find(kSession);
+  ASSERT_NE(iter, system.Snapshot().map.end());
+  ASSERT_EQ(iter->second.get(), second_ptr);
+  EXPECT_EQ(iter->second->debug_name, "second");
+}
+
 }  // namespace test
 }  // namespace flatland

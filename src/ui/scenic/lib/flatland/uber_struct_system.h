@@ -8,6 +8,7 @@
 #ifndef NDEBUG
 #include <atomic>
 #endif
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -42,7 +43,7 @@ class UberStructSystem {
   // associated with.
   struct PendingUberStruct {
     scheduling::PresentId present_id;
-    std::unique_ptr<const UberStruct> uber_struct;
+    std::shared_ptr<const UberStruct> uber_struct;
     bool recompute_view_tree = true;
     bool recompute_scene_state = true;
   };
@@ -54,7 +55,7 @@ class UberStructSystem {
     // Queues an UberStruct for |present_id|. Each Flatland instance can queue multiple UberStructs
     // in the UberStructSystem by using different PresentIds. PresentIds must be increasing between
     // subsequent calls.
-    void Push(scheduling::PresentId present_id, std::unique_ptr<const UberStruct> uber_struct,
+    void Push(scheduling::PresentId present_id, std::shared_ptr<const UberStruct> uber_struct,
               bool recompute_view_tree = true, bool recompute_scene_state = true);
 
     // Pops a PendingUberStruct off of this Queue. If the queue is currently empty, returns
