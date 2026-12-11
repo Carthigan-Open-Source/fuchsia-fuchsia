@@ -67,6 +67,7 @@ if (is_host) {
              "//third_party/rust_crates:serde_json",
              "//third_party/rust_crates:tempfile",
            ]
+    output_name = "assembly_components_test"
     lint_config = "//build/config/rust/lints:clippy_warn_all"
   }
 }
