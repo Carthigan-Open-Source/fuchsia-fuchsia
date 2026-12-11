@@ -12,6 +12,7 @@ use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
 use futures::prelude::*;
 use futures::stream::StreamExt;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::sync::Arc;
@@ -19,6 +20,14 @@ use std::time::Duration;
 
 const MAX_PUBLISH_RETRIES: usize = 3;
 const UNPUBLISH_SYNC_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Returns whether `instance` is the service instance named `instance_name`.
+///
+/// The comparison ignores ASCII case, because the SRP update that removes an instance may spell
+/// its name in another case than the update that added it.
+fn is_instance(instance: &ServiceInstance, instance_name: &str) -> bool {
+    instance.instance.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(instance_name))
+}
 
 #[allow(clippy::collection_is_never_read)]
 async fn wait_for_service_removal(
@@ -45,7 +54,7 @@ async fn wait_for_service_removal(
         match request {
             ServiceSubscriptionListenerRequest::OnInstanceLost { instance, responder, .. } => {
                 let _ = responder.send();
-                if instance == instance_name {
+                if instance.eq_ignore_ascii_case(&instance_name) {
                     return Ok(());
                 }
             }
@@ -55,7 +64,7 @@ async fn wait_for_service_removal(
                 ..
             } => {
                 let _ = responder.send();
-                if instance.instance.as_deref() == Some(instance_name.as_str()) {
+                if is_instance(&instance, &instance_name) {
                     service_to_drop.take();
                 }
             }
@@ -63,7 +72,7 @@ async fn wait_for_service_removal(
                 instance, responder, ..
             } => {
                 let _ = responder.send();
-                if instance.instance.as_deref() == Some(instance_name.as_str()) {
+                if is_instance(&instance, &instance_name) {
                     service_to_drop.take();
                 }
             }
@@ -108,6 +117,98 @@ async fn wait_for_host_removal(
         }
     }
     bail!("Host subscription stream ended before removal of {:?}", host_name)
+}
+
+/// Returns `name` without `suffix` at its end, or `None` if `name` doesn't end with `suffix`.
+///
+/// The comparison ignores ASCII case, like DNS name comparisons do. Unlike
+/// [`str::trim_end_matches`], `suffix` is removed only once.
+fn strip_dns_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let split = name.len().checked_sub(suffix.len())?;
+    // `get` returns `None` if `split` is not on a character boundary.
+    name.get(split..)?.eq_ignore_ascii_case(suffix).then(|| &name[..split])
+}
+
+/// Returns the name that the SRP host `full_name` is advertised as in the local domain, like
+/// "my-host" for "my-host.default.service.arpa.".
+///
+/// Returns `None` unless `full_name` is a single label followed by `srp_domain`, so that two
+/// different SRP host names are never advertised as the same local name.
+fn to_local_host_name<'a>(full_name: &'a str, srp_domain: &str) -> Option<&'a str> {
+    let label = strip_dns_suffix(full_name, srp_domain)?.strip_suffix('.')?;
+    (!label.is_empty() && !label.contains('.')).then_some(label)
+}
+
+/// The longest `<service>` label of a service name that mDNS publishes: an underscore followed by
+/// at most 15 characters (RFC 6763, section 7.2).
+const MAX_SERVICE_LABEL_LEN: usize = 16;
+
+/// Returns the name that the SRP service `service_name` is advertised as in the local domain,
+/// with a trailing period, like "_trel._udp." for "_trel._udp.default.service.arpa.".
+///
+/// Returns `None` unless `service_name` is `<service>.<protocol>.` followed by `srp_domain`, where
+/// `<service>` is an underscore followed by at most 15 characters and `<protocol>` is `_tcp` or
+/// `_udp`. mDNS rejects any other service name, and that would unpublish the whole host.
+///
+/// `<protocol>` is matched ignoring ASCII case, as the SRP server matches names, and returned in
+/// lowercase, which is the only form that mDNS accepts.
+fn to_local_service_name<'a>(service_name: &'a str, srp_domain: &str) -> Option<Cow<'a, str>> {
+    let local_service_name = strip_dns_suffix(service_name, srp_domain)?;
+    let (service, protocol) = local_service_name.strip_suffix('.')?.split_once('.')?;
+    if !service.starts_with('_') || service.len() > MAX_SERVICE_LABEL_LEN {
+        return None;
+    }
+    let local_protocol =
+        ["_tcp", "_udp"].into_iter().find(|name| protocol.eq_ignore_ascii_case(name))?;
+    Some(if protocol == local_protocol {
+        Cow::Borrowed(local_service_name)
+    } else {
+        Cow::Owned(format!("{service}.{local_protocol}."))
+    })
+}
+
+/// Returns the name that the SRP service instance `instance_name` is advertised as in the local
+/// domain, like "My-Service" for "My-Service._trel._udp.default.service.arpa.".
+///
+/// `instance_label` is the first label of `instance_name`. A label may contain periods, so
+/// `instance_name` alone doesn't tell where its first label ends. Returns `None` unless
+/// `instance_name` is `instance_label` followed by `service_name`, and `instance_label` doesn't
+/// end with a period, which mDNS would take as the end of the label.
+fn to_local_instance_name<'a>(
+    instance_name: &str,
+    instance_label: &'a str,
+    service_name: &str,
+) -> Option<&'a str> {
+    let label = strip_dns_suffix(instance_name, service_name)?.strip_suffix('.')?;
+    (!label.is_empty() && !label.ends_with('.') && label == instance_label)
+        .then_some(instance_label)
+}
+
+/// Returns the names that `srp_service` is advertised as in the local domain: its service name
+/// with a trailing period, like "_trel._udp.", and its instance name, like "My-Service".
+///
+/// Fails if the service can't be advertised as exactly one such pair of names.
+fn to_local_service_names<'a>(
+    srp_service: &'a ot::SrpServerService,
+    srp_domain: &str,
+) -> Result<(Cow<'a, str>, &'a str), anyhow::Error> {
+    let service_name = srp_service.service_name_cstr().to_str()?;
+    let (Some(local_service_name), Some(local_instance_name)) = (
+        to_local_service_name(service_name, srp_domain),
+        to_local_instance_name(
+            srp_service.instance_name_cstr().to_str()?,
+            srp_service.instance_label_cstr().to_str()?,
+            service_name,
+        ),
+    ) else {
+        bail!("Expected <instance>.<service>.<protocol>.{}", srp_domain);
+    };
+
+    if local_instance_name.len() > MAX_DNSSD_INSTANCE_LEN {
+        bail!("Instance name too long (max {} chars)", MAX_DNSSD_INSTANCE_LEN);
+    }
+
+    Ok((local_service_name, local_instance_name))
 }
 
 /// The advertising proxy handles taking hosts and services registered with the SRP server
@@ -170,10 +271,26 @@ impl Drop for UpdateTracker {
     }
 }
 
+/// The name of an SRP host or service instance in ASCII lowercase, to look up its advertisement.
+///
+/// The SRP server compares names ignoring ASCII case and reports each update in the case that
+/// the client sent, so an update or removal may differ in case from the update that added the
+/// name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NameKey(CString);
+
+impl NameKey {
+    fn new(name: &CStr) -> Self {
+        let mut bytes = name.to_bytes().to_vec();
+        bytes.make_ascii_lowercase();
+        Self(CString::new(bytes).expect("a C string has no interior NUL"))
+    }
+}
+
 #[derive(Debug)]
 struct AdvertisingProxyInner {
     srp_domain: String,
-    hosts: HashMap<CString, AdvertisingProxyHost>,
+    hosts: HashMap<NameKey, AdvertisingProxyHost>,
     mdns_proxy_host_publisher: ProxyHostPublisherProxy,
     outstanding_updates: HashMap<ot::SrpServerServiceUpdateId, OutstandingUpdate>,
     mdns_result_sender: mpsc::UnboundedSender<MdnsResultMessage>,
@@ -181,7 +298,7 @@ struct AdvertisingProxyInner {
 
 #[derive(Debug)]
 pub struct AdvertisingProxyHost {
-    services: HashMap<CString, AdvertisingProxyServiceState>,
+    services: HashMap<NameKey, AdvertisingProxyServiceState>,
     service_publisher: ServiceInstancePublisherProxy,
     addresses: Vec<std::net::Ipv6Addr>,
     publisher_notifier: futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
@@ -190,10 +307,10 @@ pub struct AdvertisingProxyHost {
 impl AdvertisingProxyHost {
     fn is_same_publishing_service(
         &self,
-        service_instance_name: &CStr,
+        service_key: &NameKey,
         expected_tracker: &Arc<Mutex<Option<UpdateTracker>>>,
     ) -> bool {
-        self.services.get(service_instance_name).is_some_and(|state| {
+        self.services.get(service_key).is_some_and(|state| {
             matches!(
                 state,
                 AdvertisingProxyServiceState::Publishing { tracker, .. }
@@ -205,7 +322,8 @@ impl AdvertisingProxyHost {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct AdvertisingProxyServiceInfo {
-    name: CString,
+    // A `NameKey`, so that an update that only spells the name in another case compares equal.
+    name: NameKey,
     txt: Vec<Vec<u8>>,
     port: u16,
     priority: u16,
@@ -216,7 +334,7 @@ pub struct AdvertisingProxyServiceInfo {
 impl AdvertisingProxyServiceInfo {
     fn new(srp_service: &ot::SrpServerService) -> Self {
         AdvertisingProxyServiceInfo {
-            name: srp_service.instance_name_cstr().to_owned(),
+            name: NameKey::new(srp_service.instance_name_cstr()),
             txt: srp_service.txt_entries().map(|x| x.unwrap().to_vec()).collect::<Vec<_>>(),
             port: srp_service.port(),
             priority: srp_service.priority(),
@@ -505,7 +623,7 @@ impl AdvertisingProxyInner {
 
     fn finish_proxy_host_publish(
         inner_arc: &Arc<Mutex<Self>>,
-        host_full_name: &CStr,
+        host_key: &NameKey,
         service_publisher: ServiceInstancePublisherProxy,
         result: Result<(), ot::Error>,
         client_to_update: Option<fidl::endpoints::ClientEnd<ServiceInstancePublisherMarker>>,
@@ -518,7 +636,7 @@ impl AdvertisingProxyInner {
         }
 
         let mut inner = inner_arc.lock();
-        let is_same_host = inner.hosts.get(host_full_name).is_some_and(|host| {
+        let is_same_host = inner.hosts.get(host_key).is_some_and(|host| {
             std::ptr::eq(host.service_publisher.as_channel(), service_publisher.as_channel())
         });
         if !is_same_host {
@@ -526,7 +644,7 @@ impl AdvertisingProxyInner {
         }
 
         if result.is_ok() {
-            if let (Some(c), Some(host)) = (client_to_update, inner.hosts.get_mut(host_full_name)) {
+            if let (Some(c), Some(host)) = (client_to_update, inner.hosts.get_mut(host_key)) {
                 host.service_publisher = c.into_proxy();
             }
             // Notify waiting service tasks that the host publisher is ready.
@@ -539,7 +657,7 @@ impl AdvertisingProxyInner {
         // Remove the failed host and resolve any pending `Publishing` service
         // `UpdateTracker`s with `result` so specific errors like `Duplicated` are preserved
         // instead of falling back to `UpdateTracker::drop`'s `Err(ot::Error::Failed)`.
-        let Some(host) = inner.hosts.remove(host_full_name) else {
+        let Some(host) = inner.hosts.remove(host_key) else {
             return;
         };
         drop(inner);
@@ -557,21 +675,21 @@ impl AdvertisingProxyInner {
     async fn wait_for_host_publisher(
         inner_arc: &Arc<Mutex<Self>>,
         publisher_notifier: futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
-        host_full_name: &CStr,
+        host_key: &NameKey,
         instance_name: &str,
     ) -> Option<ServiceInstancePublisherProxy> {
         if publisher_notifier.await.is_err() {
             debug!(
                 tag = "srp_advertising_proxy";
                 "Host {:?} failed to publish, skipping service {:?} publication",
-                host_full_name,
+                host_key,
                 instance_name
             );
             return None;
         }
 
         let inner = inner_arc.lock();
-        inner.hosts.get(host_full_name).map(|host| host.service_publisher.clone())
+        inner.hosts.get(host_key).map(|host| host.service_publisher.clone())
     }
 
     pub fn publish_srp_all(
@@ -631,12 +749,18 @@ impl AdvertisingProxyInner {
             })
             .collect::<Vec<_>>();
 
-        let local_name = srp_host
-            .full_name_cstr()
-            .as_ref()
-            .to_str()?
-            .trim_end_matches(&self.srp_domain)
-            .trim_end_matches('.');
+        let full_name = srp_host.full_name_cstr().to_str()?;
+        let Some(local_name) = to_local_host_name(full_name, &self.srp_domain) else {
+            if srp_host.is_deleted() {
+                // A host with such a name is never advertised, so there is nothing to remove.
+                if let Some(update_id) = update_id {
+                    instance.srp_server_handle_service_update_result(update_id, Ok(()));
+                }
+                return Ok(());
+            }
+            bail!("Host {:?} is not of the form <label>.{}", full_name, self.srp_domain);
+        };
+        let host_key = NameKey::new(srp_host.full_name_cstr());
 
         if srp_host.is_deleted() {
             // Delete the host.
@@ -650,7 +774,7 @@ impl AdvertisingProxyInner {
             let local_name = local_name.to_string();
 
             if let Some(update_id) = update_id {
-                let host_to_drop = self.hosts.remove(srp_host.full_name_cstr());
+                let host_to_drop = self.hosts.remove(&host_key);
 
                 if host_to_drop.is_none() {
                     instance.srp_server_handle_service_update_result(update_id, Ok(()));
@@ -697,9 +821,17 @@ impl AdvertisingProxyInner {
             return Ok(());
         }
 
+        // Reject the update before anything is advertised if one of its services can't be
+        // advertised. Otherwise its host would stay advertised although the update failed.
+        for srp_service in srp_host.services().filter(|service| !service.is_deleted()) {
+            to_local_service_names(srp_service, &self.srp_domain).with_context(|| {
+                format!("Unable to publish service instance {:?}", srp_service.instance_name_cstr())
+            })?;
+        }
+
         // If there is already a host, check to make sure the addresses match (<https://fxbug.dev/42066484>)
         // and that the service publisher FIDL is not closed.
-        if let Some(host) = self.hosts.get_mut(srp_host.full_name_cstr()) {
+        if let Some(host) = self.hosts.get_mut(&host_key) {
             if host.addresses != addresses {
                 // Addresses do not match.
                 info!(
@@ -710,7 +842,7 @@ impl AdvertisingProxyInner {
                     addresses
                 );
                 // Delete the host so we can re-create it below.
-                self.hosts.remove(srp_host.full_name_cstr());
+                self.hosts.remove(&host_key);
             } else if host.service_publisher.is_closed() {
                 // The service publisher was closed for some reason. We will need
                 // to re-open it before we can update any services.
@@ -719,7 +851,7 @@ impl AdvertisingProxyInner {
                     srp_host.full_name_cstr()
                 );
                 // Delete the host so we can re-create it below.
-                self.hosts.remove(srp_host.full_name_cstr());
+                self.hosts.remove(&host_key);
             }
         }
 
@@ -739,9 +871,7 @@ impl AdvertisingProxyInner {
             self.outstanding_updates.insert(update_id.clone(), outstanding_update);
         }
 
-        let host: &mut AdvertisingProxyHost = if let Some(host) =
-            self.hosts.get_mut(srp_host.full_name_cstr())
-        {
+        let host: &mut AdvertisingProxyHost = if let Some(host) = self.hosts.get_mut(&host_key) {
             // Use the existing host.
             debug!(
                 tag = "srp_advertising_proxy";
@@ -810,7 +940,7 @@ impl AdvertisingProxyInner {
             let local_name_str = local_name_copy;
             let addrs = addrs;
             let inner_arc = inner.clone();
-            let host_full_name = srp_host.full_name_cstr().to_owned();
+            let host_key_for_future = host_key.clone();
 
             let (tx, rx) = futures::channel::oneshot::channel::<()>();
             let rx_shared = rx.shared();
@@ -904,7 +1034,7 @@ impl AdvertisingProxyInner {
 
                     Self::finish_proxy_host_publish(
                         &inner_arc,
-                        &host_full_name,
+                        &host_key_for_future,
                         service_publisher_for_future,
                         result,
                         client_to_update,
@@ -916,7 +1046,7 @@ impl AdvertisingProxyInner {
             };
 
             self.hosts.insert(
-                srp_host.full_name_cstr().to_owned(),
+                host_key.clone(),
                 AdvertisingProxyHost {
                     services: HashMap::new(),
                     service_publisher,
@@ -932,7 +1062,7 @@ impl AdvertisingProxyInner {
             // host, we cannot use a delta update.
             if srp_host.services().count() == 0 {
                 for real_host in instance.srp_server_hosts() {
-                    if srp_host.full_name_cstr() == real_host.full_name_cstr() {
+                    if NameKey::new(real_host.full_name_cstr()) == host_key {
                         info!(
                             tag = "srp_advertising_proxy";
                             "Using [PII]({:?}) instead of [PII]({:?}).", real_host, srp_host
@@ -944,7 +1074,7 @@ impl AdvertisingProxyInner {
                 }
             }
 
-            self.hosts.get_mut(srp_host.full_name_cstr()).unwrap()
+            self.hosts.get_mut(&host_key).unwrap()
         };
 
         let services = &mut host.services;
@@ -952,26 +1082,33 @@ impl AdvertisingProxyInner {
 
         // Handle adding/removing whole services
         for srp_service in srp_host.services() {
-            seen_services.insert(srp_service.instance_name_cstr().to_owned());
+            let service_key = NameKey::new(srp_service.instance_name_cstr());
+            seen_services.insert(service_key.clone());
 
-            // The service name as a Rust string slice from the SRP service.
-            let service_name = srp_service.service_name_cstr().as_ref().to_str()?;
-
-            // The service name without the domain, with a trailing period, like "_trel._udp.".
-            let local_service_name = service_name.trim_end_matches(&self.srp_domain);
-
-            // The instance name without the service name or domain,
-            // without any trailing period, like "My-Service".
-            let local_instance_name = srp_service
-                .instance_name_cstr()
-                .as_ref()
-                .to_str()?
-                .trim_end_matches(service_name)
-                .trim_end_matches('.');
+            // The service name without the domain, with a trailing period, like "_trel._udp.",
+            // and the instance name without the service name or domain, without any trailing
+            // period, like "My-Service".
+            let (local_service_name, local_instance_name) =
+                match to_local_service_names(srp_service, &self.srp_domain) {
+                    Ok(names) => names,
+                    Err(err) => {
+                        // Updates that add such a service are rejected above, so it is not
+                        // advertised and there is nothing to add, update or remove.
+                        if !srp_service.is_deleted() {
+                            warn!(
+                                tag = "srp_advertising_proxy";
+                                "Not advertising service instance {:?}: {:?}",
+                                srp_service.instance_name_cstr(),
+                                err
+                            );
+                        }
+                        continue;
+                    }
+                };
 
             if srp_service.is_deleted() {
                 // Delete the service.
-                if let Some(service_to_drop) = services.remove(srp_service.instance_name_cstr()) {
+                if let Some(service_to_drop) = services.remove(&service_key) {
                     debug!(
                         tag = "srp_advertising_proxy";
                         "No longer advertising service {:?} on {:?}",
@@ -1032,7 +1169,7 @@ impl AdvertisingProxyInner {
                 continue;
             }
 
-            let service_name = srp_service.instance_name_cstr().to_owned();
+            let service_name = srp_service.instance_name_cstr();
 
             let subtypes: Vec<String> = srp_service
                 .subtypes()
@@ -1048,7 +1185,7 @@ impl AdvertisingProxyInner {
                 })
                 .collect();
 
-            if let Some(service) = services.get(&service_name) {
+            if let Some(service) = services.get(&service_key) {
                 let service_info = AdvertisingProxyServiceInfo::new(srp_service);
                 let mut updated = false;
                 if !service.is_up_to_date(srp_service) {
@@ -1106,55 +1243,6 @@ impl AdvertisingProxyInner {
                 local_instance_name
             );
 
-            if local_service_name.len() > MAX_DNSSD_SERVICE_LEN {
-                warn!(
-                    tag = "srp_advertising_proxy";
-                    "Unable to publish service instance {:?}: Service too long (max {} chars)",
-                    local_service_name,
-                    MAX_DNSSD_SERVICE_LEN
-                );
-
-                if let Some(ref update_id) = update_id {
-                    let sender = self.mdns_result_sender.clone();
-                    if let Some(update) = self.outstanding_updates.get_mut(update_id) {
-                        update.callback_count += 1;
-                    } else {
-                        warn!(tag = "srp_advertising_proxy"; "Update ID {:?} not found in \
-                        outstanding_updates", update_id);
-                    }
-                    let _ = sender.unbounded_send(MdnsResultMessage {
-                        update_id: update_id.clone(),
-                        result: Err(ot::Error::Failed),
-                    });
-                }
-
-                continue;
-            }
-
-            if local_instance_name.len() > MAX_DNSSD_INSTANCE_LEN {
-                warn!(
-                    tag="srp_advertising_proxy"; "Unable to publish service instance {:?}: \
-                    Instance name too long (max {} chars)",
-                    local_instance_name, MAX_DNSSD_INSTANCE_LEN
-                );
-
-                if let Some(ref update_id) = update_id {
-                    let sender = self.mdns_result_sender.clone();
-                    if let Some(update) = self.outstanding_updates.get_mut(update_id) {
-                        update.callback_count += 1;
-                    } else {
-                        warn!(tag = "srp_advertising_proxy"; "Update ID {:?} not found in \
-                        outstanding_updates", update_id);
-                    }
-                    let _ = sender.unbounded_send(MdnsResultMessage {
-                        update_id: update_id.clone(),
-                        result: Err(ot::Error::Failed),
-                    });
-                }
-
-                continue;
-            }
-
             let sender = self.mdns_result_sender.clone();
             let mut tracker = None;
             if let Some(ref update_id) = update_id {
@@ -1170,8 +1258,8 @@ impl AdvertisingProxyInner {
             let service_type = local_service_name.to_string();
             let instance_name = local_instance_name.to_string();
             let inner_arc = inner.clone();
-            let host_full_name = srp_host.full_name_cstr().to_owned();
-            let service_instance_name = srp_service.instance_name_cstr().to_owned();
+            let host_key_for_future = host_key.clone();
+            let service_key_for_future = service_key.clone();
             let service_info_data = service_info;
 
             let publish_service_future = async move {
@@ -1180,7 +1268,7 @@ impl AdvertisingProxyInner {
                 let Some(publisher) = Self::wait_for_host_publisher(
                     &inner_arc,
                     publisher_notifier,
-                    &host_full_name,
+                    &host_key_for_future,
                     &instance_name,
                 )
                 .await
@@ -1331,9 +1419,9 @@ impl AdvertisingProxyInner {
                             );
 
                         let mut inner = inner_arc.lock();
-                        if let Some(host) = inner.hosts.get_mut(&host_full_name)
+                        if let Some(host) = inner.hosts.get_mut(&host_key_for_future)
                             && host.is_same_publishing_service(
-                                &service_instance_name,
+                                &service_key_for_future,
                                 &tracker_for_future,
                             )
                         {
@@ -1348,14 +1436,14 @@ impl AdvertisingProxyInner {
                                 if let Err(err) = svc.set_subtypes(subtypes) {
                                     warn!(
                                         tag = "srp_advertising_proxy";
-                                        "Can't set subtypes on {service_instance_name:?}: {err:?}"
+                                        "Can't set subtypes on {service_key_for_future:?}: {err:?}"
                                     );
                                 }
                             }
                             // The publication to mDNS succeeded. Transition the service
                             // state from `Publishing` to `Active` by replacing the entry.
                             host.services.insert(
-                                service_instance_name.clone(),
+                                service_key_for_future.clone(),
                                 AdvertisingProxyServiceState::Active(svc),
                             );
                         } else {
@@ -1365,13 +1453,13 @@ impl AdvertisingProxyInner {
                         }
                     } else {
                         let mut inner = inner_arc.lock();
-                        if let Some(host) = inner.hosts.get_mut(&host_full_name)
+                        if let Some(host) = inner.hosts.get_mut(&host_key_for_future)
                             && host.is_same_publishing_service(
-                                &service_instance_name,
+                                &service_key_for_future,
                                 &tracker_for_future,
                             )
                         {
-                            host.services.remove(&service_instance_name);
+                            host.services.remove(&service_key_for_future);
                         }
                     }
 
@@ -1388,7 +1476,7 @@ impl AdvertisingProxyInner {
             // task will be dropped and aborted, preventing a ghost service.
             let task = fasync::Task::spawn(publish_service_future);
             services
-                .insert(service_name, AdvertisingProxyServiceState::Publishing { task, tracker });
+                .insert(service_key, AdvertisingProxyServiceState::Publishing { task, tracker });
         }
 
         if update_id.is_none() {
@@ -1600,7 +1688,7 @@ mod tests {
         let service_2_tracker_for_future = service_2_tracker.clone();
 
         let inner_for_service = inner_arc.clone();
-        let host_name_for_service = host_full_name.clone();
+        let host_name_for_service = NameKey::new(&host_full_name);
         let notifier_for_service = rx_shared.clone();
         let service_published = Arc::new(Mutex::new(false));
         let service_published_clone = service_published.clone();
@@ -1623,7 +1711,7 @@ mod tests {
         });
 
         let inner_for_service_2 = inner_arc.clone();
-        let host_name_for_service_2 = host_full_name.clone();
+        let host_name_for_service_2 = NameKey::new(&host_full_name);
         let notifier_for_service_2 = rx_shared.clone();
         let service_2_task = fasync::Task::spawn(async move {
             let Some(_publisher) = AdvertisingProxyInner::wait_for_host_publisher(
@@ -1661,21 +1749,21 @@ mod tests {
             );
             let mut services = HashMap::new();
             services.insert(
-                service_full_name,
+                NameKey::new(&service_full_name),
                 AdvertisingProxyServiceState::Publishing {
                     task: service_task,
                     tracker: service_tracker,
                 },
             );
             services.insert(
-                service_2_full_name,
+                NameKey::new(&service_2_full_name),
                 AdvertisingProxyServiceState::Publishing {
                     task: service_2_task,
                     tracker: service_2_tracker,
                 },
             );
             inner.hosts.insert(
-                host_full_name.clone(),
+                NameKey::new(&host_full_name),
                 AdvertisingProxyHost {
                     services,
                     service_publisher,
@@ -1689,7 +1777,7 @@ mod tests {
         // then dropping `tx_opt` when `publish_proxy_host_future` returns.
         AdvertisingProxyInner::finish_proxy_host_publish(
             &inner_arc,
-            &host_full_name,
+            &NameKey::new(&host_full_name),
             service_publisher_for_future,
             Err(ot::Error::Duplicated),
             None,
@@ -1700,7 +1788,7 @@ mod tests {
 
         // The failed host and its pending service state should be removed immediately.
         assert!(
-            !inner_arc.lock().hosts.contains_key(&host_full_name),
+            !inner_arc.lock().hosts.contains_key(&NameKey::new(&host_full_name)),
             "Failed host should be removed from inner.hosts"
         );
 
@@ -1744,8 +1832,7 @@ mod tests {
             mdns_result_sender,
         }));
 
-        let host_full_name =
-            CString::new("republished-host.default.service.arpa.").expect("valid CString");
+        let host_key = NameKey::new(c"republished-host.default.service.arpa.");
 
         let (old_service_publisher, _old_stream) =
             fidl::endpoints::create_proxy_and_stream::<ServiceInstancePublisherMarker>();
@@ -1762,7 +1849,7 @@ mod tests {
         // Insert the newer host instance into `inner.hosts` (simulating OpenThread
         // re-publishing the host while the old host's probe was still in flight).
         inner_arc.lock().hosts.insert(
-            host_full_name.clone(),
+            host_key.clone(),
             AdvertisingProxyHost {
                 services: HashMap::new(),
                 service_publisher: new_service_publisher,
@@ -1774,7 +1861,7 @@ mod tests {
         // Now the old host's publish finishes with an error.
         AdvertisingProxyInner::finish_proxy_host_publish(
             &inner_arc,
-            &host_full_name,
+            &host_key,
             old_service_publisher,
             Err(ot::Error::Failed),
             None,
@@ -1784,8 +1871,7 @@ mod tests {
 
         // The newer host in `inner.hosts` must remain intact.
         let inner = inner_arc.lock();
-        let current_host =
-            inner.hosts.get(&host_full_name).expect("Newer host must not be removed");
+        let current_host = inner.hosts.get(&host_key).expect("Newer host must not be removed");
         assert!(std::ptr::eq(
             current_host.service_publisher.as_channel(),
             new_service_publisher_check.as_channel()
@@ -1797,8 +1883,7 @@ mod tests {
         let (service_publisher, _stream) =
             fidl::endpoints::create_proxy_and_stream::<ServiceInstancePublisherMarker>();
         let (_tx, rx) = futures::channel::oneshot::channel::<()>();
-        let service_name =
-            CString::new("my-service._test._tcp.default.service.arpa.").expect("valid CString");
+        let service_key = NameKey::new(c"my-service._test._tcp.default.service.arpa.");
 
         let tracker_1 = Arc::new(Mutex::new(None));
         let tracker_2 = Arc::new(Mutex::new(None));
@@ -1811,7 +1896,7 @@ mod tests {
         };
 
         host.services.insert(
-            service_name.clone(),
+            service_key.clone(),
             AdvertisingProxyServiceState::Publishing {
                 task: fasync::Task::spawn(async {}),
                 tracker: tracker_1.clone(),
@@ -1819,13 +1904,266 @@ mod tests {
         );
 
         // Matches the current `Publishing` service entry.
-        assert!(host.is_same_publishing_service(&service_name, &tracker_1));
+        assert!(host.is_same_publishing_service(&service_key, &tracker_1));
         // Does not match a different publication attempt's tracker.
-        assert!(!host.is_same_publishing_service(&service_name, &tracker_2));
+        assert!(!host.is_same_publishing_service(&service_key, &tracker_2));
 
         // If the service is deleted while publishing, `is_same_publishing_service` returns false
         // so neither a late `Ok` nor a late `Err` mutates `host.services`.
-        host.services.remove(&service_name);
-        assert!(!host.is_same_publishing_service(&service_name, &tracker_1));
+        host.services.remove(&service_key);
+        assert!(!host.is_same_publishing_service(&service_key, &tracker_1));
+    }
+
+    const SRP_DOMAIN: &str = "default.service.arpa.";
+    const SRP_SERVICE_NAME: &str = "_test._udp.default.service.arpa.";
+
+    #[fuchsia::test]
+    fn test_to_local_host_name_strips_domain() {
+        assert_eq!(
+            to_local_host_name("my-host.default.service.arpa.", SRP_DOMAIN),
+            Some("my-host")
+        );
+        // DNS names are compared case-insensitively.
+        assert_eq!(
+            to_local_host_name("my-host.Default.Service.ARPA.", SRP_DOMAIN),
+            Some("my-host")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_host_name_strips_domain_only_once() {
+        // This is a different SRP host than "my-host.default.service.arpa.", so it must not be
+        // advertised as "my-host" too.
+        assert_eq!(
+            to_local_host_name("my-host.default.service.arpa.default.service.arpa.", SRP_DOMAIN),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_host_name_rejects_multiple_labels() {
+        assert_eq!(to_local_host_name("a.my-host.default.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(to_local_host_name(".default.service.arpa.", SRP_DOMAIN), None);
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_host_name_rejects_names_outside_domain() {
+        assert_eq!(to_local_host_name("my-host.local.", SRP_DOMAIN), None);
+        assert_eq!(to_local_host_name("my-hostdefault.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(to_local_host_name("default.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(to_local_host_name("", SRP_DOMAIN), None);
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_host_name_handles_non_ascii() {
+        assert_eq!(
+            to_local_host_name("h\u{f6}st.default.service.arpa.", SRP_DOMAIN),
+            Some("h\u{f6}st")
+        );
+        // The domain would have to start in the middle of the two-byte first character.
+        assert_eq!(to_local_host_name("\u{f6}efault.service.arpa.", SRP_DOMAIN), None);
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_service_name_strips_domain() {
+        assert_eq!(
+            to_local_service_name(SRP_SERVICE_NAME, SRP_DOMAIN).as_deref(),
+            Some("_test._udp.")
+        );
+        assert_eq!(
+            to_local_service_name("_test._udp.DEFAULT.SERVICE.ARPA.", SRP_DOMAIN).as_deref(),
+            Some("_test._udp.")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_service_name_strips_domain_only_once() {
+        assert_eq!(
+            to_local_service_name(
+                "_test._udp.default.service.arpa.default.service.arpa.",
+                SRP_DOMAIN
+            ),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_service_name_requires_two_labels() {
+        assert_eq!(to_local_service_name("_udp.default.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(to_local_service_name("a._test._udp.default.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(to_local_service_name("._udp.default.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(to_local_service_name("_test..default.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(to_local_service_name("default.service.arpa.", SRP_DOMAIN), None);
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_service_name_rejects_names_outside_domain() {
+        assert_eq!(to_local_service_name("_test._udp.local.", SRP_DOMAIN), None);
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_service_name_requires_service_names_that_mdns_publishes() {
+        assert_eq!(
+            to_local_service_name("_test._tcp.default.service.arpa.", SRP_DOMAIN).as_deref(),
+            Some("_test._tcp.")
+        );
+        // The service label starts with an underscore and has at most 15 more characters.
+        assert_eq!(to_local_service_name("test._udp.default.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(
+            to_local_service_name("_abcdefghijklmno._udp.default.service.arpa.", SRP_DOMAIN)
+                .as_deref(),
+            Some("_abcdefghijklmno._udp.")
+        );
+        assert_eq!(
+            to_local_service_name("_abcdefghijklmnop._udp.default.service.arpa.", SRP_DOMAIN),
+            None
+        );
+        // The protocol label is `_tcp` or `_udp`.
+        assert_eq!(to_local_service_name("_test._sctp.default.service.arpa.", SRP_DOMAIN), None);
+        assert_eq!(to_local_service_name("_test.udp.default.service.arpa.", SRP_DOMAIN), None);
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_service_name_returns_protocol_in_lowercase() {
+        // mDNS only accepts the protocol label in lowercase. The SRP server matches names
+        // ignoring case, so a client may also update or remove "_test._udp" as "_test._UDP".
+        assert_eq!(
+            to_local_service_name("_test._UDP.default.service.arpa.", SRP_DOMAIN).as_deref(),
+            Some("_test._udp.")
+        );
+        assert_eq!(
+            to_local_service_name("_test._Tcp.default.service.arpa.", SRP_DOMAIN).as_deref(),
+            Some("_test._tcp.")
+        );
+        // The service label is left as the client spelled it.
+        assert_eq!(
+            to_local_service_name("_Test._UDP.default.service.arpa.", SRP_DOMAIN).as_deref(),
+            Some("_Test._udp.")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_service_info_ignores_ascii_case_of_name() {
+        let info = AdvertisingProxyServiceInfo {
+            name: NameKey::new(c"My-Service._test._udp.default.service.arpa."),
+            txt: vec![b"key=value".to_vec()],
+            port: 1234,
+            priority: 0,
+            weight: 0,
+            subtypes: HashSet::new(),
+        };
+        assert_eq!(
+            info,
+            AdvertisingProxyServiceInfo {
+                name: NameKey::new(c"MY-SERVICE._test._UDP.default.service.arpa."),
+                ..info.clone()
+            }
+        );
+        assert_ne!(info, AdvertisingProxyServiceInfo { port: 1235, ..info.clone() });
+        assert_ne!(
+            info,
+            AdvertisingProxyServiceInfo {
+                name: NameKey::new(c"Other-Service._test._udp.default.service.arpa."),
+                ..info.clone()
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_instance_name_rejects_label_ending_with_period() {
+        assert_eq!(
+            to_local_instance_name(
+                "My-Service.._test._udp.default.service.arpa.",
+                "My-Service.",
+                SRP_SERVICE_NAME
+            ),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_name_key_ignores_ascii_case() {
+        assert_eq!(
+            NameKey::new(c"My-Host.DEFAULT.service.arpa."),
+            NameKey::new(c"my-host.default.service.arpa.")
+        );
+        assert_ne!(
+            NameKey::new(c"my-host.default.service.arpa."),
+            NameKey::new(c"my-host2.default.service.arpa.")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_instance_name_strips_service_name() {
+        assert_eq!(
+            to_local_instance_name(
+                "My-Service._test._udp.default.service.arpa.",
+                "My-Service",
+                SRP_SERVICE_NAME
+            ),
+            Some("My-Service")
+        );
+        // DNS names are compared case-insensitively.
+        assert_eq!(
+            to_local_instance_name(
+                "My-Service._TEST._UDP.default.service.arpa.",
+                "My-Service",
+                SRP_SERVICE_NAME
+            ),
+            Some("My-Service")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_instance_name_keeps_periods_in_label() {
+        // A DNS-SD instance name is a single label that may contain periods.
+        assert_eq!(
+            to_local_instance_name(
+                "My.Service._test._udp.default.service.arpa.",
+                "My.Service",
+                SRP_SERVICE_NAME
+            ),
+            Some("My.Service")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_instance_name_rejects_labels_before_service_name() {
+        // The SRP server accepts instances in a subdomain of the service name. This one is not
+        // the instance "My-Service" of the service, and its name is not the single label
+        // "My-Service.other" either.
+        assert_eq!(
+            to_local_instance_name(
+                "My-Service.other._test._udp.default.service.arpa.",
+                "My-Service",
+                SRP_SERVICE_NAME
+            ),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_instance_name_strips_service_name_only_once() {
+        assert_eq!(
+            to_local_instance_name(
+                "My-Service._test._udp.default.service.arpa._test._udp.default.service.arpa.",
+                "My-Service",
+                SRP_SERVICE_NAME
+            ),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_to_local_instance_name_rejects_other_services() {
+        assert_eq!(
+            to_local_instance_name(
+                "My-Service._other._udp.default.service.arpa.",
+                "My-Service",
+                SRP_SERVICE_NAME
+            ),
+            None
+        );
+        assert_eq!(to_local_instance_name(SRP_SERVICE_NAME, "_test", SRP_SERVICE_NAME), None);
     }
 }
