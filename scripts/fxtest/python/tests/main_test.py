@@ -6657,14 +6657,38 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
 
     @parameterized.expand(
         [
-            ("active_gce_target_binds_loopback", "session-gce-vm", True),
-            ("non_gce_emulator_uses_default_bind", "fuchsia-emulator", False),
+            (
+                "active_gce_instance_name_binds_loopback_and_addr",
+                "session-gce-vm",
+                "GC-SESSION123",
+                True,
+                "127.0.0.1:41234",
+            ),
+            (
+                "active_gce_guest_nodename_with_serial_binds_loopback_and_addr",
+                "fuchsia-4201-0a80-0002",
+                "GC-SESSION123",
+                True,
+                "127.0.0.1:41234",
+            ),
+            (
+                "non_gce_emulator_uses_default_bind",
+                "fuchsia-emulator",
+                None,
+                False,
+                "fuchsia-emulator",
+            ),
         ]
     )
     async def test_plain_followup_run_detects_active_gce_target_for_loopback_serve(
-        self, _name: str, active_nodename: str, expect_loopback: bool
+        self,
+        _name: str,
+        active_nodename: str,
+        active_serial: str | None,
+        expect_loopback: bool,
+        expected_bound_target: str,
     ) -> None:
-        """Plain follow-up `fx test` without `--temporary-target-backend=gce` binds 127.0.0.1 only for GCE targets."""
+        """Plain follow-up `fx test` binds loopback serve and tunnel address only for GCE targets."""
         seen_commands: list[tuple[str, ...]] = []
         with tempfile.TemporaryDirectory(prefix="gce-shared-") as state_home:
             gce_dir = os.path.join(
@@ -6681,6 +6705,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                         "instance_name": "session-gce-vm",
                         "pid": os.getpid(),
                         "ssh_port": 41234,
+                        "serial_number": "GC-SESSION123",
                     },
                     f,
                 )
@@ -6695,19 +6720,14 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                     if abort_signal is not None:
                         await abort_signal.wait()
                 if "target" in str_args and "list" in str_args:
-                    return self._make_cmd_out(
-                        stdout=json.dumps(
-                            [
-                                {
-                                    "nodename": active_nodename,
-                                    "rcs_state": "Y",
-                                    "addresses": [
-                                        {"ip": "127.0.0.1", "ssh_port": 41234}
-                                    ],
-                                }
-                            ]
-                        )
-                    )
+                    entry: dict[str, typing.Any] = {
+                        "nodename": active_nodename,
+                        "rcs_state": "Y",
+                        "addresses": [{"ip": "127.0.0.1", "ssh_port": 41234}],
+                    }
+                    if active_serial is not None:
+                        entry["serial"] = active_serial
+                    return self._make_cmd_out(stdout=json.dumps([entry]))
                 return self._make_cmd_out()
 
             self._mock_has_active_device(True)
@@ -6733,6 +6753,10 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ret, 0)
         serve_cmds = [cmd for cmd in seen_commands if "serve" in cmd]
         self.assertEqual(len(serve_cmds), 1)
+        self.assertIn("-t", serve_cmds[0])
+        self.assertEqual(
+            serve_cmds[0][serve_cmds[0].index("-t") + 1], expected_bound_target
+        )
         if expect_loopback:
             self.assertIn("--address", serve_cmds[0])
             self.assertEqual(

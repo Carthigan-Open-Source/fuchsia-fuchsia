@@ -633,6 +633,24 @@ def matches_gce_instance(target: str, instance: GceInstanceMetadata) -> bool:
     return False
 
 
+def _device_has_loopback_port(
+    device: Mapping[str, typing.Any], ssh_port: int
+) -> bool:
+    """Return True if an `ffx target list` JSON entry advertises `127.0.0.1:<ssh_port>`."""
+    addresses = device.get("addresses")
+    if not isinstance(addresses, list):
+        return False
+    for addr in addresses:
+        if not isinstance(addr, Mapping):
+            continue
+        if (
+            addr.get("ip") == LOOPBACK_SERVE_ADDRESS
+            and addr.get("ssh_port") == ssh_port
+        ):
+            return True
+    return False
+
+
 def _device_matches_gce_instance(
     device: Mapping[str, typing.Any], instance: GceInstanceMetadata
 ) -> bool:
@@ -647,17 +665,45 @@ def _device_matches_gce_instance(
         and serial.strip() == instance.serial_number
     ):
         return True
-    addresses = device.get("addresses")
-    if isinstance(addresses, list):
-        for addr in addresses:
-            if not isinstance(addr, Mapping):
-                continue
-            if (
-                addr.get("ip") == LOOPBACK_SERVE_ADDRESS
-                and addr.get("ssh_port") == instance.ssh_port
+    return _device_has_loopback_port(device, instance.ssh_port)
+
+
+def resolve_active_device_target(
+    exec_env: environment.ExecutionEnvironment,
+    device: Mapping[str, typing.Any],
+) -> str | None:
+    """Return the `FUCHSIA_NODENAME` specifier to bind for a single active device.
+
+    For active GCE targets (whose host-side instance name in `gce.instance_dir`
+    differs from the guest's MAC-derived runtime nodename), bind the local SSH
+    tunnel `127.0.0.1:<ssh_port>` address so session reuse matches the direct
+    address bound by `ffx gce start` and avoids repeated discovery. Non-GCE
+    devices keep their advertised `nodename`.
+    """
+    raw_nodename = device.get("nodename")
+    nodename = (
+        raw_nodename.strip()
+        if isinstance(raw_nodename, str) and raw_nodename.strip()
+        else None
+    )
+    raw_serial = device.get("serial")
+    serial = (
+        raw_serial.strip()
+        if isinstance(raw_serial, str) and raw_serial.strip()
+        else None
+    )
+
+    for instance_dir in find_gce_instance_dirs(exec_env):
+        for inst in read_active_gce_instances(instance_dir):
+            identity_matches = nodename == inst.instance_name or (
+                inst.serial_number is not None and serial == inst.serial_number
+            )
+            if identity_matches and _device_has_loopback_port(
+                device, inst.ssh_port
             ):
-                return True
-    return False
+                return f"{LOOPBACK_SERVE_ADDRESS}:{inst.ssh_port}"
+
+    return nodename
 
 
 def _ffx_shared_data_dir() -> str | None:

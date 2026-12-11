@@ -304,35 +304,46 @@ pub trait TargetResolver {
                 .await?;
             if resolution.expected_query.is_none() {
                 let desc = resolution.discovered.as_ref().map(discovery::Description::from);
-                resolution.expected_query = expected_query_for_match(
+                let (expected_query, expected_serial) = expected_identity_for_match(
                     target_spec,
                     desc.as_ref().and_then(|d| d.nodename.as_deref()),
                     desc.as_ref().and_then(|d| d.serial.as_deref()),
                 );
+                resolution.expected_query = expected_query;
+                resolution.expected_serial = expected_serial;
             }
             Ok(resolution)
         }
     }
 }
 
-// Narrows an unannotated `NodenameOrId(s)` query to `Id(s)` when the resolved target matched `s`
-// by serial number rather than nodename, so `identity_matches` treats an absent system serial as
-// consistent instead of rejecting the target's different nodename.
-fn expected_query_for_match(
+// Computes the expected identity for a resolved target:
+// - Narrows an unannotated `NodenameOrId(s)` query to `Id(s)` when the resolved target matched `s`
+//   by serial number rather than nodename, so `identity_matches` treats an absent system serial as
+//   consistent instead of rejecting the target's different nodename.
+// - Retains an authoritative `serial` from the discovered/cached target when a `NodenameOrId(s)`
+//   query matched `nodename`, so `identity_matches` accepts targets whose host-side advertised name
+//   differs from the guest's runtime nodename (such as GCE instances) provided their serial matches.
+fn expected_identity_for_match(
     query: &TargetInfoQuery,
     nodename: Option<&str>,
     serial: Option<&str>,
-) -> Option<TargetInfoQuery> {
+) -> (Option<TargetInfoQuery>, Option<String>) {
     match query {
-        TargetInfoQuery::Id(_) => Some(query.clone()),
+        TargetInfoQuery::Id(_) => (Some(query.clone()), None),
         TargetInfoQuery::NodenameOrId(s) => {
             if nodename != Some(s.as_str()) && serial == Some(s.as_str()) {
-                Some(TargetInfoQuery::Id(s.clone()))
+                (Some(TargetInfoQuery::Id(s.clone())), None)
             } else {
-                Some(query.clone())
+                let expected_serial = (nodename == Some(s.as_str()))
+                    .then_some(serial)
+                    .flatten()
+                    .filter(|sn| !sn.is_empty() && *sn != DEFAULT_SERIAL_NUMBER)
+                    .map(str::to_owned);
+                (Some(query.clone()), expected_serial)
             }
         }
-        _ => None,
+        _ => (None, None),
     }
 }
 
@@ -346,11 +357,13 @@ fn match_target_infos_to_resolutions(
         .filter(|ti| ti.match_query(target_spec))
         .filter_map(|ti| {
             let mut res = ResolutionTarget::from_target_info(&ti).map(Resolution::from_target)?;
-            res.expected_query = expected_query_for_match(
+            let (expected_query, expected_serial) = expected_identity_for_match(
                 target_spec,
                 ti.nodename.as_deref(),
                 ti.serial_number.as_deref(),
             );
+            res.expected_query = expected_query;
+            res.expected_serial = expected_serial;
             Some(res)
         })
         .collect()
@@ -1015,13 +1028,29 @@ const DEFAULT_SERIAL_NUMBER: &str = "fuchsia-default-serial-number";
 // Returns whether `identify` is consistent with the target that `query` asked for. A target that
 // does not report what the query asks about (e.g. one booted without a serial number) cannot
 // contradict the query, so it is consistent with it.
-fn identity_matches(query: &TargetInfoQuery, identify: &IdentifyHostResponse) -> bool {
+//
+// When a symbolic name query (`NodenameOrId`) resolved via a target that also carried an
+// authoritative serial number (`expected_serial`), a matching reported serial confirms the
+// target's identity even when its runtime nodename differs from the host-side advertised name
+// (for example, a GCE VM whose advertised instance name differs from its MAC-derived nodename).
+fn identity_matches(
+    query: &TargetInfoQuery,
+    expected_serial: Option<&str>,
+    identify: &IdentifyHostResponse,
+) -> bool {
     let nodename = identify.nodename.clone().filter(|n| !n.is_empty() && n != DEFAULT_NODENAME);
     let serial =
         identify.serial_number.clone().filter(|s| !s.is_empty() && s != DEFAULT_SERIAL_NUMBER);
     match query {
         TargetInfoQuery::Id(_) if serial.is_none() => true,
         _ if nodename.is_none() && serial.is_none() => true,
+        TargetInfoQuery::NodenameOrId(_)
+            if expected_serial
+                .filter(|s| !s.is_empty() && *s != DEFAULT_SERIAL_NUMBER)
+                .is_some_and(|expected| serial.as_deref() == Some(expected)) =>
+        {
+            true
+        }
         _ => query.match_description(&discovery::Description {
             nodename,
             serial,
@@ -1045,6 +1074,10 @@ pub struct Resolution {
     // verify the connected target's IdentifyHost identity. `None` for direct-address and
     // wildcard (`First`) queries.
     expected_query: Option<TargetInfoQuery>,
+    // Authoritative serial number carried by the discovered/cached target when a symbolic name
+    // query matched its advertised `node_name`. Used by `verify_identity` when the host-side
+    // advertised name differs from the guest's runtime nodename (such as GCE instances).
+    expected_serial: Option<String>,
     connection: Mutex<ConnectionState>,
     identify_host_response: Mutex<Option<IdentifyHostResponse>>,
 }
@@ -1066,6 +1099,7 @@ impl Resolution {
             discovered: None,
             from_cache: AtomicBool::new(false),
             expected_query: None,
+            expected_serial: None,
             connection: Mutex::new(ConnectionState::Uninitialized),
             identify_host_response: Mutex::new(None),
         }
@@ -1314,7 +1348,7 @@ impl Resolution {
                 .into());
             }
         };
-        if !identity_matches(query, &identify) {
+        if !identity_matches(query, self.expected_serial.as_deref(), &identify) {
             return Err(crate::error::TargetResolutionError::IdentityMismatch {
                 expected_query: query.to_string(),
                 target_spec,
@@ -2492,24 +2526,133 @@ pub(crate) mod test {
         };
         let defaults = identify(Some(DEFAULT_NODENAME), Some(DEFAULT_SERIAL_NUMBER));
         let empty = identify(Some(""), Some(""));
-        for (query, identify, want) in [
-            ("id:SER123", identify(Some("my-node"), Some("SER123")), true),
-            ("id:SER123", identify(Some("my-node"), Some("SER999")), false),
-            ("id:SER123", identify(Some("my-node"), None), true),
-            ("id:SER123", identify(Some("my-node"), Some("")), true),
-            ("id:SER123", defaults.clone(), true),
-            ("my-node", identify(Some("my-node"), Some("SER123")), true),
-            ("my-node", identify(Some("other-node"), None), false),
-            ("my-node", identify(None, Some("SER123")), false),
+        for (query, expected_serial, identify, want) in [
+            ("id:SER123", None, identify(Some("my-node"), Some("SER123")), true),
+            ("id:SER123", None, identify(Some("my-node"), Some("SER999")), false),
+            ("id:SER123", None, identify(Some("my-node"), None), true),
+            ("id:SER123", None, identify(Some("my-node"), Some("")), true),
+            ("id:SER123", None, defaults.clone(), true),
+            // Explicit `id:` queries ignore `expected_serial` and check only the queried ID.
+            ("id:SER123", Some("SER999"), identify(Some("my-node"), Some("SER999")), false),
+            ("my-node", None, identify(Some("my-node"), Some("SER123")), true),
+            ("my-node", None, identify(Some("other-node"), None), false),
+            ("my-node", None, identify(None, Some("SER123")), false),
             // A query without the `id:` prefix may also name a serial number.
-            ("SER123", identify(Some("my-node"), Some("SER123")), true),
-            ("my-node", identify(None, None), true),
-            ("my-node", defaults, true),
-            ("my-node", empty, true),
+            ("SER123", None, identify(Some("my-node"), Some("SER123")), true),
+            ("my-node", None, identify(None, None), true),
+            ("my-node", None, defaults.clone(), true),
+            ("my-node", None, empty.clone(), true),
+            // A symbolic name resolved via a handle with an authoritative serial (such as a GCE
+            // instance whose advertised name differs from the guest's MAC-derived nodename)
+            // matches when the reported serial agrees, and rejects mismatched or missing serials.
+            (
+                "gce-vm-1",
+                Some("GC-12345"),
+                identify(Some("fuchsia-4201-0a80-0002"), Some("GC-12345")),
+                true,
+            ),
+            ("gce-vm-1", Some("GC-12345"), identify(None, Some("GC-12345")), true),
+            (
+                "gce-vm-1",
+                Some("GC-12345"),
+                identify(Some("fuchsia-4201-0a80-0002"), Some("GC-99999")),
+                false,
+            ),
+            ("gce-vm-1", Some("GC-12345"), identify(Some("fuchsia-4201-0a80-0002"), None), false),
+            (
+                "gce-vm-1",
+                Some("GC-12345"),
+                identify(Some("fuchsia-4201-0a80-0002"), Some("")),
+                false,
+            ),
+            (
+                "gce-vm-1",
+                Some("GC-12345"),
+                identify(Some("fuchsia-4201-0a80-0002"), Some(DEFAULT_SERIAL_NUMBER)),
+                false,
+            ),
+            // Without an expected serial, a mismatched nodename is still rejected.
+            ("gce-vm-1", None, identify(Some("fuchsia-4201-0a80-0002"), Some("GC-12345")), false),
+            // Empty or default expected serials are not authoritative.
+            ("gce-vm-1", Some(""), identify(Some("other-node"), Some("")), false),
+            (
+                "gce-vm-1",
+                Some(DEFAULT_SERIAL_NUMBER),
+                identify(Some("other-node"), Some(DEFAULT_SERIAL_NUMBER)),
+                false,
+            ),
+            // When the reported nodename already matches the query (for example, a restarted
+            // emulator reusing its nodename with a new or omitted serial), fall through to
+            // `query.match_description` and accept it.
+            ("my-node", Some("SER123"), identify(Some("my-node"), Some("SER999")), true),
+            ("my-node", Some("SER123"), identify(Some("my-node"), None), true),
+            ("my-node", Some("SER123"), identify(Some("my-node"), Some("")), true),
+            (
+                "my-node",
+                Some("SER123"),
+                identify(Some("my-node"), Some(DEFAULT_SERIAL_NUMBER)),
+                true,
+            ),
         ] {
-            let matches = identity_matches(&TargetInfoQuery::try_from(query).unwrap(), &identify);
-            assert_eq!(matches, want, "query {query:?}, target reports {identify:?}");
+            let matches = identity_matches(
+                &TargetInfoQuery::try_from(query).unwrap(),
+                expected_serial,
+                &identify,
+            );
+            assert_eq!(
+                matches, want,
+                "query {query:?}, expected_serial {expected_serial:?}, target reports {identify:?}"
+            );
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_get_connection_accepts_discovered_serial_when_nodename_differs() {
+        let env = ffx_config::test_init().unwrap();
+        let (mut resolution, counts) = fake_rcs_resolution(
+            Some("gce-vm-1"),
+            fake_identity("fuchsia-4201-0a80-0002", "GC-12345"),
+        );
+        resolution.expected_serial = Some("GC-12345".into());
+
+        let conn = resolution.get_connection(&env.context).await.unwrap();
+        assert!(resolution.is_usable().await);
+        let identity = resolution.identify(&env.context).await.unwrap();
+        assert_eq!(identity.nodename.as_deref(), Some("fuchsia-4201-0a80-0002"));
+        assert_eq!(identity.serial_number.as_deref(), Some("GC-12345"));
+        assert_eq!(counts.identify_calls(), 1);
+        let rcs = conn.rcs_proxy_fdomain().await.unwrap();
+        assert!(rcs.into_channel().is_ok());
+        assert_eq!(counts.opens(), 1);
+    }
+
+    #[fuchsia::test]
+    async fn test_get_connection_rejects_mismatched_serial_when_nodename_differs() {
+        let env = ffx_config::test_init().unwrap();
+        let (mut resolution, _) = fake_rcs_resolution(
+            Some("gce-vm-1"),
+            fake_identity("fuchsia-4201-0a80-0002", "GC-WRONG"),
+        );
+        resolution.expected_serial = Some("GC-12345".into());
+
+        let err = resolution.get_connection(&env.context).await.unwrap_err();
+        match &err {
+            crate::FfxTargetCrateError::Resolution(
+                crate::error::TargetResolutionError::IdentityMismatch {
+                    expected_query,
+                    target_spec,
+                    actual_nodename,
+                    actual_serial,
+                },
+            ) => {
+                assert_eq!(expected_query, "gce-vm-1");
+                assert_eq!(target_spec, "mock_target");
+                assert_eq!(actual_nodename.as_deref(), Some("fuchsia-4201-0a80-0002"));
+                assert_eq!(actual_serial.as_deref(), Some("GC-WRONG"));
+            }
+            other => panic!("expected IdentityMismatch, got {other:?}"),
+        }
+        assert!(!resolution.is_usable().await);
     }
 
     #[fuchsia::test]
@@ -2718,35 +2861,65 @@ pub(crate) mod test {
     async fn test_only_symbolic_queries_expect_an_identity() {
         let env = ffx_config::test_init().unwrap();
         let (sa, addr_spec) = get_addr_and_spec();
-        for (query, want) in [
-            (TargetInfoQuery::Id("SER123".into()), Some(TargetInfoQuery::Id("SER123".into()))),
+        for (query, handle_serial, want_query, want_serial) in [
+            (
+                TargetInfoQuery::Id("SER123".into()),
+                Some("SER123"),
+                Some(TargetInfoQuery::Id("SER123".into())),
+                None,
+            ),
             (
                 TargetInfoQuery::NodenameOrId("foo".into()),
+                Some("SER123"),
                 Some(TargetInfoQuery::NodenameOrId("foo".into())),
+                Some("SER123".to_string()),
+            ),
+            // Serial-less or non-authoritative handles keep `expected_serial` unset.
+            (
+                TargetInfoQuery::NodenameOrId("foo".into()),
+                None,
+                Some(TargetInfoQuery::NodenameOrId("foo".into())),
+                None,
+            ),
+            (
+                TargetInfoQuery::NodenameOrId("foo".into()),
+                Some(""),
+                Some(TargetInfoQuery::NodenameOrId("foo".into())),
+                None,
+            ),
+            (
+                TargetInfoQuery::NodenameOrId("foo".into()),
+                Some(DEFAULT_SERIAL_NUMBER),
+                Some(TargetInfoQuery::NodenameOrId("foo".into())),
+                None,
             ),
             // An unannotated serial query narrows to `Id(...)` so missing system serials match.
             (
                 TargetInfoQuery::NodenameOrId("SER123".into()),
+                Some("SER123"),
                 Some(TargetInfoQuery::Id("SER123".into())),
+                None,
             ),
-            (TargetInfoQuery::First, None),
-            (addr_spec, None),
+            (TargetInfoQuery::First, Some("SER123"), None, None),
+            (addr_spec, Some("SER123"), None, None),
         ] {
             let mut resolver = MockTargetResolver::new();
             resolver.expect_try_resolve_manual_target().returning(|_, _| Ok(None));
+            let serial = handle_serial.map(str::to_owned);
             resolver.expect_discovered_targets().returning(move |_| {
                 Ok(vec![TargetHandle {
                     node_name: Some("foo".into()),
                     state: discovery::TargetState::Product {
                         addrs: vec![sa.into()],
-                        serial: Some("SER123".into()),
+                        serial: serial.clone(),
                     },
                     manual: false,
                 }])
             });
             let resolution =
                 resolver.resolve_target_address(&query, false, &env.context, None).await.unwrap();
-            assert_eq!(resolution.expected_query, want, "{query:?}");
+            assert_eq!(resolution.expected_query, want_query, "{query:?} ({handle_serial:?})");
+            assert_eq!(resolution.expected_serial, want_serial, "{query:?} ({handle_serial:?})");
         }
     }
     #[fuchsia::test]
@@ -2765,6 +2938,18 @@ pub(crate) mod test {
         );
         assert_eq!(resolutions.len(), 1);
         assert_eq!(resolutions[0].expected_query, Some(TargetInfoQuery::Id("SER123".into())));
+        assert_eq!(resolutions[0].expected_serial, None);
+        // Matching by nodename preserves the target's authoritative serial number.
+        let resolutions = match_target_infos_to_resolutions(
+            vec![target.clone()],
+            &TargetInfoQuery::NodenameOrId("foo".into()),
+        );
+        assert_eq!(resolutions.len(), 1);
+        assert_eq!(
+            resolutions[0].expected_query,
+            Some(TargetInfoQuery::NodenameOrId("foo".into()))
+        );
+        assert_eq!(resolutions[0].expected_serial.as_deref(), Some("SER123"));
         // Targets whose nodename also matches keep `NodenameOrId`.
         let same_name = TargetInfo { nodename: Some("SER123".into()), ..target };
         let resolutions = match_target_infos_to_resolutions(
@@ -2775,6 +2960,7 @@ pub(crate) mod test {
             resolutions[0].expected_query,
             Some(TargetInfoQuery::NodenameOrId("SER123".into()))
         );
+        assert_eq!(resolutions[0].expected_serial.as_deref(), Some("SER123"));
     }
 
     fn unreachable_error() -> crate::FfxTargetCrateError {

@@ -2970,13 +2970,17 @@ class AsyncMain:
         set FUCHSIA_NODENAME to target this device.
         """
         recorder = self._recorder
+        exec_env = self._exec_env
+        assert exec_env is not None
         active_devices = await self._get_active_devices()
         if len(active_devices) == 1:
-            nodename = active_devices[0].get("nodename")
-            if nodename:
-                _set_target_nodename(nodename)
+            target = gce.resolve_active_device_target(
+                exec_env, active_devices[0]
+            )
+            if target:
+                _set_target_nodename(target)
                 recorder.emit_info_message(
-                    f"Found exactly one active device: {nodename}. "
+                    f"Found exactly one active device: {target}. "
                     "Setting FUCHSIA_NODENAME to target this device."
                 )
 
