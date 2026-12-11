@@ -161,7 +161,45 @@ bool HasExecutableLoadMapping(std::span<const zx_info_maps_t> maps, const zx_inf
       phdrs_buffer);
 }
 
-std::vector<debug_ipc::Module> FindModules(zxdump::Process& process) {
+std::optional<debug_ipc::Module> TryReadModule(zxdump::Process& elf_source,
+                                               const zx_info_maps_t& map,
+                                               std::span<const zx_info_maps_t> maps,
+                                               uint64_t page_size) {
+  // TODO(https://fxbug.dev/591014760): Remove the Ehdr precheck once DetectElf() handles elided
+  // (p_filesz == 0) segments without dereferencing an empty buffer.
+  if (elf_source.read_memory<zxdump::Elf::Ehdr>(map.base).is_error()) {
+    return std::nullopt;
+  }
+  auto phdrs = zxdump::DetectElf(elf_source, map);
+  if (phdrs.is_error() || phdrs->empty()) {
+    return std::nullopt;
+  }
+  if (!HasExecutableLoadMapping(maps, map, *phdrs, page_size)) {
+    return std::nullopt;
+  }
+  auto identity = zxdump::DetectElfIdentity(elf_source, map, *phdrs);
+  if (identity.is_error()) {
+    return std::nullopt;
+  }
+
+  debug_ipc::Module module;
+  module.base = map.base;
+  module.build_id = ReadBuildId(elf_source, *identity);
+  if (identity->soname.size > 0) {
+    auto soname = elf_source.read_memory<char, std::string_view>(identity->soname.vaddr,
+                                                                 identity->soname.size);
+    if (soname.is_ok() && !soname->empty()) {
+      module.name = std::string(**soname);
+    }
+  }
+  if (module.name.empty()) {
+    module.name = std::string(map.name, strnlen(map.name, sizeof(map.name)));
+  }
+  return module;
+}
+
+std::vector<debug_ipc::Module> FindModules(zxdump::Process& process,
+                                           SharedAspaceOwner shared_owner) {
   std::vector<debug_ipc::Module> modules;
   auto maps = process.get_info<ZX_INFO_PROCESS_MAPS>();
   if (maps.is_error()) {
@@ -170,42 +208,29 @@ std::vector<debug_ipc::Module> FindModules(zxdump::Process& process) {
 
   // Use DetectElf() + DetectElfIdentity() instead of zxdump::ElfSearch() so partially dumped
   // module mappings are still discovered.
+  const uint64_t page_size = process.dump_page_size();
   for (const zx_info_maps_t& map : *maps) {
     if (!zxdump::IsLikelyElfMapping(map)) {
       continue;
     }
-    // Precheck Ehdr readability before DetectElf() to avoid dereferencing an empty buffer on
-    // elided (p_filesz == 0) segments (https://fxbug.dev/591014760).
-    if (process.read_memory<zxdump::Elf::Ehdr>(map.base).is_error()) {
-      continue;
-    }
-    auto phdrs = zxdump::DetectElf(process, map);
-    if (phdrs.is_error() || phdrs->empty()) {
-      continue;
-    }
-    if (!HasExecutableLoadMapping(*maps, map, *phdrs, process.dump_page_size())) {
-      continue;
-    }
-    auto identity = zxdump::DetectElfIdentity(process, map, *phdrs);
-    if (identity.is_error()) {
-      continue;
-    }
-
-    debug_ipc::Module module;
-    module.base = map.base;
-    module.build_id = ReadBuildId(process, *identity);
-
-    if (identity->soname.size > 0) {
-      auto soname = process.read_memory<char, std::string_view>(identity->soname.vaddr,
-                                                                identity->soname.size);
-      if (soname.is_ok()) {
-        module.name = std::string(**soname);
+    zxdump::Process* owner = (shared_owner.process && map.base >= shared_owner.shared_base &&
+                              map.base < shared_owner.shared_end)
+                                 ? shared_owner.process
+                                 : nullptr;
+    // Try reading ELF metadata from the process first. For mappings inside the shared address
+    // space, fall back to the shared owner process when the child's copy was deduplicated or
+    // partially elided.
+    std::optional<debug_ipc::Module> module = TryReadModule(process, map, *maps, page_size);
+    if (owner && (!module || module->build_id.empty())) {
+      if (auto owner_module = TryReadModule(*owner, map, *maps, page_size)) {
+        if (!module || !owner_module->build_id.empty()) {
+          module = std::move(owner_module);
+        }
       }
     }
-    if (module.name.empty()) {
-      module.name = std::string(map.name, strnlen(map.name, sizeof(map.name)));
+    if (module) {
+      modules.push_back(std::move(*module));
     }
-    modules.push_back(std::move(module));
   }
   return modules;
 }
@@ -275,8 +300,12 @@ ErrOr<std::vector<debug_ipc::StackFrame>> UnwindFromDump(
 
 class DumpProcess::Impl {
  public:
-  // |process| must outlive this object.
-  explicit Impl(zxdump::Process& process) : process_(process), source_(process), memory_(source_) {}
+  // |process| and |shared_owner.process| (if non-null) must outlive this object.
+  explicit Impl(zxdump::Process& process, SharedAspaceOwner shared_owner = {})
+      : process_(process),
+        shared_owner_(shared_owner),
+        source_(process, shared_owner),
+        memory_(source_) {}
 
   uint64_t koid() const { return process_.koid(); }
   std::string name() { return ObjectName(process_); }
@@ -355,7 +384,7 @@ class DumpProcess::Impl {
 
   std::vector<debug_ipc::Module> GetModules() {
     if (!modules_) {
-      modules_ = FindModules(process_);
+      modules_ = FindModules(process_, shared_owner_);
     }
     return *modules_;
   }
@@ -468,6 +497,7 @@ class DumpProcess::Impl {
   }
 
   zxdump::Process& process_;
+  SharedAspaceOwner shared_owner_;
   ZxdumpProcessSource source_;
   ZxdumpMemory memory_;
   std::optional<std::vector<debug_ipc::Module>> modules_;
@@ -505,7 +535,10 @@ class Dump::Impl {
   // TaskHolder is held by pointer: its move operations need the private JobTree definition.
   explicit Impl(std::unique_ptr<zxdump::TaskHolder> holder) : holder_(std::move(holder)) {
     CollectProcesses(holder_->root_job());
+    std::vector<zxdump::Process*> all_processes;
+    all_processes.reserve(processes_.size());
     for (auto& [koid, process] : processes_) {
+      all_processes.push_back(process);
       if (arch_ == debug::Arch::kUnknown) {
         arch_ = ArchFromMachine(process->dump_machine());
       }
@@ -513,6 +546,7 @@ class Dump::Impl {
         page_size_ = process->dump_page_size();
       }
     }
+    shared_owner_ = FindSharedAspaceOwner(all_processes);
     if (uint64_t system_page_size = holder_->system_get_page_size(); system_page_size > 0) {
       page_size_ = system_page_size;
     }
@@ -539,8 +573,12 @@ class Dump::Impl {
     if (process == processes_.end()) {
       return nullptr;
     }
+    SharedAspaceOwner shared_owner;
+    if (IsSharedAspaceChild(*process->second, shared_owner_)) {
+      shared_owner = shared_owner_;
+    }
     auto dump_process = std::unique_ptr<DumpProcess>(
-        new DumpProcess(std::make_unique<DumpProcess::Impl>(*process->second)));
+        new DumpProcess(std::make_unique<DumpProcess::Impl>(*process->second, shared_owner)));
     auto inserted = dump_processes_.emplace(koid, std::move(dump_process));
     return inserted.first->second.get();
   }
@@ -589,6 +627,7 @@ class Dump::Impl {
   // Raw pointers into |holder_|, which owns the processes.
   std::map<uint64_t, zxdump::Process*> processes_;
   std::vector<uint64_t> process_order_;
+  SharedAspaceOwner shared_owner_;
   std::map<uint64_t, std::unique_ptr<DumpProcess>> dump_processes_;
 };
 

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -177,8 +178,7 @@ TEST(ZxdumpMemory, ZxdumpProcessSource) {
 
   ScopedTempFile temp;
   ASSERT_TRUE(files::WriteFile(temp.name(), core));
-  fbl::unique_fd fd(
-      open(temp.name().c_str(), O_RDONLY | O_CLOEXEC));  // NOLINT(bugprone-signed-bitwise)
+  fbl::unique_fd fd(open(temp.name().c_str(), O_RDONLY | O_CLOEXEC));
   ASSERT_TRUE(fd);
 
   zxdump::TaskHolder holder;
@@ -324,6 +324,178 @@ TEST(ZxdumpMemory, ReadBytes) {
   EXPECT_TRUE(memory.ReadBytes(0x5000, 1, buffer.data()).has_err());
   // Zero size.
   EXPECT_TRUE(memory.ReadBytes(0x5000, 0, buffer.data()).ok());
+}
+
+struct CoreSegment {
+  uint64_t vaddr = 0;
+  uint64_t memsz = 0;
+  std::string data;
+};
+
+// Builds a minimal aarch64 ELF core file with ZX_INFO_HANDLE_BASIC, ZX_INFO_PROCESS_MAPS, and the
+// given PT_LOAD segments, inserts it into |holder|, and returns the inserted process.
+zxdump::Process* InsertFakeCore(zxdump::TaskHolder& holder, uint64_t koid,
+                                std::span<const zx_info_maps_t> maps,
+                                std::span<const CoreSegment> segments) {
+  using Ehdr = elfldltl::Elf64<>::Ehdr;
+  using Phdr = elfldltl::Elf64<>::Phdr;
+
+  zx_info_handle_basic_t basic = {};
+  basic.koid = koid;
+  basic.type = ZX_OBJ_TYPE_PROCESS;
+
+  const std::string notes =
+      MakeNote("ZirconProcessInfo", ZX_INFO_HANDLE_BASIC, Bytes(basic)) +
+      MakeNote("ZirconProcessInfo", ZX_INFO_PROCESS_MAPS,
+               std::string_view(reinterpret_cast<const char*>(maps.data()), maps.size_bytes()));
+
+  const size_t phnum = 1 + segments.size();
+  Ehdr ehdr = {};  // NOLINT(bugprone-invalid-enum-default-initialization)
+  ehdr.magic = Ehdr::kMagic;
+  ehdr.elfclass = elfldltl::ElfClass::k64;
+  ehdr.elfdata = elfldltl::ElfData::k2Lsb;
+  ehdr.ident_version = elfldltl::ElfVersion::kCurrent;
+  ehdr.type = elfldltl::ElfType::kCore;
+  ehdr.machine = elfldltl::ElfMachine::kAarch64;
+  ehdr.version = elfldltl::ElfVersion::kCurrent;
+  ehdr.phoff = sizeof(Ehdr);
+  ehdr.ehsize = sizeof(Ehdr);
+  ehdr.phentsize = sizeof(Phdr);
+  ehdr.phnum = static_cast<uint16_t>(phnum);
+
+  std::string core = Bytes(ehdr) + std::string(phnum * sizeof(Phdr), '\0');
+  std::vector<Phdr> phdrs(phnum);
+  phdrs[0].type = elfldltl::ElfPhdrType::kNote;
+  phdrs[0].offset = core.size();
+  phdrs[0].filesz = notes.size();
+  phdrs[0].align = 4;
+  core += notes;
+  core.resize((core.size() + 0xfff) & ~size_t{0xfff}, '\0');
+
+  for (size_t i = 0; i < segments.size(); ++i) {
+    const CoreSegment& seg = segments[i];
+    Phdr& phdr = phdrs[1 + i];
+    phdr.type = elfldltl::ElfPhdrType::kLoad;
+    phdr.flags = Phdr::kRead | Phdr::kWrite;
+    phdr.offset = seg.data.empty() ? 0 : core.size();
+    phdr.vaddr = seg.vaddr;
+    phdr.filesz = seg.data.size();
+    phdr.memsz = seg.memsz;
+    phdr.align = 0x1000;
+    core += seg.data;
+    core.resize((core.size() + 0xfff) & ~size_t{0xfff}, '\0');
+  }
+  memcpy(core.data() + sizeof(Ehdr), phdrs.data(), phdrs.size() * sizeof(Phdr));
+
+  ScopedTempFile temp;
+  EXPECT_TRUE(files::WriteFile(temp.name(), core));
+  fbl::unique_fd fd(open(temp.name().c_str(), O_RDONLY | O_CLOEXEC));
+  EXPECT_TRUE(fd);
+
+  auto inserted = holder.Insert(std::move(fd));
+  EXPECT_TRUE(inserted.is_ok());
+  auto found = holder.root_job().find(koid);
+  EXPECT_TRUE(found.is_ok());
+  if (found.is_error()) {
+    return nullptr;
+  }
+  return &static_cast<zxdump::Process&>(found->get());
+}
+
+TEST(ZxdumpMemory, SharedAspaceFallbackReadsFromOwner) {
+  constexpr uint64_t kUserBase = 0x10000;
+  constexpr uint64_t kUserSize = 0x70000;
+  constexpr uint64_t kSharedBase = 0x80000;
+  constexpr uint64_t kSharedSize = 0x40000;
+  constexpr uint64_t kSharedMapping = 0x90000;
+  constexpr uint64_t kPrivateMapping = 0x20000;
+
+  // Owner process (e.g. starnix_kernel): single ASPACE at kSharedBase with dumped shared bytes.
+  zx_info_maps_t owner_maps[2] = {};
+  owner_maps[0].base = kSharedBase;
+  owner_maps[0].size = kSharedSize;
+  owner_maps[0].depth = 0;
+  owner_maps[0].type = ZX_INFO_MAPS_TYPE_ASPACE;
+
+  owner_maps[1].base = kSharedMapping;
+  owner_maps[1].size = 0x2000;
+  owner_maps[1].depth = 2;
+  owner_maps[1].type = ZX_INFO_MAPS_TYPE_MAPPING;
+  owner_maps[1].u.mapping.mmu_flags = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE;
+  owner_maps[1].u.mapping.vmo_koid = 42;
+  owner_maps[1].u.mapping.vmo_offset = 0;
+  std::string shared_bytes(0x1000, 'S');
+  CoreSegment owner_segs[] = {
+      {.vaddr = kSharedMapping, .memsz = 0x2000, .data = shared_bytes},
+  };
+
+  // Child process: two ASPACEs (private + shared). Private mapping has its own bytes; shared
+  // mapping is deduplicated (p_filesz == 0).
+  zx_info_maps_t child_maps[4] = {};
+  child_maps[0].base = kUserBase;
+  child_maps[0].size = kUserSize;
+  child_maps[0].depth = 0;
+  child_maps[0].type = ZX_INFO_MAPS_TYPE_ASPACE;
+
+  child_maps[1].base = kPrivateMapping;
+  child_maps[1].size = 0x1000;
+  child_maps[1].depth = 2;
+  child_maps[1].type = ZX_INFO_MAPS_TYPE_MAPPING;
+  child_maps[1].u.mapping.mmu_flags = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE;
+  child_maps[1].u.mapping.vmo_koid = 10;
+  child_maps[1].u.mapping.vmo_offset = 0;
+
+  child_maps[2].base = kSharedBase;
+  child_maps[2].size = kSharedSize;
+  child_maps[2].depth = 0;
+  child_maps[2].type = ZX_INFO_MAPS_TYPE_ASPACE;
+
+  child_maps[3].base = kSharedMapping;
+  child_maps[3].size = 0x2000;
+  child_maps[3].depth = 2;
+  child_maps[3].type = ZX_INFO_MAPS_TYPE_MAPPING;
+  child_maps[3].u.mapping.mmu_flags = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE;
+  child_maps[3].u.mapping.vmo_koid = 42;
+  child_maps[3].u.mapping.vmo_offset = 0;
+  std::string private_bytes(0x1000, 'P');
+  CoreSegment child_segs[] = {
+      {.vaddr = kPrivateMapping, .memsz = 0x1000, .data = private_bytes},
+      {.vaddr = kSharedMapping, .memsz = 0x2000, .data = {}},
+  };
+
+  zxdump::TaskHolder holder;
+  zxdump::Process* owner = InsertFakeCore(holder, 6001, owner_maps, owner_segs);
+  zxdump::Process* child = InsertFakeCore(holder, 6002, child_maps, child_segs);
+  ASSERT_TRUE(owner && child);
+
+  // Without any two-ASPACE children, FindSharedAspaceOwner returns null.
+  zxdump::Process* only_owner[] = {owner};
+  EXPECT_EQ(FindSharedAspaceOwner(only_owner).process, nullptr);
+
+  zxdump::Process* all_procs[] = {child, owner};
+  SharedAspaceOwner found = FindSharedAspaceOwner(all_procs);
+  ASSERT_EQ(found.process, owner);
+  EXPECT_EQ(found.shared_base, kSharedBase);
+  EXPECT_EQ(found.shared_end, kSharedBase + kSharedSize);
+  EXPECT_FALSE(IsSharedAspaceChild(*owner, found));
+  EXPECT_TRUE(IsSharedAspaceChild(*child, found));
+
+  ZxdumpProcessSource child_source(*child, found);
+  ZxdumpMemory child_mem(child_source);
+
+  // Private mapping reads from the child itself.
+  auto priv_blocks = child_mem.ReadMemoryBlocks(kPrivateMapping, 0x1000);
+  ASSERT_EQ(1u, priv_blocks.size());
+  ExpectBlock(priv_blocks[0], kPrivateMapping, 0x1000, true);
+  EXPECT_EQ(std::string(priv_blocks[0].data.begin(), priv_blocks[0].data.end()), private_bytes);
+
+  // Deduplicated shared mapping falls back to the owner at the same virtual address, preserving
+  // the elided tail as invalid.
+  auto shared_blocks = child_mem.ReadMemoryBlocks(kSharedMapping, 0x2000);
+  ASSERT_EQ(2u, shared_blocks.size());
+  ExpectBlock(shared_blocks[0], kSharedMapping, 0x1000, true);
+  ExpectBlock(shared_blocks[1], kSharedMapping + 0x1000, 0x1000, false);
+  EXPECT_EQ(std::string(shared_blocks[0].data.begin(), shared_blocks[0].data.end()), shared_bytes);
 }
 
 }  // namespace
