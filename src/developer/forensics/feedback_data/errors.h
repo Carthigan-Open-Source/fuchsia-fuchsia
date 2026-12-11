@@ -38,8 +38,6 @@ inline std::string ToReason(const Error error) {
     case Error::kNotAvailableInProduct:
       return "not available in product";
     case Error::kCustom:
-      // TODO(https://fxbug.dev/540147629): Update to a duration-neutral message once previous boot
-      // log expiry is configurable.
       return "became irrelevant after 24 hrs of uptime";
     case Error::kDefault:
       FX_LOGS(FATAL) << "Error::kDefault does not have a reason";

@@ -143,7 +143,7 @@ int main() {
                             feedback_config->spontaneous_reboot_reason, kBuildCompilationModePath);
 
   if (component.IsFirstInstance()) {
-    if (UsesMultiPreviousBootLogs()) {
+    if (UsesMultiPreviousBootLogs(feedback_config->persisted_logs_config.max_previous_boots)) {
       PrepareMultiPreviousBootLogs(
           reboot_log.GetFinalShutdownInfo().Uptime(), startup_annotations,
           snapshot_config->default_annotations, snapshot_exclusion_config->excluded_annotations,
@@ -153,7 +153,7 @@ int main() {
               .previous_utc_boot_difference = feedback_data::kPreviousUtcBootDifferencePath,
           });
     } else {
-      PrepareSinglePreviousBootLogs(cobalt.get(), feedback_config->persisted_logs_total_size,
+      PrepareSinglePreviousBootLogs(cobalt.get(), feedback_config->persisted_logs_config.total_size,
                                     SingleBootStartupPaths{
                                         .current_logs_dir = kCurrentLogsDir,
                                         .previous_logs_dir = kPreviousLogsDir,
@@ -198,9 +198,7 @@ int main() {
               .snapshot_config = *snapshot_config,
               .snapshot_exclusion_config = *snapshot_exclusion_config,
               .limit_inspect_data = feedback_config->build_type_config.enable_limit_inspect_data,
-              .persisted_logs_config = PersistedLogsConfig{
-                  .max_previous_boot_age_uptime = kMaxPreviousBootAgeUptime,
-              },
+              .persisted_logs_config = feedback_config->persisted_logs_config,
               .root_job = GetRootJobForInspect(),
           }});
 

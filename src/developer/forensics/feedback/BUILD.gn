@@ -214,7 +214,6 @@ if (is_fuchsia) {
     public_deps = [
       ":constants",
       "//zircon/system/ulib/inspect",
-      "//zircon/system/ulib/zx",
     ]
   }
 }

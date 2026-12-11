@@ -19,9 +19,20 @@ const FEEDBACK_CONFIG_DIRECTORY: &str = "feedback-config";
 // Filename of FeedbackInternalConfig file within feedback domain config.
 const FEEDBACK_CONFIG_FILENAME: &str = "feedback_config.json";
 
+// LINT.IfChange
+// The boot ID timeline holds up to 10 entries including the current boot, so at most 9 previous
+// boots can appear in system.boot-id.timeline.
+const MAX_PREVIOUS_BOOTS: u8 = 9;
+
+// Feedback persists logs in 64 KiB files, so at least 128 KiB (two files) is needed to keep
+// previous boot logs alongside the current boot. Applied to both single-boot and multi-boot
+// configs for simplicity.
+const MIN_PERSISTED_LOGS_TOTAL_SIZE_KIB: u32 = 128;
+// LINT.ThenChange(//src/developer/forensics/feedback/config.cc, //src/lib/assembly/config_schema/src/platform_settings/forensics_config.rs)
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DiskSizedParams {
-    persisted_logs_total_size_kib: u64,
+    persisted_logs_total_size_kib: u32,
     report_cache_size_kib: u64,
     report_tmp_size_kib: u64,
     snapshot_storage_size_mib: i64,
@@ -75,6 +86,20 @@ impl DefineSubsystemConfiguration<(&ForensicsConfig, &PlatformSessionConfig)>
             anyhow::bail!("Feedback build type overrides only supported in eng build-types");
         }
 
+        let persisted_logs = &config.feedback.persisted_logs;
+        anyhow::ensure!(
+            persisted_logs.max_previous_boots.get() <= MAX_PREVIOUS_BOOTS,
+            "max_previous_boots must be between 1 and {MAX_PREVIOUS_BOOTS}, inclusive (got {})",
+            persisted_logs.max_previous_boots,
+        );
+
+        if let Some(total_size_kib) = persisted_logs.total_size_kib {
+            anyhow::ensure!(
+                total_size_kib >= MIN_PERSISTED_LOGS_TOTAL_SIZE_KIB,
+                "total_size_kib must be at least {MIN_PERSISTED_LOGS_TOTAL_SIZE_KIB} (got {total_size_kib})",
+            );
+        }
+
         let build_type_config = match context.build_type {
             BuildType::User => BuildTypeConfig::user(),
             BuildType::UserDebug => BuildTypeConfig::userdebug(),
@@ -115,7 +140,12 @@ impl DefineSubsystemConfiguration<(&ForensicsConfig, &PlatformSessionConfig)>
             };
 
             let feedback_config = FeedbackInternalConfig {
-                persisted_logs_total_size_kib: disk_sized_params.persisted_logs_total_size_kib,
+                // TODO(https://fxbug.dev/540147629): Remove fallback to disk_size once all products
+                // set total_size_kib explicitly.
+                persisted_logs_total_size_kib: persisted_logs
+                    .total_size_kib
+                    .unwrap_or(disk_sized_params.persisted_logs_total_size_kib),
+                max_previous_boots: persisted_logs.max_previous_boots.get(),
                 report_persistence_max_cache_size_kib: disk_sized_params.report_cache_size_kib,
                 report_persistence_max_tmp_size_kib: disk_sized_params.report_tmp_size_kib,
                 snapshot_persistence_max_cache_size_mib: disk_sized_params
@@ -258,7 +288,10 @@ enum CrashReportUploadPolicy {
 #[serde(default, deny_unknown_fields)]
 struct FeedbackInternalConfig {
     // The total size of the disk-backed system log buffer under /cache.
-    pub persisted_logs_total_size_kib: u64,
+    pub persisted_logs_total_size_kib: u32,
+
+    // The maximum number of previous boots for which system logs will be persisted.
+    pub max_previous_boots: u8,
 
     // The non-snapshot portions of reports, like annotations and the minidump, are stored on disk
     // under /cache if upload fails. Once full, reports will continue to be stored in memory-backed
@@ -288,8 +321,11 @@ struct FeedbackInternalConfig {
 #[cfg(test)]
 mod test {
     use assembly_config_schema::developer_overrides::{DeveloperOnlyOptions, ForensicsOptions};
-    use assembly_config_schema::platform_settings::forensics_config::{DiskSize, FeedbackConfig};
+    use assembly_config_schema::platform_settings::forensics_config::{
+        DiskSize, FeedbackConfig, PersistedLogsConfig,
+    };
     use camino::Utf8Path;
+    use std::num::NonZeroU8;
 
     use super::*;
     use crate::subsystems::ConfigurationBuilderImpl;
@@ -756,5 +792,116 @@ mod test {
         let forensics_config =
             serde_json::from_str::<FeedbackInternalConfig>(string_contents).unwrap();
         assert!(forensics_config.remote_device_id_provider);
+    }
+
+    // TODO(https://fxbug.dev/540147629): Remove once the disk_size fallback for total_size_kib is
+    // removed.
+    #[test]
+    fn feedback_config_total_size_kib_overrides_disk_size() {
+        // Explicit total_size_kib must take precedence over the disk_size fallback.
+        let forensics_config = ForensicsConfig {
+            feedback: FeedbackConfig {
+                disk_size: DiskSize::Small,
+                persisted_logs: PersistedLogsConfig {
+                    total_size_kib: Some(4096),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = get_feedback_config(BuildType::Eng, forensics_config, Default::default());
+
+        assert_eq!(config.persisted_logs_total_size_kib, 4096);
+    }
+
+    #[test]
+    fn feedback_config_persisted_logs_max_previous_boots_max() {
+        // Ensure the maximum allowed max_previous_boots boundary is accepted and not rejected by
+        // an off-by-one check.
+        let forensics_config = ForensicsConfig {
+            feedback: FeedbackConfig {
+                persisted_logs: PersistedLogsConfig {
+                    max_previous_boots: NonZeroU8::new(MAX_PREVIOUS_BOOTS).unwrap(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = get_feedback_config(BuildType::Eng, forensics_config, Default::default());
+
+        assert_eq!(config.max_previous_boots, MAX_PREVIOUS_BOOTS);
+    }
+
+    #[test]
+    fn feedback_config_persisted_logs_total_size_min() {
+        // Ensure the minimum allowed total_size_kib boundary is accepted and not rejected by an
+        // off-by-one check.
+        let forensics_config = ForensicsConfig {
+            feedback: FeedbackConfig {
+                persisted_logs: PersistedLogsConfig {
+                    total_size_kib: Some(MIN_PERSISTED_LOGS_TOTAL_SIZE_KIB),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = get_feedback_config(BuildType::Eng, forensics_config, Default::default());
+
+        assert_eq!(config.persisted_logs_total_size_kib, MIN_PERSISTED_LOGS_TOTAL_SIZE_KIB);
+    }
+
+    #[test]
+    fn feedback_config_persisted_logs_too_many_previous_boots_bails() {
+        // Reject max_previous_boots above MAX_PREVIOUS_BOOTS so retained boots stay within the
+        // boot ID timeline limit.
+        let context = ConfigurationContext::default_for_tests();
+        let forensics_config = ForensicsConfig {
+            feedback: FeedbackConfig {
+                persisted_logs: PersistedLogsConfig {
+                    max_previous_boots: NonZeroU8::new(MAX_PREVIOUS_BOOTS + 1).unwrap(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let session_config: PlatformSessionConfig = Default::default();
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        let result = ForensicsSubsystem::define_configuration(
+            &context,
+            &(&forensics_config, &session_config),
+            &mut builder,
+        );
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn feedback_config_persisted_logs_too_small_total_size_kib_bails() {
+        // Reject total_size_kib below MIN_PERSISTED_LOGS_TOTAL_SIZE_KIB so multi-boot mode always
+        // has space for at least two 64 KiB log files.
+        let context = ConfigurationContext::default_for_tests();
+        let forensics_config = ForensicsConfig {
+            feedback: FeedbackConfig {
+                persisted_logs: PersistedLogsConfig {
+                    total_size_kib: Some(MIN_PERSISTED_LOGS_TOTAL_SIZE_KIB - 1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let session_config: PlatformSessionConfig = Default::default();
+        let mut builder: ConfigurationBuilderImpl = Default::default();
+        let result = ForensicsSubsystem::define_configuration(
+            &context,
+            &(&forensics_config, &session_config),
+            &mut builder,
+        );
+
+        assert!(result.is_err());
     }
 }

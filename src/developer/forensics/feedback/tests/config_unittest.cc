@@ -7,7 +7,9 @@
 #include <lib/inspect/testing/cpp/inspect.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -112,6 +114,7 @@ class TestConfig {
 TestConfig CreateDefaultConfig() {
   return TestConfig(R"({
     "persisted_logs_total_size_kib": 512,
+    "max_previous_boots": 1,
     "report_persistence_max_cache_size_kib": 1,
     "report_persistence_max_tmp_size_kib": 1,
     "snapshot_persistence_max_cache_size_mib": 1,
@@ -545,6 +548,12 @@ TEST_F(FeedbackConfigTest, MissingPersistedLogsTotalSizeKib) {
   EXPECT_FALSE(ParseConfig(config).has_value());
 }
 
+TEST_F(FeedbackConfigTest, MissingMaxPreviousBoots) {
+  TestConfig config = CreateDefaultConfig();
+  config.EraseMember("max_previous_boots");
+  EXPECT_FALSE(ParseConfig(config).has_value());
+}
+
 TEST_F(FeedbackConfigTest, MissingReportPersistenceMaxCacheSizeKib) {
   TestConfig config = CreateDefaultConfig();
   config.EraseMember("report_persistence_max_cache_size_kib");
@@ -586,7 +595,36 @@ TEST_F(FeedbackConfigTest, PersistedLogsTotalSizeKibPositive) {
   config.Set("persisted_logs_total_size_kib", 512);
   const std::optional<FeedbackConfig> feedback_config = ParseConfig(config);
   ASSERT_TRUE(feedback_config.has_value());
-  EXPECT_EQ(feedback_config->persisted_logs_total_size, StorageSize::Kilobytes(512));
+  EXPECT_EQ(feedback_config->persisted_logs_config.total_size, StorageSize::Kilobytes(512));
+}
+
+TEST_F(FeedbackConfigTest, PersistedLogsTotalSizeKibMin) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("persisted_logs_total_size_kib", 128);
+  const std::optional<FeedbackConfig> feedback_config = ParseConfig(config);
+  ASSERT_TRUE(feedback_config.has_value());
+  EXPECT_EQ(feedback_config->persisted_logs_config.total_size, StorageSize::Kilobytes(128));
+}
+
+TEST_F(FeedbackConfigTest, PersistedLogsTotalSizeKibMax) {
+  constexpr uint64_t kMax = std::numeric_limits<uint32_t>::max();
+  TestConfig config = CreateDefaultConfig();
+  config.Set("persisted_logs_total_size_kib", kMax);
+  const std::optional<FeedbackConfig> feedback_config = ParseConfig(config);
+  ASSERT_TRUE(feedback_config.has_value());
+  EXPECT_EQ(feedback_config->persisted_logs_config.total_size, StorageSize::Kilobytes(kMax));
+}
+
+TEST_F(FeedbackConfigTest, PersistedLogsTotalSizeKibTooSmall) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("persisted_logs_total_size_kib", 127);
+  EXPECT_FALSE(ParseConfig(config).has_value());
+}
+
+TEST_F(FeedbackConfigTest, PersistedLogsTotalSizeKibTooLarge) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("persisted_logs_total_size_kib", uint64_t{std::numeric_limits<uint32_t>::max()} + 1);
+  EXPECT_FALSE(ParseConfig(config).has_value());
 }
 
 TEST_F(FeedbackConfigTest, PersistedLogsTotalSizeKibZero) {
@@ -605,6 +643,52 @@ TEST_F(FeedbackConfigTest, PersistedLogsTotalSizeKibNotNumber) {
   TestConfig config = CreateDefaultConfig();
   config.Set("persisted_logs_total_size_kib", "");
   EXPECT_FALSE(ParseConfig(config).has_value());
+}
+
+TEST_F(FeedbackConfigTest, MaxPreviousBootsValid) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("max_previous_boots", 5);
+  const std::optional<FeedbackConfig> feedback_config = ParseConfig(config);
+  ASSERT_TRUE(feedback_config.has_value());
+  EXPECT_EQ(feedback_config->persisted_logs_config.max_previous_boots, 5u);
+}
+
+TEST_F(FeedbackConfigTest, MaxPreviousBootsMax) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("max_previous_boots", 9);
+  const std::optional<FeedbackConfig> feedback_config = ParseConfig(config);
+  ASSERT_TRUE(feedback_config.has_value());
+  EXPECT_EQ(feedback_config->persisted_logs_config.max_previous_boots, 9u);
+}
+
+TEST_F(FeedbackConfigTest, MaxPreviousBootsZero) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("max_previous_boots", 0);
+  EXPECT_FALSE(ParseConfig(config).has_value());
+}
+
+TEST_F(FeedbackConfigTest, MaxPreviousBootsNegative) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("max_previous_boots", -1);
+  EXPECT_FALSE(ParseConfig(config).has_value());
+}
+
+TEST_F(FeedbackConfigTest, MaxPreviousBootsTooLarge) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("max_previous_boots", 10);
+  EXPECT_FALSE(ParseConfig(config).has_value());
+}
+
+TEST_F(FeedbackConfigTest, MaxPreviousBootsNotNumber) {
+  TestConfig config = CreateDefaultConfig();
+  config.Set("max_previous_boots", "");
+  EXPECT_FALSE(ParseConfig(config).has_value());
+}
+
+TEST_F(FeedbackConfigTest, UsesMultiPreviousBootLogs) {
+  EXPECT_FALSE(UsesMultiPreviousBootLogs(0));
+  EXPECT_FALSE(UsesMultiPreviousBootLogs(1));
+  EXPECT_TRUE(UsesMultiPreviousBootLogs(2));
 }
 
 TEST_F(FeedbackConfigTest, ReportPersistenceMaxCacheSizeMibPositive) {
@@ -757,10 +841,9 @@ TEST_F(FeedbackConfigTest, SpontaneousRebootReasonHardReset) {
 
 TEST_F(InspectConfigTest, ExposeConfig_UploadDisabled) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .crash_report_upload_policy = kConfigDisabled,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .crash_report_upload_policy = kConfigDisabled,
+                                  },
                               });
 
   EXPECT_THAT(
@@ -770,10 +853,9 @@ TEST_F(InspectConfigTest, ExposeConfig_UploadDisabled) {
 
 TEST_F(InspectConfigTest, ExposeConfig_UploadEnabled) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .crash_report_upload_policy = kConfigEnabled,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .crash_report_upload_policy = kConfigEnabled,
+                                  },
                               });
 
   EXPECT_THAT(
@@ -782,13 +864,11 @@ TEST_F(InspectConfigTest, ExposeConfig_UploadEnabled) {
 }
 
 TEST_F(InspectConfigTest, ExposeConfig_UploadReadFromPrivacySettings) {
-  ExposeConfig(InspectRoot(),
-               FeedbackConfig{
-                   .build_type_config =
-                       BuildTypeConfig{
-                           .crash_report_upload_policy = kConfigReadFromPrivacySettings,
-                       },
-               });
+  ExposeConfig(InspectRoot(), FeedbackConfig{
+                                  .build_type_config = BuildTypeConfig{
+                                      .crash_report_upload_policy = kConfigReadFromPrivacySettings,
+                                  },
+                              });
 
   EXPECT_THAT(InspectTree(),
               BuildConfigMatcher({StringIs(kCrashReportUploadPolicyKey,
@@ -797,10 +877,9 @@ TEST_F(InspectConfigTest, ExposeConfig_UploadReadFromPrivacySettings) {
 
 TEST_F(InspectConfigTest, ExposeConfig_DailyPerProductCrashReportQuotaNone) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .daily_per_product_crash_report_quota = std::nullopt,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .daily_per_product_crash_report_quota = std::nullopt,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(),
@@ -809,10 +888,9 @@ TEST_F(InspectConfigTest, ExposeConfig_DailyPerProductCrashReportQuotaNone) {
 
 TEST_F(InspectConfigTest, ExposeConfig_DailyPerProductCrashReportQuotaPositive) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .daily_per_product_crash_report_quota = 1,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .daily_per_product_crash_report_quota = 1,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(),
@@ -821,10 +899,9 @@ TEST_F(InspectConfigTest, ExposeConfig_DailyPerProductCrashReportQuotaPositive) 
 
 TEST_F(InspectConfigTest, ExposeConfig_EnableDataRedactionFalse) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .enable_data_redaction = false,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .enable_data_redaction = false,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({BoolIs(kEnableDataRedactionKey, false)}));
@@ -832,10 +909,9 @@ TEST_F(InspectConfigTest, ExposeConfig_EnableDataRedactionFalse) {
 
 TEST_F(InspectConfigTest, ExposeConfig_EnableDataRedactionTrue) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .enable_data_redaction = true,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .enable_data_redaction = true,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({BoolIs(kEnableDataRedactionKey, true)}));
@@ -843,10 +919,9 @@ TEST_F(InspectConfigTest, ExposeConfig_EnableDataRedactionTrue) {
 
 TEST_F(InspectConfigTest, ExposeConfig_EnableHourlySnapshotsFalse) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .enable_hourly_snapshots = false,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .enable_hourly_snapshots = false,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({BoolIs(kEnableHourlySnapshotsKey, false)}));
@@ -854,10 +929,9 @@ TEST_F(InspectConfigTest, ExposeConfig_EnableHourlySnapshotsFalse) {
 
 TEST_F(InspectConfigTest, ExposeConfig_EnableHourlySnapshotsTrue) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .enable_hourly_snapshots = true,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .enable_hourly_snapshots = true,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({BoolIs(kEnableHourlySnapshotsKey, true)}));
@@ -865,10 +939,9 @@ TEST_F(InspectConfigTest, ExposeConfig_EnableHourlySnapshotsTrue) {
 
 TEST_F(InspectConfigTest, ExposeConfig_EnableLimitInspectDataFalse) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .enable_limit_inspect_data = false,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .enable_limit_inspect_data = false,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({BoolIs(kEnableLimitInspectDataKey, false)}));
@@ -876,10 +949,9 @@ TEST_F(InspectConfigTest, ExposeConfig_EnableLimitInspectDataFalse) {
 
 TEST_F(InspectConfigTest, ExposeConfig_EnableLimitInspectDataTrue) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .enable_limit_inspect_data = true,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .enable_limit_inspect_data = true,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({BoolIs(kEnableLimitInspectDataKey, true)}));
@@ -887,14 +959,13 @@ TEST_F(InspectConfigTest, ExposeConfig_EnableLimitInspectDataTrue) {
 
 TEST_F(InspectConfigTest, ExposeConfig_BuildTypeEnableAll) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .crash_report_upload_policy = kConfigEnabled,
-                                          .daily_per_product_crash_report_quota = 1,
-                                          .enable_data_redaction = true,
-                                          .enable_hourly_snapshots = true,
-                                          .enable_limit_inspect_data = true,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .crash_report_upload_policy = kConfigEnabled,
+                                      .daily_per_product_crash_report_quota = 1,
+                                      .enable_data_redaction = true,
+                                      .enable_hourly_snapshots = true,
+                                      .enable_limit_inspect_data = true,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({
@@ -961,22 +1032,37 @@ TEST_F(InspectConfigTest, ExposeConfig_SupportsUserInitiatedPoweroffsTrue) {
 }
 
 TEST_F(InspectConfigTest, ExposeConfig_PersistedLogsTotalSize) {
-  ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .persisted_logs_total_size = StorageSize::Kilobytes(512),
-                              });
+  ExposeConfig(
+      InspectRoot(),
+      FeedbackConfig{
+          .persisted_logs_config = PersistedLogsConfig{.total_size = StorageSize::Kilobytes(512)},
+      });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({UintIs(kPersistedLogsTotalSizeKey, 512)}));
 }
 
+TEST_F(InspectConfigTest, ExposeConfig_MaxPreviousBoots) {
+  ExposeConfig(InspectRoot(),
+               FeedbackConfig{
+                   .persisted_logs_config = PersistedLogsConfig{.max_previous_boots = 5},
+               });
+
+  EXPECT_THAT(InspectTree(), BuildConfigMatcher({UintIs(kMaxPreviousBootsKey, 5)}));
+}
+
 TEST_F(InspectConfigTest, ExposeConfig_FeedbackConfigEnableAll) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .persisted_logs_total_size = StorageSize::Kilobytes(512),
+                                  .persisted_logs_config = PersistedLogsConfig{
+                                      .total_size = StorageSize::Kilobytes(512),
+                                      .max_previous_boots = 5,
+                                  },
                                   .snapshot_persistence_max_cache_size = StorageSize::Megabytes(1),
                                   .snapshot_persistence_max_tmp_size = StorageSize::Megabytes(1),
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({
                                  UintIs(kPersistedLogsTotalSizeKey, 512),
+                                 UintIs(kMaxPreviousBootsKey, 5),
                                  StringIs(kSnapshotPersistenceMaxTmpSizeKey, "1"),
                                  StringIs(kSnapshotPersistenceMaxCacheSizeKey, "1"),
                                  BoolIs(kSupportsUserInitiatedPoweroffsKey, false),
@@ -985,22 +1071,25 @@ TEST_F(InspectConfigTest, ExposeConfig_FeedbackConfigEnableAll) {
 
 TEST_F(InspectConfigTest, ExposeConfig_EnableAll) {
   ExposeConfig(InspectRoot(), FeedbackConfig{
-                                  .persisted_logs_total_size = StorageSize::Kilobytes(512),
+                                  .persisted_logs_config = PersistedLogsConfig{
+                                      .total_size = StorageSize::Kilobytes(512),
+                                      .max_previous_boots = 5,
+                                  },
                                   .snapshot_persistence_max_cache_size = StorageSize::Megabytes(1),
                                   .snapshot_persistence_max_tmp_size = StorageSize::Megabytes(1),
                                   .supports_user_initiated_poweroffs = true,
-                                  .build_type_config =
-                                      BuildTypeConfig{
-                                          .crash_report_upload_policy = kConfigEnabled,
-                                          .daily_per_product_crash_report_quota = 1,
-                                          .enable_data_redaction = true,
-                                          .enable_hourly_snapshots = true,
-                                          .enable_limit_inspect_data = true,
-                                      },
+                                  .build_type_config = BuildTypeConfig{
+                                      .crash_report_upload_policy = kConfigEnabled,
+                                      .daily_per_product_crash_report_quota = 1,
+                                      .enable_data_redaction = true,
+                                      .enable_hourly_snapshots = true,
+                                      .enable_limit_inspect_data = true,
+                                  },
                               });
 
   EXPECT_THAT(InspectTree(), BuildConfigMatcher({
                                  UintIs(kPersistedLogsTotalSizeKey, 512),
+                                 UintIs(kMaxPreviousBootsKey, 5),
                                  StringIs(kCrashReportUploadPolicyKey, ToString(kConfigEnabled)),
                                  StringIs(kDailyPerProductCrashReportQuotaKey, "1"),
                                  BoolIs(kEnableDataRedactionKey, true),

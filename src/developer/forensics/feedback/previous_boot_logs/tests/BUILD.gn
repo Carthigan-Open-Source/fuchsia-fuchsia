@@ -50,6 +50,25 @@ cc_test_executable("multi_previous_boot_logs_unittest_exe") {
   ]
 }
 
+cc_test_executable("previous_boot_logs_factory_unittest_exe") {
+  testonly = true
+
+  sources = [ "previous_boot_logs_factory_unittest.cc" ]
+
+  deps = [
+    "//src/developer/forensics/feedback:config",
+    "//src/developer/forensics/feedback/attachments",
+    "//src/developer/forensics/feedback/previous_boot_logs",
+    "//src/developer/forensics/feedback_data:constants",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/utils:storage_size",
+    "//src/lib/timekeeper:testing",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+  ]
+}
+
 cc_test_executable("single_previous_boot_logs_unittest_exe") {
   testonly = true
 
@@ -114,6 +133,10 @@ fuchsia_unittest_component("multi_previous_boot_logs_unittest") {
   ]
 }
 
+fuchsia_unittest_component("previous_boot_logs_factory_unittest") {
+  deps = [ ":previous_boot_logs_factory_unittest_exe" ]
+}
+
 fuchsia_unittest_component("single_previous_boot_logs_unittest") {
   deps = [
     ":single_previous_boot_logs_unittest_exe",
@@ -140,6 +163,7 @@ fuchsia_test_package("previous-boot-logs-tests") {
   test_components = [
     ":boot_info_unittest",
     ":multi_previous_boot_logs_unittest",
+    ":previous_boot_logs_factory_unittest",
     ":single_previous_boot_logs_unittest",
     ":startup_unittest",
   ]

@@ -6,8 +6,8 @@
 #define SRC_DEVELOPER_FORENSICS_FEEDBACK_CONFIG_H_
 
 #include <lib/inspect/cpp/vmo/types.h>
-#include <lib/zx/time.h>
 
+#include <cstddef>
 #include <optional>
 #include <set>
 #include <string>
@@ -57,20 +57,19 @@ struct SnapshotExclusionConfig {
 // Returns whether Feedback retains the logs of more than one previous boot. If it does, logs are
 // stored in /cache and share a size budget. If it doesn't, the previous boot logs are stored
 // uncompressed in /tmp and do NOT share a size budget with the current boot.
-//
-// TODO(https://fxbug.dev/540147629): Implement once Feedback supports retaining more than one
-// previous boot.
-constexpr bool UsesMultiPreviousBootLogs() { return false; }
+constexpr bool UsesMultiPreviousBootLogs(const size_t max_previous_boots) {
+  return max_previous_boots > 1;
+}
 
 struct PersistedLogsConfig {
-  // How long logs from a previous boot are retained before they expire, measured in uptime.
-  zx::duration max_previous_boot_age_uptime;
+  StorageSize total_size;
+  size_t max_previous_boots;
 };
 
 // This should match FeedbackInternalConfig in
 // //src/lib/assembly/platform_configuration/src/subsystems/forensics.rs.
 struct FeedbackConfig {
-  StorageSize persisted_logs_total_size;
+  PersistedLogsConfig persisted_logs_config;
   StorageSize report_persistence_max_cache_size;
   StorageSize report_persistence_max_tmp_size;
   std::optional<StorageSize> snapshot_persistence_max_cache_size;

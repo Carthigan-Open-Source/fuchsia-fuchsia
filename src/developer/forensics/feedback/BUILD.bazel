@@ -50,13 +50,12 @@ fx_cc_library(
         "//src/lib/files",
         "//third_party/rapidjson",
     ],
-    # config.h unguardedly includes <lib/inspect/cpp/vmo/types.h> and <lib/zx/time.h>.
+    # config.h unguardedly includes <lib/inspect/cpp/vmo/types.h>.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/developer/forensics:__subpackages__"],
     deps = [
         ":constants",
         "//zircon/system/ulib/inspect",
-        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )
