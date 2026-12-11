@@ -473,7 +473,7 @@ TEST_F(Dwc2Test, PendingZlp_ClearedOnCancelAll) {
     }
 
     // CancelAll() acquires lock.
-    ep->CancelAll();
+    ep->CancelAll(ZX_ERR_CANCELED);
     EXPECT_FALSE(ep->pending_zlp);
   });
 }
@@ -574,7 +574,7 @@ TEST_F(Dwc2Test, Ep0TimeoutRecovery_DoesNotDeadlockWithCancelAll) {
               // usb-peripheral. In the buggy code, CancelAll() attempts to acquire driver.lock_
               // while holding ep->lock, deadlocking with HandleEp0TimeoutRecovery() which held
               // driver.lock_ and tried to acquire ep->lock.
-              ep->CancelAll();
+              ep->CancelAll(ZX_ERR_CANCELED);
               cancel_completed = true;
             }
           }
@@ -1176,11 +1176,99 @@ TEST_F(Dwc2Test, CancelAllHaltsActiveEndpointWithoutDeactivating) {
     });
 
     EndpointEventHandler::CompletionRecord comp1 = event_handler.WaitForCompletion();
-    EXPECT_EQ(comp1.status, ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(comp1.status, ZX_ERR_IO_REFUSED);
     EXPECT_EQ(comp1.length, 64u);
 
     EndpointEventHandler::CompletionRecord comp2 = event_handler.WaitForCompletion();
-    EXPECT_EQ(comp2.status, ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(comp2.status, ZX_ERR_IO_REFUSED);
+    EXPECT_EQ(comp2.length, 128u);
+  }
+}
+
+TEST_F(Dwc2Test, EndpointCancelAllCompletesWithCanceledWithoutDeactivating) {
+  fidl::SyncClient dci_client = ConnectDciClient();
+  ASSERT_TRUE(dci_client.is_valid());
+
+  for (uint8_t ep_addr : {uint8_t{0x81}, uint8_t{0x01}}) {
+    SCOPED_TRACE(static_cast<unsigned>(ep_addr));
+    EndpointEventHandler event_handler;
+    fdf::UnownedSynchronizedDispatcher ep_dispatcher = dut_.runtime().StartBackgroundDispatcher();
+    auto cleanup_dispatcher = fit::defer([&] {
+      libsync::Completion shutdown_complete;
+      dut_.runtime().ShutdownBackgroundDispatcher(ep_dispatcher->get(),
+                                                  [&] { shutdown_complete.Signal(); });
+      shutdown_complete.Wait();
+    });
+
+    fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> ep_client;
+    const uint8_t ep_num = DWC_ADDR_TO_INDEX(ep_addr);
+    ScopedEndpointHaltMmio hw(dut_, ep_num);
+    auto restore_grstctl = fit::defer([&] {
+      dut_.RunInEnvironmentTypeContext([](Environment& env) { env.ResetGrstctlCallbacks(); });
+    });
+    dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+      env.mmio()[GRSTCTL::Get().addr()].SetReadCallback(
+          []() -> uint64_t { return GRSTCTL::Get().FromValue(0).set_ahbidle(1).reg_value(); });
+    });
+
+    auto ep_endpoints = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
+    ASSERT_TRUE(ep_endpoints.is_ok());
+    ASSERT_TRUE(dci_client->ConnectToEndpoint({ep_addr, std::move(ep_endpoints->server)}).is_ok());
+    ep_client.Bind(std::move(ep_endpoints->client), ep_dispatcher->async_dispatcher(),
+                   &event_handler);
+
+    ASSERT_NO_FATAL_FAILURE(ConfigureBulkEndpoint(dci_client, ep_addr));
+
+    dut_.RunInDriverContext([&](Dwc2& driver) {
+      auto* ep = GetEndpoint(driver, ep_num);
+      ASSERT_NE(ep, nullptr);
+
+      std::lock_guard<std::mutex> lock(ep->lock);
+      hw.depctl.store(DEPCTL::Get(ep_num).FromValue(hw.depctl.load()).set_epena(1).reg_value());
+      hw.depdma.store(0x56780000u);
+
+      usb::FidlRequest active_req(usb::EndpointType::BULK);
+      active_req->defer_completion(false);
+      active_req.add_vmo_id(1, 64, 0);
+      ep->current_req.emplace(std::move(active_req));
+
+      usb::FidlRequest queued_req(usb::EndpointType::BULK);
+      queued_req->defer_completion(false);
+      queued_req.add_vmo_id(2, 128, 0);
+      ep->queued_reqs.push(std::move(queued_req));
+    });
+
+    libsync::Completion cancel_done;
+    bool cancel_ok = false;
+    ep_client->CancelAll().ThenExactlyOnce([&](auto& res) {
+      EXPECT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+      cancel_ok = res.is_ok();
+      cancel_done.Signal();
+    });
+    cancel_done.Wait();
+    ASSERT_TRUE(cancel_ok);
+
+    EXPECT_TRUE(hw.saw_epdis.load());
+    auto final_depctl = DEPCTL::Get(ep_num).FromValue(hw.depctl.load());
+    EXPECT_EQ(final_depctl.usbactep(), 1u);
+    EXPECT_EQ(final_depctl.epena(), 0u);
+    EXPECT_EQ(hw.depdma.load(), 0u);
+
+    dut_.RunInDriverContext([&](Dwc2& driver) {
+      auto* ep = GetEndpoint(driver, ep_num);
+      ASSERT_NE(ep, nullptr);
+      std::lock_guard<std::mutex> lock(ep->lock);
+      EXPECT_TRUE(ep->enabled);
+      EXPECT_FALSE(ep->current_req.has_value());
+      EXPECT_TRUE(ep->queued_reqs.empty());
+    });
+
+    EndpointEventHandler::CompletionRecord comp1 = event_handler.WaitForCompletion();
+    EXPECT_EQ(comp1.status, ZX_ERR_CANCELED);
+    EXPECT_EQ(comp1.length, 64u);
+
+    EndpointEventHandler::CompletionRecord comp2 = event_handler.WaitForCompletion();
+    EXPECT_EQ(comp2.status, ZX_ERR_CANCELED);
     EXPECT_EQ(comp2.length, 128u);
   }
 }
@@ -1465,9 +1553,10 @@ TEST_F(Dwc2Test, HaltTimeoutQuarantinesInFlightRequestUntilResetCore) {
         EXPECT_EQ(hw.depdma.load(), expected_depdma);
         EXPECT_EQ(hw.daintmsk.load() & (1u << ep_num), 0u);
 
-        // The unstarted queued_req (128 bytes) completes immediately with ZX_ERR_IO_NOT_PRESENT.
+        // The unstarted queued_req (128 bytes) completes immediately with the expected status
+        // (ZX_ERR_IO_NOT_PRESENT for DisableEndpoint, ZX_ERR_IO_REFUSED for UsbDci.CancelAll).
         EndpointEventHandler::CompletionRecord comp = event_handler.WaitForCompletion();
-        EXPECT_EQ(comp.status, ZX_ERR_IO_NOT_PRESENT);
+        EXPECT_EQ(comp.status, use_disable ? ZX_ERR_IO_NOT_PRESENT : ZX_ERR_IO_REFUSED);
         EXPECT_EQ(comp.length, 128u);
 
         // Fence the endpoint channel and dispatcher to confirm active_req (64 bytes) was NOT
