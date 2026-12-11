@@ -52,6 +52,16 @@ exec_script_whitelist = [
 
 check_system_includes = true
 
+# GN introduced a breaking change in compatibility_level 1
+# where it now verifies that generated public headers are produced
+# by dependencies (and by public_deps when check_includes_strict
+# is enabled). Set the compatibility level to 0 to avoid breaking
+# `gn gen` for Fuchsia build.
+#
+# TODO(https://fxbug.dev/595934507): Remove this after fixing all
+# Fuchsia-specific issues.
+compatibility_level = 0
+
 # Causes a Clang compilation database to be written to
 # $root_build_dir/compile_commands.json. It will contain the compilation
 # commands for these patterns and all of their recursive dependencies.
