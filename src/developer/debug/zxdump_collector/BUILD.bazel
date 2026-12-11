@@ -3,16 +3,19 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
+    "fx_test_component",
 )
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -54,4 +57,63 @@ fx_package(
     name = "package",
     package_name = "zxdump_collector",
     components = [":component"],
+)
+
+fx_cc_test_binary(
+    name = "integration_tests",
+    srcs = ["zxdump_collector_integration_test.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//src/developer/debug/zxdump_collector/fidl:fuchsia.debugger.internal_cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_packaged_binary(
+    name = "integration_tests_packaged",
+    testonly = True,
+    binary = ":integration_tests",
+    binary_name = "zxdump_collector_integration_tests",
+    install_root = "test/",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_component_manifest(
+    name = "zxdump_collector_integration_test_manifest",
+    testonly = True,
+    component_name = "zxdump_collector_integration_tests",
+    includes = [
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/zxdump_collector_integration_tests.cml",
+)
+
+fx_test_component(
+    name = "zxdump_collector_integration_test_component",
+    compiled_manifest = ":zxdump_collector_integration_test_manifest",
+    deps = [":integration_tests_packaged"],
+)
+
+fx_package(
+    name = "zxdump_collector_integration_tests_package",
+    package_name = "zxdump_collector_integration_tests",
+    testonly = True,
+    components = [
+        ":component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    test_components = [":zxdump_collector_integration_test_component"],
+)
+
+fx_test(
+    name = "zxdump_collector_integration_tests",
+    package = ":zxdump_collector_integration_tests_package",
 )
