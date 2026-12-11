@@ -13,7 +13,6 @@ rustc_test(
         "src/lib.rs",
     ],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
-    # Only used by bazel2gn to set GN output_name.
     crate_name = "netstack_interfaces_fidl_test",
     edition = "2024",
     proc_macro_deps = [

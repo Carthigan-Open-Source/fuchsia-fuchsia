@@ -20,7 +20,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "magma-info-bin",
     srcs = ["magma_info.cc"],
-    gn_output_name = "magma-info",
     deps = [
         "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
         "//sdk/lib/component/incoming/cpp",

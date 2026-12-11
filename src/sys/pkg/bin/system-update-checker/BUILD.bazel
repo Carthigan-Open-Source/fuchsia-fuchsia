@@ -62,7 +62,7 @@ rustc_binary(
         "//sdk/rust/zx",
         "//src/lib/diagnostics/inspect/contrib/rust",
         "//src/lib/diagnostics/inspect/runtime/rust",
-        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/rust
+        "//src/lib/diagnostics/inspect/rust:fuchsia-inspect",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
@@ -120,7 +120,6 @@ fx_component(
     deps = [":bin_packaged_bin"],
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "system-update-checker",
     components = [":component"],

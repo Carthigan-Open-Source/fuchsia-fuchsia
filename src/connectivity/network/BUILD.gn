@@ -42,7 +42,6 @@ group("tests") {
     ":bazel_tests",
     "dhcpv4:tests",
     "dhcpv6:tests",
-    "dns:tests",
     "drivers:tests",
     "lib:tests",
     "mdns:tests",

@@ -7,7 +7,6 @@ group("tests") {
   deps = [
     "diagnostics-traits:tests",
     "net_interfaces:tests",
-    "netfilter:tests",
     "pcap:tests",
   ]
 }

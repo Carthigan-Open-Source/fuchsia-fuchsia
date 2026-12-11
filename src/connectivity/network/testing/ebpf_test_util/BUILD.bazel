@@ -7,8 +7,6 @@ load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Kept in BUILD.gn above the sentinel because bazel2gn does not translate resource().
-# @bazel2gn:skip
 resource(
     name = "ebpf_test_progs",
     src = "ebpf/ebpf_test_progs.o",

@@ -42,8 +42,6 @@ rustc_test(
     name = "core_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":core",
-    # Disambiguate the GN output_name from other core_test binaries.
-    crate_name = "dhcp_client_core_lib_test",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [

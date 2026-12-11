@@ -544,7 +544,6 @@ group("deprecated_zx_wrapper_allowlist") {
     "//src/devices/pci/lib/pci:*",
     "//src/devices/rtc/lib/rtc:*",
     "//src/devices/testing/fake-bti:*",
-    "//src/devices/testing/fake-dma-buffer:*",
     "//src/devices/testing/fake-msi:*",
     "//src/devices/testing/fake-object:*",
     "//src/devices/testing/fake-resource:*",

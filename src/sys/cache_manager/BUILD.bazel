@@ -114,10 +114,6 @@ fx_component_manifest(
     manifest = "meta/cache_manager_tests.cml",
 )
 
-# GN previously attached the fake_cobalt package through :bin's test_deps. A
-# fuchsia_package is not a Rust crate, so it cannot be a rustc_test dep; keep
-# it on the GN copy of this test component instead.
-# @bazel2gn:raw_attribute:deps += [ "//src/cobalt/bin/testing/fake_cobalt" ]
 fx_test_component(
     name = "cache_manager_tests_component",
     compiled_manifest = ":cache_manager_tests_manifest",

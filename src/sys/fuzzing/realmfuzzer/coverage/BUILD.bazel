@@ -29,8 +29,6 @@ cml_shard(
     ],
 )
 
-# GN dependency //build/validate:non_production_tag has no Bazel equivalent.
-# @bazel2gn:raw_attribute:deps += [ "//build/validate:non_production_tag" ]
 rustc_binary(
     name = "bin",
     testonly = True,
@@ -83,8 +81,6 @@ fx_component(
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    # Keep crate_name so bazel2gn sets output_name to match meta/unittests.cml's program.binary.
-    crate_name = "realmfuzzer_coverage_bin_test",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [

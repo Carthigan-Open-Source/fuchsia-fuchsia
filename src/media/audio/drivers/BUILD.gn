@@ -38,7 +38,6 @@ group("tests") {
     "intel-hda:tests",
     "lib:tests",
     "tests",
-    "virtual-audio:tests",
     "virtual-audio-legacy:tests",
   ]
   if (target_cpu == "arm64") {

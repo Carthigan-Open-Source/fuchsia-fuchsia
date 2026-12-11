@@ -10,7 +10,6 @@ group("tests") {
   deps = [
     ":fatal-unittests-pkg",
     ":unittests-pkg",
-    "coverage:tests",
   ]
 }
 

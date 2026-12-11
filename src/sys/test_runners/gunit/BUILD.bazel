@@ -38,7 +38,7 @@ fx_component(
     name = "gunit-runner-component",
     compiled_manifest = ":gunit-runner-component_manifest",
     deps = [
-        ":gunit_packaged_bin",  # @bazel2gn:path_overwrite://src/sys/test_runners/gtest:gunit_bin
+        ":gunit_packaged_bin",
     ],
 )
 
@@ -74,7 +74,7 @@ fx_test_component(
     name = "gunit-runner-tests_component",
     compiled_manifest = ":gunit-runner-tests_manifest",
     deps = [
-        ":gunit_bin_test_packaged_bin",  # @bazel2gn:path_overwrite://src/sys/test_runners/gtest:gunit_bin_test
+        ":gunit_bin_test_packaged_bin",
         "//src/sys/test_runners/gtest/test_data:gunit_all_bins",
     ],
 )

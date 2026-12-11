@@ -12,8 +12,5 @@ group("location") {
 
 group("tests") {
   testonly = true
-  deps = [
-    "emergency:tests",
-    "regulatory_region:tests",
-  ]
+  deps = [ "regulatory_region:tests" ]
 }

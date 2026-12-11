@@ -10,7 +10,6 @@ rustc_test(
     name = "neighbor",
     srcs = ["src/lib.rs"],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
-    # Preserve the GN output_name expected by the test component manifest.
     crate_name = "netstack_neighbor_fidl_test",
     edition = "2024",
     proc_macro_deps = [

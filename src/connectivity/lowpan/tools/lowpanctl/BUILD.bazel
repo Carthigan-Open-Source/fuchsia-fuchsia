@@ -97,8 +97,6 @@ fx_package(
 rustc_test(
     name = "bin_test",
     crate = ":bin",
-    # Preserves the GN test binary name from `rustc_binary(name = "lowpanctl", with_unit_tests = true)`.
-    crate_name = "lowpanctl_bin_test",
     tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
