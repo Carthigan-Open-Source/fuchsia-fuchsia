@@ -10,12 +10,13 @@
 
 use crate::task::CurrentTask;
 use crate::time::utc;
-use crate::vfs::{FsNode, FsNodeFlags, FsStr, PosixAcl};
+use crate::vfs::{FsNode, FsNodeFlags, FsNodeInfo, FsStr, PosixAcl, ValueOrSize, XattrOp};
+use fuchsia_runtime::UtcInstant;
 use linux_uapi::{XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT};
-use starnix_sync::{FsNodePosixAclLock, LockDepGuard, LockDepMutex};
-use starnix_uapi::error;
-use starnix_uapi::errors::Errno;
+use starnix_sync::{FsNodePosixAclLock, LockDepGuard, LockDepMutex, WriteProofToken};
+use starnix_uapi::errors::{EINVAL, ENODATA, ENOTSUP, Errno};
 use starnix_uapi::file_mode::FileMode;
+use starnix_uapi::{XATTR_SIZE_MAX, error};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -134,6 +135,17 @@ impl PosixAclSlot {
         self.generation & 1 == 1
     }
 
+    fn begin_mutation(&mut self) -> u64 {
+        debug_assert_eq!(self.generation & 1, 0, "POSIX ACL mutation already in flight");
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn end_mutation(&mut self) {
+        debug_assert_eq!(self.generation & 1, 1, "POSIX ACL mutation not in flight");
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn forget(&mut self) {
         self.acl = CachedPosixAcl::Uncached;
         // Always advance by 2 so generation parity is preserved (even stays even, odd stays odd)
@@ -169,6 +181,67 @@ impl PosixAclCache {
         if include_default {
             self.default.forget();
         }
+    }
+}
+
+/// RAII guard marking a [`PosixAclKind`] slot's generation counter odd while backing storage I/O
+/// is in flight. Writers must hold `FsNode::info.write()` for the lifetime of this guard.
+struct PosixAclMutationGuard<'a> {
+    node: &'a FsNode,
+    kind: PosixAclKind,
+    mutation_generation: Option<u64>,
+}
+
+impl<'a> PosixAclMutationGuard<'a> {
+    fn commit(mut self, acl: Option<Arc<PosixAcl>>) {
+        let Some(mutation_generation) = self.mutation_generation.take() else {
+            return;
+        };
+        let mut cache = self.node.posix_acl_cache().lock();
+        let slot = cache.slot_mut(self.kind);
+        if slot.generation == mutation_generation {
+            match acl {
+                Some(acl) => {
+                    slot.acl = CachedPosixAcl::Present(acl);
+                    self.node.flags.fetch_and(!self.kind.no_acl_flag(), Ordering::Release);
+                }
+                None => {
+                    slot.acl = CachedPosixAcl::Absent;
+                    self.node.flags.fetch_or(self.kind.no_acl_flag(), Ordering::Release);
+                }
+            }
+        } else {
+            // `forget_cached_posix_acls()` raced while this mutation was in flight; keep the slot
+            // `Uncached` so the next reader reloads from backing storage.
+            slot.acl = CachedPosixAcl::Uncached;
+            self.node.flags.fetch_and(!self.kind.no_acl_flag(), Ordering::Release);
+        }
+        slot.end_mutation();
+    }
+
+    fn invalidate(mut self) {
+        if self.mutation_generation.take().is_none() {
+            return;
+        }
+        let mut cache = self.node.posix_acl_cache().lock();
+        let slot = cache.slot_mut(self.kind);
+        slot.acl = CachedPosixAcl::Uncached;
+        self.node.flags.fetch_and(!self.kind.no_acl_flag(), Ordering::Release);
+        slot.end_mutation();
+    }
+}
+
+impl Drop for PosixAclMutationGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mutation_generation) = self.mutation_generation.take() else {
+            return;
+        };
+        let mut cache = self.node.posix_acl_cache().lock();
+        let slot = cache.slot_mut(self.kind);
+        if slot.generation == mutation_generation && matches!(slot.acl, CachedPosixAcl::Absent) {
+            self.node.flags.fetch_or(self.kind.no_acl_flag(), Ordering::Release);
+        }
+        slot.end_mutation();
     }
 }
 
@@ -285,6 +358,216 @@ impl FsNode {
         }
     }
 
+    /// Reads and parses a POSIX.1e ACL from backing xattr storage via
+    /// [`crate::vfs::FsNodeOps::get_xattr`], mapping `ENODATA` to `Ok(None)`.
+    pub fn xattr_get_posix_acl(
+        &self,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+    ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+        match self.ops().get_xattr(self, current_task, kind.xattr_name(), XATTR_SIZE_MAX as usize) {
+            Ok(ValueOrSize::Value(bytes)) => Ok(PosixAcl::from_xattr(&bytes)?.map(Arc::new)),
+            Ok(ValueOrSize::Size(_)) => {
+                debug_assert!(false, "get_xattr(XATTR_SIZE_MAX) returned Size instead of Value");
+                error!(EIO)
+            }
+            Err(err) if err == ENODATA => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Persists a POSIX.1e ACL mutation on an xattr-backed node ([`PosixAclCachePolicy::Cached`]
+    /// or [`PosixAclCachePolicy::Uncached`]), synchronizing `info.mode`, `F_SEAL_EXEC`, `ctime`,
+    /// backing xattrs, and the VFS ACL cache with rollback on failure.
+    ///
+    /// `persist_attrs(&mut new_info, mode_changed)` must persist only raw node attributes without
+    /// re-entering [`FsNode::xattr_sync_posix_acl_on_chmod`] (for instance, by bypassing an
+    /// [`crate::vfs::FsNodeOps::update_attributes`] implementation that calls
+    /// [`FsNode::xattr_sync_posix_acl_on_chmod`]). It is never invoked on
+    /// [`PosixAclSetOp::OnCreate`]. On [`PosixAclSetOp::FromXattr`], it is invoked whenever mode
+    /// bits change (`mode_changed == true`) or `self.fs_manages_timestamps` is `true`
+    /// (`mode_changed == false`), allowing backing filesystems to persist raw attributes and
+    /// refresh `new_info.time_status_change` atomically while `self.info.write()` is held (without
+    /// re-acquiring `self.info`). `FsNodeOps::{validate_update_attributes, get_posix_acl,
+    /// get_xattr, set_xattr, remove_xattr}` are also invoked while `self.info.write()` is held, so
+    /// those hooks must not re-acquire `self.info`. `info.time_status_change` is guaranteed to
+    /// advance strictly past its pre-mutation value before committing.
+    pub fn xattr_set_posix_acl<F>(
+        &self,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+        op: PosixAclSetOp,
+        mut persist_attrs: F,
+    ) -> Result<(), Errno>
+    where
+        F: FnMut(&mut FsNodeInfo, bool) -> Result<(), Errno>,
+    {
+        let is_on_create = matches!(op, PosixAclSetOp::OnCreate { .. });
+        let mut info = self.info.write();
+        let resolved = self.resolve_posix_acl_mutation(kind, op, info.mode)?;
+
+        if is_on_create {
+            if resolved.stored_acl.is_none() {
+                if !self.flags.load(Ordering::Acquire).contains(FsNodeFlags::DONT_CACHE_POSIX_ACL) {
+                    self.set_cached_posix_acl_absent(kind, None);
+                }
+                return Ok(());
+            }
+            let mutation = self.begin_posix_acl_mutation(kind, WriteProofToken::from(&info));
+            self.persist_posix_acl_xattr(current_task, kind, resolved.stored_acl.as_deref())?;
+            mutation.commit(resolved.stored_acl);
+            return Ok(());
+        }
+
+        let mode_changed = resolved.new_mode.is_some();
+        if !mode_changed && !self.fs_manages_timestamps {
+            let mutation = self.begin_posix_acl_mutation(kind, WriteProofToken::from(&info));
+            self.persist_posix_acl_xattr(current_task, kind, resolved.stored_acl.as_deref())?;
+            info.time_status_change = Self::advance_ctime(info.time_status_change);
+            mutation.commit(resolved.stored_acl);
+            return Ok(());
+        }
+
+        let prev_ctime = info.time_status_change;
+        let mut new_info = info.clone();
+        if let Some(new_mode) = resolved.new_mode {
+            new_info.mode = new_mode;
+        }
+        if !self.fs_manages_timestamps {
+            new_info.time_status_change = Self::advance_ctime(prev_ctime);
+        }
+
+        let mutation = match resolved.stored_acl.as_deref() {
+            Some(acl) => {
+                // Capture any existing ACL before overwriting the backing xattr so we can roll
+                // the xattr back if `persist_attrs` fails. If the existing backing xattr is
+                // malformed (`EINVAL`) or has an unsupported version (`ENOTSUP`), allow the valid
+                // `setxattr` to overwrite it and fall back to cache invalidation if
+                // `persist_attrs` subsequently fails.
+                let previous_acl = match self.get_posix_acl(current_task, kind) {
+                    Ok(prev) => Some(prev),
+                    Err(err) if err == EINVAL || err == ENOTSUP => None,
+                    Err(err) => return Err(err),
+                };
+                let mutation = self.begin_posix_acl_mutation(kind, WriteProofToken::from(&info));
+                // Persist the ACL xattr before updating on-disk attributes so widening the group
+                // bits to match `ACL_MASK` never leaves the node fail-open on crash or `ENOSPC`.
+                self.persist_posix_acl_xattr(current_task, kind, Some(acl))?;
+                if let Err(err) = persist_attrs(&mut new_info, mode_changed) {
+                    if previous_acl.is_none_or(|prev| {
+                        self.persist_posix_acl_xattr(current_task, kind, prev.as_deref()).is_err()
+                    }) {
+                        mutation.invalidate();
+                    }
+                    return Err(err);
+                }
+                mutation
+            }
+            None => {
+                let mutation = self.begin_posix_acl_mutation(kind, WriteProofToken::from(&info));
+                // Persist attributes before removing the xattr so mode minimization fails closed
+                // on crash/error and `fs_manages_timestamps` attribute failures abort before
+                // removing the backing xattr.
+                persist_attrs(&mut new_info, mode_changed)?;
+                if let Err(err) = self.persist_posix_acl_xattr(current_task, kind, None) {
+                    if mode_changed {
+                        let mut rollback_info = info.clone();
+                        if persist_attrs(&mut rollback_info, true).is_err() {
+                            self.commit_xattr_acl_info(&mut info, new_info, prev_ctime, true);
+                            mutation.invalidate();
+                        }
+                    }
+                    return Err(err);
+                }
+                mutation
+            }
+        };
+
+        self.commit_xattr_acl_info(&mut info, new_info, prev_ctime, mode_changed);
+        mutation.commit(resolved.stored_acl);
+        Ok(())
+    }
+
+    /// Returns a status-change timestamp strictly later than `prev_ctime`, using `utc::utc_now()`
+    /// when the UTC clock has moved forward and `prev_ctime + 1ns` otherwise.
+    pub(super) fn advance_ctime(prev_ctime: UtcInstant) -> UtcInstant {
+        Self::clamp_ctime_past(utc::utc_now(), prev_ctime)
+    }
+
+    fn clamp_ctime_past(candidate: UtcInstant, prev_ctime: UtcInstant) -> UtcInstant {
+        if candidate > prev_ctime {
+            candidate
+        } else {
+            UtcInstant::from_nanos(prev_ctime.into_nanos().saturating_add(1))
+        }
+    }
+
+    fn commit_xattr_acl_info(
+        &self,
+        info: &mut FsNodeInfo,
+        mut new_info: FsNodeInfo,
+        prev_ctime: UtcInstant,
+        mode_changed: bool,
+    ) {
+        new_info.time_status_change =
+            Self::clamp_ctime_past(new_info.time_status_change, prev_ctime);
+        *info = new_info;
+        if mode_changed {
+            self.update_has_no_privileges(info);
+            self.sync_cached_mode(info.mode);
+        }
+    }
+
+    /// Synchronizes an xattr-backed node's access ACL xattr (and VFS cache when cached) during
+    /// `chmod(2)` / attribute updates while `self.info.write()` is held.
+    ///
+    /// When the node has an access ACL whose permission bits change for `new_mode`, marks the
+    /// `Access` slot generation odd (if cached), persists the updated xattr, runs `persist_attrs`,
+    /// and commits the cache on success or rolls back the xattr (invalidating the cache if
+    /// rollback fails) on error. `FsNodeOps::{get_posix_acl, get_xattr, set_xattr, remove_xattr}`
+    /// are invoked while `self.info.write()` is held, so those hooks must not re-acquire
+    /// `self.info`.
+    pub fn xattr_sync_posix_acl_on_chmod<F>(
+        &self,
+        current_task: &CurrentTask,
+        new_mode: FileMode,
+        info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        persist_attrs: F,
+    ) -> Result<(), Errno>
+    where
+        F: FnOnce() -> Result<(), Errno>,
+    {
+        if self.has_no_access_acl() {
+            return persist_attrs();
+        }
+        let Some(existing) = self.get_posix_acl(current_task, PosixAclKind::Access)? else {
+            return persist_attrs();
+        };
+        let mut updated = (*existing).clone();
+        updated.chmod(new_mode);
+        if updated == *existing {
+            return persist_attrs();
+        }
+        let updated = Arc::new(updated);
+        let mutation = self.begin_posix_acl_mutation(PosixAclKind::Access, info_write_proof);
+        self.persist_posix_acl_xattr(current_task, PosixAclKind::Access, Some(&updated))?;
+        match persist_attrs() {
+            Ok(()) => {
+                mutation.commit(Some(updated));
+                Ok(())
+            }
+            Err(err) => {
+                if self
+                    .persist_posix_acl_xattr(current_task, PosixAclKind::Access, Some(&existing))
+                    .is_err()
+                {
+                    mutation.invalidate();
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn check_posix_acl_supported(&self) -> Result<(), Errno> {
         if !self.fs().supports_posix_acl() || self.is_private() || self.is_lnk() {
             return error!(ENOTSUP);
@@ -335,6 +618,24 @@ impl FsNode {
         // cold negative-read CAS loops synchronize via the cache lock.
         self.flags.fetch_or(FsNodeFlags::HAS_POSIX_ACL_CACHE, Ordering::AcqRel);
         rare_data.posix_acl.lock()
+    }
+
+    fn begin_posix_acl_mutation<'a>(
+        &'a self,
+        kind: PosixAclKind,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+    ) -> PosixAclMutationGuard<'a> {
+        if self.flags.load(Ordering::Acquire).contains(FsNodeFlags::DONT_CACHE_POSIX_ACL) {
+            return PosixAclMutationGuard { node: self, kind, mutation_generation: None };
+        }
+        let mut cache = self.ensure_posix_acl_cache_and_lock();
+        let prev_flags = self.flags.fetch_and(!kind.no_acl_flag(), Ordering::AcqRel);
+        let slot = cache.slot_mut(kind);
+        if prev_flags.contains(kind.no_acl_flag()) && matches!(slot.acl, CachedPosixAcl::Uncached) {
+            slot.acl = CachedPosixAcl::Absent;
+        }
+        let mutation_generation = slot.begin_mutation();
+        PosixAclMutationGuard { node: self, kind, mutation_generation: Some(mutation_generation) }
     }
 
     fn simple_set_posix_acl(&self, kind: PosixAclKind, op: PosixAclSetOp) -> Result<(), Errno> {
@@ -411,6 +712,25 @@ impl FsNode {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
             }
+        }
+    }
+
+    fn persist_posix_acl_xattr(
+        &self,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+        acl: Option<&PosixAcl>,
+    ) -> Result<(), Errno> {
+        let name = kind.xattr_name();
+        match acl {
+            Some(acl) => {
+                self.ops().set_xattr(self, current_task, name, &acl.to_xattr(), XattrOp::Set)
+            }
+            None => match self.ops().remove_xattr(self, current_task, name) {
+                Ok(()) => Ok(()),
+                Err(err) if err == ENODATA => Ok(()),
+                Err(err) => Err(err),
+            },
         }
     }
 }
