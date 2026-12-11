@@ -670,4 +670,65 @@ TEST(AioTest, EventfdNotificationOverflowSaturates) {
 
   EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());
 }
+
+TEST(AioTest, IoCancelAndIoDestroy) {
+  test_helper::ScopedTempFD temp_fd;
+  ASSERT_TRUE(temp_fd.is_valid());
+  constexpr std::string_view kPayload = "cancel-check";
+  ASSERT_THAT(write(temp_fd.fd(), kPayload.data(), kPayload.size()),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kPayload.size())));
+
+  aio_context_t ctx = 0;
+  ASSERT_THAT(io_setup(8, &ctx), SyscallSucceeds());
+
+  // Canceling an already-completed operation or an invalid context fails with EINVAL.
+  std::string buf(kPayload.size(), '\0');
+  struct iocb completed_cb = {};
+  completed_cb.aio_fildes = static_cast<uint32_t>(temp_fd.fd());
+  completed_cb.aio_lio_opcode = IOCB_CMD_PREAD;
+  completed_cb.aio_buf = ToAioBuf(buf.data());
+  completed_cb.aio_nbytes = buf.size();
+  completed_cb.aio_offset = 0;
+  completed_cb.aio_data = 0x5001;
+  struct iocb* ptrs[1] = {&completed_cb};
+  ASSERT_THAT(io_submit(ctx, 1, ptrs), SyscallSucceedsWithValue(1));
+
+  struct io_event ev = {};
+  ASSERT_THAT(io_getevents(ctx, 1, 1, &ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.res, static_cast<int64_t>(kPayload.size()));
+
+  struct io_event cancel_ev = {};
+  EXPECT_THAT(io_cancel(ctx, &completed_cb, &cancel_ev), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(io_cancel(0, &completed_cb, &cancel_ev), SyscallFailsWithErrno(EINVAL));
+
+  if (test_helper::IsStarnix()) {
+    // On Starnix, submit two reads on an empty blocking pipe: the first blocks the read worker,
+    // allowing `io_cancel` to cancel the second queued read and `io_destroy` to cancel the
+    // blocked read without hanging.
+    test_helper::ScopedPipe pipe_fds;
+    char read1[16] = {};
+    char read2[16] = {};
+    struct iocb cb1 = {};
+    cb1.aio_fildes = static_cast<uint32_t>(pipe_fds.ReadSide().get());
+    cb1.aio_lio_opcode = IOCB_CMD_PREAD;
+    cb1.aio_buf = ToAioBuf(read1);
+    cb1.aio_nbytes = sizeof(read1);
+    cb1.aio_data = 0x5002;
+
+    struct iocb cb2 = {};
+    cb2.aio_fildes = static_cast<uint32_t>(pipe_fds.ReadSide().get());
+    cb2.aio_lio_opcode = IOCB_CMD_PREAD;
+    cb2.aio_buf = ToAioBuf(read2);
+    cb2.aio_nbytes = sizeof(read2);
+    cb2.aio_data = 0x5003;
+
+    struct iocb* pipe_ptrs[2] = {&cb1, &cb2};
+    ASSERT_THAT(io_submit(ctx, 2, pipe_ptrs), SyscallSucceedsWithValue(2));
+    EXPECT_THAT(io_cancel(ctx, &cb2, &cancel_ev), SyscallSucceeds());
+    EXPECT_THAT(io_cancel(ctx, &cb2, &cancel_ev), SyscallFailsWithErrno(EINVAL));
+  }
+
+  EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());
+}
+
 }  // namespace
