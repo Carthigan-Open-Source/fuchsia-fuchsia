@@ -355,6 +355,7 @@ expect_includes("client_includes") {
   includes = [ "meta/client.shard.cml" ]
   visibility = [
     ":*",
+    "//src/devices/tests/autobind:*",
     "//src/devices/tests/devfs:*",
   ]
 }
