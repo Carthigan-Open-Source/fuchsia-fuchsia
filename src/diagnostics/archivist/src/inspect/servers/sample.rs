@@ -4,7 +4,7 @@
 use crate::accessor::{BatchIterator, BatchRetrievalTimeout, PerformanceConfig};
 use crate::diagnostics::AccessorStats;
 use crate::error::AccessorError;
-use crate::inspect::ReaderServer;
+use crate::inspect::reader::stream_filtered_inspect_data;
 use crate::inspect::repository::InspectRepository;
 use crate::pipeline::StaticHierarchyAllowlist;
 use diagnostics_data::{InspectData, InspectHandleName};
@@ -201,13 +201,9 @@ impl SampleServer {
         // TODO: b/448187491 - Set up real instrumentation.
         let stats = Arc::new(AccessorStats::new(Node::default()).new_inspect_batch_iterator());
         let data = Some(data);
-        std::pin::pin!(ReaderServer::stream(
+        std::pin::pin!(stream_filtered_inspect_data(
             self.repo.fetch_inspect_data(&data, UNFILTERED_ALLOWLIST),
             config,
-            // `None` here means that all available data from the first parameter
-            // gets streamed and collected. It gets trimmed down again based on the
-            // cache later.
-            None,
             stats,
             self.trace_id,
         ))

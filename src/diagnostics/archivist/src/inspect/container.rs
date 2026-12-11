@@ -7,6 +7,7 @@ use crate::identity::ComponentIdentity;
 use crate::inspect::collector::{self as collector, InspectData};
 use crate::pipeline::ComponentAllowlist;
 use diagnostics_data::{self as schema, InspectHandleName};
+use diagnostics_hierarchy::HierarchyMatcher;
 use fidl::endpoints::Proxy;
 use fidl_fuchsia_diagnostics as fdiagnostics;
 use fidl_fuchsia_inspect as finspect;
@@ -146,32 +147,67 @@ impl InspectArtifactsContainer {
             return None;
         }
 
-        // Verify that dynamic selectors contain an entry that applies to this moniker
-        let mut dynamic_selectors = dynamic_selectors.as_ref().map(|all_components| {
-            all_components
-                .as_ref()
-                .iter()
-                .filter(|s| matches!(identity.moniker.matches_selector(s), Ok(true)))
-                .peekable()
-        });
+        // Dynamic selectors that match this component's moniker and will be evaluated against its
+        // tree names and Inspect hierarchy. If dynamic selectors were provided and none match this
+        // moniker, skip the component.
+        let selectors_matching_moniker = match dynamic_selectors {
+            Some(all_components) => {
+                let matched: Vec<&fdiagnostics::Selector> = identity
+                    .moniker
+                    .match_against_selectors(all_components.as_ref())
+                    .filter_map(|result| match result {
+                        Ok(selector) => Some(selector),
+                        Err(err) => {
+                            log::error!(
+                                moniker:? = identity.moniker, err:?;
+                                "Failed to evaluate client selectors",
+                            );
+                            None
+                        }
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    return None;
+                }
+                Some(matched)
+            }
+            None => None,
+        };
 
-        if let Some(None) = dynamic_selectors.as_mut().map(|s| s.peek()) {
-            return None;
-        }
+        let inspect_handles = self
+            .inspect_handles
+            .values()
+            .filter(|s| {
+                Self::name_filters_satisfied(
+                    s.handle.as_ref(),
+                    selectors_matching_moniker.as_ref().map(|m| m.iter().copied()),
+                )
+            })
+            .map(|s| Arc::downgrade(&s.handle))
+            .collect::<Vec<_>>();
+
+        // TODO(https://fxbug.dev/587988117): Bucket dynamic client selectors by `Selector.tree_names`
+        // (matching `ComponentAllowlist`) instead of merging all moniker-matching selectors into a
+        // single component-wide `HierarchyMatcher`.
+        let dynamic_matcher = match (&selectors_matching_moniker, inspect_handles.is_empty()) {
+            (Some(matched), false) => match HierarchyMatcher::try_from(matched.as_slice()) {
+                Ok(matcher) => Some(Arc::new(matcher)),
+                Err(err) => {
+                    log::error!(
+                        moniker:? = identity.moniker, err:?;
+                        "Failed to create hierarchy matcher",
+                    );
+                    return None;
+                }
+            },
+            _ => None,
+        };
 
         Some(UnpopulatedInspectDataContainer {
             identity: Arc::clone(identity),
             component_allowlist: allowlist,
-            inspect_handles: self
-                .inspect_handles
-                .values()
-                .filter(|s| {
-                    // dynamic_selectors.clone() should just be a clone of the iterator, so as to
-                    // always start at the beginning
-                    Self::name_filters_satisfied(s.handle.as_ref(), dynamic_selectors.clone())
-                })
-                .map(|s| Arc::downgrade(&s.handle))
-                .collect::<Vec<_>>(),
+            dynamic_matcher,
+            inspect_handles,
         })
     }
 
@@ -326,6 +362,7 @@ pub struct PopulatedInspectDataContainer {
     /// this snapshot's diagnostics schema.
     pub snapshot: SnapshotData,
     pub component_allowlist: ComponentAllowlist,
+    pub dynamic_matcher: Option<Arc<HierarchyMatcher>>,
 }
 
 enum Status {
@@ -397,6 +434,7 @@ impl State {
                             identity: Arc::clone(&self.unpopulated.identity),
                             snapshot,
                             component_allowlist: self.unpopulated.component_allowlist.clone(),
+                            dynamic_matcher: self.unpopulated.dynamic_matcher.clone(),
                         };
                         self.add_elapsed_time(start_time);
                         return Some((result, self));
@@ -418,6 +456,8 @@ pub struct UnpopulatedInspectDataContainer {
     /// Optional hierarchy matcher. If unset, the reader is running
     /// in all-access mode, meaning no matching or filtering is required.
     pub component_allowlist: ComponentAllowlist,
+    /// Dynamic hierarchy matcher built from client-provided selectors matching `identity`.
+    pub dynamic_matcher: Option<Arc<HierarchyMatcher>>,
 }
 
 impl UnpopulatedInspectDataContainer {
@@ -433,7 +473,7 @@ impl UnpopulatedInspectDataContainer {
         let trace_guard = ftrace::async_enter!(
             trace_id,
             TRACE_CATEGORY,
-            c"ReaderServer::stream.populate",
+            c"UnpopulatedInspectDataContainer::populate",
             // An async duration cannot have multiple concurrent child async durations
             // so we include the nonce as metadata to manually determine relationship.
             "parent_trace_id" => u64::from(parent_trace_id),
@@ -506,6 +546,7 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(0, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_none());
     }
 
     #[fuchsia::test]
@@ -521,6 +562,7 @@ mod test {
             )
             .unwrap();
         assert_eq!(2, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_none());
 
         let all_selector = fdiagnostics::Selector {
             tree_names: Some(fdiagnostics::TreeNames::All(fdiagnostics::All {})),
@@ -545,6 +587,7 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(2, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_some());
     }
 
     #[fuchsia::test]
@@ -574,6 +617,7 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(1, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_some());
     }
 
     #[fuchsia::test]
@@ -603,6 +647,7 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(1, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_some());
 
         match container.inspect_handles[0].upgrade().unwrap().as_ref() {
             InspectHandle::Tree { name: Some(n), .. } => assert_eq!(n.as_str(), "a"),
@@ -639,5 +684,25 @@ mod test {
             .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
             .unwrap();
         assert_eq!(0, container.inspect_handles.len());
+        assert!(container.dynamic_matcher.is_none());
+    }
+
+    #[fuchsia::test]
+    fn dynamic_matcher_populates_property_filter() {
+        let _executor = fuchsia_async::LocalExecutor::default();
+
+        let selector =
+            selectors::parse_selector::<selectors::VerboseError>("o/k:[name=a]root/child:wanted")
+                .unwrap();
+        let selectors = Some(vec![selector]);
+
+        let iac = inspect_artifacts_container_with_n_trees(["a"]);
+        let container = iac
+            .create_unpopulated(&O_K_IDENTITY, ComponentAllowlist::new_disabled(), &selectors)
+            .unwrap();
+        assert_eq!(1, container.inspect_handles.len());
+        let matcher = container.dynamic_matcher.expect("dynamic matcher populated");
+        assert!(matcher.matches_property(&["root", "child"], "wanted"));
+        assert!(!matcher.matches_property(&["root", "child"], "unwanted"));
     }
 }

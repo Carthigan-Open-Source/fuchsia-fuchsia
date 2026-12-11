@@ -9,5 +9,3 @@ pub mod repository;
 pub mod servers;
 #[cfg(test)]
 pub mod testing;
-
-pub use reader::ReaderServer;
