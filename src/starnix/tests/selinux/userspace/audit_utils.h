@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <fbl/unique_fd.h>
+#include <linux/audit.h>
 #include <linux/netlink.h>
 
 namespace audit_utils {
@@ -37,6 +38,11 @@ struct audit_status {
   uint32_t backlog_wait_time;
   /// Needed for Starnix compatibility.
   uint32_t backlog_wait_time_actual;
+};
+
+struct AuditRecord {
+  uint16_t type;
+  std::string payload;
 };
 
 }  // namespace audit_utils
@@ -75,6 +81,9 @@ class ScopedAuditDaemon {
   /// ACK before reading from the socket.
   fit::result<int, ssize_t> ReceiveMessage(void* buf, size_t len, bool wait = true);
 
+  /// Receives the next netlink audit record (message type and NUL-trimmed payload).
+  fit::result<int, audit_utils::AuditRecord> ReceiveRecord(bool wait = true);
+
   /// Receives netlink messages until an `AUDIT_USER_AVC` record arrives and returns its payload.
   fit::result<int, std::string> ReceiveUserAvcMessage();
 
@@ -87,6 +96,6 @@ class ScopedAuditDaemon {
 fit::result<int, audit_utils::audit_status> GetAuditStatus(int fd);
 
 fit::result<int> SendUserAuditMessage(int fd, int seq, const std::string& message_text,
-                                      bool ack = true);
+                                      bool ack = true, uint16_t msg_type = AUDIT_USER_AVC);
 
 #endif  // SRC_STARNIX_TESTS_SELINUX_USERSPACE_AUDIT_UTILS_H_

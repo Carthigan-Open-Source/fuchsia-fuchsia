@@ -4,6 +4,7 @@
         "InheritTest.UnauthorizedFdDenialLogsPostExecComm",
 
         // These tests do not produce any useful audit logs.
+        "NetlinkAuditLockedTest.LockAuditConfiguration",
         "NetlinkAuditTest.AuditRequestWithoutAckDoesNotNotifyEpoll",
         "NetlinkAuditTest.AuditResponseNotifiesEpoll",
         "NetlinkAuditTest.AuditUnderHeldKernelLocks",
@@ -17,6 +18,7 @@
         "NetlinkAuditTest.RegisterAuditDaemon",
         "NetlinkAuditTest.RegisterAuditDaemonTwice",
         "NetlinkAuditTest.RegisterAuditDaemonWithOtherPid",
+        "NetlinkAuditTest.SetAuditEnabled",
         "NetlinkAuditTest.SetInvalidFailureAction",
         "NetlinkAuditTest.SetRateLimit",
 
