@@ -88,15 +88,46 @@ fuchsia_driver_component("netdevice-migration") {
   ]
 }
 
+static_library("fixture") {
+  testonly = true
+  sources = [ "fixture.cc" ]
+  public = [ "fixture.h" ]
+  deps = [
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//src/lib/fxl",
+    "//src/lib/testing/predicates",
+  ]
+  public_deps = [
+    ":src",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+    "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/outgoing/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fit",
+    "//third_party/googletest:gtest",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
 cc_test_executable("unit-tests") {
   sources = [ "unit-tests.cc" ]
   configs += [ "//build/config:Wno-vla-cxx-extension" ]
   output_name = "netdevice-migration-unit-tests"
   deps = [
+    ":fixture",
     ":src",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/driver/compat/cpp",
-    "//sdk/lib/driver/testing/cpp",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+    "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+    "//sdk/fidl/fuchsia.net:fuchsia.net_cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/fit",
     "//src/devices/testing/fake-bti",
     "//src/lib/fxl",
@@ -104,7 +135,6 @@ cc_test_executable("unit-tests") {
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
     "//zircon/system/public",
-    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zx",
   ]
