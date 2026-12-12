@@ -335,6 +335,11 @@ fx_component_manifest(
     ],
 )
 
+exports_files(
+    ["meta/client.shard.cml"],
+    visibility = ["//sdk/lib/fdio/tests:__pkg__"],
+)
+
 expect_includes(
     name = "client_includes",
     includes = ["meta/client.shard.cml"],

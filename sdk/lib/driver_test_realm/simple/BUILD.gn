@@ -68,6 +68,7 @@ expect_includes("client_includes") {
   includes = [ "meta/client.shard.cml" ]
   visibility = [
     ":*",
+    "//sdk/lib/fdio/tests:*",
     "//src/devices/tests/autobind:*",
     "//src/devices/tests/devfs:*",
     "//src/devices/tests/runtime-composite-test:*",
@@ -99,6 +100,7 @@ fuchsia_component("simple_component") {
   cm_label = ":simple_component_manifest"
   visibility = [
     ":*",
+    "//sdk/lib/fdio/tests:*",
     "//src/devices/tests/autobind:*",
     "//src/devices/tests/devfs:*",
     "//src/devices/tests/runtime-composite-test:*",

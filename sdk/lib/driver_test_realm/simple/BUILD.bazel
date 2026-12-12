@@ -19,10 +19,16 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["meta/client.shard.cml"],
+    visibility = ["//sdk/lib/fdio/tests:__pkg__"],
+)
+
 expect_includes(
     name = "client_includes",
     includes = ["meta/client.shard.cml"],
     visibility = [
+        "//sdk/lib/fdio/tests:__pkg__",
         "//src/devices/tests/autobind:__pkg__",
         "//src/devices/tests/devfs:__pkg__",
         "//src/devices/tests/runtime-composite-test:__pkg__",
@@ -68,6 +74,7 @@ fx_component(
     testonly = True,
     compiled_manifest = ":simple_component_manifest",
     visibility = [
+        "//sdk/lib/fdio/tests:__pkg__",
         "//src/devices/tests/autobind:__pkg__",
         "//src/devices/tests/devfs:__pkg__",
         "//src/devices/tests/runtime-composite-test:__pkg__",
