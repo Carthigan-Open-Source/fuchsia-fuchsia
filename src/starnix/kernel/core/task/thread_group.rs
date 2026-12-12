@@ -1236,6 +1236,14 @@ impl ThreadGroup {
         state.children.remove(&zombie.task.pid);
         state.deferred_zombie_ptracers.retain(|dzp| dzp.tracee_pid != zombie.task.pid);
 
+        // Notifications can arrive after this thread group has exited; reap the zombie anyway so
+        // we don't leak it.
+        if self.is_exited() {
+            drop(state);
+            zombie.release(pids);
+            return;
+        }
+
         let exit_signal = zombie.exit_signal;
         let mut signal_info = zombie.to_wait_result().as_signal_info();
 
@@ -4507,6 +4515,111 @@ mod test {
                     Ok(ExitStatus::Exit(42).wait_status())
                 );
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_do_zombie_notifications_on_exited_parent_reaps_zombie() {
+        spawn_kernel_and_run(async |current_task| {
+            let parent = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let parent_tg = parent.thread_group().clone();
+            let child = parent.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.pid.clone();
+
+            child.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(child);
+
+            // Hold the child's zombie out of `parent` so it isn't reparented when `parent` exits.
+            let zombie = parent_tg.write().zombie_children.pop().expect("child zombie");
+            assert!(child_pid.get_process().is_some());
+
+            parent_tg.kill(ExitStatus::Exit(0), None);
+            drop(parent);
+            assert!(parent_tg.is_exited());
+
+            // Seed stale `children` and `deferred_zombie_ptracers` entries so we verify both are
+            // cleaned up before reaping.
+            {
+                let mut parent_state = parent_tg.write();
+                parent_state.children.insert(child_pid.clone());
+                parent_state
+                    .deferred_zombie_ptracers
+                    .push(DeferredZombiePTracer::new(current_task.thread_group(), &zombie.task));
+            }
+
+            // Delivering a zombie notification to an already-exited parent reaps the zombie
+            // immediately instead of queuing it on a dead thread group.
+            {
+                let mut pids = current_task.kernel().pids.lock();
+                parent_tg.do_zombie_notifications(zombie, &mut pids);
+            }
+            {
+                let parent_state = parent_tg.read();
+                assert!(parent_state.children.is_empty());
+                assert!(parent_state.deferred_zombie_ptracers.is_empty());
+                assert!(parent_state.zombie_children.is_empty());
+            }
+            assert!(child_pid.get_process().is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ptrace_zombie_reap_silently_reaps_dropped_deferred_parent() {
+        spawn_kernel_and_run(async |current_task| {
+            // If the deferred parent ThreadGroup has already been dropped, reaping the ptrace
+            // zombie silently reaps the canonical zombie instead of leaking it.
+            let parent = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child = parent.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.pid.clone();
+            assert_eq!(
+                ptrace_attach(
+                    current_task,
+                    &child.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                ),
+                Ok(SUCCESS)
+            );
+            child.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(child);
+
+            let parent_weak = Arc::downgrade(parent.thread_group());
+            // Prevent `ZombiePtracees::reparent()` from rewriting the deferred notification's
+            // recipient away from `parent` when `parent` exits.
+            parent.thread_group().write().deferred_zombie_ptracers.clear();
+            let parent_pid = parent.pid.clone();
+            parent.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(parent);
+
+            let reap = WaitingOptions::new_for_wait4(0).unwrap();
+            // Reap `parent` so its `ThreadGroup` drops and the deferred `Weak<ThreadGroup>` fails
+            // to upgrade.
+            {
+                let mut pids = current_task.kernel().pids.lock();
+                let _ = current_task.thread_group().write().get_waitable_child(
+                    &ProcessSelector::Pid(parent_pid),
+                    &reap,
+                    &mut pids,
+                );
+            }
+            assert!(parent_weak.upgrade().is_none());
+
+            {
+                let kernel = current_task.kernel().clone();
+                let mut pids = kernel.pids.lock();
+                let wait_result = current_task
+                    .ptrace()
+                    .get_waitable_ptracee(
+                        &ProcessSelector::Pid(child_pid.clone()),
+                        &reap,
+                        &mut pids,
+                    )
+                    .expect("wait result");
+                assert_eq!(wait_result.zombie_state.exit_status, ExitStatus::Exit(0));
+            }
+            assert!(child_pid.get_process().is_none());
         })
         .await;
     }

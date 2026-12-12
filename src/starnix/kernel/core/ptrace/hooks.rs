@@ -227,6 +227,8 @@ impl<'a> CurrentTaskPtrace<'a> {
 
                         z.release(pids);
                     };
+                } else {
+                    z.release(pids);
                 }
                 return Some(zombie.to_wait_result());
             }
