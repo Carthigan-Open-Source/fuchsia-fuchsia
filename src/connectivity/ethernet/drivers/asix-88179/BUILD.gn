@@ -29,32 +29,53 @@ driver_bind_rules("fake_usb_ax88179_bind") {
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
+source_set("regs") {
+  public = [ "asix-88179-regs.h" ]
+}
+
+source_set("common") {
+  configs += [
+    "//build/config:all_source",
+    "//build/config/fuchsia:enable_zircon_asserts",
+  ]
+  sources = [
+    "asix-88179.cc",
+    "asix-88179.h",
+  ]
+  public_deps = [
+    ":regs",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zircon-internal",
+  ]
+  deps = [
+    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//zircon/system/ulib/zx",
+    "//zircon/third_party/ulib/cksum",
+  ]
+}
+
 fuchsia_cc_driver("asix-88179-driver") {
-  legacy = true
   output_name = "asix-88179"
   configs += [
     "//build/config:all_source",
     "//build/config/fuchsia:enable_zircon_asserts",
   ]
-  sources = [ "asix-88179.cc" ]
   deps = [
+    ":common",
     ":ethernet_ax88179_bind",
-    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
-    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
-    "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
-    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
-    "//sdk/lib/fit",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/lib/dev-operation",
-    "//src/devices/lib/driver",
-    "//src/devices/usb/lib/usb",
-    "//src/lib/ddk",
-    "//zircon/system/public",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/pretty",
-    "//zircon/system/ulib/sync",
-    "//zircon/system/ulib/zircon-internal",
-    "//zircon/third_party/ulib/cksum",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//src/devices/lib/driver:driver_runtime",
   ]
 }
 
@@ -124,6 +145,7 @@ test("asix-88179-integration") {
   sources = [ "asix-88179-test.cc" ]
   deps = [
     ":asix-88179-test-helper_cpp",
+    ":regs",
     "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
@@ -167,7 +189,58 @@ fuchsia_unittest_package("asix-88179-integration-test") {
   }
 }
 
+test("asix-88179-unittest-bin") {
+  output_name = "asix-88179-unittest"
+  configs += [
+    "//build/config:all_source",
+    "//build/config/fuchsia:enable_zircon_asserts",
+  ]
+  sources = [ "asix-88179-unittest.cc" ]
+  deps = [
+    ":common",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
+    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+    "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_c",
+    "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fit",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
+    "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+    "//src/devices/lib/driver:driver_runtime",
+    "//src/devices/usb/lib/usb:descriptors",
+    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_unittest_package("asix-88179-unittest") {
+  deps = [ ":asix-88179-unittest-bin" ]
+  test_specs = {
+    log_settings = {
+      # Negative tests intentionally trigger ERROR logs (e.g. corrupt RX
+      # headers, invalid PHYSR, oversized TX packets, and control transfer
+      # failures).
+      max_severity = "ERROR"
+    }
+  }
+}
+
 group("tests") {
   testonly = true
-  deps = [ ":asix-88179-integration-test" ]
+  deps = [
+    ":asix-88179-integration-test",
+    ":asix-88179-unittest",
+  ]
 }

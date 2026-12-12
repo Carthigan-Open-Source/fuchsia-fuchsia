@@ -49,7 +49,6 @@ shared_library("driver") {
     "//src/connectivity/bluetooth/hci/vendor/intel:*",
     "//src/connectivity/bluetooth/hci/vendor/marvell:*",
     "//src/connectivity/ethernet/drivers/aml-ethernet:*",
-    "//src/connectivity/ethernet/drivers/asix-88179:*",
     "//src/connectivity/ethernet/drivers/asix-88772b:*",
     "//src/connectivity/ethernet/drivers/dwmac:*",
     "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
