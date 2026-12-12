@@ -173,6 +173,70 @@ host_test(
     })
     asserts.eq(res.findings, ())
 
+_EXPECTED_INHERITED_MSG = (
+    "Bazel test targets should not inherit a package " +
+    "`default_visibility` override. `fx gen` discovers tests through `bazel_test_suite()` " +
+    "patterns in GN and builds them as top-level targets, so they don't need " +
+    'to be visible to other packages. Set `visibility = ["//visibility:private"]` ' +
+    "on this test target (or remove `default_visibility` from `package()`). " +
+    "See https://fuchsia.dev/fuchsia-src/development/languages/bazel/style/tests#target-names-and-visibility."
+)
+
+def test_inherited_package_default_visibility():
+    res = _run_test_visibility_test({
+        "src/inherited/BUILD.bazel": """
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_visibility = ["//src/inherited:__subpackages__"])
+
+fx_test(
+    name = "omitted_vis_test",
+)
+
+fx_test(
+    name = "none_vis_test",
+    visibility = None,
+)
+""",
+        "src/private_default/BUILD.bazel": """
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_visibility = ["//visibility:private"])
+
+fx_test(
+    name = "omitted_vis_private_default",
+)
+""",
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _EXPECTED_INHERITED_MSG,
+            filepath = "src/inherited/BUILD.bazel",
+            line = 6,
+            end_line = 8,
+            col = 1,
+            end_col = 2,
+        ),
+        testing.finding(
+            level = "error",
+            message = _EXPECTED_INHERITED_MSG,
+            filepath = "src/inherited/BUILD.bazel",
+            line = 12,
+            col = 5,
+            end_col = 22,
+        ),
+        testing.finding(
+            level = "error",
+            message = _EXPECTED_INHERITED_MSG,
+            filepath = "src/private_default/BUILD.bazel",
+            line = 6,
+            end_line = 8,
+            col = 1,
+            end_col = 2,
+        ),
+    ))
+
 def test_policy_exempt_paths():
     res = _run_test_visibility_test({
         "build/bazel_sdk/tests/BUILD.bazel": _VIOLATION,
