@@ -104,6 +104,7 @@ fuchsia_driver_component("nand-component") {
   visibility = [
     ":*",
     "//src/devices/nand/drivers/ram-nand:*",
+    "//zircon/system/ulib/sysconfig-client/test:*",
   ]
   deps = [
     ":nand-bind",
