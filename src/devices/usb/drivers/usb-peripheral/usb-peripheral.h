@@ -199,6 +199,11 @@ class UsbPeripheral : public fdf::DriverBase2,
   void UsbDciEndpointClearStall(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {});
   void UsbDciDisableEndpoint(uint8_t ep_address, fit::callback<void(zx_status_t)> callback = {});
 
+  void UsbDciConfigureEndpoint(
+      const fuchsia_hardware_usb_descriptor::wire::UsbEndpointDescriptor& ep_desc,
+      const fuchsia_hardware_usb_descriptor::wire::UsbSsEpCompDescriptor& ss_comp_desc,
+      fit::callback<void(zx_status_t)> callback = {});
+
   // fuchsia_hardware_usb_peripheral::Device protocol implementation.
   void SetConfiguration(SetConfigurationRequestView request,
                         SetConfigurationCompleter::Sync& completer) override;
@@ -393,6 +398,29 @@ class UsbPeripheral : public fdf::DriverBase2,
       stalled_eps_.erase(ep_address);
     }
   }
+  void ClearEnabledEp(uint8_t ep_address) {
+    if (std::optional<uint8_t> ep_index = TryEndpointAddressToIndex(ep_address)) {
+      enabled_eps_[*ep_index] = false;
+      ep_enable_clear_seq_[*ep_index] = ++ep_enable_next_seq_[*ep_index];
+    }
+  }
+  void ClearAllEnabledEps() {
+    enabled_eps_.fill(false);
+    for (size_t i = 0; i < ep_enable_next_seq_.size(); ++i) {
+      ep_enable_clear_seq_[i] = ++ep_enable_next_seq_[i];
+    }
+  }
+  void CompleteAsyncDisableEndpoint(std::optional<uint8_t> ep_index, uint64_t seq) {
+    if (!ep_index.has_value()) {
+      return;
+    }
+    if (seq > ep_enable_clear_seq_[*ep_index]) {
+      ep_enable_clear_seq_[*ep_index] = seq;
+    }
+    if (seq > ep_enable_set_seq_[*ep_index]) {
+      enabled_eps_[*ep_index] = false;
+    }
+  }
 
   zx_status_t AddFunctionDevices();
   zx_status_t GetDescriptor(uint8_t request_type, uint16_t value, uint16_t index, void* buffer,
@@ -574,6 +602,16 @@ class UsbPeripheral : public fdf::DriverBase2,
   std::array<uint64_t, USB_MAX_EPS> ep_stall_next_seq_ = {};
   std::array<uint64_t, USB_MAX_EPS> ep_stall_set_seq_ = {};
   std::array<uint64_t, USB_MAX_EPS> ep_stall_clear_seq_ = {};
+  // Tracks which physical endpoints are currently enabled via `ConfigureEndpoint`, guarded by
+  // issue-order enable/disable sequence numbers so stale async completions never corrupt state.
+  std::array<bool, USB_MAX_EPS> enabled_eps_ = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_enable_next_seq_ = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_enable_set_seq_ = {};
+  std::array<uint64_t, USB_MAX_EPS> ep_enable_clear_seq_ = {};
+  // Monotonic per-endpoint generation counter incremented whenever an endpoint's
+  // hardware data toggle and halt state are reset (transitioning from disabled to
+  // configured via `ConfigureEndpoint`, or via `EndpointClearStall`).
+  std::array<uint64_t, USB_MAX_EPS> ep_reset_gen_ = {};
 
   UsbDciInterfaceServer intf_srv_{this};
 

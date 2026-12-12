@@ -83,6 +83,8 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   using StopControllerCompleterAsync = StopControllerCompleter::Async;
   using AllocEndpointCompleterAsync = AllocEndpointCompleter::Async;
   using ConnectToEndpointCompleterAsync = ConnectToEndpointCompleter::Async;
+  using ConfigureEndpointCompleterAsync = ConfigureEndpointCompleter::Async;
+  using EndpointSetStallCompleterAsync = EndpointSetStallCompleter::Async;
   using EndpointClearStallCompleterAsync = EndpointClearStallCompleter::Async;
   using CancelAllCompleterAsync = CancelAllCompleter::Async;
   using SetInterfaceCompleterAsync = SetInterfaceCompleter::Async;
@@ -234,14 +236,20 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
 
   void ConfigureEndpoint(ConfigureEndpointRequestView req,
                          ConfigureEndpointCompleter::Sync& completer) override {
+    std::function<void(uint8_t, ConfigureEndpointCompleterAsync)> on_async;
+    {
+      std::scoped_lock lock(lock_);
+      configured_endpoints_.push_back(req->ep_descriptor);
+      configured_endpoints_ss_companion_.push_back(req->ss_comp_descriptor);
+      on_async = on_configure_endpoint_async_;
+    }
+    if (on_async) {
+      on_async(req->ep_descriptor.b_endpoint_address, completer.ToAsync());
+      return;
+    }
     if (fail_configure_.load()) {
       completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
       return;
-    }
-    {
-      std::lock_guard lock(lock_);
-      configured_endpoints_.push_back(req->ep_descriptor);
-      configured_endpoints_ss_companion_.push_back(req->ss_comp_descriptor);
     }
     completer.ReplySuccess();
   }
@@ -261,13 +269,19 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
 
   void EndpointSetStall(EndpointSetStallRequestView req,
                         EndpointSetStallCompleter::Sync& completer) override {
-    if (fail_stall_.load()) {
-      completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
-      return;
-    }
+    std::function<void(uint8_t, EndpointSetStallCompleterAsync)> on_async;
     {
       std::lock_guard lock(lock_);
       set_stalls_.push_back(req->ep_address);
+      on_async = on_endpoint_set_stall_async_;
+    }
+    if (on_async) {
+      on_async(req->ep_address, completer.ToAsync());
+      return;
+    }
+    if (fail_stall_.load()) {
+      completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
+      return;
     }
     completer.ReplySuccess();
   }
@@ -480,6 +494,16 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
     std::lock_guard lock(lock_);
     on_connect_to_endpoint_async_ = std::move(cb);
   }
+  void set_on_configure_endpoint_async(
+      std::function<void(uint8_t, ConfigureEndpointCompleterAsync)> cb) {
+    std::scoped_lock lock(lock_);
+    on_configure_endpoint_async_ = std::move(cb);
+  }
+  void set_on_endpoint_set_stall_async(
+      std::function<void(uint8_t, EndpointSetStallCompleterAsync)> cb) {
+    std::scoped_lock lock(lock_);
+    on_endpoint_set_stall_async_ = std::move(cb);
+  }
   void set_on_endpoint_clear_stall_async(
       std::function<void(uint8_t, EndpointClearStallCompleterAsync)> cb) {
     std::lock_guard lock(lock_);
@@ -558,9 +582,17 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
     std::lock_guard lock(lock_);
     return set_stalls_;
   }
+  void clear_set_stalls() {
+    std::lock_guard lock(lock_);
+    set_stalls_.clear();
+  }
   std::vector<uint8_t> clear_stalls() const {
     std::lock_guard lock(lock_);
     return clear_stalls_;
+  }
+  void clear_clear_stalls() {
+    std::lock_guard lock(lock_);
+    clear_stalls_.clear();
   }
   std::vector<uint8_t> cancelled_endpoints() const {
     std::lock_guard lock(lock_);
@@ -615,6 +647,8 @@ class FakeDevice : public fidl::WireServer<fdci::UsbDci> {
   std::function<void(uint8_t, fidl::ServerEnd<fendpoint::Endpoint>,
                      ConnectToEndpointCompleterAsync)>
       on_connect_to_endpoint_async_;
+  std::function<void(uint8_t, ConfigureEndpointCompleterAsync)> on_configure_endpoint_async_;
+  std::function<void(uint8_t, EndpointSetStallCompleterAsync)> on_endpoint_set_stall_async_;
   std::function<void(uint8_t, EndpointClearStallCompleterAsync)> on_endpoint_clear_stall_async_;
   std::function<void(uint8_t, CancelAllCompleterAsync)> on_cancel_all_async_;
   std::function<void(fidl::ClientEnd<fdci::UsbDciInterface>, SetInterfaceCompleterAsync)>
@@ -704,12 +738,17 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
 
   void SetInterface(SetInterfaceRequestView req, SetInterfaceCompleter::Sync& completer) override {
     zx_status_t status;
+    std::function<void(uint8_t, uint8_t)> on_set_interface;
     {
       std::lock_guard lock(lock_);
       set_interface_called_ = true;
       interface_ = req->interface;
       alt_setting_ = req->alt_setting;
       status = set_interface_status_;
+      on_set_interface = on_set_interface_;
+    }
+    if (on_set_interface) {
+      on_set_interface(req->interface, req->alt_setting);
     }
     if (status != ZX_OK) {
       completer.ReplyError(status);
@@ -805,6 +844,10 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
     std::lock_guard lock(lock_);
     set_interface_status_ = status;
   }
+  void set_on_set_interface(std::function<void(uint8_t, uint8_t)> cb) {
+    std::lock_guard lock(lock_);
+    on_set_interface_ = std::move(cb);
+  }
   void set_on_set_configured_async(std::function<void(bool, SetConfiguredCompleterAsync)> cb) {
     std::lock_guard lock(lock_);
     on_set_configured_async_ = std::move(cb);
@@ -845,6 +888,7 @@ class FakeUsbFunction : public fidl::testing::WireTestBase<ffunction::UsbFunctio
   bool set_interface_called_ = false;
   uint8_t interface_ = 0;
   uint8_t alt_setting_ = 0;
+  std::function<void(uint8_t, uint8_t)> on_set_interface_;
 
   std::optional<fdf::UnownedSynchronizedDispatcher> dispatcher_;
   std::optional<fidl::ServerBindingRef<ffunction::UsbFunctionInterface>> binding_;

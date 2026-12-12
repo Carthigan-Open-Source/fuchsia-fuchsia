@@ -357,7 +357,6 @@ void UsbFunction::ConfigureEndpoint(ConfigureEndpointRequest& request,
     return;
   }
 
-  fidl::Arena arena;
   fdescriptor::wire::UsbEndpointDescriptor fep_desc = {
       .b_endpoint_address = ep_address,
       .bm_attributes = endpoint_configuration.descriptor()->bm_attributes(),
@@ -377,33 +376,20 @@ void UsbFunction::ConfigureEndpoint(ConfigureEndpointRequest& request,
             htole16(endpoint_configuration.super_speed_companion()->w_bytes_per_interval()),
     };
   }
-  peripheral_->dci()
-      .buffer(arena)
-      ->ConfigureEndpoint(fep_desc, fss_comp_desc)
-      .Then([weak_this = weak_from_this(), ep_address, async_completer = completer.ToAsync()](
-                fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDci::ConfigureEndpoint>&
-                    result) mutable {
-        if (!result.ok()) {
-          if (!result.is_canceled()) {
-            fdf::error("Failed to send ConfigureEndpoint request: {}", result.status_string());
-          }
-          async_completer.Reply(fit::as_error(result.status()));
-          return;
-        }
+  peripheral_->UsbDciConfigureEndpoint(
+      fep_desc, fss_comp_desc,
+      [weak_this = weak_from_this(),
+       async_completer = completer.ToAsync()](zx_status_t status) mutable {
         std::shared_ptr self = weak_this.lock();
         if (!self) {
           fdf::warn("UsbFunction destroyed while ConfigureEndpoint was pending.");
           async_completer.Reply(fit::as_error(ZX_ERR_PEER_CLOSED));
           return;
         }
-        if (result->is_error()) {
-          fdf::error("Failed to configure endpoint: {}",
-                     zx_status_get_string(result->error_value()));
-          async_completer.Reply(fit::as_error(result->error_value()));
+        if (status != ZX_OK) {
+          async_completer.Reply(fit::as_error(status));
           return;
         }
-        self->peripheral_->dci_inspect().RecordEvent(
-            std::format("endpoint 0x{:02x} configured", ep_address));
         async_completer.Reply(fit::ok());
       });
 }
