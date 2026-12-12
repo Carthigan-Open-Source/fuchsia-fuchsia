@@ -75,8 +75,8 @@ class Pciroot : public PcirootBase, public ddk::PcirootProtocol<Pciroot> {
   std::vector<pci_legacy_irq_t> interrupts_;
   std::vector<pci_irq_routing_entry_t> irq_routing_entries_;
   const bool is_extended_;
-  // BDFs of PCI devices described by the devicetree, reported to the PCI bus
-  // driver so it leaves their composites to the pci-child-visitor.
+  // BDFs of PCI devices whose composites are created by the board driver,
+  // reported to the PCI bus driver so it publishes only their fragments.
   std::vector<pci_bdf_t> devicetree_bdfs_;
 };
 

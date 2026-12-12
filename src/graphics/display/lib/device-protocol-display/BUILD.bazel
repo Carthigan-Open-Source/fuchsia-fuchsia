@@ -12,7 +12,6 @@ fx_cc_library_headers(
         "include/lib/device-protocol/display-panel.h",
     ],
     visibility = [
-        "//sdk/lib/driver/devicetree/visitors/drivers/display/display-panel:__pkg__",
         "//src/devices/board/drivers:__subpackages__",
         "//src/graphics/display/drivers/amlogic-display:__pkg__",
         "//src/ui/backlight/drivers/ti-lp8556:__pkg__",

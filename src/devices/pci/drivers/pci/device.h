@@ -302,9 +302,9 @@ class Device : public fidl::WireServer<fuchsia_hardware_pci::Device> {
 
   const bool is_bridge_;  // True if this device is also a bridge
   const bool has_acpi_;   // True if this device has an acpi fragment for its composite.
-  // True if this device is described by the devicetree. When set, the bus driver
-  // publishes only this device's fragment and leaves composite creation to the
-  // devicetree (pci-child-visitor).
+  // True if this device is described by the board configuration. When set, the
+  // bus driver publishes only this device's fragment and leaves composite
+  // creation to the board driver.
   const bool has_devicetree_;
   uint16_t vendor_id_;      // The device's vendor ID, as read from config.
   uint16_t device_id_;      // The device's device ID, as read from config.

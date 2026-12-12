@@ -148,9 +148,9 @@ class Bus : public fdf::DriverBase2,
   bool DeviceHasAcpi(fuchsia_hardware_pci::wire::Bdf bdf);
 
   // Returns true if a given BDF is present in the list of devices that the
-  // platform told us are described by the devicetree. For these devices the bus
-  // driver publishes only the fragment and leaves composite creation to the
-  // devicetree.
+  // platform told us are described by the board configuration. For these devices
+  // the bus driver publishes only the fragment and leaves composite creation to
+  // the board driver.
   bool DeviceHasDevicetree(fuchsia_hardware_pci::wire::Bdf bdf);
 
   // Creates interrupts corresponding to legacy IRQ vectors and configures devices accordingly.

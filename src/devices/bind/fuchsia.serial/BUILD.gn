@@ -34,7 +34,6 @@ bind_library("fuchsia.serial") {
   visibility = [
     ":*",
     "//sdk:*",
-    "//sdk/lib/driver/devicetree/visitors/drivers/serial/serial-port:*",
     "//src/connectivity/bluetooth/hci/transport/uart/cpp:*",
     "//src/connectivity/bluetooth/hci/transport/uart/rust:*",
     "//src/devices/serial/drivers/aml-uart:*",

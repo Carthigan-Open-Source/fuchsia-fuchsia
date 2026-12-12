@@ -251,8 +251,8 @@ TEST_F(PciDeviceTestsCam, StdCapabilityTest) {
   EXPECT_EQ(static_cast<Capability::Id>(list[5]->id()), Capability::Id::kVendor);
 }
 
-// A device that is described by the devicetree publishes its fragment but not a
-// composite node spec: the devicetree (pci-child-visitor) owns the composite.
+// A device that is described by the board configuration publishes its fragment
+// but not a composite node spec: the board driver owns the composite.
 TEST_F(PciDeviceTestsCam, DevicetreeDeviceSkipsCompositeSpec) {
   auto& ecam = bus().ecam();
   ecam.get_config_view(bdf()).WriteBuffer(0, kFakeVirtioInputDeviceConfig.data(),
@@ -265,8 +265,8 @@ TEST_F(PciDeviceTestsCam, DevicetreeDeviceSkipsCompositeSpec) {
   EXPECT_EQ(bus().composite_spec_count(), 0u);
 }
 
-// A device that is not described by the devicetree gets its composite from the
-// bus driver, as before.
+// A device that is not described by the board configuration gets its composite
+// from the bus driver, as before.
 TEST_F(PciDeviceTestsCam, NonDevicetreeDeviceAddsCompositeSpec) {
   auto& ecam = bus().ecam();
   ecam.get_config_view(bdf()).WriteBuffer(0, kFakeVirtioInputDeviceConfig.data(),

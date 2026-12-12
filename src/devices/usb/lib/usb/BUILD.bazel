@@ -383,24 +383,3 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
-
-# Allow dependents to #include transitive public_deps headers without
-# declaring direct dependencies on them.
-# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
-# @bazel2gn:raw_attribute:check_includes_strict = false
-fx_cc_library(
-    name = "usb-header",
-    hdrs = ["include/usb/usb.h"],
-    includes = ["include"],
-    public_configs = [":includes"],
-    # Depends on Fuchsia-only :descriptors, Banjo, and Zircon headers.
-    target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//sdk/lib/driver/devicetree/visitors/drivers/usb/aml-usb-phy:__pkg__"],
-    deps = [
-        ":descriptors",
-        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
-    ],
-    alwayslink = True,
-)

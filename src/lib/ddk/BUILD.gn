@@ -131,7 +131,6 @@ source_set("ddk_metadata") {
   public_configs = [ ":include" ]
   visibility = [
     ":*",
-    "//sdk/lib/driver/devicetree/visitors/*",
     "//src/devices/*",
     "//src/ui/*",
     "//vendor/google/*",
@@ -147,7 +146,6 @@ library_headers("ddk-metadata-headers") {
   ]
   visibility = [
     ":*",
-    "//sdk/lib/driver/devicetree/visitors/*",
     "//sdk/lib/driver_test_realm:*",
     "//src/camera/drivers/bus/aml_mipicsi:*",
     "//src/camera/drivers/sensors/imx227:*",

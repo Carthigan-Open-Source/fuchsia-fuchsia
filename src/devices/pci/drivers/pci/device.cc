@@ -262,10 +262,10 @@ zx_status_t Device::Publish() {
   });
 
   std::optional<fuchsia_driver_framework::CompositeNodeSpec> composite_spec;
-  // Devices described by the devicetree get their composite from the devicetree
-  // (pci-child-visitor), which already aggregates this fragment with the
-  // device's sideband resources. Publishing a composite here too would race the
-  // devicetree's composite for the same device, so we stop at the fragment.
+  // Devices described by the board configuration get their composite from the
+  // board driver, which already aggregates this fragment with the device's
+  // sideband resources. Publishing a composite here too would race the board
+  // driver's composite for the same device, so we stop at the fragment.
   if (!has_devicetree()) {
     auto pci_info = CompositeInfo{
         .vendor_id = vendor_id(),

@@ -34,7 +34,6 @@ bind_library("fuchsia.sdio") {
   visibility = [
     ":*",
     "//sdk:*",
-    "//sdk/lib/driver/devicetree/visitors/drivers/sdio:*",
     "//src/connectivity/*",
     "//src/devices/bind/*",
     "//src/devices/block/drivers/sdmmc:*",

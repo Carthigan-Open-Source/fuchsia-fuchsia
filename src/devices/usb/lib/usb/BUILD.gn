@@ -302,20 +302,3 @@ if (is_fuchsia) {
     check_includes_strict = false
   }
 }
-if (is_fuchsia) {
-  source_set("usb-header") {
-    public = [ "include/usb/usb.h" ]
-    public_configs = [ ":includes" ]
-    visibility = [
-      ":*",
-      "//sdk/lib/driver/devicetree/visitors/drivers/usb/aml-usb-phy:*",
-    ]
-    public_deps = [
-      ":descriptors",
-      "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
-      "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
-      "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
-    ]
-    check_includes_strict = false
-  }
-}
