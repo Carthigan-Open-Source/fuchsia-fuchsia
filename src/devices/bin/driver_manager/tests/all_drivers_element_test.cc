@@ -3207,5 +3207,108 @@ TEST_F(AllDriversElementTest, TestStartSuspendSessionCompositeNodeDirectly) {
   EXPECT_FALSE(element.IsNodeOrAncestorSuspended(composite));
 }
 
+TEST_F(AllDriversElementTest, StaleAddDependencyReplyAndStoppingNodesAreIgnored) {
+  AllDriversElement& element = CreateElement();
+  FakeElementControl fake_control;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> bindings;
+  AttachFakeControl(element, fake_control, bindings);
+  CompleteStartupTransition(element);
+  RunLoopUntilIdle();
+
+  // 1. Stale Attempt 1 AddDependency error reply must not decrement Attempt 2's dependency count.
+  auto restart_err = CreateNode("restart_err", root());
+  restart_err->UpdateBoundStateForTesting(true);
+  fake_control.auto_reply_add_dependency_ = false;
+  element.OnNodeBound(restart_err);
+  RunLoopUntilIdle();
+  ASSERT_EQ(1u, fake_control.add_dependency_completers_.size());
+  auto stale_completer = std::move(fake_control.add_dependency_completers_.front());
+  fake_control.add_dependency_completers_.clear();
+
+  element.OnNodeUnbinding(restart_err);
+  fake_control.RemoveDependencyOn(restart_err->DuplicatePowerToken());
+
+  restart_err->UpdateBoundStateForTesting(true);
+  fake_control.auto_reply_add_dependency_ = true;
+  element.OnNodeBound(restart_err);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(element.HasDependency(restart_err));
+
+  stale_completer.Reply(fit::error(fuchsia_power_broker::ModifyDependencyError::kNotFound));
+  RunLoopUntilIdle();
+  EXPECT_TRUE(element.HasDependency(restart_err));
+
+  // 2. Stale Attempt 1 AddDependency ok reply after unbind must not remove ancestor dependencies.
+  auto parent = CreateNode("stale_ok_parent", root());
+  auto child = CreateNode("stale_ok_child", parent);
+  parent->UpdateBoundStateForTesting(true);
+  element.OnNodeBound(parent);
+  RunLoopUntilIdle();
+  ASSERT_TRUE(element.HasDependency(parent));
+
+  child->UpdateBoundStateForTesting(true);
+  fake_control.auto_reply_add_dependency_ = false;
+  element.OnNodeBound(child);
+  RunLoopUntilIdle();
+  ASSERT_EQ(1u, fake_control.add_dependency_completers_.size());
+  auto stale_ok_completer = std::move(fake_control.add_dependency_completers_.front());
+  fake_control.add_dependency_completers_.clear();
+
+  child->UpdateBoundStateForTesting(false);
+  element.OnNodeUnbinding(child);
+  RunLoopUntilIdle();
+  ASSERT_TRUE(element.HasDependency(parent));
+  ASSERT_FALSE(element.HasDependency(child));
+
+  fake_control.auto_reply_add_dependency_ = true;
+  stale_ok_completer.Reply(fit::ok());
+  RunLoopUntilIdle();
+  EXPECT_TRUE(element.HasDependency(parent));
+  EXPECT_FALSE(element.HasDependency(child));
+
+  // 3. Stopping nodes are skipped in OnNodeBound and ProcessStartupNode and drop startup leases.
+  auto stopping_bind = CreateNode("stopping_bind", root());
+  stopping_bind->UpdateBoundStateForTesting(true);
+  zx::eventpair stopping_lease, stopping_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &stopping_lease, &stopping_peer), ZX_OK);
+  stopping_bind->set_startup_lease_for_testing(std::move(stopping_lease));
+
+  stopping_bind->GetNodeShutdownCoordinator().UpdateAndNotifyState(NodeState::kDestroyed);
+  ASSERT_TRUE(stopping_bind->IsStoppingOrStopped());
+  element.OnNodeUnbinding(stopping_bind);
+
+  const size_t adds_before_stopping = fake_control.added_dependencies_.size();
+  element.OnNodeBound(stopping_bind);
+  RunLoopUntilIdle();
+  EXPECT_EQ(adds_before_stopping, fake_control.added_dependencies_.size());
+  EXPECT_FALSE(element.HasDependency(stopping_bind));
+  EXPECT_TRUE(IsPeerClosed(stopping_peer));
+
+  stopping_bind->GetNodeShutdownCoordinator().ResetShutdown();
+  ASSERT_FALSE(stopping_bind->IsStoppingOrStopped());
+  stopping_bind->UpdateBoundStateForTesting(true);
+  element.OnNodeBound(stopping_bind);
+  RunLoopUntilIdle();
+  EXPECT_TRUE(element.HasDependency(stopping_bind));
+
+  auto stopping_startup = CreateNode("stopping_startup", root());
+  stopping_startup->UpdateBoundStateForTesting(true);
+  zx::eventpair startup_stopping_lease, startup_stopping_peer;
+  ASSERT_EQ(zx::eventpair::create(0, &startup_stopping_lease, &startup_stopping_peer), ZX_OK);
+  stopping_startup->set_startup_lease_for_testing(std::move(startup_stopping_lease));
+  stopping_startup->GetNodeShutdownCoordinator().UpdateAndNotifyState(NodeState::kDestroyed);
+  ASSERT_TRUE(stopping_startup->IsStoppingOrStopped());
+
+  AllDriversElement& startup_element = CreateElement();
+  FakeElementControl startup_control;
+  fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> startup_bindings;
+  AttachFakeControl(startup_element, startup_control, startup_bindings);
+  CompleteStartupTransition(startup_element);
+  RunLoopUntilIdle();
+
+  EXPECT_FALSE(startup_element.HasDependency(stopping_startup));
+  EXPECT_TRUE(IsPeerClosed(startup_stopping_peer));
+}
+
 }  // namespace
 }  // namespace driver_manager

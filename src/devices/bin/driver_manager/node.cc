@@ -2829,8 +2829,8 @@ void Node::RequestStartComponent(fuchsia_process::wire::HandleInfo startup_handl
   auto [client, server] = fidl::Endpoints<fuchsia_component::ExecutionController>::Create();
 
   // Capture `start_generation_` without bumping it so a late RequestStartComponent cannot
-  // invalidate an active StartDriver. Track overlapping RequestStartComponent calls separately via
-  // `component_start_generation_`.
+  // invalidate an active StartDriver or AllDriversElement::AddDependency. Track overlapping
+  // RequestStartComponent calls separately via `component_start_generation_`.
   const uint64_t start_generation = start_generation_;
   const uint64_t component_start_generation = ++component_start_generation_;
   component_controller_
