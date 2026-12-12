@@ -59,6 +59,7 @@ exports_files(
         "//src/sys/fuzzing/fuzzctl:__pkg__",
         "//src/sys/fuzzing/libfuzzer:__pkg__",
         "//src/sys/fuzzing/libfuzzer/tests:__pkg__",
+        "//src/sys/fuzzing/realmfuzzer:__pkg__",
         "//src/sys/lib/elf_runner:__pkg__",
         "//src/sys/pkg/bin/system-update-checker:__pkg__",
         "//src/sys/pkg/bin/system-updater:__pkg__",

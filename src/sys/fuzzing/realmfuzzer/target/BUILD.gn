@@ -8,23 +8,6 @@ group("target") {
   }
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/sys/fuzzing/realmfuzzer/engine:engine-lib, //src/sys/fuzzing/realmfuzzer/testing:testing migrate
-source_set("unittests") {
-  visibility = [ "../*" ]
-  testonly = true
-  sources = [
-    "module-unittest.cc",
-    "process-unittest.cc",
-  ]
-  deps = [
-    ":no_hooks",
-    "../engine:engine-lib",
-    "../testing",
-    "//src/sys/fuzzing/common/testing",
-    "//third_party/googletest:gtest",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -93,4 +76,24 @@ source_set("main-wrapper") {
   testonly = true
   sources = [ "main-wrapper.cc" ]
   visibility = [ ":*" ]
+}
+if (is_fuchsia) {
+  source_set("unittests") {
+    testonly = true
+    sources = [
+      "module-unittest.cc",
+      "process-unittest.cc",
+    ]
+    deps = [
+      ":no_hooks",
+      "//src/sys/fuzzing/common/testing",
+      "//src/sys/fuzzing/realmfuzzer/engine:engine-lib",
+      "//src/sys/fuzzing/realmfuzzer/testing",
+      "//third_party/googletest:gtest",
+    ]
+    visibility = [
+      ":*",
+      "//src/sys/fuzzing/realmfuzzer/*",
+    ]
+  }
 }
