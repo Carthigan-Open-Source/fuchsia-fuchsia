@@ -195,11 +195,12 @@ void UsbHubDevice::HandlePortStatusChanged(PortNumber port) {
   if (status.status.w_port_change & USB_C_PORT_CONNECTION) {
     if (status.status.w_port_status & USB_C_PORT_CONNECTION) {
       HandleDeviceConnected(port);
-    }
-
-    if (status.connected && !(status.status.w_port_status & USB_C_PORT_CONNECTION)) {
+    } else if (status.connected) {
       HandleDeviceDisconnected(port);
     }
+    // Wait for a post-reset GetPortStatus() instead of matching the stale
+    // pre-reset w_port_status snapshot against the new reset_pending.
+    return;
   }
   if (status.reset_pending && (status.status.w_port_status & USB_C_PORT_ENABLE) &&
       !(status.status.w_port_status & USB_C_PORT_RESET)) {

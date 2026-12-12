@@ -884,9 +884,11 @@ class Port4Tracker {
         return ZX_ERR_INVALID_ARGS;
       }
       if (speed == kDisconnectedSpeed) {
+        removed_count_++;
         sync_completion_signal(&removed_);
         return ZX_OK;
       }
+      added_count_++;
       if (on_added_) {
         on_added_();
       }
@@ -916,11 +918,15 @@ class Port4Tracker {
 
   void WaitAdded() { sync_completion_wait(&added_, ZX_TIME_INFINITE); }
   void WaitRemoved() { sync_completion_wait(&removed_, ZX_TIME_INFINITE); }
+  uint32_t added_count() const { return added_count_.load(); }
+  uint32_t removed_count() const { return removed_count_.load(); }
   uint32_t unexpected_port_calls() const { return unexpected_port_calls_.load(); }
 
  private:
   SmaysHarness* const harness_;
   const fit::closure on_added_;
+  std::atomic<uint32_t> added_count_ = 0;
+  std::atomic<uint32_t> removed_count_ = 0;
   std::atomic<uint32_t> unexpected_port_calls_ = 0;
   sync_completion_t added_;
   sync_completion_t removed_;
@@ -1327,6 +1333,43 @@ TEST_F(SmaysHarness, MidResetDisconnectErasesQueuedPort) {
   Interrupt();
   port4.WaitRemoved();
   UnbindDevice();
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+}
+
+// Re-plugging an already-enabled port must wait for the new port reset to
+// finish instead of invoking HandleResetComplete() from the stale pre-reset
+// PORT_ENABLE bit in the connection-change snapshot.
+TEST_F(SmaysHarness, ReplugWaitsForNewPortResetBeforeAddingDevice) {
+  Port4Tracker port4(this);
+
+  // Enumerate port 4 once so PORT_ENABLE is set and reset_pending is false.
+  uint32_t parked = port4.ConnectAndWaitUntilParked();
+  ASSERT_EQ(port4.added_count(), 1u);
+  EXPECT_EQ(port4.removed_count(), 0u);
+  EXPECT_EQ(fake_device()->port_reset_count(), 1u);
+  EXPECT_TRUE(fake_device()->PortEnabled(3));
+
+  // Re-plug port 4 while the new port reset stays in progress.
+  fake_device()->SetNextPortResetMode(FakeDevice::PortResetMode::kStayResetting);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  parked = InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(port4.removed_count(), 1u);
+  EXPECT_EQ(fake_device()->port_reset_count(), 2u);
+  ASSERT_EQ(port4.added_count(), 1u);
+  EXPECT_TRUE(device()->HasPendingEnumerationsForTesting());
+  EXPECT_TRUE(ResetPending(3));
+  EXPECT_FALSE(fake_device()->PortEnabled(3));
+
+  // Complete the new reset; DeviceAdded() runs only after post-reset status.
+  fake_device()->CompletePortReset(3);
+  InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(port4.added_count(), 2u);
+  EXPECT_FALSE(device()->HasPendingEnumerationsForTesting());
+
+  EXPECT_OK(device()->Shutdown());
+  UnbindDevice();
+  EXPECT_EQ(port4.added_count(), 2u);
+  EXPECT_EQ(port4.removed_count(), 2u);
   EXPECT_EQ(port4.unexpected_port_calls(), 0u);
 }
 

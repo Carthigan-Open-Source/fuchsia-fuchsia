@@ -7,6 +7,8 @@
 
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 
+#include <utility>
+
 #include <usb/descriptors.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -201,7 +203,24 @@ class PortStatus {
     }
   }
 
+  void StartReset() {
+    fbl::AutoLock l(&mutex_);
+    status_mask_ &= static_cast<uint16_t>(~BitMask(PortStatusBit::kEnabled));
+    status_mask_ |= BitMask(PortStatusBit::kReset);
+  }
+
+  void CompleteReset() {
+    fbl::AutoLock l(&mutex_);
+    status_mask_ &= static_cast<uint16_t>(~BitMask(PortStatusBit::kReset));
+    status_mask_ |= BitMask(PortStatusBit::kEnabled);
+    change_mask_ |= BitMask(PortStatusBit::kReset);
+  }
+
  private:
+  static constexpr uint16_t BitMask(PortStatusBit bit) {
+    return static_cast<uint16_t>(1u << std::to_underlying(bit));
+  }
+
   fbl::Mutex mutex_;
   uint16_t status_mask_ __TA_GUARDED(mutex_) = 0;
   uint16_t change_mask_ __TA_GUARDED(mutex_) = 0;
@@ -484,8 +503,14 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
               return ZX_OK;
             }
             if (port_status_[index - 1].CheckBit(PortStatusBit::kConnected)) {
-              port_status_[index - 1].SetBit(PortStatusBit::kEnabled);
-              port_status_[index - 1].ClearFeature(PortStatusBit::kReset);
+              switch (next_port_reset_mode_.exchange(PortResetMode::kImmediateEnable)) {
+                case PortResetMode::kImmediateEnable:
+                  port_status_[index - 1].CompleteReset();
+                  break;
+                case PortResetMode::kStayResetting:
+                  port_status_[index - 1].StartReset();
+                  return ZX_OK;
+              }
             } else {
               port_status_[index - 1].SetBit(PortStatusBit::kReset);
             }
@@ -929,6 +954,18 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     disconnect_on_next_port_reset_ = disconnect;
   }
 
+  enum class PortResetMode : uint8_t {
+    kImmediateEnable,
+    kStayResetting,
+  };
+
+  // Controls how the next PORT_RESET on a connected port transitions status.
+  void SetNextPortResetMode(PortResetMode mode) { next_port_reset_mode_ = mode; }
+
+  // Completes a port reset previously held in kStayResetting. Callers trigger
+  // Interrupt() or InterruptAndWaitUntilParked() to deliver the change.
+  void CompletePortReset(uint8_t port) { port_status_[port].CompleteReset(); }
+
   // Sets the length that completed interrupt requests report.
   void SetInterruptActual(size_t actual) { interrupt_actual_ = actual; }
 
@@ -998,6 +1035,7 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   std::atomic<zx_status_t> get_port_status_status_ = ZX_OK;
   std::atomic<zx_status_t> next_port_reset_status_ = ZX_OK;
   std::atomic<bool> disconnect_on_next_port_reset_ = false;
+  std::atomic<PortResetMode> next_port_reset_mode_ = PortResetMode::kImmediateEnable;
   std::atomic<size_t> interrupt_actual_ = 1;
   std::atomic<int32_t> interrupt_requests_in_flight_ = 0;
   std::atomic<uint32_t> get_port_status_count_ = 0;
