@@ -350,8 +350,3 @@ expect_includes(
         "//src/devices/tests/runtime-composite-test:__pkg__",
     ],
 )
-
-exports_files(
-    ["meta/client.shard.cml"],
-    visibility = ["//zircon/system/ulib/sysconfig-client/test:__pkg__"],
-)
