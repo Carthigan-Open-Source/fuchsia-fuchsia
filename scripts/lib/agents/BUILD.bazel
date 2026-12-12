@@ -5,12 +5,21 @@
 load("@rules_python//python:py_library.bzl", "py_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+load("//build/bazel/rules/python:py_data_package.bzl", "py_data_package")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN packages agents.txt as the `agents.data` resource package. Bazel has no
-# equivalent, so it is a runfile instead, which agents.py falls back to at its
-# source tree path.
+py_data_package(
+    name = "data",
+    srcs = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+    ],
+)
+
+# GN python_library packages agents.txt via data_package_name and data_sources;
+# Bazel stages `agents.data` via py_data_package (ignored by bazel2gn), while
+# raw_attribute preserves GN attributes for GN consumers.
 # @bazel2gn:raw_attribute:data_package_name = "data"
 # @bazel2gn:raw_attribute:data_sources = [ "//tools/devshell/lib/agent_session_ids.txt", "//tools/devshell/lib/agents.txt" ]
 py_library(
@@ -19,10 +28,6 @@ py_library(
         "__init__.py",
         "agents.py",
     ],
-    data = [
-        "//tools/devshell/lib:agent_session_ids.txt",
-        "//tools/devshell/lib:agents.txt",
-    ],  # @bazel2gn:skip
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
@@ -30,11 +35,16 @@ py_library(
         "//scripts/debug/zxdb_cli/tests:__pkg__",
         "//scripts/fxtest/python:__pkg__",
     ],
+    deps = [":data"],  # @bazel2gn:skip
 )
 
 host_py_test(
     name = "agents_tests",
     srcs = ["tests/agents_test.py"],
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+    ],
     main = "tests/agents_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":agents"],
