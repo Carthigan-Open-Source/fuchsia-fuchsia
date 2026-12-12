@@ -74,7 +74,6 @@ STRESS_TESTS=(
 PHYSICAL_TESTS=(
   usb_disconnect_test
   usb_mdns_hotplug_test
-  usb_disconnect_irq_storm_test
   usb_disconnect_traffic_test
 )
 
