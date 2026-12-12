@@ -170,7 +170,7 @@ impl<'de> serde::Deserialize<'de> for FuchsiaPkgUnpinnedAbsolutePackageUrl {
 mod tests {
     use super::*;
     use crate::errors::PackagePathSegmentError;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
     use std::convert::TryFrom as _;
 
     #[test]

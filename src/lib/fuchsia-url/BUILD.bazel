@@ -61,7 +61,6 @@ rustc_test(
     name = "fuchsia-url_test",
     crate = ":fuchsia-url",
     deps = [
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:serde_json",
     ],
 )

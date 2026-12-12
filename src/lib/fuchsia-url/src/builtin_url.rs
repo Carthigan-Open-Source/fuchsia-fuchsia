@@ -67,7 +67,7 @@ mod tests {
     use super::*;
     use crate::errors::PackagePathSegmentError;
     use crate::resource::ResourcePathError;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn test_parse_ok() {

@@ -87,7 +87,7 @@ pub(crate) fn parse_path_to_name_and_variant(
 #[cfg(test)]
 mod test {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     macro_rules! test_err {
         (
@@ -144,7 +144,7 @@ mod test {
 #[cfg(test)]
 mod test_parse_path_to_name_and_variant {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     macro_rules! test_err {
         (
