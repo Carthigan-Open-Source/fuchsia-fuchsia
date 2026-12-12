@@ -81,3 +81,18 @@ impl std::fmt::Display for UsbPeripheralFunction {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_usb_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<UsbConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_usb_peripheral_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<UsbPeripheralConfig>();
+    }
+}

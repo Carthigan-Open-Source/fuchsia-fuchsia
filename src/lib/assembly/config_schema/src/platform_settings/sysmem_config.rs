@@ -102,3 +102,18 @@ pub struct BoardSysmemConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub contiguous_guard_pages_unused: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_platform_sysmem_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformSysmemConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_board_sysmem_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<BoardSysmemConfig>();
+    }
+}

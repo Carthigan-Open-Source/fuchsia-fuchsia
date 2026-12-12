@@ -22,16 +22,31 @@ pub enum MemoryMonitorVersion {
     V2,
 }
 
+fn is_default_memory_monitor_versions(val: &[MemoryMonitorVersion]) -> bool {
+    val == [MemoryMonitorVersion::Default]
+}
+
 /// Platform configuration options for the memory monitor area.
 #[derive(Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlatformMemoryMonitorConfig {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "is_default_memory_monitor_versions")]
     pub memory_monitor_versions: Vec<MemoryMonitorVersion>,
 }
 
 impl Default for PlatformMemoryMonitorConfig {
     fn default() -> Self {
         Self { memory_monitor_versions: vec![MemoryMonitorVersion::Default] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformMemoryMonitorConfig>(
+        );
     }
 }

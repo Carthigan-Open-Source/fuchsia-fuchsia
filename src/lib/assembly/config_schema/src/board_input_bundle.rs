@@ -158,3 +158,18 @@ impl FromStr for IncludeInBuildType {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_board_provided_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<BoardProvidedConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_security_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<SecurityConfig>();
+    }
+}

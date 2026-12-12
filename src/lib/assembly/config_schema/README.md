@@ -415,16 +415,12 @@ Do:
 #[serde(default, deny_unknown_fields)]
 pub struct MySubsystemConfig {
     /// Enables feature 1. Defaults to true.
-    #[serde(skip_serializing_if = "is_true")]
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub enable_feature1: bool,
 
     /// Safety margin in microseconds. Defaults to 3000.
     #[serde(skip_serializing_if = "is_default_margin_us")]
     pub margin_us: u64,
-}
-
-fn is_true(val: &bool) -> bool {
-    *val
 }
 
 fn default_margin_us() -> u64 {
@@ -490,8 +486,8 @@ field's default in the enclosing struct MUST use the following:
 
 For fields whose struct default **differs** from `T::default()` (for example, a
   default-`true` `bool`, a non-zero integer, a non-empty `Vec`, or a
-  non-`#[default]` enum variant): a dedicated predicate (`is_true` or
-  `is_default_<field>`) or a newtype wrapper with its own `impl Default`.
+  non-`#[default]` enum variant): a dedicated predicate (`crate::common::is_true`
+  or `is_default_<field>`) or a newtype wrapper with its own `impl Default`.
 
 **Why:** Product configs serialized by a newer schema will otherwise emit newly
 added default fields, breaking older assembly binaries that enforce
@@ -515,9 +511,9 @@ bugs:
 
 For non-type-standard defaults, use one of these patterns:
 
-- Default-`true` `bool`: use an explicit `is_true` helper (`fn is_true(val:
-  &bool) -> bool { *val }`) rather than `bool::clone` (which happens to return
-  `*val` for `bool`, but obscures the intent for readers).
+- Default-`true` `bool`: use `crate::common::is_true` rather than `bool::clone`
+  (which happens to return `*val` for `bool`, but obscures the intent for
+  readers).
 - Other non-type-standard primitives, collections, or enums: use a custom
   `is_default_<field>` predicate sharing the default value with `impl Default`
   (as shown in [Non-type-standard defaults](#non-type-standard-defaults) above).
@@ -528,10 +524,6 @@ For non-type-standard defaults, use one of these patterns:
 Do:
 
 ```rust
-fn is_true(val: &bool) -> bool {
-    *val
-}
-
 const DEFAULT_MARGIN_US: u64 = 3000;
 
 fn is_default_margin_us(val: &u64) -> bool {
@@ -557,9 +549,9 @@ pub struct MySubsystemConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub enable_experimental: bool,
 
-    /// Non-type-standard default (`true`): explicit `is_true` skips `true`
-    /// and preserves `false`.
-    #[serde(skip_serializing_if = "is_true")]
+    /// Non-type-standard default (`true`): `crate::common::is_true` skips
+    /// `true` and preserves `false`.
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub enable_feature1: bool,
 
     /// Non-type-standard default (`3000`): custom predicate skips `3000`
@@ -598,7 +590,7 @@ pub struct BrokenSubsystemConfig {
     pub enable_feature1: bool,
 
     // AVOID: `bool::clone` works by coincidence (`bool::clone(&b) == b`),
-    // but is obscure; prefer an explicit `is_true` helper instead.
+    // but is obscure; prefer `crate::common::is_true` instead.
     #[serde(skip_serializing_if = "bool::clone")]
     pub enable_feature2: bool,
 
@@ -816,8 +808,8 @@ artifacts.
 
 ## Testing rubric {#testing}
 
-Beyond the one-line `default_serialization_helper::<T>()` invariant check for
-each `Default` config struct, most plain structs in `config_schema`
+Beyond the one-line `assert_default_serializes_to_from_empty::<T>()` invariant
+check for each `Default` config struct, most plain structs in `config_schema`
 intentionally have **no other unit tests**. High-signal tests guard non-trivial
 serialization invariants; boilerplate serde tests create review and maintenance
 churn.
@@ -833,9 +825,9 @@ churn.
   `#[serde(default)]` fills omitted fields on partial JSON.
 - **No partial-struct field-omission tests:** Do **not** write per-field tests
   constructing a partial struct (e.g., setting one field) just to assert which
-  named sibling fields were omitted from JSON; `default_serialization_helper`
-  enforces `skip_serializing_if` across every field without coupling to field
-  names.
+  named sibling fields were omitted from JSON;
+  `assert_default_serializes_to_from_empty` enforces `skip_serializing_if`
+  across every field without coupling to field names.
 - **No tautological default tests:** Do **not** deserialize JSON containing
   default values or assert `Struct::default().field == ...` without testing a
   real serialization invariant.
@@ -868,8 +860,8 @@ churn.
 
    - **Requirement:** Add a separate colocated `#[test]` for each qualifying
      `Default` config struct in the module calling
-     `crate::common::tests::default_serialization_helper::<T>()`. Name each test
-     `test_default_serialization_<type_name>()` (or simply
+     `crate::common::tests::assert_default_serializes_to_from_empty::<T>()`.
+     Name each test `test_default_serialization_<type_name>()` (or simply
      `test_default_serialization()` when there is only one type to test in the
      file):
 
@@ -880,19 +872,30 @@ churn.
 
          #[test]
          fn test_default_serialization() {
-             crate::common::tests::default_serialization_helper::<MySubsystemConfig>();
+             crate::common::tests::assert_default_serializes_to_from_empty::<MySubsystemConfig>();
          }
      }
      ```
 
+   - **Structs with required fields or internally-tagged enums with defaulted
+     fields:** When a top-level container struct carries required metadata
+     fields (for example, `name` or `release_info`) or an internally-tagged
+     enum variant carries defaulted fields,
+     `assert_default_serializes_to_from_empty` cannot be used because those
+     required fields or enum tags must still serialize. Use
+     `crate::common::tests::assert_default_fields_omitted_from_serialization(value, expected)`
+     to verify that only the required fields or tag are emitted and all
+     defaulted fields are omitted.
+
    - **Non-trivial custom `skip_serializing_if` predicates only:** Because
-     `default_serialization_helper::<T>()` asserts that `T::default()`
-     serializes to `"{}"`, it already catches missing `skip_serializing_if`
-     attributes and accidental use of `crate::common::is_default` or
-     `Vec::is_empty` on non-type-standard defaults. Do **not** add extra
-     per-field `value_serialization_helper` tests for `is_true` or simple
-     `*val == DEFAULT_*` predicates. Only add a focused
-     `value_serialization_helper` round-trip test when a custom
+     `assert_default_serializes_to_from_empty::<T>()` asserts that
+     `T::default()` serializes to `"{}"`, it already catches missing
+     `skip_serializing_if` attributes and accidental use of
+     `crate::common::is_default` or `Vec::is_empty` on non-type-standard
+     defaults. Do **not** add extra
+     per-field `assert_serialization_round_trips` tests for
+     `crate::common::is_true` or simple `*val == DEFAULT_*` predicates. Only add
+     a focused `assert_serialization_round_trips` round-trip test when a custom
      `skip_serializing_if` predicate has non-trivial logic beyond a direct
      equality check (for example, normalizing or matching multiple
      representations) where an overly broad predicate could silently drop a
@@ -913,14 +916,14 @@ churn.
 - **DAMP, not DRY:** Construct inputs inline in each test (do not add local
   per-file helper functions); use `..Default::default()` in struct literals.
 - **One scenario per `#[test]` function:** Split distinct scenarios (and each
-  type's `default_serialization_helper::<T>()` check) into separate `#[test]`
-  functions rather than bundling them.
+  type's `assert_default_serializes_to_from_empty::<T>()` check) into separate
+  `#[test]` functions rather than bundling them.
 - **Comment WHY the test exists:** Every non-trivial test (other than
   self-explanatory `test_default_serialization*` tests) must explain the
   specific serde codepath or bug it guards -- not rehash the test lines.
 - **Round-trip through JSON strings** (`serde_json::to_string` / `from_str` or
-  `value_serialization_helper`), not only `serde_json::Value`, when testing
-  serialization/deserialization bugs.
+  `assert_serialization_round_trips`), not only `serde_json::Value`, when
+  testing serialization/deserialization bugs.
 - **Colocate tests** in the config's own module
   (`src/platform_settings/<name>_config.rs`), not `product_config.rs`, and
   assert errors directly with `assert!(result.is_err())` rather than
@@ -945,7 +948,7 @@ fx test //src/lib/assembly/config_schema:config_schema_test
       fields?
 - [ ] Every optional/defaulted/collection field has
       `#[serde(skip_serializing_if = ...)]`, and non-type-standard defaults use
-      a named `is_true` helper or a custom `is_default_*` predicate (never
+      `crate::common::is_true` or a custom `is_default_*` predicate (never
       `crate::common::is_default`)?
 - [ ] `Option<T>` used only for a valid reason (build-type default,
       component-owned default without hardcoding the default, all-or-nothing
@@ -960,10 +963,12 @@ fx test //src/lib/assembly/config_schema:config_schema_test
       period for removals; safe default flips)?
 - [ ] Every `Default` config struct has its own colocated
       `test_default_serialization*` test calling
-      `default_serialization_helper::<T>()`, with no change-detector or
-      Rust/`serde`-guarantee tests, and any additional test is DAMP,
-      one-case-per-`#[test]`, guards a real invariant, and comments *why* it
-      exists?
+      `assert_default_serializes_to_from_empty::<T>()` (or
+      `assert_default_fields_omitted_from_serialization(...)` for
+      container/tagged-enum types with required fields), with no
+      change-detector or Rust/`serde`-guarantee tests, and any additional test
+      is DAMP, one-case-per-`#[test]`, guards a real invariant, and comments
+      *why* it exists?
 - [ ] `BUILD.bazel` / `fx bazel2gn` updated (if adding files) and
       `fx format-code` + `fx test //src/lib/assembly/config_schema:config_schema_test`
       pass?

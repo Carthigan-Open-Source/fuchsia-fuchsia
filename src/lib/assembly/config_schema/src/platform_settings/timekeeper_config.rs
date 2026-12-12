@@ -6,6 +6,27 @@ use derivative::Derivative;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+const DEFAULT_BACK_OFF_TIME_BETWEEN_PULL_SAMPLES_SEC: i64 = 300;
+const DEFAULT_TIME_SOURCE_ENDPOINT_URL: &str = "https://clients3.google.com/generate_204";
+const DEFAULT_MIN_UTC_REFERENCE_TO_BACKSTOP_DIFF_MINUTES: u64 = 20;
+const DEFAULT_MIN_ACCEPTABLE_BOOT_TIME_FOR_UTC_UPDATE_MINUTES: u64 = 5;
+
+fn is_default_back_off_time_between_pull_samples_sec(val: &i64) -> bool {
+    *val == DEFAULT_BACK_OFF_TIME_BETWEEN_PULL_SAMPLES_SEC
+}
+
+fn is_default_time_source_endpoint_url(val: &str) -> bool {
+    val == DEFAULT_TIME_SOURCE_ENDPOINT_URL
+}
+
+fn is_default_min_utc_reference_to_backstop_diff_minutes(val: &u64) -> bool {
+    *val == DEFAULT_MIN_UTC_REFERENCE_TO_BACKSTOP_DIFF_MINUTES
+}
+
+fn is_default_min_acceptable_boot_time_for_utc_update_minutes(val: &u64) -> bool {
+    *val == DEFAULT_MIN_ACCEPTABLE_BOOT_TIME_FOR_UTC_UPDATE_MINUTES
+}
+
 /// Platform configuration options for the input area.
 #[derive(Debug, Deserialize, Serialize, PartialEq, JsonSchema, Derivative)]
 #[derivative(Default)]
@@ -13,8 +34,8 @@ use serde::{Deserialize, Serialize};
 pub struct TimekeeperConfig {
     /// The time to wait until retrying to sample the pull time source,
     /// expressed in seconds.
-    #[derivative(Default(value = "300"))]
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[derivative(Default(value = "DEFAULT_BACK_OFF_TIME_BETWEEN_PULL_SAMPLES_SEC"))]
+    #[serde(skip_serializing_if = "is_default_back_off_time_between_pull_samples_sec")]
     pub back_off_time_between_pull_samples_sec: i64,
     /// The time to wait before sampling the time source for the first time,
     /// expressed in seconds.
@@ -22,8 +43,8 @@ pub struct TimekeeperConfig {
     pub first_sampling_delay_sec: i64,
     /// If set, the device's real time clock is only ever read from, but
     /// not written to.
-    #[derivative(Default(value = "\"https://clients3.google.com/generate_204\".into()"))]
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[derivative(Default(value = "DEFAULT_TIME_SOURCE_ENDPOINT_URL.into()"))]
+    #[serde(skip_serializing_if = "is_default_time_source_endpoint_url")]
     pub time_source_endpoint_url: String,
     /// If set, Timekeeper will serve test-only protocols from the library
     /// `fuchsia.time.test`.
@@ -79,13 +100,13 @@ pub struct TimekeeperConfig {
     pub use_connectivity: bool,
     /// If we receive a UTC reference timestamp that is less than this amount of time away from
     /// backstop, we reject it.
-    #[derivative(Default(value = "20"))]
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[derivative(Default(value = "DEFAULT_MIN_UTC_REFERENCE_TO_BACKSTOP_DIFF_MINUTES"))]
+    #[serde(skip_serializing_if = "is_default_min_utc_reference_to_backstop_diff_minutes")]
     pub min_utc_reference_to_backstop_diff_minutes: u64,
     /// If we receive a UTC reference timestamp when boot time is less than
     /// this threshold, we reject it.
-    #[derivative(Default(value = "5"))]
-    #[serde(skip_serializing_if = "crate::common::is_default")]
+    #[derivative(Default(value = "DEFAULT_MIN_ACCEPTABLE_BOOT_TIME_FOR_UTC_UPDATE_MINUTES"))]
+    #[serde(skip_serializing_if = "is_default_min_acceptable_boot_time_for_utc_update_minutes")]
     pub min_acceptable_boot_time_for_utc_update_minutes: u64,
     /// The policy for how to handle RTC readings that are in the past with respect
     /// to the current boot clock.
@@ -161,7 +182,7 @@ mod tests {
 
     #[test]
     fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<TimekeeperConfig>();
+        crate::common::tests::assert_default_serializes_to_from_empty::<TimekeeperConfig>();
     }
 
     #[test]

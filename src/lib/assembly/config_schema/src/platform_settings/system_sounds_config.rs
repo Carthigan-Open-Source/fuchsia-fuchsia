@@ -51,3 +51,18 @@ pub struct Earcons {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_start: Option<Utf8PathBuf>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_system_sounds_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<SystemSoundsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_earcons() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<Earcons>();
+    }
+}

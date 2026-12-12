@@ -288,7 +288,7 @@ pub struct OomConfig {
 
     /// Whether kernel eviction also tries to free a minimum amount in addition
     /// to meeting a free memory target.
-    #[serde(skip_serializing_if = "is_evict_with_min_target_default")]
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub evict_with_min_target: bool,
 
     /// The granularity (in MiB) of synchronous kernel eviction to avoid OOM.
@@ -350,10 +350,6 @@ impl Default for OomConfig {
     }
 }
 
-fn is_evict_with_min_target_default(val: &bool) -> bool {
-    *val
-}
-
 /// Configurations related to the kernel heap.
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -373,7 +369,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<PlatformKernelConfig>();
+    fn test_default_serialization_platform_kernel_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformKernelConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_ktrace_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<KtraceConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_cprng_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<CprngConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_page_scanner_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PageScannerConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_oom_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<OomConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_heap_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<HeapConfig>();
     }
 }

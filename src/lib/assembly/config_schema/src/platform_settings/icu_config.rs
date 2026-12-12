@@ -71,6 +71,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_default_serialization() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ICUConfig>();
+    }
+
+    #[test]
     fn parse_from_json_tag() {
         struct TestCase {
             input: &'static str,

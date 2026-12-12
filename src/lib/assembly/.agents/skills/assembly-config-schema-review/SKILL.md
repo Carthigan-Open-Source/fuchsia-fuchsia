@@ -53,14 +53,17 @@ Read the authoritative crate rubric before reviewing:
 5.  Audit unit tests strictly against the Testing Rubric:
     - Require a separate colocated `test_default_serialization_<type_name>()`
       (or `test_default_serialization()` for single-type files) calling
-      `crate::common::tests::default_serialization_helper::<T>()` for every
-      newly added `Default` config struct. Because
-      `default_serialization_helper` asserts `serialized == "{}"`, it already
-      catches `crate::common::is_default` and missing-`skip_serializing_if`
-      mismatches on non-type-standard defaults.
-    - Do **not** require per-field `value_serialization_helper` round-trip tests
-      for `is_true` or simple `*val == DEFAULT_*` predicates; only require an
-      extra `value_serialization_helper` test when a custom
+      `crate::common::tests::assert_default_serializes_to_from_empty::<T>()` for
+      every newly added `Default` config struct (or
+      `crate::common::tests::assert_default_fields_omitted_from_serialization(value,
+      expected)` for container structs with required fields or internally-tagged
+      enums with defaulted variant fields). Because
+      `assert_default_serializes_to_from_empty` asserts `serialized == "{}"`, it
+      already catches `crate::common::is_default` and
+      missing-`skip_serializing_if` mismatches on non-type-standard defaults.
+    - Do **not** require per-field `assert_serialization_round_trips` tests for
+      `crate::common::is_true` or simple `*val == DEFAULT_*` predicates; only
+      require an extra `assert_serialization_round_trips` test when a custom
       `skip_serializing_if` predicate has non-trivial logic beyond a direct
       equality check.
     - Reject change-detector tests (derived `serde`/`Default` tests, tests of

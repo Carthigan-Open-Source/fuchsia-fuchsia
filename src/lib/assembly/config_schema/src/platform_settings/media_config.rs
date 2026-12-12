@@ -80,3 +80,34 @@ pub struct MultizoneConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub component_url: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_platform_media_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformMediaConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_audio_core_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<AudioCoreConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_audio_device_registry_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<AudioDeviceRegistryConfig>(
+        );
+    }
+
+    #[test]
+    fn test_default_serialization_camera_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<CameraConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_multizone_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<MultizoneConfig>();
+    }
+}

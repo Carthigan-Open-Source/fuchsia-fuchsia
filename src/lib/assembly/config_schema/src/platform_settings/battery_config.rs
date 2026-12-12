@@ -12,3 +12,13 @@ pub struct BatteryConfig {
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub enabled: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<BatteryConfig>();
+    }
+}

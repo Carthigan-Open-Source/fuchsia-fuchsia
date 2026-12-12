@@ -106,12 +106,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_recovery_config_defaults() {
-        let original = RecoveryConfig::default();
-        let serialized = serde_json::to_value(&original).expect("serialization failed");
-        let deserialized: RecoveryConfig =
-            serde_json::from_value(serialized).expect("deserialization failed");
-        assert_eq!(original, deserialized);
+    fn test_default_serialization_recovery_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<RecoveryConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_android_recovery_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<AndroidRecoveryConfig>();
     }
 
     #[test]

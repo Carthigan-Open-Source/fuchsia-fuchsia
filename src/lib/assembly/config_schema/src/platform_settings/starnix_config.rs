@@ -88,13 +88,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_starnix_config_defaults() {
-        let original = PlatformStarnixConfig::default();
-        let serialized = serde_json::to_value(&original).expect("serialization failed");
-        assert_eq!(serialized, json!({}));
-        let deserialized: PlatformStarnixConfig =
-            serde_json::from_value(serialized).expect("deserialization failed");
-        assert_eq!(original, deserialized);
+    fn test_default_serialization() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PlatformStarnixConfig>();
     }
 
     #[test]

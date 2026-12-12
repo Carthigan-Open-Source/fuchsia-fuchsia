@@ -150,15 +150,41 @@ pub struct CupPublicKey {
 
 type ServerUrl = String;
 
+const DEFAULT_POLICY_STARTUP_DELAY_SECONDS: u16 = 60;
+const DEFAULT_POLICY_PERIODIC_INTERVAL_MINUTES: u16 = 60;
+const DEFAULT_POLICY_FUZZ_PERCENTAGE_RANGE: u8 = 25;
+const DEFAULT_POLICY_RETRY_DELAY_SECONDS: u16 = 300;
+
+fn is_default_policy_startup_delay_seconds(val: &u16) -> bool {
+    *val == DEFAULT_POLICY_STARTUP_DELAY_SECONDS
+}
+
+fn is_default_policy_periodic_interval_minutes(val: &u16) -> bool {
+    *val == DEFAULT_POLICY_PERIODIC_INTERVAL_MINUTES
+}
+
+fn is_default_policy_fuzz_percentage_range(val: &u8) -> bool {
+    *val == DEFAULT_POLICY_FUZZ_PERCENTAGE_RANGE
+}
+
+fn is_default_policy_retry_delay_seconds(val: &u16) -> bool {
+    *val == DEFAULT_POLICY_RETRY_DELAY_SECONDS
+}
+
 /// Allows the product owner to define the values that the Omaha Client's
 /// FuchsiaPolicy implementation is configured with.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub allow_reboot_when_idle: bool,
+    #[serde(skip_serializing_if = "is_default_policy_startup_delay_seconds")]
     pub startup_delay_seconds: u16,
+    #[serde(skip_serializing_if = "is_default_policy_periodic_interval_minutes")]
     pub periodic_interval_minutes: u16,
+    #[serde(skip_serializing_if = "is_default_policy_fuzz_percentage_range")]
     pub fuzz_percentage_range: u8,
+    #[serde(skip_serializing_if = "is_default_policy_retry_delay_seconds")]
     pub retry_delay_seconds: u16,
 }
 
@@ -166,10 +192,10 @@ impl Default for PolicyConfig {
     fn default() -> PolicyConfig {
         PolicyConfig {
             allow_reboot_when_idle: true,
-            startup_delay_seconds: 60,
-            periodic_interval_minutes: 60,
-            fuzz_percentage_range: 25,
-            retry_delay_seconds: 300,
+            startup_delay_seconds: DEFAULT_POLICY_STARTUP_DELAY_SECONDS,
+            periodic_interval_minutes: DEFAULT_POLICY_PERIODIC_INTERVAL_MINUTES,
+            fuzz_percentage_range: DEFAULT_POLICY_FUZZ_PERCENTAGE_RANGE,
+            retry_delay_seconds: DEFAULT_POLICY_RETRY_DELAY_SECONDS,
         }
     }
 }
@@ -183,9 +209,18 @@ mod tests {
     use assembly_util as util;
 
     #[test]
-    fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<SwdConfig>();
-        crate::common::tests::default_serialization_helper::<PolicyConfig>();
+    fn test_default_serialization_swd_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<SwdConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_ota_configs() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<OtaConfigs>();
+    }
+
+    #[test]
+    fn test_default_serialization_policy_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PolicyConfig>();
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub struct PowerConfig {
 
     /// Whether power management for the GPU subsystem is enabled.
     /// Defaults to 'true'.
-    #[serde(skip_serializing_if = "bool::clone")]
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub gpu_power_management_enabled: bool,
 
     /// Whether the platform may use the deep system suspend state. Gates the
@@ -26,7 +26,7 @@ pub struct PowerConfig {
     /// takes effect if the board provides the `fuchsia::deep_suspend` feature and
     /// `suspend_enabled` is true. Products can set this to false to disable deep suspend.
     /// Defaults to 'true'.
-    #[serde(skip_serializing_if = "bool::clone")]
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub deep_suspend_enabled: bool,
 
     /// Deprecated and ignored. Storage power management is enabled by the
@@ -72,7 +72,7 @@ mod tests {
 
     #[test]
     fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<PowerConfig>();
+        crate::common::tests::assert_default_serializes_to_from_empty::<PowerConfig>();
     }
 
     #[test]

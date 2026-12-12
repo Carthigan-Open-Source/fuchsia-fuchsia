@@ -155,32 +155,32 @@ pub enum DiskSize {
     Medium,
     Large,
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_forensics_config_default_serialization() {
-        assert_eq!(
-            serde_json::to_value(ForensicsConfig::default()).unwrap(),
-            serde_json::json!({})
-        );
-        crate::common::tests::default_serialization_helper::<ForensicsConfig>();
+    fn test_default_serialization_forensics_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ForensicsConfig>();
     }
 
     #[test]
-    fn test_feedback_config_default_serialization() {
-        assert_eq!(serde_json::to_value(FeedbackConfig::default()).unwrap(), serde_json::json!({}));
-        crate::common::tests::default_serialization_helper::<FeedbackConfig>();
+    fn test_default_serialization_feedback_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<FeedbackConfig>();
     }
 
     #[test]
-    fn test_persisted_logs_config_default_serialization() {
-        assert_eq!(
-            serde_json::to_value(PersistedLogsConfig::default()).unwrap(),
-            serde_json::json!({})
-        );
-        crate::common::tests::default_serialization_helper::<PersistedLogsConfig>();
+    fn test_default_serialization_persisted_logs_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<PersistedLogsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_snapshot_exclusion_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<SnapshotExclusionConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_cobalt_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<CobaltConfig>();
     }
 }

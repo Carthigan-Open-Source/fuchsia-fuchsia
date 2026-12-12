@@ -14,6 +14,7 @@ pub struct FontsConfig {
     /// Otherwise, assembly configuration is skipped, and we assume that
     /// the configuration is done some other way.
     /// Prod configurations will want to set this to false.
+    #[serde(skip_serializing_if = "crate::common::is_true")]
     pub enabled: bool,
 
     /// If defined, represents the name of the font collection domain
@@ -44,7 +45,7 @@ mod test {
 
     #[test]
     fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<FontsConfig>();
+        crate::common::tests::assert_default_serializes_to_from_empty::<FontsConfig>();
     }
 
     #[test]

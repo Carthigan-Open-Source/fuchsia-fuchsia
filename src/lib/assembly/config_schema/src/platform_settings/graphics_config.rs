@@ -25,8 +25,11 @@ pub struct GraphicsConfig {
 #[derive(Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema, Clone, Copy)]
 #[serde(default, deny_unknown_fields)]
 pub struct VulkanIcd {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_magma: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_goldfish: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_lavapipe: Option<bool>,
 }
 
@@ -93,5 +96,25 @@ impl std::fmt::Display for VirtconColorScheme {
             VirtconColorScheme::Special => "special",
         };
         f.write_str(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization_graphics_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<GraphicsConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_vulkan_icd() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<VulkanIcd>();
+    }
+
+    #[test]
+    fn test_default_serialization_virtcon_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<VirtconConfig>();
     }
 }

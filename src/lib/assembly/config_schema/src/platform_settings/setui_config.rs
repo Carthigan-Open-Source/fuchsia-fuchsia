@@ -68,3 +68,13 @@ pub struct SetUiConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub light_hardware_config: Option<Utf8PathBuf>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_serialization() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<SetUiConfig>();
+    }
+}

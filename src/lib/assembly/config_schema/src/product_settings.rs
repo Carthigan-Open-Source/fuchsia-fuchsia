@@ -635,8 +635,31 @@ mod tests {
     use assembly_util as util;
 
     #[test]
-    fn test_default_serialization() {
-        crate::common::tests::default_serialization_helper::<ProductSettings>();
+    fn test_default_serialization_product_settings() {
+        crate::common::tests::assert_default_fields_omitted_from_serialization(
+            ProductSettings::default(),
+            serde_json::json!({
+                "release_info": {
+                    "info": { "name": "", "repository": "", "version": "" },
+                    "pibs": [],
+                },
+            }),
+        );
+    }
+
+    #[test]
+    fn test_default_serialization_product_packages_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ProductPackagesConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_component_policy_config() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<ComponentPolicyConfig>();
+    }
+
+    #[test]
+    fn test_default_serialization_tee_client_features() {
+        crate::common::tests::assert_default_serializes_to_from_empty::<TeeClientFeatures>();
     }
 
     #[test]
