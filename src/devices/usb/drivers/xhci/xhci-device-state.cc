@@ -4,6 +4,11 @@
 
 #include "src/devices/usb/drivers/xhci/xhci-device-state.h"
 
+#include <lib/fit/defer.h>
+#include <lib/zx/result.h>
+
+#include <utility>
+
 #include "src/devices/usb/drivers/xhci/usb-xhci.h"
 
 namespace usb_xhci {
@@ -42,6 +47,7 @@ zx_status_t DeviceState::InitEndpoint(uint8_t ep_addr, EventRing* event_ring, fd
 
 zx_status_t DeviceState::InitializeSlotBuffer(const UsbXhci& hci, uint8_t slot_id, uint8_t port_id,
                                               const std::optional<HubInfo>& hub_info,
+                                              uint16_t interrupter_target,
                                               std::unique_ptr<dma_buffer::PagedBuffer>* out) {
   // Section 4.3.3
   // 6.2.5 (Input Context initialization)
@@ -69,7 +75,7 @@ zx_status_t DeviceState::InitializeSlotBuffer(const UsbXhci& hci, uint8_t slot_i
         .set_ROUTE_STRING(hub_info->route_string)
         .set_PORTNO(hub_info->rh_port)
         .set_SPEED(hub_info->speed)
-        .set_INTERRUPTER_TARGET(interrupter_target_);
+        .set_INTERRUPTER_TARGET(interrupter_target);
   } else {
     slot_context->set_CONTEXT_ENTRIES(1).set_PORTNO(port_id).set_SPEED(hci.GetPortSpeed(port_id));
   }
@@ -146,8 +152,8 @@ zx_status_t DeviceState::InitializeEndpointContext(const UsbXhci& hci, uint8_t s
 }
 
 zx_status_t DeviceState::InitializeOutputContextBuffer(
-    const UsbXhci& hci, uint8_t slot_id, uint8_t port_id, const std::optional<HubInfo>& hub_info,
-    uint64_t* dcbaa, std::unique_ptr<dma_buffer::PagedBuffer>* out) {
+    const UsbXhci& hci, uint8_t slot_id, uint64_t* dcbaa,
+    std::unique_ptr<dma_buffer::PagedBuffer>* out) {
   // Allocate an output device context data structure (6.2.1)
   // Update the DCBAA entry for this slot.
   std::unique_ptr<dma_buffer::PagedBuffer> output_context_buffer;
@@ -161,10 +167,7 @@ zx_status_t DeviceState::InitializeOutputContextBuffer(
     return ZX_ERR_NO_MEMORY;
   }
   dcbaa[slot_id] = output_context_buffer->phys()[0];
-  if (!hub_info) {
-    slot_id = static_cast<uint8_t>(slot_id);
-  }
-  hub_ = hub_info;
+  // Order uncached DCBAA store before later TRB publication.
   DataMemoryBarrier();
   *out = std::move(output_context_buffer);
   return ZX_OK;
@@ -174,26 +177,28 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
                                              std::optional<HubInfo> hub_info, uint64_t* dcbaa,
                                              uint16_t interrupter_target, CommandRing* command_ring,
                                              fdf::MmioBuffer* mmio, bool bsr) {
-  if (!hub_info.has_value()) {
-    fbl::AutoLock l(&hci->port_state_mutex());
-    hci->GetPortState(port).slot_id = slot;
+  // Serialize against ResetHci()/Disconnect() and reject halted/stopping
+  // controllers, disconnecting slots, or command-context OOM before allocating
+  // DMA buffers or reading PORTSC MMIO.
+  fbl::AutoLock _(&transaction_lock_);
+  if (disconnecting_ || hci->IsHaltedOrStopping()) {
+    return fpromise::make_error_promise(ZX_ERR_IO_NOT_PRESENT);
   }
-  interrupter_target_ = interrupter_target;
+  auto command_context = command_ring->AllocateContext();
+  if (!command_context) {
+    fdf::error("No memory.");
+    return fpromise::make_error_promise(ZX_ERR_NO_MEMORY);
+  }
   std::unique_ptr<dma_buffer::PagedBuffer> slot_context_buffer;
   std::unique_ptr<dma_buffer::PagedBuffer> output_context_buffer;
-  zx_status_t status = InitializeSlotBuffer(*hci, slot, port, hub_info, &slot_context_buffer);
+  zx_status_t status =
+      InitializeSlotBuffer(*hci, slot, port, hub_info, interrupter_target, &slot_context_buffer);
   if (status != ZX_OK) {
     fdf::error("Failed to initialize slot buffer: {}", zx_status_get_string(status));
     return fpromise::make_error_promise(status);
   }
 
   // Allocate the transfer ring (see section 4.9)
-  fbl::AutoLock _(&transaction_lock_);
-  if (disconnecting_) {
-    return fpromise::make_result_promise(
-               fpromise::result<TRB*, zx_status_t>(fpromise::error(ZX_ERR_IO_NOT_PRESENT)))
-        .box();
-  }
   status = tr_.Init(&hci->interrupter(interrupter_target).ring(), mmio);
   if (status != ZX_OK) {
     fdf::error("Failed to allocate the transfer ring: {}", zx_status_get_string(status));
@@ -201,6 +206,7 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
                fpromise::result<TRB*, zx_status_t>(fpromise::error(status)))
         .box();
   }
+  auto deinit_tr = fit::defer([ring = &tr_.transfer_ring()] { ring->DeinitIfActive(); });
 
   status = InitializeEndpointContext(*hci, slot, port, hub_info, slot_context_buffer.get());
   if (status != ZX_OK) {
@@ -210,13 +216,18 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
         .box();
   }
 
-  status = InitializeOutputContextBuffer(*hci, slot, port, hub_info, dcbaa, &output_context_buffer);
+  const uint64_t previous_dcbaa = dcbaa[slot];
+  status = InitializeOutputContextBuffer(*hci, slot, dcbaa, &output_context_buffer);
   if (status != ZX_OK) {
     fdf::error("Failed to initialize output context buffer: {}", zx_status_get_string(status));
-    return fpromise::make_result_promise(
-               fpromise::result<TRB*, zx_status_t>(fpromise::error(status)))
-        .box();
+    return fpromise::make_error_promise(status);
   }
+  auto restore_dcbaa = fit::defer([dcbaa, slot, previous_dcbaa] {
+    dcbaa[slot] = previous_dcbaa;
+    // Order restoring dcbaa[slot] before releasing output_context_buffer and
+    // transaction_lock_.
+    DataMemoryBarrier();
+  });
 
   // Issue an address device command for the device slot
   // See sections 3.3.4 and 6.4.3.4
@@ -224,18 +235,44 @@ TRBPromise DeviceState::AddressDeviceCommand(UsbXhci* hci, uint8_t slot, uint8_t
   command.ptr = slot_context_buffer->phys()[0];
   command.set_SlotID(slot);
   command.set_BSR(bsr);
-  auto command_context = command_ring->AllocateContext();
-  if (!command_context) {
-    fdf::error("No memory.");
-    return fpromise::make_result_promise(
-               fpromise::result<TRB*, zx_status_t>(fpromise::error(ZX_ERR_NO_MEMORY)))
-        .box();
-  }
   command_context->port_number = port;
+  // Order uncached InputContext, EndpointContext, and DCBAA writes before
+  // command_ring_.AddTRB().
   DataMemoryBarrier();
+
+  // Publish port_state.slot_id alongside dcbaa[slot] before TrySubmitCommand()
+  // so a concurrent port-disconnect IRQ sees the slot, and roll both back if
+  // TrySubmitCommand() fails pre-enqueue.
+  uint8_t previous_port_slot_id = 0;
+  if (!hub_info.has_value()) {
+    fbl::AutoLock l(&hci->port_state_mutex());
+    auto& port_state = hci->GetPortState(port);
+    previous_port_slot_id = port_state.slot_id;
+    port_state.slot_id = slot;
+  }
+  auto restore_port_slot =
+      fit::defer([hci, port, slot, previous_port_slot_id, is_root_port = !hub_info.has_value()] {
+        if (is_root_port) {
+          fbl::AutoLock l(&hci->port_state_mutex());
+          auto& port_state = hci->GetPortState(port);
+          if (port_state.slot_id == slot) {
+            port_state.slot_id = previous_port_slot_id;
+          }
+        }
+      });
+
+  zx::result<TRBPromise> submit_result = hci->TrySubmitCommand(command, std::move(command_context));
+  if (submit_result.is_error()) {
+    return fpromise::make_error_promise(submit_result.error_value());
+  }
+  restore_port_slot.cancel();
+  restore_dcbaa.cancel();
+  deinit_tr.cancel();
+  hub_ = std::move(hub_info);
+  interrupter_target_ = interrupter_target;
   input_context_ = std::move(slot_context_buffer);
   device_context_ = std::move(output_context_buffer);
-  return hci->SubmitCommand(command, std::move(command_context));
+  return std::move(submit_result.value());
 }
 
 void DeviceState::CreateInspectNode(inspect::Node node, uint16_t vendor_id, uint16_t product_id) {
