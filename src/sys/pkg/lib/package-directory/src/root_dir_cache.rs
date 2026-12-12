@@ -244,11 +244,11 @@ impl<S> Drop for CachedRootDir<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use fuchsia_pkg_testing::PackageBuilder;
     use fuchsia_pkg_testing::blobfs::Fake as FakeBlobfs;
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn get_or_insert_new_entry() {

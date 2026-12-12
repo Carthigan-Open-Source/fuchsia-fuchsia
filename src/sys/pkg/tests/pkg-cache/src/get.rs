@@ -6,13 +6,13 @@ use crate::{
     TestEnv, blob_written, compress_and_write_blob, compress_and_write_blob_with_type,
     get_and_verify_package, get_and_verify_packages, get_missing_blobs,
 };
-use assert_matches::assert_matches;
 use delivery_blob::DeliveryBlobType;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_pkg::{self as fpkg, BlobInfo, NeededBlobsMarker};
 use fidl_fuchsia_pkg_ext::{self as fpkg_ext, BlobId};
 use fuchsia_pkg_testing::{Package, PackageBuilder, SystemImageBuilder};
 use futures::prelude::*;
+use std::assert_matches;
 use test_case::test_case;
 use zx::Status;
 

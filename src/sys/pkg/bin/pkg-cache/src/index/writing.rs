@@ -118,7 +118,7 @@ pub enum AddBlobsError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     fn hash(b: u8) -> Hash {
         [b; 32].into()

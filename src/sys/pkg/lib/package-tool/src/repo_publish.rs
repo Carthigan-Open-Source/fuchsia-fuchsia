@@ -529,7 +529,6 @@ mod tests {
     use super::*;
     use crate::convert_to_depfile_filepath;
     use assembly_partitions_config::PartitionsConfig;
-    use assert_matches::assert_matches;
     use chrono::Duration;
     use fuchsia_async as fasync;
     use fuchsia_repo::repository::{CopyMode, DeliveryBlobType};
@@ -537,6 +536,7 @@ mod tests {
     use futures::FutureExt;
     use pretty_assertions::assert_eq;
     use product_bundle::{ProductBundle, ProductBundleV2, Repository};
+    use std::assert_matches;
     use std::io::Write;
     use test_case::test_case;
     use tuf::metadata::Metadata as _;

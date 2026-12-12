@@ -393,8 +393,8 @@ struct KeyVal {
 mod tests {
     use super::*;
     use crate::test_utils;
-    use assert_matches::assert_matches;
     use camino::Utf8Path;
+    use std::assert_matches;
 
     macro_rules! assert_keys {
         ($actual:expr, $expected:expr) => {

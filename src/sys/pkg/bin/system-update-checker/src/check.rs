@@ -273,7 +273,6 @@ fn sha256_buffer(
 pub mod test_check_for_system_update_impl {
     use super::*;
     use crate::update_manager::tests::FakeTargetChannelUpdater;
-    use assert_matches::assert_matches;
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_paver::Configuration;
     use fidl_fuchsia_pkg::{
@@ -286,8 +285,8 @@ pub mod test_check_for_system_update_impl {
     use maplit::hashmap;
     use mock_paver::MockPaverServiceBuilder;
     use std::collections::hash_map::HashMap;
-    use std::fs;
     use std::sync::{Arc, LazyLock};
+    use std::{assert_matches, fs};
 
     const ACTIVE_SYSTEM_IMAGE_MERKLE: &str =
         "0000000000000000000000000000000000000000000000000000000000000000";
@@ -1430,10 +1429,9 @@ pub mod test_check_for_system_update_impl {
 #[cfg(test)]
 mod test_real_file_system {
     use super::*;
-    use assert_matches::assert_matches;
     use proptest::prelude::*;
-    use std::fs;
     use std::io::Write;
+    use std::{assert_matches, fs};
 
     #[test]
     fn test_read_to_string_errors_on_missing_file() {

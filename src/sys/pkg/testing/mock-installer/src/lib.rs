@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use assert_matches::assert_matches;
 use flex_fuchsia_update_installer as fidl_installer;
+use std::assert_matches;
 
 use fidl_fuchsia_update_installer_ext::{State, StateId};
 use fidl_installer::{

@@ -4,7 +4,6 @@
 
 /// This module tests eager packages.
 use {
-    assert_matches::assert_matches,
     cobalt_sw_delivery_registry as metrics, fidl_fuchsia_pkg as fpkg,
     fidl_fuchsia_pkg::{GetInfoError, ResolveError},
     fidl_fuchsia_pkg_ext::CupData,
@@ -28,6 +27,7 @@ use {
         },
         protocol::request::Request,
     },
+    std::assert_matches,
     std::sync::Arc,
 };
 

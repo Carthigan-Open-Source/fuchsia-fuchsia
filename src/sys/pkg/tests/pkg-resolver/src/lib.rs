@@ -4,7 +4,6 @@
 
 #![allow(clippy::let_unit_value)]
 
-use assert_matches::assert_matches;
 use blobfs_ramdisk::BlobfsRamdisk;
 use cobalt_client::traits::AsEventCodes;
 use diagnostics_assertions::TreeAssertion;
@@ -46,6 +45,7 @@ use fuchsia_url::fuchsia_pkg::PinnedAbsolutePackageUrl;
 use futures::prelude::*;
 use mock_metrics::MockMetricEventLoggerFactory;
 use serde::Serialize;
+use std::assert_matches;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};

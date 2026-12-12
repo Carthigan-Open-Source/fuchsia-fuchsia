@@ -6,7 +6,6 @@ use crate::{
     EMPTY_REPO_PATH, MockPkgAuthority, TestEnv, WriteErrorExt as _, blob_written,
     compress_and_write_blob, compress_and_write_blob_with_type, get_missing_blobs,
 };
-use assert_matches::assert_matches;
 use delivery_blob::DeliveryBlobType;
 use diagnostics_assertions::{assert_data_tree, tree_assertion};
 use fidl_fuchsia_io as fio;
@@ -19,6 +18,7 @@ use fuchsia_pkg_testing::{PackageBuilder, RepositoryBuilder, SystemImageBuilder}
 use futures::TryFutureExt as _;
 use mock_paver::{MockPaverServiceBuilder, PaverEvent, hooks as mphooks};
 use rand::prelude::*;
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use test_case::test_case;

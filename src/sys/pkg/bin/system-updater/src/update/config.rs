@@ -137,7 +137,7 @@ mod tests {
 
         let config = Config::new(update_url.clone(), options.clone());
 
-        assert_matches::assert_matches!(
+        std::assert_matches!(
             config,
             Config {
                 update_url: url,

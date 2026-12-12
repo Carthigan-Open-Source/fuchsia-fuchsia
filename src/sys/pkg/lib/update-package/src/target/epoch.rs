@@ -41,7 +41,7 @@ pub(crate) async fn epoch(proxy: &fio::DirectoryProxy) -> Result<Option<u64>, Pa
 mod tests {
     use super::*;
     use crate::TestUpdatePackage;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn parse_epoch_success() {

@@ -252,9 +252,9 @@ impl<Marker: Send + Sync + 'static> FrozenIndex<Marker> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_pkg_testing::{PackageBuilder, SystemImageBuilder};
+    use std::assert_matches;
     use std::iter::FromIterator as _;
 
     struct TestEnv {

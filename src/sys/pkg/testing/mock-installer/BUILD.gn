@@ -82,7 +82,6 @@ rustc_library("mock-installer") {
     "//src/lib/fuchsia-sync",
     "//src/sys/pkg/fidl/fuchsia.update.installer:fuchsia.update.installer_rust_flex",
     "//src/sys/pkg/lib/fidl-fuchsia-update-installer-ext",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:pretty_assertions",
   ]
@@ -103,7 +102,6 @@ rustc_library("mock-installer_fdomain") {
     "//src/lib/fuchsia-sync",
     "//src/sys/pkg/fidl/fuchsia.update.installer:fuchsia.update.installer_rust_fdomain_flex",
     "//src/sys/pkg/lib/fidl-fuchsia-update-installer-ext",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:pretty_assertions",
   ]
@@ -118,7 +116,6 @@ rustc_test("mock_installer_lib_test") {
            "//src/lib/fuchsia-sync",
            "//src/sys/pkg/fidl/fuchsia.update.installer:fuchsia.update.installer_rust_flex",
            "//src/sys/pkg/lib/fidl-fuchsia-update-installer-ext",
-           "//third_party/rust_crates:assert_matches",
            "//third_party/rust_crates:futures",
            "//third_party/rust_crates:pretty_assertions",
          ] +
@@ -139,7 +136,6 @@ if (is_host) {
              "//src/lib/fuchsia-sync",
              "//src/sys/pkg/fidl/fuchsia.update.installer:fuchsia.update.installer_rust_fdomain_flex",
              "//src/sys/pkg/lib/fidl-fuchsia-update-installer-ext",
-             "//third_party/rust_crates:assert_matches",
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:pretty_assertions",
            ] +

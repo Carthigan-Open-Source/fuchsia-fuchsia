@@ -506,10 +506,10 @@ impl From<&SubpackageError> for fcomponent_resolution::ResolverError {
 mod tests {
     use super::*;
     use crate::test_utils::{UnreachablePackageResolver, add_meta_far_to_blobfs};
-    use assert_matches::assert_matches;
     use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fuchsia_async as fasync;
     use futures::channel::oneshot;
+    use std::assert_matches;
     use std::pin::pin;
 
     const SUPERPACKAGE: [u8; 32] = [0; 32];

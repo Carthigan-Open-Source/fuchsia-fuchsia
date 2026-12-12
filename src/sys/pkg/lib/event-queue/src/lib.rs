@@ -451,7 +451,6 @@ impl<E> ClientCommand<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_test_pkg_eventqueue::{
         ExampleEventMonitorMarker, ExampleEventMonitorProxy, ExampleEventMonitorProxyInterface,
@@ -461,6 +460,7 @@ mod tests {
     use futures::future::BoxFuture;
     use futures::pin_mut;
     use futures::task::Poll;
+    use std::assert_matches;
 
     struct FidlNotifier {
         proxy: ExampleEventMonitorProxy,

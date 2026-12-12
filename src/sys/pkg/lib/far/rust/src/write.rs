@@ -128,8 +128,8 @@ pub fn write(
 mod tests {
     use super::*;
     use crate::tests::example_archive;
-    use assert_matches::assert_matches;
     use itertools::assert_equal;
+    use std::assert_matches;
     use std::io::Cursor;
 
     #[test]

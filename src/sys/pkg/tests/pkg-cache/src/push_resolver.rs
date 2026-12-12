@@ -4,10 +4,10 @@
 
 //! This module tests the -push package resolver's ability to resolve upgradable packages.
 
-use assert_matches::assert_matches;
 use diagnostics_assertions::{AnyProperty, assert_data_tree, tree_assertion};
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_pkg as fpkg;
+use std::assert_matches;
 
 #[fuchsia::test]
 async fn set_then_resolve() {

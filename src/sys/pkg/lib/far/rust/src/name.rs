@@ -56,7 +56,7 @@ pub fn validate_name(name: &[u8]) -> Result<&[u8], Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn valid_names() {

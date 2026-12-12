@@ -400,11 +400,10 @@ impl RewriteManagerBuilder<inspect::Node> {
 pub(crate) mod tests {
     use super::*;
     use anyhow::Error;
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use serde_json::json;
-    use std::io;
     use std::path::Path;
+    use std::{assert_matches, io};
 
     macro_rules! rule {
         ($host_match:expr => $host_replacement:expr,

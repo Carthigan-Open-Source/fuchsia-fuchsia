@@ -7,7 +7,6 @@
 #![cfg(test)]
 
 use anyhow::anyhow;
-use assert_matches::assert_matches;
 use blobfs_ramdisk::BlobfsRamdisk;
 use delivery_blob::DeliveryBlobType;
 use diagnostics_assertions::TreeAssertion;
@@ -39,6 +38,7 @@ use futures::prelude::*;
 use mock_health_verification::MockHealthVerificationService;
 use mock_metrics::MockMetricEventLoggerFactory;
 use mock_paver::{MockPaverService, MockPaverServiceBuilder};
+use std::assert_matches;
 use std::collections::HashMap;
 use std::sync::Arc;
 use vfs::directory::helper::DirectlyMutable as _;

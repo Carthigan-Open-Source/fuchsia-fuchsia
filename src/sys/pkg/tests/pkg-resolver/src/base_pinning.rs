@@ -4,11 +4,11 @@
 
 /// This module tests pkg-resolver's behavior when resolving base packages.
 use {
-    assert_matches::assert_matches,
     fuchsia_pkg_testing::serve::responder,
     fuchsia_pkg_testing::{Package, PackageBuilder, RepositoryBuilder, SystemImageBuilder},
     futures::future,
     lib::{EMPTY_REPO_PATH, TestEnvBuilder},
+    std::assert_matches,
     std::sync::Arc,
     zx::Status,
 };

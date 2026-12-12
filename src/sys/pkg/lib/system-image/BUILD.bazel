@@ -56,7 +56,6 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//src/sys/pkg/testing/blobfs-ramdisk",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:proptest",
     ],
 )

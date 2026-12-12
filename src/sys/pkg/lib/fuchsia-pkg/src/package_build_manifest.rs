@@ -335,9 +335,9 @@ struct PackageBuildManifestV1 {
 mod tests {
     use super::*;
     use crate::test::*;
-    use assert_matches::assert_matches;
     use proptest::prelude::*;
     use serde_json::json;
+    use std::assert_matches;
     use std::fs::create_dir;
 
     fn from_json_value(

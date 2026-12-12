@@ -233,10 +233,10 @@ mod tests {
     use crate::server::RepositoryServer;
     use crate::test_utils::make_pm_repository;
     use crate::util::CHUNK_SIZE;
-    use assert_matches::assert_matches;
     use camino::Utf8Path;
     use fuchsia_async as fasync;
     use fuchsia_hyper::{HyperConnector, new_client};
+    use std::assert_matches;
     use std::fs::File;
     use std::io::Write;
     use std::net::Ipv4Addr;

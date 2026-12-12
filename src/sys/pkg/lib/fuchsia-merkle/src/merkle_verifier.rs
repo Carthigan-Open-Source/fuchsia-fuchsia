@@ -215,7 +215,7 @@ mod tests {
     use crate::util::hash_block;
     use crate::{BLOCK_SIZE, HASH_SIZE, MerkleRootBuilder};
     use anyhow::{Context, Error, anyhow};
-    use assert_matches::assert_matches;
+    use std::assert_matches;
     use test_case::test_case;
 
     fn rebuild_root(leaf_hashes: &[Hash]) -> Hash {

@@ -155,7 +155,6 @@ rustc_test("isolated-swd_test") {
            "//src/sys/pkg/testing/blobfs-ramdisk",
            "//src/sys/pkg/testing/mock-metrics",
            "//src/sys/pkg/testing/mock-paver",
-           "//third_party/rust_crates:assert_matches",
            "//third_party/rust_crates:hyper",
            "//third_party/rust_crates:serde_json",
          ]

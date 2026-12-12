@@ -160,9 +160,9 @@ impl vfs::directory::entry_container::Directory for Validation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use blobfs_ramdisk::BlobfsRamdisk;
     use futures::prelude::*;
+    use std::assert_matches;
     use std::collections::HashSet;
     use vfs::directory::entry::GetEntryInfo;
     use vfs::directory::entry_container::Directory;

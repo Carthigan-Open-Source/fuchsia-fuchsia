@@ -50,7 +50,7 @@ pub(crate) async fn verify_board(
 mod tests {
     use super::*;
     use crate::TestUpdatePackage;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn verify_board_success_file_exists() {

@@ -33,7 +33,6 @@ host_rustc_test(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:tempfile",
     ],

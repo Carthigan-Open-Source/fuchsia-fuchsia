@@ -319,7 +319,6 @@ async fn protect_open_blobs(
 mod tests {
     use super::*;
     use crate::test_utils::{expect_get_vmo, get_meta_far, next_get_vmo, respond_get_vmo};
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use fidl_fuchsia_fxfs as ffxfs;
     use fidl_fuchsia_io as fio;
@@ -328,6 +327,7 @@ mod tests {
     use fidl_fuchsia_update::{
         CommitStatusProviderMarker, CommitStatusProviderRequest, CommitStatusProviderRequestStream,
     };
+    use std::assert_matches;
     use std::collections::HashMap;
     use std::pin::{Pin, pin};
     use std::task::Poll;

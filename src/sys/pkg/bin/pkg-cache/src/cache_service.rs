@@ -908,13 +908,13 @@ impl CobaltSenderExt for ProtocolSender<MetricEvent> {
 #[cfg(test)]
 mod serve_needed_blobs_tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl_fuchsia_fxfs as ffxfs;
     use fidl_fuchsia_pkg::{BlobInfoIteratorMarker, BlobInfoIteratorProxy, NeededBlobsProxy};
     use fuchsia_hash::HashRangeFull;
     use fuchsia_inspect as finspect;
     use futures::stream::StreamExt as _;
     use futures::{future, stream};
+    use std::assert_matches;
     use test_case::test_case;
 
     #[test_case(fpkg::GcProtection::OpenPackageTracking; "open-package-tracking")]

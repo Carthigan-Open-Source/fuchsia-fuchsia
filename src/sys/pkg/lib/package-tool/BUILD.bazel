@@ -67,7 +67,6 @@ rustc_test(
         "//src/lib/assembly/partitions_config",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-url",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:pretty_assertions",
         "//third_party/rust_crates/vendor:test-case",
         "//third_party/rust_crates/vendor:walkdir",

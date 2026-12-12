@@ -255,7 +255,7 @@ impl From<Error> for fcomponent_resolution::ResolverError {
 mod tests {
     use super::*;
     use crate::test_utils::UnreachablePackageResolver;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn resolve_rejects_relative_url() {

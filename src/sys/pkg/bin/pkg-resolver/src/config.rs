@@ -87,8 +87,8 @@ enum ConfigLoadError {
 #[allow(clippy::bool_assert_comparison)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use serde_json::json;
+    use std::assert_matches;
 
     fn verify_load_dyn(input: serde_json::Value, expected: bool) {
         assert_eq!(

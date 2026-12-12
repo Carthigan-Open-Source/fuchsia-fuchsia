@@ -785,8 +785,8 @@ impl PackageDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fuchsia_pkg::MetaPackage;
+    use std::assert_matches;
 
     #[test]
     #[should_panic(expected = "adding blob to succeed")]

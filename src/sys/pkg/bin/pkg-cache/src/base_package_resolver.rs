@@ -150,7 +150,7 @@ impl From<&Error> for fpkg::ResolveError {
 mod tests {
     use super::*;
     use crate::package_resolver::PackageResolver as _;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
     use std::collections::HashSet;
 
     #[fuchsia::test]

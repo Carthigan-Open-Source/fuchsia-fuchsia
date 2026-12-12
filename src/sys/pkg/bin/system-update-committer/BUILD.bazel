@@ -129,7 +129,6 @@ rustc_test(
         "//src/sys/pkg/testing/mock-health-verification",
         "//src/sys/pkg/testing/mock-paver",
         "//src/sys/pkg/testing/mock-reboot",
-        "//third_party/rust_crates/vendor:assert_matches",
     ],
 )
 

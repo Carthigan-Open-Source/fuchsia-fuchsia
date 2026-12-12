@@ -136,7 +136,6 @@ rustc_test(
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
         "//src/lib/fdio/rust:fdio",
         "//src/sys/pkg/testing/mock-paver",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:maplit",
         "//third_party/rust_crates/vendor:proptest",
         "//third_party/rust_crates/vendor:tempfile",

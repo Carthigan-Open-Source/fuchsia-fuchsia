@@ -34,7 +34,6 @@ rustc_test("omaha-client-fuchsia_test") {
     "//src/sys/pkg/lib/channel-config",
     "//src/sys/pkg/lib/fidl-fuchsia-update-installer-ext",
     "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:http",
     "//third_party/rust_crates:hyper",

@@ -672,9 +672,9 @@ mod tests {
     use super::*;
     use crate::repository::repo_tests::{self, TestEnv as _};
     use crate::util::CHUNK_SIZE;
-    use assert_matches::assert_matches;
     use fuchsia_async as fasync;
     use futures::{FutureExt, StreamExt};
+    use std::assert_matches;
     use std::fs::File;
     use std::io::Write as _;
     use std::time::Duration;

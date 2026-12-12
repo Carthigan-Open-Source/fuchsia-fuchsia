@@ -1924,8 +1924,8 @@ fn stringify_error(mut err: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fuchsia_pkg_testing::make_epoch_json;
+    use std::assert_matches;
 
     // Simulate the cobalt test hanging indefinitely, and ensure we time out correctly.
     // This test deliberately logs an error.

@@ -80,10 +80,10 @@ async fn collect_blob_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl_fuchsia_pkg_ext::{BlobId, serve_fidl_iterator_from_slice};
     use fuchsia_hash::Hash;
     use futures::Future;
+    use std::assert_matches;
 
     const ZEROES_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
     const ONES_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";

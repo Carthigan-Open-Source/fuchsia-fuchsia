@@ -291,7 +291,6 @@ fn get_root_keys(config: &pkg::RepositoryConfig) -> Result<Vec<PublicKey>, anyho
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fuchsia_pkg_testing::serve::{
         HttpResponder, ServedRepository, ServedRepositoryBuilder, responder,
     };
@@ -302,6 +301,7 @@ mod tests {
     use futures::channel::mpsc;
     use futures::stream::StreamExt;
     use http_sse::Event;
+    use std::assert_matches;
     use std::path::{Path, PathBuf};
     use tuf::metadata::MetadataPath;
     use updating_tuf_client::METADATA_CACHE_STALE_TIMEOUT;

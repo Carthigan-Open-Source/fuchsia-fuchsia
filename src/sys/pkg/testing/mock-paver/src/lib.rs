@@ -853,8 +853,8 @@ impl MockPaverService {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl_fuchsia_paver as paver;
+    use std::assert_matches;
 
     use futures::task::Poll;
 

@@ -29,12 +29,12 @@ mod tests {
     use super::*;
     use crate::args::RepoPublishCommand;
     use crate::repo_publish::cmd_repo_publish;
-    use assert_matches::assert_matches;
     use camino::Utf8Path;
     use chrono::Utc;
     use fuchsia_repo::repo_client::RepoClient;
     use fuchsia_repo::repository::CopyMode;
     use pretty_assertions::assert_eq;
+    use std::assert_matches;
     use tuf::metadata::Metadata as _;
 
     fn default_command_for_test() -> RepoPublishCommand {

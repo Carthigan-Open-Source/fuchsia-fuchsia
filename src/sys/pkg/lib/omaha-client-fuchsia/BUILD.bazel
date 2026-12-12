@@ -78,7 +78,6 @@ rustc_test(
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-sync",
         "//src/lib/testing/fuchsia-hyper-test-support",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:hyper",
         "//third_party/rust_crates/vendor:serde_json",
     ],

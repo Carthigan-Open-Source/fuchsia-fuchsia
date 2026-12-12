@@ -159,10 +159,7 @@ rustc_test("system_update_configurator_lib_test") {
            "//third_party/rust_crates:futures",
            "//third_party/rust_crates:log",
            "//third_party/rust_crates:thiserror",
-         ] + [
-           "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
-           "//third_party/rust_crates:assert_matches",
-         ]
+         ] + [ "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions" ]
   lint_config = "//build/config/rust/lints:clippy_warn_all"
 }
 

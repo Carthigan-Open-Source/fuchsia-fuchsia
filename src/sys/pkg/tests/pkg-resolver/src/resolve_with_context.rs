@@ -2,12 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use assert_matches::assert_matches;
+use fidl_fuchsia_pkg as fpkg;
+use fidl_fuchsia_pkg_ext as pkg;
 use fuchsia_pkg_testing::{PackageBuilder, RepositoryBuilder, SystemImageBuilder};
 use futures::stream::StreamExt as _;
 use lib::{EMPTY_REPO_PATH, TestEnvBuilder};
+use std::assert_matches;
 use std::sync::Arc;
-use {fidl_fuchsia_pkg as fpkg, fidl_fuchsia_pkg_ext as pkg};
 
 #[fuchsia::test]
 async fn absolute_url_rejects_non_empty_context() {

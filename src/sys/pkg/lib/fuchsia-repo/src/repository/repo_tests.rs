@@ -72,8 +72,8 @@ macro_rules! repo_test_suite {
         #[cfg(test)]
         mod repo_test_suite {
             use super::*;
-            use assert_matches::assert_matches;
             use futures::{StreamExt, stream};
+            use std::assert_matches;
             use $crate::range::Range;
             use $crate::repository::Error;
             use $crate::repository::repo_tests::{read_blob, read_metadata};

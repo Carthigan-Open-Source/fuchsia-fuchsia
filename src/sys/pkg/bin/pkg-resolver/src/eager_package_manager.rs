@@ -691,7 +691,6 @@ mod tests {
     use super::*;
     use crate::resolver_service::MockResolver;
     use crate::test_util::{get_fake_cobalt_sender, verify_cobalt_emits_event};
-    use assert_matches::assert_matches;
     use fidl_fuchsia_pkg::{
         BlobInfoIteratorRequest, NeededBlobsRequest, PackageCacheMarker, PackageCacheRequest,
         PackageCacheRequestStream,
@@ -705,6 +704,7 @@ mod tests {
     };
     use omaha_client::cup_ecdsa::{Cupv2RequestHandler, PublicKeyAndId, PublicKeyId};
     use omaha_client::protocol::request::Request;
+    use std::assert_matches;
 
     const TEST_URL: &str = "fuchsia-pkg://example.com/package";
     const TEST_HASH: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";

@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use assert_matches::assert_matches;
 use fidl::endpoints::{ControlHandle as _, Proxy as _, RequestStream as _};
 use fidl_fuchsia_update as fupdate;
 use fidl_fuchsia_update_channel as fupdate_channel;
 use fuchsia_component_test::{Capability, ChildOptions, RealmBuilder, RealmInstance, Ref, Route};
+use std::assert_matches;
 use test_case::test_case;
 
 const NULL_UPDATE_CHECKER_CM: &str = "#meta/null-update-checker.cm";

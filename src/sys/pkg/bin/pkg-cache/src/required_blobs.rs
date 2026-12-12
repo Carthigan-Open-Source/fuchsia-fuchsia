@@ -209,8 +209,8 @@ pub(crate) fn find_required_blobs_best_effort<'a>(
 mod tests {
     use super::*;
     use crate::test_utils::{add_meta_far_to_blobfs, get_meta_far_with_subpackages_bytes};
-    use assert_matches::assert_matches;
     use async_lock::RwLock;
+    use std::assert_matches;
 
     fn hash(n: u8) -> Hash {
         Hash::from([n; 32])

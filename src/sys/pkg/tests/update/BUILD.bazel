@@ -42,7 +42,6 @@ rustc_test(
         "//src/sys/pkg/testing/mock-paver",
         "//src/sys/pkg/testing/mock-reboot",
         "//src/sys/pkg/testing/shell-process",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:pretty_assertions",
     ],

@@ -307,8 +307,8 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use serde_json::json;
+    use std::assert_matches;
 
     #[test]
     fn test_generate_omaha_client_config_empty() {

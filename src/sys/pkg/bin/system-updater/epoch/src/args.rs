@@ -31,7 +31,7 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn fail_unknown_option() {

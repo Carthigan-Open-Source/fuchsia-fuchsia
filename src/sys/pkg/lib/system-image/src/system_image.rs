@@ -101,13 +101,13 @@ impl SystemImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use blobfs_ramdisk::BlobfsRamdisk;
     use fuchsia_hash::GenericDigest;
     use fuchsia_pkg::PackagePath;
     use fuchsia_pkg::package_sets::AnchoredPackageSetType;
     use fuchsia_pkg_testing::{Package, PackageBuilder, SystemImageBuilder};
     use package_directory::NonMetaStorage;
+    use std::assert_matches;
     use std::collections::HashSet;
     use std::str::FromStr;
 

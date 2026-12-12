@@ -274,7 +274,6 @@ rustc_test("bin_test") {
            "//src/sys/pkg/lib/fuchsia-pkg",
            "//src/sys/pkg/lib/fuchsia-pkg-testing",
            "//src/sys/pkg/testing/blobfs-ramdisk",
-           "//third_party/rust_crates:assert_matches",
            "//third_party/rust_crates:maplit",
            "//third_party/rust_crates:scopeguard",
            "//third_party/rust_crates:tempfile",

@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 #![cfg(test)]
-use assert_matches::assert_matches;
 use blobfs_ramdisk::Ramdisk;
 use diagnostics_assertions::assert_data_tree;
 use fidl_fuchsia_pkg_rewrite_ext::Rule;
@@ -13,6 +12,7 @@ use fuchsia_pkg_testing::{Package, PackageBuilder, RepositoryBuilder, SystemImag
 use lib::{EMPTY_REPO_PATH, TestEnvBuilder};
 use rand::RngReader;
 use rand::prelude::*;
+use std::assert_matches;
 use std::io::Read;
 use std::sync::Arc;
 use zx::Status;

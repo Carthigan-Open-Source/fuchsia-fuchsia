@@ -4,7 +4,6 @@
 
 /// This module tests the Cobalt metrics reporting.
 use {
-    assert_matches::assert_matches,
     cobalt_client::traits::AsEventCodes,
     cobalt_sw_delivery_registry as metrics,
     fidl_fuchsia_metrics::{MetricEvent, MetricEventPayload},
@@ -13,6 +12,7 @@ use {
         serve::{HttpResponder, responder},
     },
     lib::{EMPTY_REPO_PATH, MountsBuilder, TestEnv, TestEnvBuilder, make_repo, make_repo_config},
+    std::assert_matches,
     std::sync::Arc,
 };
 

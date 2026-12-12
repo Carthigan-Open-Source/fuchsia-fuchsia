@@ -593,10 +593,10 @@ mod tests {
         PKG1_BIN_HASH, PKG1_HASH, PKG1_LIB_HASH, PKG2_HASH, make_pm_repository,
         make_pm_repository_with_type, make_readonly_empty_repository, repo_key, repo_private_key,
     };
-    use assert_matches::assert_matches;
     use camino::{Utf8Path, Utf8PathBuf};
     use delivery_blob::DeliveryBlobType;
     use pretty_assertions::assert_eq;
+    use std::assert_matches;
     use std::fs::{self, create_dir_all};
     use test_case::test_case;
     use tuf::repo_builder::RepoBuilder as TufRepoBuilder;

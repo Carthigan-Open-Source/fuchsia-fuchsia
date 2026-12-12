@@ -492,8 +492,8 @@ pub fn parse_image_packages_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use serde_json::json;
+    use std::assert_matches;
     use std::fs::File;
     use std::io::Write;
 

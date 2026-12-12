@@ -83,9 +83,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fuchsia_fs::file::Adapter;
     use futures::io::Cursor;
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn new_rejects_non_utf8_path() {

@@ -186,8 +186,8 @@ impl PackageDirectory {
 #[cfg(target_os = "fuchsia")]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl::endpoints::Proxy;
+    use std::assert_matches;
 
     #[fuchsia::test]
     async fn open_close() {

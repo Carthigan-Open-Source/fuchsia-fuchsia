@@ -385,8 +385,8 @@ impl ResolveHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl_fuchsia_pkg::ResolveError;
+    use std::assert_matches;
 
     async fn read_file(dir_proxy: &fio::DirectoryProxy, path: &str) -> String {
         let file_proxy =

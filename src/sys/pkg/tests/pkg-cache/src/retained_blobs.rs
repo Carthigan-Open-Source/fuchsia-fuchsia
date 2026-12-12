@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 use crate::{TestEnv, replace_retained_blobs};
-use assert_matches::assert_matches;
 use fuchsia_pkg_testing::{PackageBuilder, SystemImageBuilder};
+use std::assert_matches;
 
 #[fuchsia::test]
 async fn retained_blobs_are_not_garbage_collected() {

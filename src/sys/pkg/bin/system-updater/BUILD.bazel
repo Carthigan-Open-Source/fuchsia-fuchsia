@@ -213,7 +213,6 @@ rustc_test(
         "//src/sys/pkg/lib/fuchsia-pkg-testing",
         "//src/sys/pkg/testing/mock-crash-reporter:lib",
         "//src/sys/pkg/testing/mock-paver",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:omaha_client",
         "//third_party/rust_crates/vendor:pretty_assertions",
         "//third_party/rust_crates/vendor:proptest",

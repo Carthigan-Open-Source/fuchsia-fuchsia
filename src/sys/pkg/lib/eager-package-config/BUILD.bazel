@@ -58,7 +58,6 @@ rustc_test(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
         "//src/lib/fuchsia",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:pretty_assertions",
     ],
 )

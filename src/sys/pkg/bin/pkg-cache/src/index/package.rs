@@ -546,11 +546,11 @@ mod tests {
         add_meta_far_to_blobfs, expect_get_vmo_async, get_meta_far, next_get_vmo_async,
         respond_get_vmo,
     };
-    use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use futures::StreamExt as _;
     use maplit::hashmap;
+    use std::assert_matches;
     use std::pin::pin;
     use std::task::Poll;
 

@@ -871,7 +871,6 @@ mod tests {
     use crate::test_utils::{
         make_file_system_repository, make_writable_empty_repository, repo_key,
     };
-    use assert_matches::assert_matches;
     use bytes::Bytes;
     use camino::Utf8Path;
     use fidl_fuchsia_pkg_ext::{MirrorConfigBuilder, RepositoryConfig, RepositoryConfigBuilder};
@@ -879,6 +878,7 @@ mod tests {
     use fuchsia_hyper::HttpClient;
     use http_body_util::BodyExt;
     use http_sse::Client as SseClient;
+    use std::assert_matches;
     use std::fs::remove_file;
     use std::io::Write as _;
     use std::net::Ipv4Addr;

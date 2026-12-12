@@ -145,9 +145,9 @@ mod tests {
     use crate::test_utils::{
         expect_get_vmo_async, get_meta_far, next_get_vmo_async, respond_get_vmo,
     };
-    use assert_matches::assert_matches;
     use fidl_fuchsia_fxfs as ffxfs;
     use fuchsia_async as fasync;
+    use std::assert_matches;
     use std::collections::{HashMap, HashSet};
     use std::pin::pin;
     use std::task::Poll;

@@ -526,11 +526,11 @@ impl Client {
 #[allow(clippy::bool_assert_comparison)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use blobfs_ramdisk::BlobfsRamdisk;
     use delivery_blob::DeliveryBlobType;
     use fuchsia_async as fasync;
     use futures::stream::TryStreamExt as _;
+    use std::assert_matches;
     use std::sync::Arc;
     use test_case::test_case;
 

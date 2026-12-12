@@ -5,12 +5,12 @@
 /// This module tests the Cobalt metrics reporting.
 use {
     crate::TestEnv,
-    assert_matches::assert_matches,
     cobalt_client::traits::AsEventCodes,
     cobalt_sw_delivery_registry as metrics,
     fidl_fuchsia_metrics::{MetricEvent, MetricEventPayload},
     fidl_fuchsia_pkg_ext as fpkg_ext,
     fuchsia_pkg_testing::SystemImageBuilder,
+    std::assert_matches,
 };
 
 async fn assert_count_events(

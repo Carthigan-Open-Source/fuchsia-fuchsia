@@ -47,8 +47,8 @@ pub(crate) async fn verify(proxy: &fio::DirectoryProxy) -> Result<(), VerifyName
 mod tests {
     use super::*;
     use crate::TestUpdatePackage;
-    use assert_matches::assert_matches;
     use fuchsia_pkg::{PackageName, PackageVariant};
+    use std::assert_matches;
 
     fn make_meta_package(name: &str) -> Vec<u8> {
         let meta_package = MetaPackage::from_name_and_variant_zero(name.parse().unwrap());

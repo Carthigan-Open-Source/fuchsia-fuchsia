@@ -192,7 +192,7 @@ async fn close_per_package_source(source: PackageSource) {
 
         let () = node.close().await.unwrap().map_err(zx::Status::err_from_raw).unwrap();
 
-        assert_matches::assert_matches!(
+        std::assert_matches!(
             node.close().await,
             Err(fidl::Error::ClientChannelClosed { epitaph: fidl::Epitaph::PeerClosed, .. })
         );

@@ -75,7 +75,6 @@ rustc_test(
         "//src/sys/pkg/testing/mock-reboot",
         "//src/sys/pkg/testing/mock-resolver",
         "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:chrono",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:hex",

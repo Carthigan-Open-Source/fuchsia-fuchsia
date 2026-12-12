@@ -289,9 +289,9 @@ impl std::ops::Deref for TestUpdatePackage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use omaha_client::version::Version as SemanticVersion;
     use serde_json::json;
+    use std::assert_matches;
 
     fn pkg_urls<'a>(v: impl IntoIterator<Item = &'a str>) -> Vec<PinnedAbsolutePackageUrl> {
         v.into_iter().map(|s| s.parse().unwrap()).collect()

@@ -38,7 +38,6 @@ rustc_test(
         "//src/lib/fuchsia-component-test",
         "//src/sys/lib/cm_rust",
         "//src/sys/lib/component-events",
-        "//third_party/rust_crates/vendor:assert_matches",
         "//third_party/rust_crates/vendor:test-case",
     ],
 )

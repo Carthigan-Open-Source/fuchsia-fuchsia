@@ -74,7 +74,6 @@ impl EagerPackageConfigs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use channel_config::ChannelConfig;
     use omaha_client::cup_ecdsa::PublicKeyAndId;
     use omaha_client::cup_ecdsa::test_support::{
@@ -82,6 +81,7 @@ mod tests {
         make_default_public_key_id_for_test,
     };
     use pretty_assertions::assert_eq;
+    use std::assert_matches;
 
     #[test]
     fn parse_eager_package_configs_json() {

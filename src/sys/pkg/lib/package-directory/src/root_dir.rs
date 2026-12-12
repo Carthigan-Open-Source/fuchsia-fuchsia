@@ -443,13 +443,13 @@ pub(crate) struct MetaFileLocation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fidl::endpoints::create_proxy;
     use fuchsia_fs::directory::{DirEntry, DirentKind};
     use fuchsia_pkg_testing::PackageBuilder;
     use fuchsia_pkg_testing::blobfs::Fake as FakeBlobfs;
     use futures::TryStreamExt as _;
     use pretty_assertions::assert_eq;
+    use std::assert_matches;
     use std::io::Cursor;
 
     struct TestEnv {

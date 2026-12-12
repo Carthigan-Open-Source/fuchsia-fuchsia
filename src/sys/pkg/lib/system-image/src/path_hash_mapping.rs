@@ -117,9 +117,9 @@ impl<'a, T> IntoIterator for &'a PathHashMapping<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use assert_matches::assert_matches;
     use fuchsia_pkg::test::random_package_path;
     use proptest::prelude::*;
+    use std::assert_matches;
 
     #[test]
     fn deserialize_empty_file() {

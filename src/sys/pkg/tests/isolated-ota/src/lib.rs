@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use anyhow::{Context, Error};
-use assert_matches::assert_matches;
 use blobfs_ramdisk::BlobfsRamdisk;
 use fidl::endpoints::{RequestStream, ServerEnd};
 use fidl_fuchsia_io as fio;
@@ -24,6 +23,7 @@ use isolated_swd::updater::Updater;
 use mock_omaha_server::OmahaResponse;
 use mock_paver::{PaverEvent, hooks as mphooks};
 use pretty_assertions::assert_eq;
+use std::assert_matches;
 use std::collections::BTreeSet;
 use vfs::directory::helper::DirectlyMutable as _;
 use vfs::file::vmo::read_only;

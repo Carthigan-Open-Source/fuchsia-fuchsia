@@ -327,13 +327,13 @@ mod tests {
     use crate::blob_fetcher::{BlobFetcher, Params as BlobFetcherParams};
     use crate::index::{PackageIndex, UpgradablePackagesInitialized};
     use crate::test_utils::{expect_get_vmo, get_meta_far, respond_get_vmo};
-    use assert_matches::assert_matches;
     use fidl_fuchsia_fxfs as ffxfs;
     use fidl_fuchsia_io as fio;
     use fidl_fuchsia_pkg_http as fpkg_http;
     use fuchsia_async as fasync;
     use fuchsia_hash::Hash;
     use futures::future::FutureExt as _;
+    use std::assert_matches;
     use std::num::NonZeroUsize;
     use std::pin::{Pin, pin};
     use std::task::Poll;

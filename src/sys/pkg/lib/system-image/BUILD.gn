@@ -119,7 +119,6 @@ rustc_test("system-image_test") {
            "//src/lib/fuchsia",
            "//src/sys/pkg/lib/fuchsia-pkg-testing",
            "//src/sys/pkg/testing/blobfs-ramdisk",
-           "//third_party/rust_crates:assert_matches",
            "//third_party/rust_crates:proptest",
          ]
   output_name = "system_image_lib_test"

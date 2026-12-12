@@ -127,11 +127,11 @@ impl<R: AsRootDir> vfs::directory::entry_container::Directory for MetaSubdir<R> 
 mod tests {
     use super::*;
     use crate::root_dir::RootDir;
-    use assert_matches::assert_matches;
     use fuchsia_fs::directory::{DirEntry, DirentKind};
     use fuchsia_pkg_testing::PackageBuilder;
     use fuchsia_pkg_testing::blobfs::Fake as FakeBlobfs;
     use futures::prelude::*;
+    use std::assert_matches;
 
     struct TestEnv {
         _blobfs_fake: FakeBlobfs,

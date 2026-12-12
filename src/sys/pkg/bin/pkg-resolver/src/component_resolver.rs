@@ -219,7 +219,6 @@ impl From<&ResolverError> for fresolution::ResolverError {
 mod tests {
     use super::*;
     use anyhow::Error;
-    use assert_matches::assert_matches;
     use fidl::endpoints::ServerEnd;
     use fidl_fuchsia_component_decl as fdecl;
     use fidl_fuchsia_io as fio;
@@ -230,8 +229,8 @@ mod tests {
     };
     use futures::channel::mpsc;
     use futures::lock::Mutex;
-    use std::sync;
     use std::sync::Arc;
+    use std::{assert_matches, sync};
     use vfs::execution_scope::ExecutionScope;
     use vfs::file::vmo::read_only;
     use vfs::pseudo_directory;

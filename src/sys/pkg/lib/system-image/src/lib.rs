@@ -39,7 +39,7 @@ pub enum SystemImageHashError {
 #[cfg(test)]
 mod test_get_system_image_hash {
     use super::*;
-    use assert_matches::assert_matches;
+    use std::assert_matches;
 
     #[test]
     fn bad_prefix() {
