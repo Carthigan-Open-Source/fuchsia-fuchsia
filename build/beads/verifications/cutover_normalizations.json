@@ -225,7 +225,7 @@
             "category": "cutover_diff_cmd_flags",
             "item": "-D_ALL_SOURCE"
         },
-        "reason": "Bazel zx_library macros (build/bazel/rules/cc/zx_library_utils.bzl) put _ALL_SOURCE in defines so it propagates to dependents, while GN zx_library applies it only to the library itself (build/config/zircon/BUILD.gn). Only exposes extra libc header declarations.",
+        "reason": "Bazel zx_library macros (build/bazel/rules/cc/private/zx_library_utils.bzl) put _ALL_SOURCE in defines so it propagates to dependents, while GN zx_library applies it only to the library itself (build/config/zircon/BUILD.gn). Only exposes extra libc header declarations.",
         "source": "fxr/1980795 (src/recovery/factory_reset)",
         "fixture": {
             "category": "cutover_diff_cmd_flags",

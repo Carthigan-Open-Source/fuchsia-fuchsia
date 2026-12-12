@@ -2,11 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Starlark unit and analysis tests for `zx_library_utils.bzl`."""
+"""Starlark unit and analysis tests for `private/zx_library_utils.bzl`."""
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts", "unittest")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-load("//build/bazel/rules/cc:zx_library_utils.bzl", "apply_common_zx_library_modifications")
+load("//build/bazel/rules/cc/private:zx_library_utils.bzl", "apply_common_zx_library_modifications")
 
 visibility("private")
 

@@ -12,7 +12,7 @@ is currently just a thin wrapper around the Fuchsia C++ rules.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
-    "//build/bazel/rules/cc:zx_library_utils.bzl",
+    "//build/bazel/rules/cc/private:zx_library_utils.bzl",
     "NON_CONFIGURABLE_DEPS_ATTRS",
     "apply_common_zx_library_modifications",
     "fold_zx_platform_deps",

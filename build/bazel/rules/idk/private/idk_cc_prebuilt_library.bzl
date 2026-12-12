@@ -14,7 +14,6 @@ load(
     "shared_library_gn_outputs",
     "verify_public_symbols",
 )
-load("//build/bazel/rules/cc:zx_library_utils.bzl", "apply_common_zx_library_modifications")
 load(
     "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
     "built_cc_shared_library_import",
@@ -22,6 +21,10 @@ load(
 load(
     "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
     "fx_cc_shared_library_only",
+)
+load(
+    "//build/bazel/rules/cc/private:zx_library_utils.bzl",
+    "apply_common_zx_library_modifications",
 )
 load(
     ":cc_verification.bzl",
