@@ -296,7 +296,7 @@
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
-             revision="5d153a30048abc98467b64521e6ce43e3fbfaeb7"/>
+             revision="12af733b61e8f158f68470409a436e846dcef106"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
              revision="08cf78a72edb46eb528fd9b223105276b4116a44"
