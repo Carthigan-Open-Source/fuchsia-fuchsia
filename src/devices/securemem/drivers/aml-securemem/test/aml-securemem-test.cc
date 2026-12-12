@@ -5,7 +5,7 @@
 #include <fidl/fuchsia.hardware.sysmem/cpp/wire_test_base.h>
 #include <fidl/fuchsia.hardware.tee/cpp/wire.h>
 #include <fidl/fuchsia.sysmem2/cpp/wire.h>
-#include <fidl/fuchsia.tee/cpp/wire.h>
+#include <fidl/fuchsia.tee/cpp/fidl.h>
 #include <lib/async-loop/default.h>
 #include <lib/async/cpp/task.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
@@ -135,21 +135,26 @@ class FakeTeeApplication : public fidl::WireServer<fuchsia_tee::Application> {
 
 // We cover the code involved in supporting non-VDEC secure memory and VDEC secure memory in
 // sysmem-test, so this fake doesn't really need to do much yet.
-class FakeTee : public fidl::WireServer<fuchsia_hardware_tee::DeviceConnector> {
+class FakeTee : public fidl::WireServer<fuchsia_hardware_tee::DriverConnector> {
  public:
   void ConnectToApplication(ConnectToApplicationRequestView request,
                             ConnectToApplicationCompleter::Sync& completer) override {
+    // Like the TEE driver, refuse any TA that the boards don't allowlist for aml-securemem in
+    // TeeMetadata.driver_allowed_trusted_apps.
+    const fuchsia_tee::Uuid kSecmemUuid(0x2c1a33c0, 0x44cc, 0x11e5,
+                                        {0xbc, 0x3b, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b});
+    if (fidl::ToNatural(request->application_uuid) != kSecmemUuid) {
+      request->application_request.Close(ZX_ERR_ACCESS_DENIED);
+      return;
+    }
     app_bindings_.AddBinding(async_get_default_dispatcher(),
                              std::move(request->application_request), &app_,
                              fidl::kIgnoreBindingClosure);
   }
 
-  void ConnectToDeviceInfo(ConnectToDeviceInfoRequestView request,
-                           ConnectToDeviceInfoCompleter::Sync& completer) override {}
-
-  fuchsia_hardware_tee::Service::InstanceHandler CreateInstanceHandler() {
-    return fuchsia_hardware_tee::Service::InstanceHandler(
-        {.device_connector = bindings_.CreateHandler(this, async_get_default_dispatcher(),
+  fuchsia_hardware_tee::DriverService::InstanceHandler CreateInstanceHandler() {
+    return fuchsia_hardware_tee::DriverService::InstanceHandler(
+        {.driver_connector = bindings_.CreateHandler(this, async_get_default_dispatcher(),
                                                      fidl::kIgnoreBindingClosure)});
   }
 
@@ -157,7 +162,7 @@ class FakeTee : public fidl::WireServer<fuchsia_hardware_tee::DeviceConnector> {
 
  private:
   FakeTeeApplication app_;
-  fidl::ServerBindingGroup<fuchsia_hardware_tee::DeviceConnector> bindings_;
+  fidl::ServerBindingGroup<fuchsia_hardware_tee::DriverConnector> bindings_;
   fidl::ServerBindingGroup<fuchsia_tee::Application> app_bindings_;
 };
 
@@ -182,23 +187,23 @@ class AmlogicSecureMemTest : public zxtest::Test {
     // Create tee fragment
     auto tee_handler = tee_.SyncCall(&FakeTee::CreateInstanceHandler);
     auto tee_endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
-    root_->AddFidlService(fuchsia_hardware_tee::Service::Name, std::move(tee_endpoints.client),
-                          "tee");
+    root_->AddFidlService(fuchsia_hardware_tee::DriverService::Name,
+                          std::move(tee_endpoints.client), "tee");
 
-    outgoing_.SyncCall(
-        [pdev_server = std::move(pdev_endpoints.server),
-         tee_server = std::move(tee_endpoints.server), pdev_handler = std::move(pdev_handler),
-         tee_handler = std::move(tee_handler)](component::OutgoingDirectory* outgoing) mutable {
-          ZX_ASSERT(outgoing->Serve(std::move(pdev_server)).is_ok());
-          ZX_ASSERT(outgoing->Serve(std::move(tee_server)).is_ok());
+    outgoing_.SyncCall([pdev_server = std::move(pdev_endpoints.server),
+                        tee_server = std::move(tee_endpoints.server),
+                        pdev_handler = std::move(pdev_handler),
+                        tee_handler = std::move(tee_handler)](
+                           component::OutgoingDirectory* outgoing) mutable {
+      ZX_ASSERT(outgoing->Serve(std::move(pdev_server)).is_ok());
+      ZX_ASSERT(outgoing->Serve(std::move(tee_server)).is_ok());
 
-          ZX_ASSERT(
-              outgoing
-                  ->AddService<fuchsia_hardware_platform_device::Service>(std::move(pdev_handler))
-                  .is_ok());
-          ZX_ASSERT(
-              outgoing->AddService<fuchsia_hardware_tee::Service>(std::move(tee_handler)).is_ok());
-        });
+      ZX_ASSERT(
+          outgoing->AddService<fuchsia_hardware_platform_device::Service>(std::move(pdev_handler))
+              .is_ok());
+      ZX_ASSERT(outgoing->AddService<fuchsia_hardware_tee::DriverService>(std::move(tee_handler))
+                    .is_ok());
+    });
 
     libsync::Completion completion;
     async::PostTask(dispatcher_->async_dispatcher(), [&]() {

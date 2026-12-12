@@ -48,10 +48,11 @@ zx_status_t Sherlock::SecureMemInit() {
       {
           {
               {
-                  fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.Service"),
+                  fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
+                                          "fuchsia.hardware.tee.DriverService"),
               },
               {
-                  fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.Service"),
+                  fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.DriverService"),
               },
           },
       },

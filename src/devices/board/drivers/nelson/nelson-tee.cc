@@ -71,6 +71,11 @@ static tee_thread_config_t tee_thread_cfg[] = {
          {0xe043cde0, 0x61d0, 0x11e5, {0x9c, 0x26, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b}}  // widevine
      }}};
 
+// TAs reachable by peer drivers over fuchsia.hardware.tee/DriverService (aml-securemem).
+static constexpr fidl_metadata::tee::raw_uuid_t kDriverAllowedTrustedApps[] = {
+    {0x2c1a33c0, 0x44cc, 0x11e5, {0xbc, 0x3b, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b}},  // secmem
+};
+
 const std::vector<fuchsia_driver_framework::BindRule2> kRpmbRules =
     std::vector{fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.rpmb.Service")};
 
@@ -83,7 +88,8 @@ const std::vector<fuchsia_driver_framework::ParentSpec2> kTeeCompositeParents = 
 zx_status_t Nelson::TeeInit() {
   zx::result tee_metadata = fidl_metadata::tee::TeeMetadataToFidl(
       NELSON_OPTEE_DEFAULT_THREAD_COUNT,
-      cpp20::span<const tee_thread_config_t>(tee_thread_cfg, std::size(tee_thread_cfg)));
+      cpp20::span<const tee_thread_config_t>(tee_thread_cfg, std::size(tee_thread_cfg)),
+      kDriverAllowedTrustedApps);
   if (!tee_metadata.is_ok()) {
     zxlogf(ERROR, "Failed to create tee metadata: %s", tee_metadata.status_string());
     return tee_metadata.status_value();
@@ -102,10 +108,9 @@ zx_status_t Nelson::TeeInit() {
       .bti = nelson_tee_btis,
       .smc = nelson_tee_smcs,
       .metadata = std::move(metadata),
-      .properties =
-          std::vector{
-              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,optee"),
-          },
+      .properties = std::vector{
+          fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,optee"),
+      },
   }};
 
   fidl::Arena<> fidl_arena;

@@ -56,7 +56,7 @@ zx_status_t AmlogicSecureMemDevice::Bind() {
   sysmem_.Bind(std::move(sysmem.value()));
 
   zx::result client_end =
-      DdkConnectFragmentFidlProtocol<fuchsia_hardware_tee::Service::DeviceConnector>("tee");
+      DdkConnectFragmentFidlProtocol<fuchsia_hardware_tee::DriverService::DriverConnector>("tee");
   if (client_end.is_error()) {
     LOG(ERROR, "Unable to connect to fidl protocol - status: %d", client_end.status_value());
     return client_end.status_value();
@@ -262,8 +262,8 @@ zx_status_t AmlogicSecureMemDevice::CreateAndServeSysmemTee() {
       0x2c1a33c0, 0x44cc, 0x11e5, {0xbc, 0x3b, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b}};
 
   {
-    fidl::OneWayStatus result = tee_proto_client_->ConnectToApplication(
-        kSecmemUuid, fidl::ClientEnd<::fuchsia_tee_manager::Provider>(), std::move(tee_server));
+    fidl::OneWayStatus result =
+        tee_proto_client_->ConnectToApplication(kSecmemUuid, std::move(tee_server));
     if (!result.ok()) {
       LOG(ERROR, "optee: tee_client_.ConnectToApplication() failed - status: %d", result.status());
       return result.status();

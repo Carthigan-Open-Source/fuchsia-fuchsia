@@ -61,7 +61,7 @@ class AmlogicSecureMemDevice : public AmlogicSecureMemDeviceBase,
   fdf_dispatcher_t* const fdf_dispatcher_;
 
   fidl::WireSyncClient<fuchsia_hardware_sysmem::Sysmem> sysmem_;
-  fidl::WireSyncClient<fuchsia_hardware_tee::DeviceConnector> tee_proto_client_;
+  fidl::WireSyncClient<fuchsia_hardware_tee::DriverConnector> tee_proto_client_;
 
   // Note: |bti_| must be backed by a dummy IOMMU so that the physical address will be stable every
   // time a secure memory VMO is passed to be pinned.
