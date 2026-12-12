@@ -2,10 +2,13 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
+
 group("tests") {
   testonly = true
 
   public_deps = [
+    ":bazel_tests",
     "boringssl:boringssl-fuzzers",
     "boringssl:tests",
     "colorama:tests",
@@ -14,5 +17,16 @@ group("tests") {
     "pigweed:tests",
     "re2:tests",
     "tcpdump:tests",
+  ]
+}
+
+bazel_test_suite("bazel_tests") {
+  # Explicit project subtrees rather than `//third_party/...` because
+  # `//third_party/bazel_vendor/...` contains vendored upstream repositories
+  # that are not valid main-repo Bazel packages.
+  tests = [
+    "//third_party/github.com/google/cppdap/...",
+    "//third_party/lz4/...",
+    "//third_party/openssl-ecjpake/...",
   ]
 }
