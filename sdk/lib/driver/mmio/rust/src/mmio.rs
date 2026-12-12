@@ -261,17 +261,18 @@ pub trait Mmio {
     ///
     /// On AArch64, device memory mapped as Device-nGnRE (`zx::CachePolicy::UnCachedDevice`)
     /// permits early write acknowledgement. This means that this barrier may complete before the
-    /// store physically reaches the target device. If a later access to a different device depends
-    /// on the store, rather than relying on this barrier alone, callers must load from the device
-    /// that was stored to and call [`Mmio::read_barrier`] ([`MmioExt::read_back`] does both)
-    /// before the later access. The load will return only after the device has received the stores
-    /// issued prior to it, and the read barrier makes the later access wait for it.
+    /// store physically reaches the target peripheral (register block). If a later access to a
+    /// different peripheral depends on the store, rather than relying on this barrier alone,
+    /// callers must load from the peripheral that was stored to and call [`Mmio::read_barrier`]
+    /// ([`MmioExt::read_back`] does both) before the later access. The load will return only after
+    /// the peripheral has received the stores issued prior to it, and the read barrier makes the
+    /// later access wait for it.
     ///
-    /// The load must target the same peripheral (register block) that received the stores and a
-    /// register whose read has no side effects (not a clear-on-read status register or a FIFO).
-    /// For example, a driver writes a firmware image to a PHY SRAM region and then clears a mode
-    /// bit in another register block. Without a read-back from the SRAM region, the mode-bit store
-    /// can arrive first and the tail of the image is lost.
+    /// The load must target the peripheral that received the stores and a register whose read has
+    /// no side effects (not a clear-on-read status register or a FIFO). The two peripherals can
+    /// belong to the same driver. For example, a driver writes a firmware image to a PHY SRAM
+    /// region and then clears a mode bit in another register block. Without a read-back from the
+    /// SRAM region, the mode-bit store can arrive first and the tail of the image is lost.
     fn write_barrier(&self);
 
     /// Issues a memory read barrier. It is guaranteed that all loads preceding this barrier will
@@ -283,7 +284,7 @@ pub trait Mmio {
     ///   memory.
     /// - After reading back from a peripheral that was stored to, because the load returns only
     ///   after that peripheral has received the prior stores, and before a dependent load or store
-    ///   to a different device (see [`MmioExt::read_back`] and [`Mmio::write_barrier`]).
+    ///   to a different peripheral (see [`MmioExt::read_back`] and [`Mmio::write_barrier`]).
     ///
     /// The default implementation issues the architecture's read barrier; implementations that
     /// wrap another `Mmio` should forward to it.
@@ -522,11 +523,12 @@ pub trait MmioExt: Mmio {
     /// Loads an [MmioOperand] from the MMIO region at the given offset and then issues
     /// [`Mmio::read_barrier`], returning the loaded value.
     ///
-    /// Use this after stores to one device when the next access goes to a different device (or
-    /// register block) and depends on those stores having arrived. On AArch64, Device-nGnRE keeps
-    /// accesses to one device in order, but early write acknowledgement lets an access to a second
-    /// device overtake stores still in flight to the first. The read-back returns only after this
-    /// device has received the stores, and [`Mmio::read_barrier`] makes later accesses wait for it.
+    /// Use this after stores to one peripheral (register block) when the next access goes to a
+    /// different peripheral and depends on those stores having arrived. On AArch64, Device-nGnRE
+    /// keeps accesses to one peripheral in order, but early write acknowledgement lets an access
+    /// to a second peripheral overtake stores still in flight to the first. The read-back returns
+    /// only after this peripheral has received the stores, and [`Mmio::read_barrier`] makes later
+    /// accesses wait for it.
     ///
     /// See [`Mmio::write_barrier`] for what register to read back and an example.
     ///
