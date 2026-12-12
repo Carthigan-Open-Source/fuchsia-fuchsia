@@ -232,6 +232,7 @@ class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::
     if (request.element_name() == "AllDrivers" && request.element_runner().has_value()) {
       all_drivers_runner_.Bind(std::move(*request.element_runner()), dispatcher_);
     }
+    added_elements_.push_back(std::move(request));
     completer.Reply(zx::ok());
   }
 
@@ -252,6 +253,8 @@ class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::
 
   std::vector<LeaseRequest>& lease_requests() { return lease_requests_; }
 
+  const std::vector<AddElementRequest>& added_elements() const { return added_elements_; }
+
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Topology> metadata,
                              fidl::UnknownMethodCompleter::Sync& completer) override {}
 
@@ -263,6 +266,7 @@ class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::
   TestElementControl element_control_;
   fidl::WireClient<fuchsia_power_broker::ElementRunner> all_drivers_runner_;
   std::vector<LeaseRequest> lease_requests_;
+  std::vector<AddElementRequest> added_elements_;
 };
 
 class TestController final : public fidl::testing::TestBase<fuchsia_component::Controller> {

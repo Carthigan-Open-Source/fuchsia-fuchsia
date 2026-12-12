@@ -511,7 +511,7 @@ void PowerManager::CreateAllDriversPowerElement(std::weak_ptr<Node> root_node) {
 void PowerManager::CreatePowerElement(
     std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
     std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-    std::vector<fuchsia_power_broker::DependencyToken> deps,
+    std::vector<fuchsia_power_broker::LevelDependency> deps,
     fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
     fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
     std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
@@ -569,15 +569,20 @@ void PowerManager::CreatePowerElement(
   }
 
   std::vector<fuchsia_power_broker::LevelDependency> level_deps;
-  for (fuchsia_power_broker::DependencyToken& dep : deps) {
-    fuchsia_power_broker::DependencyToken clone;
-    zx_status_t dupe_result = dep.duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
-    if (dupe_result != ZX_OK) {
-      cb(zx::error(dupe_result));
+  level_deps.reserve(deps.size() + 2);
+  for (fuchsia_power_broker::LevelDependency& dep : deps) {
+    if (const auto& token = dep.requires_token(); !token.has_value() || !token->is_valid()) {
+      cb(zx::error(ZX_ERR_BAD_HANDLE));
       return;
     }
-
-    level_deps.push_back(CreateLevelDependency(1, std::move(clone), {1}));
+    if (!dep.dependent_level().has_value()) {
+      dep.dependent_level(1);
+    }
+    if (const auto& prefs = dep.requires_level_by_preference();
+        !prefs.has_value() || prefs->empty()) {
+      dep.requires_level_by_preference(std::vector<fuchsia_power_broker::PowerLevel>{1});
+    }
+    level_deps.push_back(std::move(dep));
   }
 
   if (final_cpu_token.has_value()) {

@@ -293,7 +293,7 @@ class FakeNodeManager : public TestNodeManagerBase {
   void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-      std::vector<fuchsia_power_broker::DependencyToken> deps,
+      std::vector<fuchsia_power_broker::LevelDependency> deps,
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
       fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
       driver_manager::Collection for_collection,
@@ -325,7 +325,7 @@ class FakeNodeManager : public TestNodeManagerBase {
     return last_element_token_;
   }
 
-  const std::vector<fuchsia_power_broker::DependencyToken>& last_deps() const { return last_deps_; }
+  const std::vector<fuchsia_power_broker::LevelDependency>& last_deps() const { return last_deps_; }
 
   const std::optional<fuchsia_power_broker::DependencyToken>& last_cpu_token_override() const {
     return last_cpu_token_override_;
@@ -392,7 +392,7 @@ class FakeNodeManager : public TestNodeManagerBase {
   std::vector<fit::callback<void(zx::result<bool>)>> power_element_callbacks_;
   std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> last_topology_client_;
   std::optional<fuchsia_power_broker::DependencyToken> last_element_token_;
-  std::vector<fuchsia_power_broker::DependencyToken> last_deps_;
+  std::vector<fuchsia_power_broker::LevelDependency> last_deps_;
   std::optional<fuchsia_power_broker::DependencyToken> last_cpu_token_override_;
 };
 
@@ -682,9 +682,12 @@ TEST_F(Dfv2NodeTest, StartDriverWithPowerDependencyOverrides) {
   ASSERT_TRUE(node->HasActivePowerElement());
 
   ASSERT_EQ(1u, node_manager->last_deps().size());
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ(1u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
   zx_info_handle_basic_t info;
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info),
-                                                  nullptr, nullptr),
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(ZX_INFO_HANDLE_BASIC, &info,
+                                                                    sizeof(info), nullptr, nullptr),
             ZX_OK);
   zx_info_handle_basic_t expected_info;
   ASSERT_EQ(dep_token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info), nullptr,
@@ -3104,9 +3107,12 @@ TEST_F(Dfv2NodeTest, AncestorPowerDependencySkipsNonPowerEnabledNodes) {
 
   // Child's power dependencies should contain grandparent's token, skipping parent.
   ASSERT_EQ(1u, node_manager->last_deps().size());
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ(1u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
   zx_info_handle_basic_t child_dep_info;
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &child_dep_info,
-                                                  sizeof(child_dep_info), nullptr, nullptr),
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(
+                ZX_INFO_HANDLE_BASIC, &child_dep_info, sizeof(child_dep_info), nullptr, nullptr),
             ZX_OK);
   EXPECT_EQ(child_dep_info.koid, gp_token_info.koid);
 
@@ -3138,8 +3144,13 @@ TEST_F(Dfv2NodeTest, AncestorPowerDependencySkipsNonPowerEnabledNodes) {
 
   std::set<zx_koid_t> dep_koids;
   for (const auto& dep : node_manager->last_deps()) {
+    ASSERT_TRUE(dep.requires_token().has_value());
+    EXPECT_EQ(1u, dep.dependent_level());
+    EXPECT_EQ((std::vector<uint8_t>{1}), dep.requires_level_by_preference());
     zx_info_handle_basic_t info;
-    ASSERT_EQ(dep.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr), ZX_OK);
+    ASSERT_EQ(
+        dep.requires_token()->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr),
+        ZX_OK);
     dep_koids.insert(info.koid);
   }
   EXPECT_TRUE(dep_koids.count(comp_gp1_info.koid));
@@ -3186,10 +3197,13 @@ TEST_F(Dfv2NodeTest, RestartFamilyRootWithoutPowerElementPropagatesOverridesToDe
   // Child should have inherited both the power_dependency_overrides_ and cpu_token_override_
   // from family_root since family_root has no power element of its own.
   ASSERT_EQ(1u, node_manager->last_deps().size());
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ(1u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
   zx_info_handle_basic_t info;
   zx_info_handle_basic_t expected_info;
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info),
-                                                  nullptr, nullptr),
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(ZX_INFO_HANDLE_BASIC, &info,
+                                                                    sizeof(info), nullptr, nullptr),
             ZX_OK);
   ASSERT_EQ(dep_token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info), nullptr,
                                nullptr),
@@ -3242,11 +3256,13 @@ TEST_F(Dfv2NodeTest, IsHermeticPowerTestCompositeAndDiamondAncestors) {
   ASSERT_FALSE(node_manager->SuspendEnabled());
   ASSERT_TRUE(composite->HasActivePowerElement());
   ASSERT_EQ(1u, node_manager->last_deps().size());
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
 
   zx_info_handle_basic_t dep_info;
   zx_info_handle_basic_t expected_info;
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &dep_info, sizeof(dep_info),
-                                                  nullptr, nullptr),
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(
+                ZX_INFO_HANDLE_BASIC, &dep_info, sizeof(dep_info), nullptr, nullptr),
             ZX_OK);
   ASSERT_EQ(parent_a_dep_token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info),
                                         nullptr, nullptr),
@@ -3287,13 +3303,73 @@ TEST_F(Dfv2NodeTest, IsHermeticPowerTestCompositeAndDiamondAncestors) {
   ASSERT_FALSE(node_manager->SuspendEnabled());
   ASSERT_TRUE(diamond_composite->HasActivePowerElement());
   ASSERT_EQ(1u, node_manager->last_deps().size());
-  ASSERT_EQ(node_manager->last_deps()[0].get_info(ZX_INFO_HANDLE_BASIC, &dep_info, sizeof(dep_info),
-                                                  nullptr, nullptr),
+  ASSERT_TRUE(node_manager->last_deps()[0].requires_token().has_value());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[0].requires_level_by_preference());
+  ASSERT_EQ(node_manager->last_deps()[0].requires_token()->get_info(
+                ZX_INFO_HANDLE_BASIC, &dep_info, sizeof(dep_info), nullptr, nullptr),
             ZX_OK);
   ASSERT_EQ(diamond_dep_token.get_info(ZX_INFO_HANDLE_BASIC, &expected_info, sizeof(expected_info),
                                        nullptr, nullptr),
             ZX_OK);
   EXPECT_EQ(dep_info.koid, expected_info.koid);
+}
+
+TEST_F(Dfv2NodeTest, PowerDependencyOverridesPreserveLevelsAndFallbackToDefault) {
+  // 1. Direct overrides preserve non-empty requires_level_by_preference and dependent_level,
+  //    while empty/unset preferences fall back to {1}.
+  auto direct_node = CreateNode("direct_override");
+  zx::event custom_token, empty_pref_token;
+  ASSERT_EQ(zx::event::create(0, &custom_token), ZX_OK);
+  ASSERT_EQ(zx::event::create(0, &empty_pref_token), ZX_OK);
+
+  zx::event custom_copy, empty_pref_copy;
+  ASSERT_EQ(custom_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &custom_copy), ZX_OK);
+  ASSERT_EQ(empty_pref_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &empty_pref_copy), ZX_OK);
+
+  std::vector<fuchsia_power_broker::LevelDependency> overrides;
+  overrides.push_back(fuchsia_power_broker::LevelDependency{{
+      .dependent_level = 2,
+      .requires_token = std::move(custom_copy),
+      .requires_level_by_preference = std::vector<uint8_t>{3, 1},
+      .remove_with_required_element = true,
+  }});
+  overrides.push_back(fuchsia_power_broker::LevelDependency{{
+      .requires_token = std::move(empty_pref_copy),
+      .requires_level_by_preference = std::vector<uint8_t>{},
+  }});
+  direct_node->SetPowerDependencyOverrides(std::move(overrides));
+
+  StartTestDriver(direct_node, {.suspend_enabled = true});
+  ASSERT_EQ(2u, node_manager->last_deps().size());
+  EXPECT_EQ(2u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{3, 1}),
+            node_manager->last_deps()[0].requires_level_by_preference());
+  EXPECT_EQ(true, node_manager->last_deps()[0].remove_with_required_element());
+
+  EXPECT_EQ(1u, node_manager->last_deps()[1].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{1}), node_manager->last_deps()[1].requires_level_by_preference());
+
+  // 2. Non-PE ancestor override also preserves non-empty requires_level_by_preference on
+  // descendants.
+  auto ancestor = CreateNode("override_ancestor");
+  zx::event inherited_token, inherited_copy;
+  ASSERT_EQ(zx::event::create(0, &inherited_token), ZX_OK);
+  ASSERT_EQ(inherited_token.duplicate(ZX_RIGHT_SAME_RIGHTS, &inherited_copy), ZX_OK);
+  std::vector<fuchsia_power_broker::LevelDependency> ancestor_overrides;
+  ancestor_overrides.push_back(fuchsia_power_broker::LevelDependency{{
+      .dependent_level = 1,
+      .requires_token = std::move(inherited_copy),
+      .requires_level_by_preference = std::vector<uint8_t>{2},
+  }});
+  ancestor->SetPowerDependencyOverrides(std::move(ancestor_overrides));
+  StartTestDriver(ancestor);
+  ASSERT_FALSE(ancestor->HasActivePowerElement());
+
+  auto descendant = CreateNode("override_descendant", ancestor);
+  StartTestDriver(descendant, {.suspend_enabled = true});
+  ASSERT_EQ(1u, node_manager->last_deps().size());
+  EXPECT_EQ(1u, node_manager->last_deps()[0].dependent_level());
+  EXPECT_EQ((std::vector<uint8_t>{2}), node_manager->last_deps()[0].requires_level_by_preference());
 }
 
 TEST_F(Dfv2NodeTest, MakeDisambiguatorDeterministicAndDistinct) {

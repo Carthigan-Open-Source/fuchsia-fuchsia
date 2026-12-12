@@ -83,6 +83,32 @@ const char* CollectionName(Collection collection) {
   }
 }
 
+zx::result<fuchsia_power_broker::LevelDependency> ClonePowerDependencyOverride(
+    const fuchsia_power_broker::LevelDependency& dep) {
+  const auto& token = dep.requires_token();
+  if (!token.has_value()) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  fuchsia_power_broker::DependencyToken clone;
+  zx_status_t dupe_result = token->duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
+  if (dupe_result != ZX_OK) {
+    return zx::error(dupe_result);
+  }
+  std::vector<fuchsia_power_broker::PowerLevel> requires_levels;
+  if (const auto& prefs = dep.requires_level_by_preference();
+      prefs.has_value() && !prefs->empty()) {
+    requires_levels = *prefs;
+  } else {
+    requires_levels = {1};
+  }
+  return zx::ok(fuchsia_power_broker::LevelDependency{{
+      .dependent_level = dep.dependent_level().value_or(1),
+      .requires_token = std::move(clone),
+      .requires_level_by_preference = std::move(requires_levels),
+      .remove_with_required_element = dep.remove_with_required_element(),
+  }});
+}
+
 zx::result<> RegistrationErrorToResult(fuchsia_power_broker::RegisterDependencyTokenError e) {
   switch (e) {
     case fuchsia_power_broker::RegisterDependencyTokenError::kAlreadyInUse:
@@ -2507,21 +2533,20 @@ void Node::StartDriver(
     return;
   }
 
-  std::vector<fuchsia_power_broker::DependencyToken> deps;
+  std::vector<fuchsia_power_broker::LevelDependency> deps;
   if (power_dependency_overrides_.has_value()) {
     for (const auto& dep : power_dependency_overrides_.value()) {
       if (!dep.requires_token().has_value()) {
         fdf_log::error("Power dependency override is missing requires_token, skipping.");
         continue;
       }
-      fuchsia_power_broker::DependencyToken clone;
-      zx_status_t dupe_result = dep.requires_token()->duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
-      if (dupe_result != ZX_OK) {
+      zx::result cloned = ClonePowerDependencyOverride(dep);
+      if (cloned.is_error()) {
         fdf_log::error("Power token duplicate failed for node: {}", std::string(url));
-        create_host_and_start_driver_cb(zx::error(dupe_result));
+        create_host_and_start_driver_cb(cloned.take_error());
         return;
       }
-      deps.push_back(std::move(clone));
+      deps.push_back(std::move(*cloned));
     }
   } else {
     std::span<const std::weak_ptr<Node>> parent_nodes = parents();
@@ -2561,15 +2586,14 @@ void Node::StartDriver(
             if (visited_ancestor_koids.contains(dep.requires_token()->get())) {
               continue;
             }
-            fuchsia_power_broker::DependencyToken clone;
-            zx_status_t dupe_result = dep.requires_token()->duplicate(ZX_RIGHT_SAME_RIGHTS, &clone);
-            if (dupe_result != ZX_OK) {
+            zx::result cloned = ClonePowerDependencyOverride(dep);
+            if (cloned.is_error()) {
               fdf_log::error("Power token duplicate failed for node: {}", std::string(url));
-              create_host_and_start_driver_cb(zx::error(dupe_result));
+              create_host_and_start_driver_cb(cloned.take_error());
               return;
             }
             visited_ancestor_koids.insert(dep.requires_token()->get());
-            deps.push_back(std::move(clone));
+            deps.push_back(std::move(*cloned));
           }
           continue;
         }
@@ -2594,7 +2618,11 @@ void Node::StartDriver(
       }
 
       visited_ancestor_koids.insert(ancestor->GetPowerTokenHandle());
-      deps.push_back(std::move(token_copy));
+      deps.push_back(fuchsia_power_broker::LevelDependency{{
+          .dependent_level = 1,
+          .requires_token = std::move(token_copy),
+          .requires_level_by_preference = std::vector<fuchsia_power_broker::PowerLevel>{1},
+      }});
     }
   }
 

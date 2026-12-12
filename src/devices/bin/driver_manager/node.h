@@ -156,7 +156,7 @@ class NodeManager {
   }
 
   // Create a power element where |element_token| is the access token for the newly created
-  // element. |deps| are the tokens this element should depend on.
+  // element. |deps| are the level dependencies this element should depend on.
   // |is_hermetic_power_test| indicates whether power dependencies or token overrides are active.
   // |cb| is called with:
   //   - `zx::ok(true)` if the power element was successfully created
@@ -166,7 +166,7 @@ class NodeManager {
   virtual void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-      std::vector<fuchsia_power_broker::DependencyToken> deps,
+      std::vector<fuchsia_power_broker::LevelDependency> deps,
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
       fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,

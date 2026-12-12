@@ -31,7 +31,7 @@ class TestNodeManagerBase : public driver_manager::NodeManager {
   void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-      std::vector<fuchsia_power_broker::DependencyToken> deps,
+      std::vector<fuchsia_power_broker::LevelDependency> deps,
       fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
       fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
       driver_manager::Collection for_collection,

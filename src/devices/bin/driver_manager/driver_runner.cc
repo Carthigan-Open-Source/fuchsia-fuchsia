@@ -1035,7 +1035,7 @@ zx::result<BindSpecResult> DriverRunner::BindToParentSpec(fidl::AnyArena& arena,
 void DriverRunner::CreatePowerElement(
     std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
     std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-    std::vector<fuchsia_power_broker::DependencyToken> deps,
+    std::vector<fuchsia_power_broker::LevelDependency> deps,
     fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
     fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
     std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
@@ -1489,6 +1489,7 @@ void DriverRunner::RestartWithDictionaryAndPowerDependencies(
             .dependent_level = dep.dependent_level().value(),
             .requires_token = std::move(clone),
             .requires_level_by_preference = dep.requires_level_by_preference().value(),
+            .remove_with_required_element = dep.remove_with_required_element(),
         }});
       }
       current->SetPowerDependencyOverrides(std::move(deps));

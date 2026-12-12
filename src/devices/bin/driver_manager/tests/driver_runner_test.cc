@@ -173,11 +173,16 @@ TEST_P(DriverRunnerTest, RestartWithPowerDependenciesAndCpuOverride) {
 
   zx::event token;
   ASSERT_EQ(zx::event::create(0, &token), ZX_OK);
+  zx_info_handle_basic_t override_token_info{};
+  ASSERT_EQ(token.get_info(ZX_INFO_HANDLE_BASIC, &override_token_info, sizeof(override_token_info),
+                           nullptr, nullptr),
+            ZX_OK);
   std::vector<fuchsia_power_broker::LevelDependency> power_deps;
   power_deps.push_back(fuchsia_power_broker::LevelDependency{{
       .dependent_level = 1,
       .requires_token = std::move(token),
-      .requires_level_by_preference = std::vector<uint8_t>{1},
+      .requires_level_by_preference = std::vector<uint8_t>{2},
+      .remove_with_required_element = true,
   }});
 
   zx::eventpair release_fence1, release_fence2;
@@ -195,6 +200,10 @@ TEST_P(DriverRunnerTest, RestartWithPowerDependenciesAndCpuOverride) {
 
   zx::event cpu_override_token;
   ASSERT_EQ(zx::event::create(0, &cpu_override_token), ZX_OK);
+  zx_info_handle_basic_t cpu_override_info{};
+  ASSERT_EQ(cpu_override_token.get_info(ZX_INFO_HANDLE_BASIC, &cpu_override_info,
+                                        sizeof(cpu_override_info), nullptr, nullptr),
+            ZX_OK);
 
   driver_runner().RestartWithDictionaryAndPowerDependencies(
       "dev.second", std::move(d_ep1), std::move(power_deps), std::move(cpu_override_token), {},
@@ -299,10 +308,41 @@ TEST_P(DriverRunnerTest, RestartWithPowerDependenciesAndCpuOverride) {
   ServeStopListener(std::move(controller_3));
 
   libsync::Completion destroy_completion;
-  async::PostTask(background_loop.dispatcher(), [&]() {
-    svc_dir.reset();
-    test_topology.reset();
-    destroy_completion.Signal();
+  async::PostTask(background_loop.dispatcher(), [&] {
+    auto cleanup = fit::defer([&] {
+      svc_dir.reset();
+      test_topology.reset();
+      destroy_completion.Signal();
+    });
+    // Verify the restarted element preserved the override's non-default preference and removal
+    // flag while keeping the CPU override at {1}.
+    ASSERT_EQ(test_topology->added_elements().size(), 1u);
+    const auto& schema = test_topology->added_elements()[0];
+    ASSERT_TRUE(schema.dependencies().has_value());
+    ASSERT_EQ(schema.dependencies()->size(), 2u);
+    bool saw_override = false;
+    bool saw_cpu_override = false;
+    for (const auto& dep : *schema.dependencies()) {
+      ASSERT_TRUE(dep.requires_token().has_value());
+      zx_info_handle_basic_t info{};
+      ASSERT_EQ(dep.requires_token()->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr,
+                                               nullptr),
+                ZX_OK);
+      EXPECT_EQ(dep.dependent_level(), 1u);
+      if (info.koid == override_token_info.koid) {
+        saw_override = true;
+        EXPECT_EQ(dep.requires_level_by_preference(), (std::vector<uint8_t>{2}));
+        EXPECT_EQ(dep.remove_with_required_element(), true);
+      } else if (info.koid == cpu_override_info.koid) {
+        saw_cpu_override = true;
+        EXPECT_EQ(dep.requires_level_by_preference(), (std::vector<uint8_t>{1}));
+        EXPECT_FALSE(dep.remove_with_required_element().has_value());
+      } else {
+        ADD_FAILURE() << "Unexpected dependency token koid " << info.koid;
+      }
+    }
+    EXPECT_TRUE(saw_override);
+    EXPECT_TRUE(saw_cpu_override);
   });
   destroy_completion.Wait();
   background_loop.Quit();
