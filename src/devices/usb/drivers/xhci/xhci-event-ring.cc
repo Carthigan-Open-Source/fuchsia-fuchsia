@@ -6,6 +6,7 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/executor.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/fpromise/promise.h>
 #include <lib/zx/clock.h>
@@ -16,6 +17,8 @@
 #include <array>
 #include <limits>
 #include <optional>
+
+#include <fbl/ref_ptr.h>
 
 #include "src/devices/usb/drivers/xhci/usb-xhci.h"
 #include "src/devices/usb/drivers/xhci/xhci-enumeration.h"
@@ -731,7 +734,8 @@ void EventRing::ClearPendingPortStatusChanges() {
   executor_.run_until_idle();
 }
 
-bool EventRing::StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& context) {
+bool EventRing::StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& context,
+                                                const fbl::RefPtr<DeviceState>& device_state) {
   if (!context->request.has_value() || !std::holds_alternative<Request>(*context->request)) {
     return false;
   }
@@ -751,7 +755,7 @@ bool EventRing::StallWorkaroundForDefectiveHubs(std::unique_ptr<TRBContext>& con
       desc->b_device_protocol =
           0;  // Don't support multi-TT unless we're sure the device supports it.
       ScheduleTask(
-          hci_->UsbHciResetEndpointAsync(request->header.device_id, 0)
+          hci_->UsbHciResetEndpointAsync(request->header.device_id, 0, device_state)
               .then([ctx = std::move(context)](fpromise::result<void, zx_status_t>& result) {
                 if (result.is_ok()) {
                   std::get<Request>(*ctx->request).Complete(ZX_OK, sizeof(*desc));
@@ -1161,7 +1165,17 @@ void EventRing::HandleTransferInterrupt() {
   if (unlikely(endpoint_id == 0)) {
     ep = &device_state->GetEndpoint();
   } else {
-    ep = &device_state->GetEndpoint(endpoint_id - 1);
+    ep = device_state->TryGetEndpoint(endpoint_id - 1);
+    if (!ep) {
+      fdf::warn("Transfer event for uninitialized endpoint {} on slot {}",
+                transfer_event->EndpointID(), transfer_event->SlotID());
+      return;
+    }
+  }
+  if (!ep->transfer_ring().active()) {
+    fdf::warn("Transfer event for inactive endpoint {} on slot {}", transfer_event->EndpointID(),
+              transfer_event->SlotID());
+    return;
   }
 
   if (transfer_event->CompletionCode() == CommandCompletionEvent::RingOverrun) {
@@ -1223,7 +1237,7 @@ void EventRing::HandleTransferInterrupt() {
 
     if (context) {
       if (completions.is_empty()) {
-        bool handled = StallWorkaroundForDefectiveHubs(context);
+        bool handled = StallWorkaroundForDefectiveHubs(context, device_state);
         if (handled) {
           fdf::debug("Handled stall with workaround for defective hubs");
           return;
