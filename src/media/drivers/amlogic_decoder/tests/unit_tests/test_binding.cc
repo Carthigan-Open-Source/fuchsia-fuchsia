@@ -4,10 +4,12 @@
 
 #include <fidl/fuchsia.hardware.amlogiccanvas/cpp/wire_test_base.h>
 #include <fidl/fuchsia.hardware.clock/cpp/wire_test_base.h>
+#include <fidl/fuchsia.hardware.tee/cpp/wire.h>
 #include <fidl/fuchsia.media/cpp/fidl.h>
 #include <fidl/fuchsia.mediacodec/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <fidl/fuchsia.sysmem2/cpp/wire_test_base.h>
+#include <fidl/fuchsia.tee/cpp/fidl.h>
 #include <lib/async-loop/default.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
@@ -29,6 +31,7 @@
 
 #include <gtest/gtest.h>
 #include <soc/aml-common/aml-registers.h>
+#include <tee-client-api/tee-client-types.h>
 
 #include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/media/drivers/amlogic_decoder/codec_adapter_h264_multi.h"
@@ -141,6 +144,73 @@ class FakeCanvas : public fidl::testing::WireTestBase<fuchsia_hardware_amlogicca
   uint8_t next_canvas_idx_ = 1;
 };
 
+class FakeTeeApplication : public fidl::WireServer<fuchsia_tee::Application> {
+ public:
+  void OpenSession2(OpenSession2RequestView request,
+                    OpenSession2Completer::Sync& completer) override {
+    ++open_session_count_;
+    fidl::Arena arena;
+    auto res = fuchsia_tee::wire::OpResult::Builder(arena)
+                   .return_code(TEEC_SUCCESS)
+                   .return_origin(fuchsia_tee::wire::ReturnOrigin::kTrustedApplication)
+                   .Build();
+    completer.Reply(next_session_id_++, res);
+  }
+
+  void InvokeCommand(InvokeCommandRequestView request,
+                     InvokeCommandCompleter::Sync& completer) override {
+    invoke_command_ids_.push_back(request->command_id);
+    fidl::Arena arena;
+    auto res = fuchsia_tee::wire::OpResult::Builder(arena)
+                   .return_code(TEEC_SUCCESS)
+                   .return_origin(fuchsia_tee::wire::ReturnOrigin::kTrustedApplication)
+                   .Build();
+    completer.Reply(res);
+  }
+
+  void CloseSession(CloseSessionRequestView request,
+                    CloseSessionCompleter::Sync& completer) override {
+    ++close_session_count_;
+    completer.Reply();
+  }
+
+  uint32_t open_session_count() const { return open_session_count_; }
+  uint32_t close_session_count() const { return close_session_count_; }
+  const std::vector<uint32_t>& invoke_command_ids() const { return invoke_command_ids_; }
+
+ private:
+  uint32_t next_session_id_ = 1;
+  uint32_t open_session_count_ = 0;
+  uint32_t close_session_count_ = 0;
+  std::vector<uint32_t> invoke_command_ids_;
+};
+
+class FakeTeeDriverConnector : public fidl::WireServer<fuchsia_hardware_tee::DriverConnector> {
+ public:
+  void ConnectToApplication(ConnectToApplicationRequestView request,
+                            ConnectToApplicationCompleter::Sync& completer) override {
+    requested_uuids_.push_back(fidl::ToNatural(request->application_uuid));
+    app_bindings_.AddBinding(async_get_default_dispatcher(),
+                             std::move(request->application_request), &application_,
+                             fidl::kIgnoreBindingClosure);
+  }
+
+  fidl::ProtocolHandler<fuchsia_hardware_tee::DriverConnector> CreateHandler(
+      async_dispatcher_t* dispatcher) {
+    return connector_bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure);
+  }
+
+  const std::vector<fuchsia_tee::Uuid>& requested_uuids() const { return requested_uuids_; }
+  const FakeTeeApplication& application() const { return application_; }
+
+ private:
+  // Declared before bindings so reverse-order destruction tears down active bindings first.
+  FakeTeeApplication application_;
+  std::vector<fuchsia_tee::Uuid> requested_uuids_;
+  fidl::ServerBindingGroup<fuchsia_tee::Application> app_bindings_;
+  fidl::ServerBindingGroup<fuchsia_hardware_tee::DriverConnector> connector_bindings_;
+};
+
 struct IncomingNamespace {
   fdf_fake::FakePDev pdev_server;
   component::OutgoingDirectory outgoing{async_get_default_dispatcher()};
@@ -156,6 +226,8 @@ struct IncomingNamespace {
   component::OutgoingDirectory outgoing_hiu_regs{async_get_default_dispatcher()};
   fake_registers::FakeRegisters fake_ao_rti_regs{async_get_default_dispatcher()};
   component::OutgoingDirectory outgoing_ao_rti_regs{async_get_default_dispatcher()};
+  FakeTeeDriverConnector fake_tee;
+  component::OutgoingDirectory outgoing_tee{async_get_default_dispatcher()};
 };
 
 constexpr uint32_t kBufferLifetimeOrdinal = 1;
@@ -350,6 +422,23 @@ class BindingTest : public testing::Test {
                           std::move(outgoing_endpoints.client), "vdec-ao-rti");
   }
 
+  void InitTee() {
+    auto outgoing_endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    incoming_.SyncCall(
+        [server = std::move(outgoing_endpoints.server)](IncomingNamespace* infra) mutable {
+          ASSERT_EQ(ZX_OK, infra->outgoing_tee
+                               .AddService<fuchsia_hardware_tee::DriverService>(
+                                   fuchsia_hardware_tee::DriverService::InstanceHandler(
+                                       {.driver_connector = infra->fake_tee.CreateHandler(
+                                            async_get_default_dispatcher())}))
+                               .status_value());
+          ASSERT_EQ(ZX_OK, infra->outgoing_tee.Serve(std::move(server)).status_value());
+        });
+    ASSERT_NO_FATAL_FAILURE();
+    root_->AddFidlService(fuchsia_hardware_tee::DriverService::Name,
+                          std::move(outgoing_endpoints.client), "tee");
+  }
+
   void InitFirmware() {
     struct PackageEntryHeader {
       char name[32];
@@ -464,6 +553,51 @@ TEST_F(BindingTest, DestroyBeforeBind) {
 
 TEST_F(BindingTest, Destruction) {
   auto device = Init();
+  EXPECT_FALSE(device->video()->is_tee_available());
+  device->DdkAsyncRemove();
+  mock_ddk::ReleaseFlaggedDevices(root_.get());
+  root_.reset();
+}
+
+TEST_F(BindingTest, ConnectsToTeeDriverService) {
+  InitTee();
+  auto* device = Init();
+  EXPECT_TRUE(device->video()->is_tee_available());
+
+  const fuchsia_tee::Uuid kSecmemUuid(0x2c1a33c0, 0x44cc, 0x11e5,
+                                      {0xbc, 0x3b, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b});
+  const fuchsia_tee::Uuid kVideoFirmwareUuid(0x526fc4fc, 0x7ee6, 0x4a12,
+                                             {0x96, 0xe3, 0x83, 0xda, 0x95, 0x65, 0xbc, 0xe8});
+
+  incoming_.SyncCall([&](IncomingNamespace* infra) {
+    const std::vector<fuchsia_tee::Uuid>& uuids = infra->fake_tee.requested_uuids();
+    ASSERT_EQ(2u, uuids.size());
+    EXPECT_EQ(kSecmemUuid, uuids[0]);
+    EXPECT_EQ(kVideoFirmwareUuid, uuids[1]);
+    EXPECT_EQ(2u, infra->fake_tee.application().open_session_count());
+    EXPECT_EQ(std::vector<uint32_t>({0u}), infra->fake_tee.application().invoke_command_ids());
+    // VideoFirmwareSession closes its session after preloading firmware; SecmemSession stays open
+    // until teardown.
+    EXPECT_EQ(1u, infra->fake_tee.application().close_session_count());
+  });
+
+  device->DdkAsyncRemove();
+  mock_ddk::ReleaseFlaggedDevices(root_.get());
+  root_.reset();
+
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_EQ(2u, infra->fake_tee.application().close_session_count());
+  });
+}
+
+TEST_F(BindingTest, IgnoresUnrestrictedTeeService) {
+  auto outgoing_endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  root_->AddFidlService(fuchsia_hardware_tee::Service::Name, std::move(outgoing_endpoints.client),
+                        "tee");
+
+  auto* device = Init();
+  EXPECT_FALSE(device->video()->is_tee_available());
+
   device->DdkAsyncRemove();
   mock_ddk::ReleaseFlaggedDevices(root_.get());
   root_.reset();

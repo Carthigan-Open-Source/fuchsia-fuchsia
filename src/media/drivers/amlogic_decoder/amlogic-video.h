@@ -252,7 +252,7 @@ class AmlogicVideo final : public VideoDecoder::Owner,
   fidl::WireSyncClient<fuchsia_hardware_clock::Clock> clocks_[static_cast<int>(ClockType::kMax)];
 
   // Unlike sysmem and canvas, tee is optional (no tee on vim2).
-  fidl::WireSyncClient<fuchsia_hardware_tee::DeviceConnector> tee_proto_client_;
+  fidl::WireSyncClient<fuchsia_hardware_tee::DriverConnector> tee_proto_client_;
   bool is_tee_available_ = false;
   std::optional<SecmemSession> secmem_session_;
 
