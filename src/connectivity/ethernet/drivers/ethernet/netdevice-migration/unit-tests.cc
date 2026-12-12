@@ -23,9 +23,7 @@
 #include <cstdint>
 #include <iterator>
 #include <mutex>
-#include <numeric>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <tuple>
@@ -53,7 +51,6 @@ using netdevice_migration_testing::kVmoId;
 using netdevice_migration_testing::kVmoSize;
 using netdevice_migration_testing::NetdeviceMigrationDefaultSetupTest;
 using netdevice_migration_testing::NetdeviceMigrationTest;
-using netdevice_migration_testing::SetParamCall;
 
 // Thread-safe countdown supporting bounded waits and failure on over-decrement.
 class BoundedCountdown {
@@ -881,52 +878,11 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, InvalidMacMode) {
 }
 
 TEST_F(NetdeviceMigrationDefaultSetupTest, MacAddrSetMode) {
-  fit::deferred_callback clear_handler =
-      ScopedEthernetHandler(&FakeEthernetImpl::SetSetParamHandler,
-                            [](uint32_t, int32_t, const uint8_t*, size_t) { return ZX_OK; });
-  fdf::Arena arena(0u);
-  constexpr size_t kFilterCount = netdevice_migration::NetdeviceMigration::kMulticastFilterMax;
-  fidl::VectorView<fuchsia_net::wire::MacAddress> mac_filter(arena, kFilterCount);
-  std::vector<uint8_t> expected_macs;
-  expected_macs.reserve(kFilterCount * ETH_MAC_SIZE);
-  for (size_t i = 0; i < mac_filter.size(); ++i) {
-    // Fill up each mac address with {i, i + 1, i + 2, ...} to have some distinct test data.
-    std::iota(std::begin(mac_filter[i].octets), std::end(mac_filter[i].octets), i);
-    expected_macs.insert(expected_macs.end(), mac_filter[i].octets.begin(),
-                         mac_filter[i].octets.end());
-  }
-  using fuchsia_hardware_network::wire::MacFilterMode;
-  fdf::WireSyncClient<netdev::MacAddr> mac_addr_client = CreateMacAddrClient();
+  ASSERT_NO_FATAL_FAILURE(ExpectSetModeWithStatus(ZX_OK));
+}
 
-  auto take_calls = [&] {
-    std::vector<SetParamCall> calls;
-    RunWithFakeEthernet(
-        [&](FakeEthernetImpl& fake_ethernet) { calls = fake_ethernet.TakeSetParamCalls(); });
-    return std::multiset<SetParamCall>(std::make_move_iterator(calls.begin()),
-                                       std::make_move_iterator(calls.end()));
-  };
-
-  ASSERT_OK(
-      mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kMulticastFilter, mac_filter).status());
-  EXPECT_EQ(take_calls(), (std::multiset<SetParamCall>{
-                              {.param = ETHERNET_SETPARAM_MULTICAST_PROMISC, .value = 0},
-                              {.param = ETHERNET_SETPARAM_PROMISC, .value = 0},
-                              {.param = ETHERNET_SETPARAM_MULTICAST_FILTER,
-                               .value = static_cast<int32_t>(kFilterCount),
-                               .data = expected_macs},
-                          }));
-
-  ASSERT_OK(
-      mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kMulticastPromiscuous, {}).status());
-  EXPECT_EQ(take_calls(), (std::multiset<SetParamCall>{
-                              {.param = ETHERNET_SETPARAM_PROMISC, .value = 0},
-                              {.param = ETHERNET_SETPARAM_MULTICAST_PROMISC, .value = 1},
-                          }));
-
-  ASSERT_OK(mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kPromiscuous, {}).status());
-  EXPECT_EQ(take_calls(), (std::multiset<SetParamCall>{
-                              {.param = ETHERNET_SETPARAM_PROMISC, .value = 1},
-                          }));
+TEST_F(NetdeviceMigrationDefaultSetupTest, MacAddrSetModeUnexpectedErrorContinues) {
+  ASSERT_NO_FATAL_FAILURE(ExpectSetModeWithStatus(ZX_ERR_IO));
 }
 
 TEST_F(NetdeviceMigrationDefaultSetupTest, GetMac) {

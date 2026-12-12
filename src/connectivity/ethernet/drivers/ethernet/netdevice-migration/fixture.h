@@ -33,6 +33,7 @@
 #include <optional>
 #include <ostream>
 #include <queue>
+#include <set>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -322,6 +323,13 @@ class NetdeviceMigrationTest : public ::testing::Test {
   ddk::EthernetIfcProtocolClient& EthernetIfcClient() { return ethernet_ifc_client_; }
 
   fdf::WireSyncClient<netdev::MacAddr> CreateMacAddrClient();
+
+  std::multiset<SetParamCall> TakeSetParamCalls();
+
+  // Exercises SetMode across all three supported filtering modes when
+  // EthernetImplSetParam returns `status`, asserting the expected Banjo calls
+  // and that the driver stays running.
+  void ExpectSetModeWithStatus(zx_status_t status);
 
   FakeNetworkDeviceIfc& FakeNetworkDevice() { return fake_network_device_ifc_; }
 

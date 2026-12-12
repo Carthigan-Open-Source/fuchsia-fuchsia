@@ -772,10 +772,11 @@ void NetdeviceMigration::SetMacParam(uint32_t param, int32_t value,
   switch (status) {
     case ZX_OK:
       break;
-    // Most drivers that use netdevice migration don't support all parameters so
-    // this ends up generating quite a bit of noise in logs, log this case to
-    // debug instead.
+    // Most drivers that use netdevice migration don't support all parameters,
+    // and removable adapters (such as USB Ethernet) return
+    // ZX_ERR_IO_NOT_PRESENT on unplug; log both at debug to avoid noisy logs.
     case ZX_ERR_NOT_SUPPORTED:
+    case ZX_ERR_IO_NOT_PRESENT:
       fdf::debug("failed to set ethernet parameter {} to value {}: {}", param, value,
                  zx_status_get_string(status));
       break;

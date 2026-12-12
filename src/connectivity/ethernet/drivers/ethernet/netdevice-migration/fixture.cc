@@ -4,6 +4,7 @@
 
 #include "src/connectivity/ethernet/drivers/ethernet/netdevice-migration/fixture.h"
 
+#include <fidl/fuchsia.net/cpp/wire_types.h>
 #include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/constants.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
@@ -13,7 +14,9 @@
 #include <zircon/errors.h>
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
+#include <numeric>
 #include <string>
 
 #include "src/lib/fxl/strings/string_printf.h"
@@ -694,6 +697,76 @@ fdf::WireSyncClient<netdev::MacAddr> NetdeviceMigrationTest::CreateMacAddrClient
   ZX_ASSERT_MSG(mac.ok(), "Failed to get mac: %s", mac.FormatDescription().c_str());
 
   return fdf::WireSyncClient<netdev::MacAddr>(std::move(mac->mac_ifc));
+}
+
+std::multiset<SetParamCall> NetdeviceMigrationTest::TakeSetParamCalls() {
+  std::vector<SetParamCall> calls;
+  RunWithFakeEthernet(
+      [&](FakeEthernetImpl& fake_ethernet) { calls = fake_ethernet.TakeSetParamCalls(); });
+  return std::multiset<SetParamCall>(std::make_move_iterator(calls.begin()),
+                                     std::make_move_iterator(calls.end()));
+}
+
+void NetdeviceMigrationTest::ExpectSetModeWithStatus(zx_status_t status) {
+  fit::deferred_callback clear_handler =
+      ScopedEthernetHandler(&FakeEthernetImpl::SetSetParamHandler,
+                            [status](uint32_t, int32_t, const uint8_t*, size_t) { return status; });
+
+  using fuchsia_hardware_network::wire::MacFilterMode;
+  fdf::Arena arena(0u);
+  fdf::WireSyncClient<netdev::MacAddr> mac_addr_client = CreateMacAddrClient();
+
+  constexpr size_t kFilterCount = netdevice_migration::NetdeviceMigration::kMulticastFilterMax;
+  fidl::VectorView<fuchsia_net::wire::MacAddress> mac_filter(arena, kFilterCount);
+  std::vector<uint8_t> expected_macs;
+  expected_macs.reserve(kFilterCount * ETH_MAC_SIZE);
+  for (size_t i = 0; i < mac_filter.size(); ++i) {
+    // Fill each MAC address with {i, i + 1, ...} for distinct test data.
+    std::iota(std::begin(mac_filter[i].octets), std::end(mac_filter[i].octets), i);
+    expected_macs.insert(expected_macs.end(), mac_filter[i].octets.begin(),
+                         mac_filter[i].octets.end());
+  }
+
+  ASSERT_OK(
+      mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kMulticastFilter, mac_filter).status());
+  EXPECT_EQ(TakeSetParamCalls(), (std::multiset<SetParamCall>{
+                                     {
+                                         .param = ETHERNET_SETPARAM_MULTICAST_PROMISC,
+                                         .value = 0,
+                                     },
+                                     {
+                                         .param = ETHERNET_SETPARAM_PROMISC,
+                                         .value = 0,
+                                     },
+                                     {
+                                         .param = ETHERNET_SETPARAM_MULTICAST_FILTER,
+                                         .value = static_cast<int32_t>(kFilterCount),
+                                         .data = expected_macs,
+                                     },
+                                 }));
+
+  ASSERT_OK(
+      mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kMulticastPromiscuous, {}).status());
+  EXPECT_EQ(TakeSetParamCalls(), (std::multiset<SetParamCall>{
+                                     {
+                                         .param = ETHERNET_SETPARAM_PROMISC,
+                                         .value = 0,
+                                     },
+                                     {
+                                         .param = ETHERNET_SETPARAM_MULTICAST_PROMISC,
+                                         .value = 1,
+                                     },
+                                 }));
+
+  ASSERT_OK(mac_addr_client.buffer(arena)->SetMode(MacFilterMode::kPromiscuous, {}).status());
+  EXPECT_EQ(TakeSetParamCalls(), (std::multiset<SetParamCall>{
+                                     {
+                                         .param = ETHERNET_SETPARAM_PROMISC,
+                                         .value = 1,
+                                     },
+                                 }));
+
+  ASSERT_NO_FATAL_FAILURE(AssertDriverIsRunning());
 }
 
 bool NetdeviceMigrationTest::IsDriverRunning() {
