@@ -68,6 +68,9 @@ class UsbHidbus : public fdf::DriverBase2,
                    SetProtocolCompleter::Sync& completer) override;
   zx_status_t UsbHidControl(uint8_t req_type, uint8_t request, uint16_t value, uint16_t index,
                             void* data, size_t length, size_t* out_length);
+  // Issue synchronous control IN/OUT transfers and return the underlying
+  // usb_.ControlIn()/ControlOut() status unchanged. Endpoint 0 STALL/error
+  // recovery is performed by UsbDevice::Control() in usb-bus.
   zx_status_t UsbHidControlIn(uint8_t req_type, uint8_t request, uint16_t value, uint16_t index,
                               void* data, size_t length, size_t* out_length);
   zx_status_t UsbHidControlOut(uint8_t req_type, uint8_t request, uint16_t value, uint16_t index,

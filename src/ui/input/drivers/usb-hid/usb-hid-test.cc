@@ -35,6 +35,7 @@
 #include <zircon/errors.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
+#include <zircon/types.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -49,6 +50,7 @@
 
 #include <fbl/string.h>
 #include <gtest/gtest.h>
+#include <usb/descriptors.h>
 #include <usb/usb.h>
 
 #include "src/devices/usb/lib/usb-endpoint/testing/fake-usb-endpoint-server.h"
@@ -491,6 +493,16 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
     return ids;
   }
 
+  void SetClassControlStatus(zx_status_t status) {
+    std::scoped_lock lock(mutex_);
+    class_control_status_ = status;
+  }
+
+  uint32_t reset_endpoint_calls() {
+    std::scoped_lock lock(mutex_);
+    return reset_endpoint_calls_;
+  }
+
   std::optional<uint16_t> last_report_desc_w_index() {
     std::lock_guard<std::mutex> lock(mutex_);
     return last_report_desc_w_index_;
@@ -499,6 +511,10 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
   // ddk::UsbProtocol implementation.
   zx_status_t UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                             int64_t timeout, const uint8_t* write_buffer, size_t write_size) {
+    std::scoped_lock lock(mutex_);
+    if (request_type == kClassInterfaceOut && class_control_status_.has_value()) {
+      return *class_control_status_;
+    }
     return ZX_OK;
   }
 
@@ -525,6 +541,12 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
       }
       return ZX_OK;
     }
+    if (request_type == kClassInterfaceIn && class_control_status_.has_value()) {
+      if (out_read_actual != nullptr) {
+        *out_read_actual = 0;
+      }
+      return *class_control_status_;
+    }
     return ZX_ERR_NOT_SUPPORTED;
   }
 
@@ -538,7 +560,11 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
                                 const usb_ss_ep_comp_descriptor_t* ss_com_desc, bool enable) {
     return ZX_OK;
   }
-  zx_status_t UsbResetEndpoint(uint8_t ep_address) { return ZX_OK; }
+  zx_status_t UsbResetEndpoint(uint8_t ep_address) {
+    std::scoped_lock lock(mutex_);
+    reset_endpoint_calls_++;
+    return ZX_OK;
+  }
   zx_status_t UsbResetDevice() { return ZX_ERR_NOT_SUPPORTED; }
   size_t UsbGetMaxTransferSize(uint8_t ep_address) { return 64; }
   uint32_t UsbGetDeviceId() { return 1; }
@@ -592,6 +618,8 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
   std::vector<uint8_t> interface_descriptors_ __TA_GUARDED(mutex_);
   std::vector<uint8_t> report_desc_ __TA_GUARDED(mutex_);
   zx_status_t report_desc_status_ __TA_GUARDED(mutex_) = ZX_OK;
+  std::optional<zx_status_t> class_control_status_ __TA_GUARDED(mutex_);
+  uint32_t reset_endpoint_calls_ __TA_GUARDED(mutex_) = 0;
   std::optional<uint16_t> last_report_desc_w_index_ __TA_GUARDED(mutex_);
   uint8_t i_manufacturer_ __TA_GUARDED(mutex_) = 0;
   uint8_t i_product_ __TA_GUARDED(mutex_) = 0;
@@ -1008,6 +1036,55 @@ TEST(UsbHidStringDescriptorTest, PopulateOptionalStringDescriptorsReportsDeclare
       {"serial number", ZX_ERR_UNAVAILABLE},
   };
   EXPECT_EQ(warnings, expected_warnings);
+}
+
+TEST_F(UsbHidDriverUnitTest, PreservesControlErrorStatusWithoutRedundantResetEndpoint) {
+  driver_test_.RunInEnvironmentTypeContext([](UsbHidTestEnvironment& env) {
+    env.fake_usb().SetReportDescriptor(AsBytes(kBootMouseReportDesc));
+    env.fake_usb().SetClassControlStatus(ZX_ERR_IO_REFUSED);
+    env.fake_usb().ExpectConnectToEndpoint(FakeUsbHidDevice::kEpInAddr);
+    env.fake_usb().ExpectConnectToEndpoint(FakeUsbHidDevice::kEpOutAddr);
+  });
+
+  ASSERT_OK(driver_test_.StartDriver());
+
+  zx::result hidbus_client = driver_test_.Connect<fhidbus::Service::Device>();
+  ASSERT_OK(hidbus_client);
+
+  fidl::WireResult set_idle = fidl::WireCall(*hidbus_client)->SetIdle(0, 0);
+  ASSERT_OK(set_idle.status());
+  ASSERT_TRUE(set_idle->is_error());
+  EXPECT_EQ(set_idle->error_value(), ZX_ERR_IO_REFUSED);
+
+  fidl::WireResult get_idle = fidl::WireCall(*hidbus_client)->GetIdle(0);
+  ASSERT_OK(get_idle.status());
+  ASSERT_TRUE(get_idle->is_error());
+  EXPECT_EQ(get_idle->error_value(), ZX_ERR_IO_REFUSED);
+
+  fidl::WireResult get_report =
+      fidl::WireCall(*hidbus_client)->GetReport(fhidbus::wire::ReportType::kInput, 0, 4);
+  ASSERT_OK(get_report.status());
+  ASSERT_TRUE(get_report->is_error());
+  EXPECT_EQ(get_report->error_value(), ZX_ERR_IO_REFUSED);
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbHidTestEnvironment& env) {
+    EXPECT_EQ(env.fake_usb().reset_endpoint_calls(), 0u);
+    env.fake_usb().SetClassControlStatus(ZX_ERR_IO_INVALID);
+  });
+
+  fidl::WireResult set_protocol =
+      fidl::WireCall(*hidbus_client)->SetProtocol(fhidbus::wire::HidProtocol::kReport);
+  ASSERT_OK(set_protocol.status());
+  ASSERT_TRUE(set_protocol->is_error());
+  EXPECT_EQ(set_protocol->error_value(), ZX_ERR_IO_INVALID);
+
+  fidl::WireResult get_protocol = fidl::WireCall(*hidbus_client)->GetProtocol();
+  ASSERT_OK(get_protocol.status());
+  ASSERT_TRUE(get_protocol->is_error());
+  EXPECT_EQ(get_protocol->error_value(), ZX_ERR_IO_INVALID);
+
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbHidTestEnvironment& env) { EXPECT_EQ(env.fake_usb().reset_endpoint_calls(), 0u); });
 }
 
 }  // namespace
