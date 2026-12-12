@@ -24,7 +24,7 @@ use crate::packets::{
     TrackChangedNotificationResponse, VendorDependentPreamble, VolumeChangedNotificationResponse,
 };
 use crate::peer::{
-    AVCTPConnectionType, BrowsablePlayer, ControllerEvent, MAX_CONNECTION_EST_TIME,
+    AVCTPConnectionType, BrowsablePlayer, ControllerEvent, LoggedCommand, MAX_CONNECTION_EST_TIME,
     MIN_CONNECTION_EST_TIME, PeerChannelState, RemotePeer, get_supported_events_internal,
     send_browse_command_internal,
 };
@@ -130,9 +130,12 @@ async fn process_control_stream(peer: Arc<RwLock<RemotePeer>>) {
     // AVCTP
     match command_stream
         .map_err(Into::into)
-        .try_for_each_concurrent(16, |command| async {
-            let fut = peer.read().control_command_handler.handle_command(command);
-            fut.await
+        .try_for_each_concurrent(16, |command| {
+            let logged_command = LoggedCommand::from_incoming_avc(&command);
+            let received_at = fasync::BootInstant::now();
+            let mut peer_guard = peer.write();
+            peer_guard.inspect.record_command_received(logged_command, received_at);
+            peer_guard.control_command_handler.handle_command(command)
         })
         .await
     {
@@ -161,9 +164,12 @@ async fn process_browse_stream(peer: Arc<RwLock<RemotePeer>>) {
     // AVCTP.
     match browse_command_stream
         .map_err(Into::into)
-        .try_for_each_concurrent(16, |command| async {
-            let fut = peer.read().browse_command_handler.handle_command(command);
-            fut.await
+        .try_for_each_concurrent(16, |command| {
+            let logged_command = LoggedCommand::from_incoming_browse(&command);
+            let received_at = fasync::BootInstant::now();
+            let mut peer_guard = peer.write();
+            peer_guard.inspect.record_command_received(logged_command, received_at);
+            peer_guard.browse_command_handler.handle_command(command)
         })
         .await
     {

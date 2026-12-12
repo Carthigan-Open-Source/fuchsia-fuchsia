@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bt_avctp::AvcCommandType;
+use bt_avctp::{
+    AvcCommand, AvcCommandType, AvcOpCode, AvcPacketType, AvctpCommand, AvctpMessageType,
+};
 use fidl_fuchsia_bluetooth_avrcp::AvcPanelCommand;
 use fuchsia_async as fasync;
 use fuchsia_bluetooth::profile::avrcp::AvrcpService;
@@ -11,10 +13,11 @@ use fuchsia_inspect as inspect;
 use fuchsia_inspect_contrib::inspect_log;
 use fuchsia_inspect_contrib::nodes::{BoundedListNode, MonotonicTimeProperty, NodeTimeExt};
 use fuchsia_inspect_derive::{AttachError, Inspect};
+use packet_encoding::{Decodable, Encodable};
 use std::borrow::Cow;
 
 use crate::metrics::MetricsNode;
-use crate::packets::{NotificationEventId, PduId};
+use crate::packets::{BrowsePreamble, NotificationEventId, PduId, VendorDependentPreamble};
 
 /// The maximum number of feature sets we store for a remote peer.
 /// This is useful in the case of peer disconnecting/reconnecting, as we will
@@ -29,6 +32,22 @@ const PASSTHROUGH_OPERATION_ID_MASK: u8 = 0x7f;
 
 /// Bit mask indicating a passthrough key release (0 = pressed, 1 = released).
 const PASSTHROUGH_RELEASED_BIT: u8 = 0x80;
+
+/// Direction of an AVRCP command relative to this peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandDirection {
+    Sent,
+    Received,
+}
+
+impl CommandDirection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Received => "received",
+        }
+    }
+}
 
 /// Identifies a known or unrecognized AVRCP PDU ID for inspect logging without
 /// storing raw payload bytes.
@@ -51,11 +70,33 @@ impl LoggedPduId {
     }
 }
 
+/// Identifies a known or unrecognized AVRCP notification event ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoggedNotificationEvent {
+    Known(NotificationEventId),
+    Unknown(u8),
+}
+
+impl LoggedNotificationEvent {
+    fn from_raw(raw: u8) -> Self {
+        match NotificationEventId::try_from(raw) {
+            Ok(event_id) => Self::Known(event_id),
+            Err(_) => Self::Unknown(raw),
+        }
+    }
+
+    fn name(self) -> Cow<'static, str> {
+        match self {
+            Self::Known(event_id) => Cow::Borrowed(event_id.name()),
+            Self::Unknown(raw) => Cow::Owned(format!("Unknown(0x{raw:02x})")),
+        }
+    }
+}
 /// Privacy-safe descriptor of an AVRCP command recorded in inspect.
 ///
 /// Only protocol-level metadata (direction, channel, kind, command type,
-/// opcode/PDU name, press/release state, notification event ID) is recorded;
-/// raw byte slices and media/player strings are never logged.
+/// opcode/PDU name, press/release state, notification event ID, or decode error
+/// kind) is recorded; raw byte slices and media/player strings are never logged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoggedCommand {
     /// An AV/C passthrough command on the control channel.
@@ -63,9 +104,13 @@ pub enum LoggedCommand {
     /// A vendor-dependent AV/C command on the control channel.
     VendorDependent { command_type: AvcCommandType, pdu_id: LoggedPduId },
     /// A `RegisterNotification` vendor-dependent command on the control channel.
-    RegisterNotification { event_id: NotificationEventId },
+    RegisterNotification { event_id: Option<LoggedNotificationEvent> },
     /// An AVCTP browse channel command.
     Browse { pdu_id: LoggedPduId },
+    /// A malformed or unexpected incoming command on the control channel.
+    InvalidControl { kind: &'static str, error: &'static str },
+    /// A malformed or unexpected incoming command on the browse channel.
+    InvalidBrowse { error: &'static str },
 }
 
 impl LoggedCommand {
@@ -84,7 +129,7 @@ impl LoggedCommand {
 
     /// Creates a `RegisterNotification` command descriptor.
     pub fn register_notification(event_id: NotificationEventId) -> Self {
-        Self::RegisterNotification { event_id }
+        Self::RegisterNotification { event_id: Some(LoggedNotificationEvent::Known(event_id)) }
     }
 
     /// Creates a browse-channel command descriptor from a raw PDU ID byte.
@@ -92,12 +137,75 @@ impl LoggedCommand {
         Self::Browse { pdu_id: LoggedPduId::from_raw(raw_pdu_id) }
     }
 
+    /// Extracts a non-PII command descriptor from an incoming AV/C control command.
+    pub fn from_incoming_avc(command: &AvcCommand) -> Self {
+        Self::from_incoming_avc_parts(
+            command.body(),
+            command.avc_header().packet_type(),
+            command.avc_header().op_code(),
+        )
+    }
+
+    fn from_incoming_avc_parts(
+        body: &[u8],
+        packet_type: AvcPacketType,
+        op_code: &AvcOpCode,
+    ) -> Self {
+        match op_code {
+            AvcOpCode::Passthrough => match body.first().copied() {
+                Some(byte) => Self::passthrough_from_byte(byte),
+                None => Self::InvalidControl { kind: "passthrough", error: "EmptyPayload" },
+            },
+            AvcOpCode::VendorDependent => {
+                let AvcPacketType::Command(command_type) = packet_type else {
+                    return Self::InvalidControl {
+                        kind: "vendor_dependent",
+                        error: "UnexpectedPacketType",
+                    };
+                };
+                let Ok(preamble) = VendorDependentPreamble::decode(body) else {
+                    return Self::InvalidControl {
+                        kind: "vendor_dependent",
+                        error: "InvalidPreamble",
+                    };
+                };
+                let pdu_id = LoggedPduId::from_raw(preamble.pdu_id);
+                if command_type == AvcCommandType::Notify
+                    && pdu_id == LoggedPduId::Known(PduId::RegisterNotification)
+                {
+                    let event_id = body
+                        .get(preamble.encoded_len())
+                        .copied()
+                        .map(LoggedNotificationEvent::from_raw);
+                    Self::RegisterNotification { event_id }
+                } else {
+                    Self::VendorDependent { command_type, pdu_id }
+                }
+            }
+            AvcOpCode::UnitInfo | AvcOpCode::SubUnitInfo => {
+                Self::InvalidControl { kind: "other", error: "UnexpectedOpCode" }
+            }
+        }
+    }
+
+    /// Extracts a non-PII command descriptor from an incoming AVCTP browse command.
+    pub fn from_incoming_browse(command: &AvctpCommand) -> Self {
+        if !command.header().is_type(&AvctpMessageType::Command) {
+            return Self::InvalidBrowse { error: "InvalidMessageType" };
+        }
+        match BrowsePreamble::decode_pdu_id(command.body()) {
+            Ok(pdu_id) => Self::browse_from_raw(pdu_id),
+            Err(_) => Self::InvalidBrowse { error: "InvalidPreamble" },
+        }
+    }
+
     /// Returns `false` for high-frequency polling or framing commands that would
     /// quickly evict user-triggered actions from the bounded command list.
     fn should_record(self) -> bool {
         !matches!(
             self,
-            // `bt-a2dp` polls `GetPlayStatus` (`Status`) every 2s to track playback progress.
+            // `bt-a2dp` polls `GetPlayStatus` (`Status`) every 2s and remote controllers poll it
+            // to track playback progress.
             Self::VendorDependent {
                 command_type: AvcCommandType::Status,
                 pdu_id: LoggedPduId::Known(PduId::GetPlayStatus),
@@ -112,17 +220,19 @@ impl LoggedCommand {
             }
             // `EventPlaybackPosChanged` (`Notify`) re-registers periodically during playback.
             | Self::RegisterNotification {
-                event_id: NotificationEventId::EventPlaybackPosChanged,
+                event_id: Some(LoggedNotificationEvent::Known(
+                    NotificationEventId::EventPlaybackPosChanged,
+                )),
             }
         )
     }
 
-    fn record_to(self, node: &inspect::Node, direction: &'static str, at: fasync::BootInstant) {
+    fn record_to(self, node: &inspect::Node, direction: CommandDirection, at: fasync::BootInstant) {
         // Record `@time` on the boot timeline to match `inspect_log!` (`target_info` /
         // `controller_info` and `bt-a2dp`'s `recent_player_requests`), passing the executor's
         // `BootInstant` so tests using fake time are deterministic.
         node.record_int("@time", at.into_nanos());
-        node.record_string("direction", direction);
+        node.record_string("direction", direction.as_str());
         match self {
             Self::Passthrough { op_id, pressed } => {
                 let command = match AvcPanelCommand::from_primitive(op_id) {
@@ -145,11 +255,22 @@ impl LoggedCommand {
                 node.record_string("kind", "vendor_dependent");
                 node.record_string("command_type", AvcCommandType::Notify.name());
                 node.record_string("command", PduId::RegisterNotification.name());
-                node.record_string("event_id", event_id.name());
+                if let Some(event_id) = event_id {
+                    node.record_string("event_id", event_id.name());
+                }
             }
             Self::Browse { pdu_id } => {
                 node.record_string("channel", "browse");
                 node.record_string("command", pdu_id.name());
+            }
+            Self::InvalidControl { kind, error } => {
+                node.record_string("channel", "control");
+                node.record_string("kind", kind);
+                node.record_string("error", error);
+            }
+            Self::InvalidBrowse { error } => {
+                node.record_string("channel", "browse");
+                node.record_string("error", error);
             }
         }
     }
@@ -160,7 +281,8 @@ pub struct RemotePeerInspect {
     // Information about this peer's target and controller services.
     target_info: Option<BoundedListNode>,
     controller_info: Option<BoundedListNode>,
-    /// Recent commands sent to this peer, excluding high-frequency polling/framing.
+    /// Recent commands sent to or received from this peer in chronological order,
+    /// excluding high-frequency polling/framing.
     commands: Option<BoundedListNode>,
     /// The last known connected time.
     last_connected: Option<MonotonicTimeProperty>,
@@ -251,11 +373,27 @@ impl RemotePeerInspect {
     /// High-frequency polling/continuation commands (see `LoggedCommand::should_record`)
     /// are omitted to prevent evicting recent actions.
     pub fn record_command_sent(&mut self, command: LoggedCommand, at: fasync::BootInstant) {
+        self.record_command(CommandDirection::Sent, command, at);
+    }
+
+    /// Records an incoming command received from this peer at the boot timestamp `at`.
+    /// High-frequency polling/continuation commands (see `LoggedCommand::should_record`)
+    /// are omitted to prevent evicting recent actions.
+    pub fn record_command_received(&mut self, command: LoggedCommand, at: fasync::BootInstant) {
+        self.record_command(CommandDirection::Received, command, at);
+    }
+
+    fn record_command(
+        &mut self,
+        direction: CommandDirection,
+        command: LoggedCommand,
+        at: fasync::BootInstant,
+    ) {
         if !command.should_record() {
             return;
         }
         if let Some(commands) = self.commands.as_mut() {
-            let _ = commands.add_entry(|node| command.record_to(node, "sent", at));
+            let _ = commands.add_entry(|node| command.record_to(node, direction, at));
         }
     }
 
@@ -271,6 +409,7 @@ mod tests {
         AvrcpControllerFeatures, AvrcpProtocolVersion, AvrcpTargetFeatures,
     };
 
+    use bt_avctp::AvcResponseType;
     use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use fuchsia_bluetooth::profile::Psm;
     use fuchsia_inspect_derive::WithInspect;
@@ -598,11 +737,378 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn record_command_sent_before_attach_is_noop() {
+    fn record_commands_before_attach_is_noop() {
         let mut peer_inspect = RemotePeerInspect::new(PeerId(2));
         peer_inspect.record_command_sent(
             LoggedCommand::passthrough_from_byte(AvcPanelCommand::Play.into_primitive()),
             fasync::BootInstant::from_nanos(42),
         );
+        peer_inspect.record_command_received(
+            LoggedCommand::passthrough_from_byte(AvcPanelCommand::Play.into_primitive()),
+            fasync::BootInstant::from_nanos(43),
+        );
+    }
+
+    #[fuchsia::test]
+    fn incoming_unexpected_and_non_standard_commands_recorded() {
+        let mut executor = fasync::TestExecutor::new();
+        let inspect = inspect::Inspector::default();
+        let mut peer_inspect =
+            RemotePeerInspect::new(PeerId(5)).with_inspect(inspect.root(), "peer").unwrap();
+
+        let reg_notif = [
+            u8::from(&PduId::RegisterNotification),
+            0x00,
+            0x00,
+            0x05,
+            u8::from(&NotificationEventId::EventPlaybackPosChanged),
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+        ];
+        let get_play_status = [u8::from(&PduId::GetPlayStatus), 0x00, 0x00, 0x00];
+
+        let cases: &[(&[u8], AvcPacketType, AvcOpCode, i64)] = &[
+            // Non-command AV/C packet type on VendorDependent records UnexpectedPacketType.
+            (
+                &get_play_status,
+                AvcPacketType::Response(AvcResponseType::Accepted),
+                AvcOpCode::VendorDependent,
+                10,
+            ),
+            // Defensive fallback for UnitInfo/SubUnitInfo opcode.
+            (&[], AvcPacketType::Command(AvcCommandType::Status), AvcOpCode::UnitInfo, 20),
+            // `RegisterNotification` with non-`Notify` ctype omits `event_id` and is not filtered.
+            (
+                &reg_notif,
+                AvcPacketType::Command(AvcCommandType::Status),
+                AvcOpCode::VendorDependent,
+                30,
+            ),
+            // `GetPlayStatus` with non-`Status` ctype is not filtered.
+            (
+                &get_play_status,
+                AvcPacketType::Command(AvcCommandType::Control),
+                AvcOpCode::VendorDependent,
+                40,
+            ),
+        ];
+        for &(body, packet_type, ref op_code, nanos) in cases {
+            peer_inspect.record_command_received(
+                LoggedCommand::from_incoming_avc_parts(body, packet_type, op_code),
+                fasync::BootInstant::from_nanos(nanos),
+            );
+        }
+
+        assert_data_tree!(@executor executor, inspect, root: {
+            peer: contains {
+                commands: {
+                    "0": {
+                        "@time": 10i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        error: "UnexpectedPacketType",
+                    },
+                    "1": {
+                        "@time": 20i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "other",
+                        error: "UnexpectedOpCode",
+                    },
+                    "2": {
+                        "@time": 30i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Status",
+                        command: "RegisterNotification",
+                    },
+                    "3": {
+                        "@time": 40i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Control",
+                        command: "GetPlayStatus",
+                    },
+                },
+            }
+        });
+    }
+
+    #[fuchsia::test]
+    fn record_commands_received_filtering_and_interleaved_eviction() {
+        let mut executor = fasync::TestExecutor::new();
+        let inspect = inspect::Inspector::default();
+
+        let mut peer_inspect =
+            RemotePeerInspect::new(PeerId(3)).with_inspect(inspect.root(), "peer").unwrap();
+
+        // Valid incoming notification, unknown PDU, and malformed packets.
+        let notify_status = [
+            u8::from(&PduId::RegisterNotification),
+            0x00,
+            0x00,
+            0x05,
+            u8::from(&NotificationEventId::EventVolumeChanged),
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        let notify_unknown = [u8::from(&PduId::RegisterNotification), 0x00, 0x00, 0x01, 0xfe];
+        let notify_missing_event = [u8::from(&PduId::RegisterNotification), 0x00, 0x00, 0x00];
+        let notify_pos = [
+            u8::from(&PduId::RegisterNotification),
+            0x00,
+            0x00,
+            0x05,
+            u8::from(&NotificationEventId::EventPlaybackPosChanged),
+            0x00,
+            0x00,
+            0x00,
+            0x01,
+        ];
+        let get_play_status = [u8::from(&PduId::GetPlayStatus), 0x00, 0x00, 0x00];
+        let req_cont = [u8::from(&PduId::RequestContinuingResponse), 0x00, 0x00, 0x01, 0x20];
+        let abort_cont = [u8::from(&PduId::AbortContinuingResponse), 0x00, 0x00, 0x01, 0x20];
+        let unknown_vendor = [0x66, 0x00, 0x00, 0x00];
+
+        let cases: &[(&[u8], AvcCommandType, AvcOpCode, i64)] = &[
+            (&notify_status, AvcCommandType::Notify, AvcOpCode::VendorDependent, 100),
+            (&notify_unknown, AvcCommandType::Notify, AvcOpCode::VendorDependent, 200),
+            (&notify_missing_event, AvcCommandType::Notify, AvcOpCode::VendorDependent, 300),
+            (&unknown_vendor, AvcCommandType::Status, AvcOpCode::VendorDependent, 400),
+            (&[], AvcCommandType::Control, AvcOpCode::Passthrough, 500),
+            (&[0x20, 0x00], AvcCommandType::Status, AvcOpCode::VendorDependent, 600),
+            // High-frequency polling and continuation packets must be filtered out.
+            (&get_play_status, AvcCommandType::Status, AvcOpCode::VendorDependent, 710),
+            (&req_cont, AvcCommandType::Control, AvcOpCode::VendorDependent, 720),
+            (&abort_cont, AvcCommandType::Control, AvcOpCode::VendorDependent, 730),
+            (&notify_pos, AvcCommandType::Notify, AvcOpCode::VendorDependent, 740),
+        ];
+        for &(body, cmd_type, ref op_code, nanos) in cases {
+            peer_inspect.record_command_received(
+                LoggedCommand::from_incoming_avc_parts(
+                    body,
+                    AvcPacketType::Command(cmd_type),
+                    op_code,
+                ),
+                fasync::BootInstant::from_nanos(nanos),
+            );
+        }
+        peer_inspect.record_command_received(
+            LoggedCommand::InvalidBrowse { error: "InvalidPreamble" },
+            fasync::BootInstant::from_nanos(700),
+        );
+
+        assert_data_tree!(@executor executor, inspect, root: {
+            peer: contains {
+                commands: {
+                    "0": {
+                        "@time": 100i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Notify",
+                        command: "RegisterNotification",
+                        event_id: "EventVolumeChanged",
+                    },
+                    "1": {
+                        "@time": 200i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Notify",
+                        command: "RegisterNotification",
+                        event_id: "Unknown(0xfe)",
+                    },
+                    "2": {
+                        "@time": 300i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Notify",
+                        command: "RegisterNotification",
+                    },
+                    "3": {
+                        "@time": 400i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Status",
+                        command: "Unknown(0x66)",
+                    },
+                    "4": {
+                        "@time": 500i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "passthrough",
+                        error: "EmptyPayload",
+                    },
+                    "5": {
+                        "@time": 600i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        error: "InvalidPreamble",
+                    },
+                    "6": {
+                        "@time": 700i64,
+                        direction: "received",
+                        channel: "browse",
+                        error: "InvalidPreamble",
+                    },
+                },
+            }
+        });
+
+        // Push 15 alternating sent and received items (total 22) into the shared `commands` list
+        // so capacity (MAX_RECENT_COMMANDS = 20) evicts "0" and "1".
+        for idx in 0..15usize {
+            let at = fasync::BootInstant::from_nanos(800 + (idx as i64) * 100);
+            if idx % 2 == 0 {
+                peer_inspect.record_command_sent(
+                    LoggedCommand::passthrough_from_byte(AvcPanelCommand::Pause.into_primitive()),
+                    at,
+                );
+            } else {
+                peer_inspect.record_command_received(
+                    LoggedCommand::passthrough_from_byte(AvcPanelCommand::Forward.into_primitive()),
+                    at,
+                );
+            }
+        }
+
+        assert_data_tree!(@executor executor, inspect, root: {
+            peer: contains {
+                commands: {
+                    "2": contains {
+                        "@time": 300i64,
+                        direction: "received",
+                        command: "RegisterNotification",
+                    },
+                    "3": contains {
+                        "@time": 400i64,
+                        direction: "received",
+                        command: "Unknown(0x66)",
+                    },
+                    "4": contains {
+                        "@time": 500i64,
+                        direction: "received",
+                        error: "EmptyPayload",
+                    },
+                    "5": contains {
+                        "@time": 600i64,
+                        direction: "received",
+                        error: "InvalidPreamble",
+                    },
+                    "6": contains {
+                        "@time": 700i64,
+                        direction: "received",
+                        error: "InvalidPreamble",
+                    },
+                    "7": {
+                        "@time": 800i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                    "8": {
+                        "@time": 900i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Forward",
+                        pressed: true,
+                    },
+                    "9": contains {
+                        "@time": 1000i64,
+                        direction: "sent",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                    "10": contains {
+                        "@time": 1100i64,
+                        direction: "received",
+                        command: "Forward",
+                        pressed: true,
+                    },
+                    "11": contains {
+                        "@time": 1200i64,
+                        direction: "sent",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                    "12": contains {
+                        "@time": 1300i64,
+                        direction: "received",
+                        command: "Forward",
+                        pressed: true,
+                    },
+                    "13": contains {
+                        "@time": 1400i64,
+                        direction: "sent",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                    "14": contains {
+                        "@time": 1500i64,
+                        direction: "received",
+                        command: "Forward",
+                        pressed: true,
+                    },
+                    "15": contains {
+                        "@time": 1600i64,
+                        direction: "sent",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                    "16": contains {
+                        "@time": 1700i64,
+                        direction: "received",
+                        command: "Forward",
+                        pressed: true,
+                    },
+                    "17": contains {
+                        "@time": 1800i64,
+                        direction: "sent",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                    "18": contains {
+                        "@time": 1900i64,
+                        direction: "received",
+                        command: "Forward",
+                        pressed: true,
+                    },
+                    "19": contains {
+                        "@time": 2000i64,
+                        direction: "sent",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                    "20": contains {
+                        "@time": 2100i64,
+                        direction: "received",
+                        command: "Forward",
+                        pressed: true,
+                    },
+                    "21": {
+                        "@time": 2200i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                },
+            }
+        });
     }
 }

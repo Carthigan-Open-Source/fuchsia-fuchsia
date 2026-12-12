@@ -4264,4 +4264,181 @@ pub(crate) mod tests {
         );
         assert!(pending_stream.is_terminated());
     }
+
+    #[fuchsia::test]
+    fn incoming_commands_recorded_in_inspect() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(1_000_000_000));
+
+        let (mut peer_handle, _target_delegate, _profile_server) = setup_remote_peer(PeerId(99));
+        let (inspect, _metrics_node) = attach_inspect_with_metrics(&mut peer_handle);
+
+        // Set controller descriptor so `state_watcher` starts `process_control_stream` and
+        // `process_browse_stream` without triggering target-side outgoing setup tasks.
+        peer_handle.set_controller_descriptor(AvrcpService::Controller {
+            features: AvrcpControllerFeatures::CATEGORY1
+                | AvrcpControllerFeatures::SUPPORTSBROWSING,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let remote_control = set_incoming_control_connection(&peer_handle, Transport::Socket);
+        let remote_browse = set_incoming_browse_connection(&peer_handle, Transport::Socket);
+        let remote_avc = AvcPeer::new(remote_control);
+        let remote_avctp = AvctpPeer::new(remote_browse);
+        let mut remote_avc_stream = remote_avc.take_command_stream();
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // 1. Incoming passthrough Play press and release.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_000_000_000));
+        let play_press = [AvcPanelCommand::Play.into_primitive(), 0x00];
+        let mut play_press_fut = pin!(remote_avc.send_avc_passthrough_command(&play_press));
+        let _ = exec.run_until_stalled(&mut play_press_fut);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(2_500_000_000));
+        let play_release = [AvcPanelCommand::Play.into_primitive() | 0x80, 0x00];
+        let mut play_release_fut = pin!(remote_avc.send_avc_passthrough_command(&play_release));
+        let _ = exec.run_until_stalled(&mut play_release_fut);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // 2. Incoming vendor-dependent Control command (`SetAbsoluteVolume`).
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(3_000_000_000));
+        let vol_packet =
+            SetAbsoluteVolumeCommand::new(42).expect("valid volume").encode_packet().expect("enc");
+        let _vol_resp = remote_avc
+            .send_vendor_dependent_command(AvcCommandType::Control, &vol_packet)
+            .expect("send volume");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // Interleave an outgoing passthrough command to verify `commands` tracks both directions
+        // in chronological order.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(3_250_000_000));
+        let outgoing_pause = [AvcPanelCommand::Pause.into_primitive(), 0x00];
+        let mut outgoing_pause_fut = pin!(peer_handle.send_avc_passthrough(&outgoing_pause));
+        exec.run_until_stalled(&mut outgoing_pause_fut).expect_pending("awaiting response");
+        let pause_cmd = get_next_avc_command(&mut exec, &mut remote_avc_stream);
+        pause_cmd.send_response(AvcResponseType::Accepted, &outgoing_pause).expect("send reply");
+        drop(pause_cmd);
+        assert_matches!(exec.run_until_stalled(&mut outgoing_pause_fut), Poll::Ready(Ok(())));
+
+        // 3. Incoming `GetPlayStatus` (Status) should be filtered out.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(3_500_000_000));
+        let play_status_packet =
+            GetPlayStatusCommand::new().encode_packet().expect("encode get play status");
+        let _status_resp = remote_avc
+            .send_vendor_dependent_command(AvcCommandType::Status, &play_status_packet)
+            .expect("send get play status");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // 4. Incoming `RequestContinuingResponse` and `AbortContinuingResponse` should be filtered.
+        let cont_packet = RequestContinuingResponseCommand::new(&PduId::GetElementAttributes)
+            .encode_packet()
+            .expect("encode request continuing");
+        let _cont_resp = remote_avc
+            .send_vendor_dependent_command(AvcCommandType::Control, &cont_packet)
+            .expect("send request continuing");
+        let abort_packet = AbortContinuingResponseCommand::new(&PduId::GetElementAttributes)
+            .encode_packet()
+            .expect("encode abort continuing");
+        let _abort_resp = remote_avc
+            .send_vendor_dependent_command(AvcCommandType::Control, &abort_packet)
+            .expect("send abort continuing");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // 5. Incoming `RegisterNotification` (`EventVolumeChanged` recorded,
+        // `EventPlaybackPosChanged` filtered).
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(4_000_000_000));
+        let reg_vol_packet =
+            RegisterNotificationCommand::new(NotificationEventId::EventVolumeChanged)
+                .encode_packet()
+                .expect("encode reg volume");
+        let _reg_vol_resp = remote_avc
+            .send_vendor_dependent_command(AvcCommandType::Notify, &reg_vol_packet)
+            .expect("send reg volume");
+        let reg_pos_packet = RegisterNotificationCommand::new_position_changed(1)
+            .encode_packet()
+            .expect("encode reg pos");
+        let _reg_pos_resp = remote_avc
+            .send_vendor_dependent_command(AvcCommandType::Notify, &reg_pos_packet)
+            .expect("send reg pos");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // 6. Incoming browse command (`GetTotalNumberOfItems`) and invalid browse preamble.
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+        let total_cmd = GetTotalNumberOfItemsCommand::new(Scope::MediaPlayerList);
+        let mut total_body = vec![0u8; total_cmd.encoded_len()];
+        total_cmd.encode(&mut total_body[..]).expect("encode body");
+        let browse_preamble =
+            BrowsePreamble::new(u8::from(&PduId::GetTotalNumberOfItems), total_body);
+        let mut browse_buf = vec![0u8; browse_preamble.encoded_len()];
+        browse_preamble.encode(&mut browse_buf[..]).expect("encode browse");
+        let _browse_resp = remote_avctp.send_command(&browse_buf).expect("send browse");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(6_000_000_000));
+        let _bad_browse_resp =
+            remote_avctp.send_command(&[0x00, 0x01, 0x02]).expect("send bad browse");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        assert_data_tree!(@executor exec, inspect, root: {
+            peer: contains {
+                commands: {
+                    "0": {
+                        "@time": 2_000_000_000i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Play",
+                        pressed: true,
+                    },
+                    "1": {
+                        "@time": 2_500_000_000i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Play",
+                        pressed: false,
+                    },
+                    "2": {
+                        "@time": 3_000_000_000i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Control",
+                        command: "SetAbsoluteVolume",
+                    },
+                    "3": {
+                        "@time": 3_250_000_000i64,
+                        direction: "sent",
+                        channel: "control",
+                        kind: "passthrough",
+                        command: "Pause",
+                        pressed: true,
+                    },
+                    "4": {
+                        "@time": 4_000_000_000i64,
+                        direction: "received",
+                        channel: "control",
+                        kind: "vendor_dependent",
+                        command_type: "Notify",
+                        command: "RegisterNotification",
+                        event_id: "EventVolumeChanged",
+                    },
+                    "5": {
+                        "@time": 5_000_000_000i64,
+                        direction: "received",
+                        channel: "browse",
+                        command: "GetTotalNumberOfItems",
+                    },
+                    "6": {
+                        "@time": 6_000_000_000i64,
+                        direction: "received",
+                        channel: "browse",
+                        error: "InvalidPreamble",
+                    },
+                },
+            },
+            metrics: contains {},
+        });
+    }
 }
