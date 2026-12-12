@@ -1,0 +1,23 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "fake_uvc_function_bind",
+    include: [ "driver/dml/usb.constants.dml" ],
+    program: {
+        binary: "driver/fake_uvc_function.so",
+        colocate: "true",
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+        bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            usb: {
+                class: "usb.CLASS.VIDEO",
+                subclass: "usb.VIDEO_SUBCLASS.VIDEO_INTERFACE_COLLECTION",
+                protocol: "usb.VIDEO_PROTOCOL.UNDEFINED",
+            },
+        },
+    },
+    use: [
+        { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+    ],
+}

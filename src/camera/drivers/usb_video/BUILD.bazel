@@ -78,7 +78,10 @@ cc_driver(
 driver_component(
     name = "driver",
     dml = ":usb_video-dml",
-    visibility = ["//src/camera:__pkg__"],
+    visibility = [
+        "//src/camera:__pkg__",
+        "//src/camera/drivers/usb_video/tests:__pkg__",
+    ],
     deps = [
         ":fuchsia_driver",
         ":usb_video_bind",

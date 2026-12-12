@@ -14,6 +14,7 @@ group("tests") {
   testonly = true
   deps = [
     ":usb_video_test",
+    "tests",
     "uvc-tester",
   ]
 }
@@ -104,6 +105,7 @@ fuchsia_driver_component("driver") {
   visibility = [
     ":*",
     "//src/camera:*",
+    "//src/camera/drivers/usb_video/tests:*",
   ]
   deps = [
     ":fuchsia_driver",

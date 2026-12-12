@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build/bind/bind.gni")
+import("//build/components.gni")
+import("//build/drivers.gni")
+import("//build/testing/cc_test_executable.gni")
+
+group("tests") {
+  testonly = true
+  deps = [ ":usb_video_integration_test" ]
+}
+
+source_set("constants") {
+  testonly = true
+  public = [ "fake_uvc_constants.h" ]
+}
+
+fuchsia_driver_dml("fake_uvc_function-dml") {
+  testonly = true
+  dml = "meta/fake_uvc_function.dml"
+  driver_name = "fake_uvc_function"
+}
+
+driver_bind_rules("fake_uvc_function_bind") {
+  testonly = true
+  dml_label = ":fake_uvc_function-dml"
+  deps = [ "//src/devices/bind/fuchsia.usb" ]
+}
+
+fuchsia_cc_driver("fake_uvc_function_driver") {
+  testonly = true
+  output_name = "fake_uvc_function"
+  sources = [
+    "fake_uvc_function.cc",
+    "fake_uvc_function.h",
+  ]
+  deps = [
+    ":constants",
+    ":fake_uvc_function_bind",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    "//src/devices/usb/lib/usb:video",
+    "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
+  ]
+}
+
+fuchsia_driver_component("fake_uvc_function") {
+  testonly = true
+  component_name = "fake_uvc_function"
+  dml_label = ":fake_uvc_function-dml"
+  deps = [ ":fake_uvc_function_driver" ]
+}
+
+cc_test_executable("usb_video_integration_test_bin") {
+  testonly = true
+  sources = [ "usb_video_integration_test.cc" ]
+  deps = [
+    ":constants",
+    "//sdk/fidl/fuchsia.camera:fuchsia.camera_cpp",
+    "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//src/devices/usb/testing/usb-virtual-bus-launcher:usb-virtual-bus-launcher-dfv2-compat-logging",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_unittest_package("usb_video_integration_test") {
+  deps = [
+    ":fake_uvc_function",
+    ":usb_video_integration_test_bin",
+    "//src/camera/drivers/usb_video:driver",
+    "//src/devices/usb/drivers/usb-bus",
+    "//src/devices/usb/drivers/usb-composite",
+    "//src/devices/usb/drivers/usb-peripheral",
+    "//src/devices/usb/drivers/usb-virtual-bus",
+  ]
+
+  # usb-virtual-bus-launcher cancels usb-peripheral's Events channel during
+  # teardown, causing usb-peripheral to log an ERROR unrelated to usb_video.
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
+}
