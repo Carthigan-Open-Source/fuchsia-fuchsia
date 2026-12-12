@@ -1610,9 +1610,8 @@ type BitsMember struct {
 // Const represents a FIDL declaration of a named constant.
 type Const struct {
 	decl
-	Type           Type                    `json:"type"`
-	MaybeFromAlias *PartialTypeConstructor `json:"experimental_maybe_from_alias,omitempty"`
-	Value          Constant                `json:"value"`
+	Type  Type     `json:"type"`
+	Value Constant `json:"value"`
 }
 
 // Resource gives the declaration of a FIDL resource.
