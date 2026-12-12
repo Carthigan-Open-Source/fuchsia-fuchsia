@@ -1,0 +1,599 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Shared [`FakeTcpc`] and [`MinimalTcpc`] test fixtures, synchronization gates, and fake VBUS
+//! model.
+
+mod harness;
+mod hw;
+mod vbus;
+
+pub(in crate::tests) use harness::*;
+pub(in crate::tests) use hw::*;
+pub(in crate::tests) use vbus::*;
+
+use crate::tests::*;
+
+/// A port controller fake.
+pub(in crate::tests) struct FakeTcpc {
+    pub(in crate::tests) port: TypecPort,
+    shared: Arc<FakeTcpcHw>,
+}
+
+impl FakeTcpc {
+    /// Locks simulated hardware state.
+    ///
+    /// Callers must drop the returned guard before awaiting or calling other [`FakeTcpc`]
+    /// methods, which also acquire this non-reentrant lock.
+    pub(in crate::tests) fn hw(&self) -> fuchsia_sync::MutexGuard<'_, HwState> {
+        self.shared.state.try_lock().expect("HwState already locked")
+    }
+
+    fn hooks(&self) -> fuchsia_sync::MutexGuard<'_, HwHooks> {
+        self.shared.hooks.try_lock().expect("HwHooks already locked")
+    }
+
+    pub(in crate::tests) fn role_writes(&self) -> Vec<RoleControl> {
+        self.hw().writes.role_writes()
+    }
+
+    pub(in crate::tests) fn sink_writes(&self) -> Vec<bool> {
+        self.hw().writes.sink_writes()
+    }
+
+    pub(in crate::tests) fn discharge_writes(&self) -> Vec<bool> {
+        self.hw().writes.discharge_writes()
+    }
+
+    pub(in crate::tests) fn clear_discharge_writes(&self) {
+        self.hw().writes.clear_discharge_writes();
+    }
+
+    pub(in crate::tests) fn source_writes(&self) -> Vec<bool> {
+        self.hw().writes.source_writes()
+    }
+
+    pub(in crate::tests) fn clear_source_writes(&self) {
+        self.hw().writes.clear_source_writes();
+    }
+
+    pub(in crate::tests) fn clear_sink_writes(&self) {
+        self.hw().writes.clear_sink_writes();
+    }
+
+    pub(in crate::tests) fn clear_role_writes(&self) {
+        self.hw().writes.clear_role_writes();
+    }
+
+    pub(in crate::tests) fn hw_writes(&self) -> Vec<HwWrite> {
+        self.hw().writes.hw_writes().to_vec()
+    }
+
+    pub(in crate::tests) fn clear_hw_writes(&self) {
+        self.hw().writes.clear_hw_writes();
+    }
+
+    /// Installs an override for `read_cc_status`. Runs with `hooks` and `state` locked (calling
+    /// `FakeTcpc` methods inside the hook deadlocks); returning `Some(res)` returns `res` instead
+    /// of reading masked `raw_cc`.
+    pub(in crate::tests) fn on_read_cc_status(
+        &self,
+        hook: impl FnMut(&mut HwState) -> Option<Result<CcStatus>> + Send + 'static,
+    ) {
+        self.hooks().read_cc_status = Some(Box::new(hook));
+    }
+
+    /// Installs an override for `write_role_control`. Runs with `hooks` and `state` locked
+    /// (calling `FakeTcpc` methods inside the hook deadlocks); returning `Some(res)`
+    /// short-circuits register updates and `WriteLog` recording.
+    pub(in crate::tests) fn on_write_role_control(
+        &self,
+        hook: impl FnMut(RoleControl, &mut HwState) -> Option<Result<()>> + Send + 'static,
+    ) {
+        self.hooks().write_role_control = Some(Box::new(hook));
+    }
+
+    /// Installs an override for `write_vbus_source`. Runs with `hooks` and `state` locked
+    /// (calling `FakeTcpc` methods inside the hook deadlocks); returning `Some(res)`
+    /// short-circuits `vbus.local_sourced` updates and `WriteLog` recording.
+    pub(in crate::tests) fn on_write_vbus_source(
+        &self,
+        hook: impl FnMut(bool, &mut HwState) -> Option<Result<()>> + Send + 'static,
+    ) {
+        self.hooks().write_vbus_source = Some(Box::new(hook));
+    }
+
+    pub(in crate::tests) fn clear_hooks(&self) {
+        self.hooks().clear();
+    }
+
+    pub(in crate::tests) fn cc_read_gate(&self) -> &Gate {
+        &self.shared.cc_read
+    }
+
+    pub(in crate::tests) fn attach_gate(&self) -> &Gate {
+        &self.shared.attach
+    }
+
+    pub(in crate::tests) fn detach_gate(&self) -> &Gate {
+        &self.shared.detach
+    }
+
+    pub(in crate::tests) fn vsafe0v_read_gate(&self) -> &Gate {
+        &self.shared.vsafe0v_read
+    }
+
+    pub(in crate::tests) fn active_callbacks(&self) -> usize {
+        self.shared.active_callbacks.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::tests) fn reset_to_disconnected(&self) {
+        let role = {
+            let mut state = self.port.state.lock();
+            assert!(
+                !state.runner.actor_running,
+                "reset_to_disconnected must not be called while the actor is running"
+            );
+            state.reset_to_disconnected();
+            state.machine.port_type.role_control()
+        };
+        self.hooks().clear();
+        self.hw().reset_hw(role);
+    }
+
+    pub(in crate::tests) fn new(scope: &fasync::Scope, initial_cc: CcStatus) -> Arc<Self> {
+        Self::new_drp_with_port(default_test_port(scope), initial_cc)
+    }
+
+    /// Creates a [`FakeTcpc`] on `port` as a [`PortType::Drp`] port, so it accepts Sink and Source
+    /// partners.
+    pub(in crate::tests) fn new_drp_with_port(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
+        Self::new_with_port_type(port.with_port_type(PortType::Drp(TryRole::None)), initial_cc)
+    }
+
+    /// Creates a [`FakeTcpc`] on `port`, keeping its configured [`PortType`].
+    pub(in crate::tests) fn new_with_port_type(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
+        let initial_role = port.state.lock().machine.port_type.role_control();
+        Arc::new(Self { port, shared: Arc::new(FakeTcpcHw::new(initial_cc, initial_role)) })
+    }
+
+    pub(in crate::tests) fn set_cc(&self, cc: CcStatus) {
+        let mut hw = self.hw();
+        hw.raw_cc = cc;
+        hw.faults.cc_read.clear_always();
+    }
+
+    pub(in crate::tests) fn set_vsafe0v(&self, is_vsafe0v: bool) {
+        let mut hw = self.hw();
+        hw.faults.vsafe0v.clear_always();
+        hw.vbus.override_level = None;
+        hw.vbus.residual_gap = !is_vsafe0v;
+        if is_vsafe0v {
+            hw.vbus.lingering_local_vbus = false;
+        }
+        if hw.current_vbus_level() == VbusLevel::Safe0V {
+            hw.hw_discharge_bleeding = false;
+        }
+    }
+
+    pub(in crate::tests) fn set_vbus_present(&self, is_present: bool) {
+        let mut hw = self.hw();
+        hw.faults.vbus_present.clear_always();
+        hw.vbus.override_level = None;
+        hw.vbus.partner_drives_vbus = is_present;
+        if hw.current_vbus_level() == VbusLevel::Safe0V {
+            hw.hw_discharge_bleeding = false;
+        }
+    }
+
+    pub(in crate::tests) fn set_vbus_level(&self, level: VbusLevel) {
+        let mut hw = self.hw();
+        hw.faults.vsafe0v.clear_always();
+        hw.faults.vbus_present.clear_always();
+        hw.vbus.override_level = Some(level);
+        if level == VbusLevel::Safe0V {
+            hw.hw_discharge_bleeding = false;
+        }
+    }
+
+    pub(in crate::tests) fn current_vbus_level(&self) -> VbusLevel {
+        self.hw().current_vbus_level()
+    }
+
+    /// Asserts cross-register hardware-model invariants across `typec_state`,
+    /// `is_vbus_source_enabled`, `hw_discharge`, `hw_sink`, `hw_role`, and
+    /// `is_role_control_synced`.
+    pub(in crate::tests) fn assert_tcpci_invariants(&self) {
+        let state = self.typec_state();
+        let (hw_discharge, hw_sink, hw_role, presented_role, sink_mode) = {
+            let hw = self.hw();
+            (hw.hw_discharge, hw.hw_sink, hw.hw_role, hw.presented_role, hw.sink_mode)
+        };
+        let expected_sink = |open| (sink_mode != PowerRailMode::Unsupported).then_some(open);
+        if self.is_vbus_source_enabled() {
+            assert!(matches!(state, TypecState::AttachedSrc | TypecState::Disabled), "{state:?}");
+            assert!(!self.port.state.lock().runner.hw.vbus_sink.is_enabled());
+            assert_ne!(hw_discharge, Some(true));
+            assert!(!self.is_vbus_discharge_armed());
+            if state == TypecState::AttachedSrc {
+                assert_eq!(hw_sink, expected_sink(false));
+            } else {
+                assert_ne!(hw_sink, Some(true));
+            }
+        }
+        match state {
+            TypecState::AttachedSrc => {
+                assert!(
+                    !presented_role.drp
+                        && presented_role.cc1 == CcTermination::Rp
+                        && presented_role.cc2 == CcTermination::Rp,
+                    "Attached.SRC requires static Rp/Rp ROLE_CONTROL (got {presented_role:?})"
+                );
+                assert_eq!(hw_sink, expected_sink(false));
+                assert_ne!(hw_discharge, Some(true));
+                assert!(!self.is_vbus_discharge_armed());
+            }
+            TypecState::AttachedSnk | TypecState::DebugAccessorySnk => {
+                assert_eq!(hw_sink, expected_sink(true));
+                assert_ne!(
+                    self.port.state.lock().runner.hw.vbus_discharge,
+                    PowerPathState::Enabled { confirmed: true }
+                );
+            }
+            TypecState::Disabled => {
+                let cached_sink = self.port.state.lock().runner.hw.vbus_sink;
+                assert_ne!(cached_sink, PowerPathState::Enabled { confirmed: true });
+                match cached_sink {
+                    PowerPathState::Disabled => assert_eq!(hw_sink, expected_sink(false)),
+                    PowerPathState::Enabled { confirmed: false } => {
+                        assert_eq!(hw_sink, expected_sink(true))
+                    }
+                    PowerPathState::Unknown | PowerPathState::Enabled { confirmed: true } => {}
+                }
+                if self.is_role_control_synced()
+                    && let Some(role) = hw_role
+                {
+                    assert_eq!(role, RoleControl::FORCE_OPEN);
+                }
+            }
+            _ => {}
+        }
+        if state != TypecState::Disabled
+            && self.is_role_control_synced()
+            && let Some(role) = hw_role
+        {
+            assert_ne!(role, RoleControl::FORCE_OPEN);
+        }
+        if !self.port.state.lock().machine.sink_debug_accessory_mode {
+            assert_eq!(self.accessory(), None);
+        }
+    }
+}
+
+impl PortController for FakeTcpc {
+    async fn read_cc_status(&self) -> Result<CcStatus> {
+        let sample = {
+            let mut hooks = self.hooks();
+            let mut hw = self.hw();
+            hw.cc_read_count += 1;
+            match hw.faults.cc_read.check("simulated CC_STATUS read failure") {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    hooks.read_cc_status.as_mut().and_then(|hook| hook(&mut hw)).unwrap_or_else(
+                        || Ok(mask_cc_by_role(hw.raw_cc, hw.presented_role, hw.toggling)),
+                    )
+                }
+            }
+        };
+        self.shared.cc_read.pass().await;
+        sample
+    }
+
+    async fn is_vbus_safe0v(&self) -> Result<bool> {
+        let sample = {
+            let mut hw = self.hw();
+            match hw.faults.vsafe0v.check("simulated vSafe0V read failure") {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let is_safe0v = hw.current_vbus_level() == VbusLevel::Safe0V;
+                    if is_safe0v {
+                        hw.hw_discharge_bleeding = false;
+                    }
+                    Ok(is_safe0v)
+                }
+            }
+        };
+        self.shared.vsafe0v_read.pass().await;
+        sample
+    }
+
+    async fn is_vbus_present(&self) -> Result<bool> {
+        let mut hw = self.hw();
+        hw.vbus_present_read_count += 1;
+        hw.faults.vbus_present.check("simulated VbusPresent read failure")?;
+        Ok(hw.current_vbus_level() == VbusLevel::Present)
+    }
+
+    async fn write_vbus_discharge(&self, armed: bool) -> Result<bool> {
+        let mut hw = self.hw();
+        hw.discharge_write_attempts += 1;
+        if armed {
+            assert!(!hw.vbus.local_sourced, "cannot arm VBUS discharge while sourcing VBUS");
+        }
+        hw.faults.discharge.check("simulated POWER_CONTROL write failure")?;
+        if hw.discharge_mode == PowerRailMode::Unsupported {
+            return Ok(false);
+        }
+        let active = armed || hw.discharge_mode == PowerRailMode::StuckEnabled;
+        hw.hw_discharge = Some(active);
+        hw.hw_discharge_bleeding = active && hw.current_vbus_level() != VbusLevel::Safe0V;
+        hw.writes.push(HwWrite::Discharge(armed));
+        Ok(active)
+    }
+
+    async fn write_role_control(&self, role: RoleControl) -> Result<()> {
+        let mut hooks = self.hooks();
+        let mut hw = self.hw();
+        if role.drp {
+            assert!(
+                role.cc1 == role.cc2 && matches!(role.cc1, CcTermination::Rp | CcTermination::Rd),
+                "DRP ROLE_CONTROL requires symmetric Rp/Rp or Rd/Rd (got {role:?})"
+            );
+        }
+        if hw.vbus.local_sourced {
+            assert!(
+                role == RoleControl::FORCE_OPEN
+                    || (!role.drp
+                        && role.cc1 == CcTermination::Rp
+                        && role.cc2 == CcTermination::Rp),
+                "cannot write non-Source ROLE_CONTROL {role:?} while sourcing VBUS"
+            );
+        }
+        hw.faults.role_write.check("simulated ROLE_CONTROL write failure")?;
+        if let Some(hook) = hooks.write_role_control.as_mut()
+            && let Some(res) = hook(role, &mut hw)
+        {
+            return res;
+        }
+        hw.hw_role = Some(role);
+        hw.presented_role = role;
+        hw.toggling = false;
+        hw.writes.push(HwWrite::Role(role));
+        Ok(())
+    }
+
+    async fn read_role_control(&self) -> Result<Option<RoleControl>> {
+        let mut hw = self.hw();
+        hw.faults.role_read.check("simulated ROLE_CONTROL read failure")?;
+        Ok(hw.hw_role)
+    }
+
+    async fn look_for_connection(&self) -> Result<()> {
+        let mut hw = self.hw();
+        let role = hw.presented_role;
+        assert_ne!(
+            role,
+            RoleControl::FORCE_OPEN,
+            "cannot call look_for_connection while ROLE_CONTROL is FORCE_OPEN"
+        );
+        assert!(!hw.vbus.local_sourced, "cannot call look_for_connection while sourcing VBUS");
+        hw.faults.look_for_connection.check("simulated COMMAND.Look4Connection write failure")?;
+        if role.drp
+            && role.cc1 == role.cc2
+            && matches!(role.cc1, CcTermination::Rp | CcTermination::Rd)
+        {
+            hw.toggling = true;
+        }
+        hw.toggle_count += 1;
+        Ok(())
+    }
+
+    async fn write_vbus_source(&self, enable: bool) -> Result<()> {
+        let mut hooks = self.hooks();
+        let mut hw = self.hw();
+        if enable {
+            assert_ne!(hw.hw_sink, Some(true), "cannot source VBUS while sink path is open");
+            assert_ne!(
+                hw.hw_discharge,
+                Some(true),
+                "cannot source VBUS while VBUS discharge is armed"
+            );
+            let role = hw.presented_role;
+            assert!(
+                !role.drp && role.cc1 == CcTermination::Rp && role.cc2 == CcTermination::Rp,
+                "cannot source VBUS without static Rp/Rp ROLE_CONTROL (got {role:?})"
+            );
+        }
+        if enable {
+            hw.faults.source_enable.check("simulated VBUS source enable failure")?;
+        } else {
+            hw.faults.source_disable.check("simulated VBUS source disable failure")?;
+        }
+        if let Some(hook) = hooks.write_vbus_source.as_mut()
+            && let Some(res) = hook(enable, &mut hw)
+        {
+            return res;
+        }
+        hw.vbus.local_sourced = enable;
+        hw.writes.push(HwWrite::Source(enable));
+        Ok(())
+    }
+
+    async fn write_vbus_sink(&self, enable: bool) -> Result<bool> {
+        let mut hw = self.hw();
+        if enable {
+            assert!(!hw.vbus.local_sourced, "cannot open VBUS sink path while sourcing VBUS");
+        }
+        hw.faults.sink.check("simulated SinkVbus write failure")?;
+        if hw.sink_mode == PowerRailMode::Unsupported {
+            return Ok(false);
+        }
+        let open = enable || hw.sink_mode == PowerRailMode::StuckEnabled;
+        hw.hw_sink = Some(open);
+        hw.writes.push(HwWrite::Sink(enable));
+        Ok(open)
+    }
+}
+
+impl Typec for FakeTcpc {
+    fn typec(&self) -> &TypecPort {
+        &self.port
+    }
+
+    async fn on_sink_rp_changed(&self, rp: RpValue, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
+        let should_yield = self.hw().yield_in_callbacks;
+        if should_yield {
+            fasync::yield_now().await;
+        }
+        self.hw().events.push(format!("sink_rp:{rp:?}:lease={}", wake_lease.is_some()));
+    }
+
+    async fn on_unattached(&self) {
+        let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
+        let should_yield = {
+            let mut hw = self.hw();
+            hw.unattached_count += 1;
+            hw.yield_in_callbacks
+        };
+        if should_yield {
+            fasync::yield_now().await;
+        }
+    }
+
+    async fn on_partner_attached(
+        &self,
+        role: PowerRole,
+        wake_lease: Option<&zx::EventPair>,
+    ) -> Result<()> {
+        let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
+        let (reentrant, should_yield) = {
+            let hw = self.hw();
+            let expected_sink = |open| (hw.sink_mode != PowerRailMode::Unsupported).then_some(open);
+            match role {
+                PowerRole::Source => {
+                    let presented = hw.presented_role;
+                    assert!(
+                        !presented.drp
+                            && presented.cc1 == CcTermination::Rp
+                            && presented.cc2 == CcTermination::Rp,
+                        "Attached.SRC requires static Rp/Rp ROLE_CONTROL (got {presented:?})"
+                    );
+                    assert_eq!(hw.hw_sink, expected_sink(false));
+                    assert_ne!(hw.hw_discharge, Some(true));
+                    assert!(hw.vbus.local_sourced);
+                }
+                PowerRole::Sink => {
+                    assert_eq!(hw.hw_sink, expected_sink(true));
+                    assert!(!hw.vbus.local_sourced);
+                }
+            }
+            (hw.reentrant_query_in_callbacks, hw.yield_in_callbacks)
+        };
+        if reentrant {
+            let _ = self.sample_attachable_role().await.unwrap();
+            let _ = self.typec_state();
+            let _ = self.orientation();
+            let _ = self.accessory();
+        }
+        self.shared.attach.pass().await;
+        if should_yield {
+            fasync::yield_now().await;
+        }
+        let source_enabled = self.is_vbus_source_enabled();
+        let mut hw = self.hw();
+        hw.source_enabled_at_attach = Some(source_enabled);
+        hw.faults.attach.check("simulated attach failure")?;
+        hw.events.push(format!("attached:{role:?}:lease={}", wake_lease.is_some()));
+        Ok(())
+    }
+
+    async fn on_partner_detached(&self, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
+        let (reentrant, should_yield) = {
+            let hw = self.hw();
+            (hw.reentrant_query_in_callbacks, hw.yield_in_callbacks)
+        };
+        if reentrant {
+            let _ = self.sample_attachable_role().await.unwrap();
+            let _ = self.typec_state();
+        }
+        self.shared.detach.pass().await;
+        if should_yield {
+            fasync::yield_now().await;
+        }
+        let source_enabled = self.is_vbus_source_enabled();
+        let mut hw = self.hw();
+        hw.source_enabled_at_detach = Some(source_enabled);
+        hw.events.push(format!("detached:lease={}", wake_lease.is_some()));
+    }
+
+    async fn on_vsafe0v(&self, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
+        self.hw().events.push(format!("vsafe0v:lease={}", wake_lease.is_some()));
+    }
+
+    async fn on_port_disabled(&self, reason: DisableReason, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
+        let mut hw = self.hw();
+        let role = hw.writes.role_writes().last().copied();
+        hw.events.push(format!("port_disabled:{reason:?}:{role:?}:lease={}", wake_lease.is_some()));
+    }
+
+    async fn on_port_enabling(&self, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
+        self.hw().events.push(format!("port_enabling:lease={}", wake_lease.is_some()));
+    }
+
+    async fn on_port_reset(&self, wake_lease: Option<&zx::EventPair>) {
+        let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
+        let presented = self.port.state.lock().machine.port_type.role_control();
+        let source = self.is_vbus_source_enabled();
+        let mut hw = self.hw();
+        hw.faults.clear_until_reset();
+        hw.toggling = false;
+        hw.hw_discharge = None;
+        hw.hw_discharge_bleeding = false;
+        hw.hw_sink = None;
+        hw.hw_role = None;
+        hw.presented_role = presented;
+        let role_writes = hw.writes.role_writes().len();
+        hw.events.push(format!(
+            "port_reset:source={source}:role_writes={role_writes}:lease={}",
+            wake_lease.is_some()
+        ));
+    }
+}
+
+pub(in crate::tests) struct MinimalTcpc {
+    pub(in crate::tests) port: TypecPort,
+    pub(in crate::tests) cc: Mutex<CcStatus>,
+    pub(in crate::tests) vsafe0v: AtomicBool,
+}
+
+impl PortController for MinimalTcpc {
+    async fn read_cc_status(&self) -> Result<CcStatus> {
+        Ok(*self.cc.lock())
+    }
+    async fn is_vbus_safe0v(&self) -> Result<bool> {
+        Ok(self.vsafe0v.load(Ordering::SeqCst))
+    }
+    async fn is_vbus_present(&self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+impl Typec for MinimalTcpc {
+    fn typec(&self) -> &TypecPort {
+        &self.port
+    }
+    async fn on_partner_attached(
+        &self,
+        _role: PowerRole,
+        _wake_lease: Option<&zx::EventPair>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn on_partner_detached(&self, _wake_lease: Option<&zx::EventPair>) {}
+}

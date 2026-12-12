@@ -83,7 +83,7 @@ async fn test_drop_foreground_future_mid_callback_completes_on_scope() {
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let tcpc = FakeTcpc::new(&scope, snk_cc1);
 
-    let (cc_hold, cc_started_rx) = tcpc.cc_read.arm().await;
+    let (cc_hold, cc_started_rx) = tcpc.cc_read_gate().arm().await;
     {
         let mut cc_fut = pin!(tcpc.handle_cc_status(None));
         poll_until_oneshot(cc_fut.as_mut(), cc_started_rx).await;
@@ -110,7 +110,7 @@ fn test_scope_cancel_while_timer_queued_on_actor_clears_timer() {
     let mut setup_fut = pin!(async {
         let debounce_gate = tcpc.port.debounce_gate().lock().await;
         tcpc.handle_cc_status(None).await.unwrap();
-        let (cc_hold, cc_started_rx) = tcpc.cc_read.arm().await;
+        let (cc_hold, cc_started_rx) = tcpc.cc_read_gate().arm().await;
         let mut cc_fut = pin!(tcpc.handle_cc_status(None));
         poll_until_oneshot(cc_fut.as_mut(), cc_started_rx).await;
         drop(debounce_gate);
@@ -147,7 +147,7 @@ async fn test_timer_spawned_on_closed_scope_clears_synchronously() {
     let tcpc = FakeTcpc::new(&scope, snk_cc1);
 
     // Hold the actor in `read_cc_status`, close the scope, then let it spawn the attach timer.
-    let (cc_hold, cc_started_rx) = tcpc.cc_read.arm().await;
+    let (cc_hold, cc_started_rx) = tcpc.cc_read_gate().arm().await;
     let mut cc_fut = pin!(tcpc.handle_cc_status(None));
     poll_until_oneshot(cc_fut.as_mut(), cc_started_rx).await;
     tcpc.port.scope.close();
@@ -177,7 +177,7 @@ fn test_cancelled_queued_timer_is_discarded_by_actor() {
             assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
 
             tcpc.set_cc(open);
-            let (cc_hold, cc_started_rx) = tcpc.cc_read.arm().await;
+            let (cc_hold, cc_started_rx) = tcpc.cc_read_gate().arm().await;
             (debounce_gate, cc_hold, cc_started_rx)
         });
         let Poll::Ready(triple) = exec.run_until_stalled(&mut setup_fut) else {
@@ -217,7 +217,7 @@ async fn test_scope_closed_before_committed_attach_returns_err_and_idles() {
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let tcpc = FakeTcpc::new(&scope, snk_cc1);
 
-    let (cc_hold, cc_started_rx) = tcpc.cc_read.arm().await;
+    let (cc_hold, cc_started_rx) = tcpc.cc_read_gate().arm().await;
     let mut attach_fut = pin!(tcpc.sync_initial_state(None));
     poll_until_oneshot(attach_fut.as_mut(), cc_started_rx).await;
     scope.cancel().await;
@@ -271,7 +271,7 @@ async fn test_reentrant_callbacks_and_active_cable_ra() {
 
     let tcpc = FakeTcpc::new(&scope, open);
     tcpc.set_vsafe0v(true);
-    tcpc.reentrant_query_in_callbacks.store(true, Ordering::SeqCst);
+    tcpc.hw().reentrant_query_in_callbacks = true;
 
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(src_with_ra);
@@ -307,8 +307,8 @@ async fn test_queued_cc_change_waits_for_attach_callback() {
     let src_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
     let tcpc = FakeTcpc::new(&scope, open);
 
-    tcpc.events.lock().clear();
-    let (attach_hold, attach_started_rx) = tcpc.attach.arm().await;
+    tcpc.hw().events.clear();
+    let (attach_hold, attach_started_rx) = tcpc.attach_gate().arm().await;
     tcpc.set_vsafe0v(true);
     tcpc.set_cc(src_cc2);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -322,7 +322,7 @@ async fn test_queued_cc_change_waits_for_attach_callback() {
     disconnect_cc_fut.await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(*tcpc.events.lock(), vec!["attached:Source:lease=false", "detached:lease=false"]);
+    assert_eq!(tcpc.hw().events, vec!["attached:Source:lease=false", "detached:lease=false"]);
 }
 
 /// Verifies that `CC_STATUS` and VBUS commands queued while a callback is in flight execute
@@ -335,11 +335,11 @@ async fn test_fifo_queued_commands_and_wake_leases() {
     let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
     let tcpc = FakeTcpc::new(&scope, snk_cc1);
 
-    let (attach_hold, attach_started_rx) = tcpc.attach.arm().await;
+    let (attach_hold, attach_started_rx) = tcpc.attach_gate().arm().await;
     tcpc.handle_cc_status(None).await.unwrap();
     attach_started_rx.await.unwrap();
 
-    let reads_before = tcpc.cc_read_count.load(Ordering::SeqCst);
+    let reads_before = tcpc.hw().cc_read_count;
     let (cc_lease_1, cc_peer_1) = zx::EventPair::create();
     let (cc_lease_2, cc_peer_2) = zx::EventPair::create();
     let (vbus_lease, vbus_peer) = zx::EventPair::create();
@@ -372,7 +372,7 @@ async fn test_fifo_queued_commands_and_wake_leases() {
     let (r1, v1) = futures::join!(cc_1, vbus_1);
     r1.unwrap();
     v1.unwrap();
-    assert_eq!(tcpc.cc_read_count.load(Ordering::SeqCst), reads_before + 2);
+    assert_eq!(tcpc.hw().cc_read_count, reads_before + 2);
     assert_eq!(
         cc_peer_1.wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
         zx::WaitResult::TimedOut(zx::Signals::empty())
@@ -393,10 +393,10 @@ async fn test_fifo_queued_commands_and_wake_leases() {
             .to_result()
             .is_ok()
     );
-    assert_eq!(*tcpc.events.lock(), vec!["attached:Sink:lease=false", "sink_rp:Rp3_0A:lease=true"]);
+    assert_eq!(tcpc.hw().events, vec!["attached:Sink:lease=false", "sink_rp:Rp3_0A:lease=true"]);
 
     // Queued callers each run their own hardware read and observe their own `Result`.
-    let (cc_hold, cc_started_rx) = tcpc.cc_read.arm().await;
+    let (cc_hold, cc_started_rx) = tcpc.cc_read_gate().arm().await;
     let mut in_flight = pin!(tcpc.handle_cc_status(None));
     poll_until_oneshot(in_flight.as_mut(), cc_started_rx).await;
     let mut err_turn = pin!(tcpc.handle_cc_status(None));
@@ -407,7 +407,13 @@ async fn test_fifo_queued_commands_and_wake_leases() {
 
     // `handle_cc_status` retries a single transient CC read error once, so fail two consecutive
     // reads so `err_turn` returns an error while `ok_turn` succeeds.
-    tcpc.set_cc_err_times(2, "queued cc read error");
+    let mut remaining = 2;
+    tcpc.on_read_cc_status(move |_| {
+        (remaining > 0).then(|| {
+            remaining -= 1;
+            Err(anyhow::anyhow!("queued cc read error"))
+        })
+    });
     drop(cc_hold);
     in_flight.await.unwrap();
     let (e1, r2) = futures::join!(err_turn, ok_turn);
@@ -426,7 +432,7 @@ async fn test_concurrent_interleaved_operations() {
 
     let tcpc = FakeTcpc::new(&scope, open);
     tcpc.set_vsafe0v(true);
-    tcpc.yield_in_callbacks.store(true, Ordering::SeqCst);
+    tcpc.hw().yield_in_callbacks = true;
 
     let stress_samples = [snk_cc1, src_cc2, open];
     let mut futs = Vec::new();
@@ -451,7 +457,7 @@ async fn test_concurrent_interleaved_operations() {
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
-    assert_eq!(tcpc.active_callbacks.load(Ordering::SeqCst), 0);
+    assert_eq!(tcpc.active_callbacks(), 0);
     assert_eq!(tcpc.active_debounce_direction(), None);
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
@@ -508,13 +514,13 @@ async fn test_randomized_state_machine_invariants() {
                 zx::BootDuration::INFINITE
             });
         let tcpc = FakeTcpc::new_with_port_type(port, CcStatus::LOOKING4CONNECTION);
-        tcpc.yield_in_callbacks.store(true, Ordering::SeqCst);
+        tcpc.hw().yield_in_callbacks = true;
 
         for step in 0..RANDOM_STEPS_PER_CONFIG {
             let choice = next_u64() % RANDOM_CHOICE_COUNT;
             let cc_choice = cc_samples[(next_u64() as usize) % cc_samples.len()];
             if next_u64() % RANDOM_CC_ERR_PERIOD == 0 {
-                tcpc.set_cc_err("simulated cc read error");
+                tcpc.hw().faults.cc_read = Fault::Always;
             } else {
                 tcpc.set_cc(cc_choice);
             }
@@ -525,19 +531,20 @@ async fn test_randomized_state_machine_invariants() {
                 }
                 1 => tcpc.set_vsafe0v(false),
                 2 => tcpc.set_vbus_present(false),
-                3 => tcpc.set_vsafe0v_err("simulated vsafe0v read error"),
-                _ => tcpc.set_vbus_present_err("simulated vbus_present read error"),
+                3 => tcpc.hw().faults.vsafe0v = Fault::Always,
+                _ => tcpc.hw().faults.vbus_present = Fault::Always,
             }
-            tcpc.fail_attach.store(next_u64() % RANDOM_FAIL_ATTACH_PERIOD == 0, Ordering::SeqCst);
-            tcpc.fail_role_write.store(next_u64() % RANDOM_FAIL_ROLE_PERIOD == 0, Ordering::SeqCst);
-            tcpc.fail_sink_write
-                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
-            tcpc.fail_source_write
-                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
-            tcpc.fail_source_disable
-                .store(next_u64() % RANDOM_FAIL_SOURCE_DISABLE_PERIOD == 0, Ordering::SeqCst);
-            tcpc.fail_discharge_write
-                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
+            tcpc.hw().faults.attach = Fault::always_if(next_u64() % RANDOM_FAIL_ATTACH_PERIOD == 0);
+            tcpc.hw().faults.role_write =
+                Fault::always_if(next_u64() % RANDOM_FAIL_ROLE_PERIOD == 0);
+            tcpc.hw().faults.sink =
+                Fault::always_if(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0);
+            tcpc.hw().faults.source_enable =
+                Fault::always_if(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0);
+            tcpc.hw().faults.source_disable =
+                Fault::always_if(next_u64() % RANDOM_FAIL_SOURCE_DISABLE_PERIOD == 0);
+            tcpc.hw().faults.discharge =
+                Fault::always_if(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0);
 
             match choice {
                 0..=3 => {
@@ -643,18 +650,18 @@ async fn test_randomized_state_machine_invariants() {
             {
                 tcpc.wait_for_debounce().await;
                 assert!(!tcpc.is_busy());
-                assert_eq!(tcpc.active_callbacks.load(Ordering::SeqCst), 0);
+                assert_eq!(tcpc.active_callbacks(), 0);
                 assert_eq!(tcpc.active_debounce_direction(), None);
                 check_power_invariants();
             }
         }
 
-        tcpc.fail_attach.store(false, Ordering::SeqCst);
-        tcpc.fail_role_write.store(false, Ordering::SeqCst);
-        tcpc.fail_sink_write.store(false, Ordering::SeqCst);
-        tcpc.fail_source_write.store(false, Ordering::SeqCst);
-        tcpc.fail_source_disable.store(false, Ordering::SeqCst);
-        tcpc.fail_discharge_write.store(false, Ordering::SeqCst);
+        tcpc.hw().faults.attach = Fault::Ok;
+        tcpc.hw().faults.role_write = Fault::Ok;
+        tcpc.hw().faults.sink = Fault::Ok;
+        tcpc.hw().faults.source_enable = Fault::Ok;
+        tcpc.hw().faults.source_disable = Fault::Ok;
+        tcpc.hw().faults.discharge = Fault::Ok;
         if tcpc.is_disabled() && tcpc.is_vbus_source_enabled() {
             tcpc.set_enabled(false, None).await.unwrap();
         }
@@ -670,7 +677,7 @@ async fn test_scope_cancel_mid_attach_callback_resets_uncommitted_attach() {
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let tcpc = FakeTcpc::new(&scope, snk_cc1);
 
-    let (attach_hold, attach_started_rx) = tcpc.attach.arm().await;
+    let (attach_hold, attach_started_rx) = tcpc.attach_gate().arm().await;
     let mut attach_fut = pin!(tcpc.sync_initial_state(None));
     poll_until_oneshot(attach_fut.as_mut(), attach_started_rx).await;
     assert!(tcpc.is_connected());

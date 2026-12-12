@@ -7,8 +7,6 @@
 
 use super::*;
 
-/// `SRC.Ra` on both pins: a powered cable with no Sink, which never attaches.
-const SRC_RA_RA: CcStatus = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
 /// Discharge bound used across the fake-time timeout tests.
 const DISCHARGE_TIMEOUT: zx::BootDuration = zx::BootDuration::from_millis(300);
 const RECOVERY_INITIAL_DELAY: zx::BootDuration = zx::BootDuration::from_millis(25);
@@ -34,15 +32,15 @@ fn test_attach_wait_src_discharge_timeout_enters_error_recovery() {
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(h.tcpc.is_vbus_discharge_armed());
-    h.tcpc.role_writes.lock().clear();
-    let toggles = h.tcpc.toggle_count.load(Ordering::SeqCst);
+    h.tcpc.clear_role_writes();
+    let toggles = h.tcpc.hw().toggle_count;
 
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
 
     assert!(!h.tcpc.is_vbus_discharge_armed());
-    assert_eq!(*h.tcpc.role_writes.lock(), vec![RoleControl::FORCE_OPEN, RoleControl::DRP_RD]);
+    assert_eq!(h.tcpc.role_writes(), vec![RoleControl::FORCE_OPEN, RoleControl::DRP_RD]);
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(h.tcpc.toggle_count.load(Ordering::SeqCst), toggles + 1);
+    assert_eq!(h.tcpc.hw().toggle_count, toggles + 1);
 }
 
 /// Verifies that VBUS rising during `tCCDebounce` in an `AttachWait.SRC` entered at `vSafe0V` is
@@ -69,11 +67,11 @@ fn test_attach_wait_src_vbus_rising_after_entry_is_discharged_and_bounded() {
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert!(h.tcpc.port.state.lock().runner.discharge_timer.is_active());
     assert!(!is_lease_closed(&lease_peer));
-    h.tcpc.role_writes.lock().clear();
+    h.tcpc.clear_role_writes();
 
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
     assert!(!h.tcpc.is_vbus_discharge_armed());
-    assert_eq!(*h.tcpc.role_writes.lock(), vec![RoleControl::FORCE_OPEN, RoleControl::DRP_RD]);
+    assert_eq!(h.tcpc.role_writes(), vec![RoleControl::FORCE_OPEN, RoleControl::DRP_RD]);
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.discharge_timeout_count, 1);
     assert!(is_lease_closed(&lease_peer));
@@ -112,9 +110,9 @@ fn test_repeated_attach_wait_src_discharge_timeout_holds_partner() {
     // Toggling re-detects the still-connected Sink while VBUS remains above `vSafe0V`.
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
-    h.tcpc.role_writes.lock().clear();
-    h.tcpc.events.lock().clear();
-    let toggles = h.tcpc.toggle_count.load(Ordering::SeqCst);
+    h.tcpc.clear_role_writes();
+    h.tcpc.hw().events.clear();
+    let toggles = h.tcpc.hw().toggle_count;
 
     // Second consecutive timeout holds the partner in `AttachWait.SRC` without disabling.
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
@@ -126,9 +124,9 @@ fn test_repeated_attach_wait_src_discharge_timeout_holds_partner() {
     );
     assert_eq!(h.tcpc.port.state.lock().machine.partner_held_reason(), "discharge_timeout");
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "none");
-    assert!(h.tcpc.role_writes.lock().is_empty());
-    assert_eq!(h.tcpc.toggle_count.load(Ordering::SeqCst), toggles);
-    assert!(h.tcpc.events.lock().is_empty());
+    assert!(h.tcpc.role_writes().is_empty());
+    assert_eq!(h.tcpc.hw().toggle_count, toggles);
+    assert!(h.tcpc.hw().events.is_empty());
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.discharge_timeout_count, 3);
 
     // `retry_source_attach` and VBUS faults do not restart or override the discharge-timeout hold.
@@ -161,7 +159,7 @@ fn test_attach_wait_src_failed_discharge_write_times_out_holding_wake_lease() {
     h.sync(None).unwrap();
 
     h.tcpc.set_vsafe0v(false);
-    h.tcpc.fail_discharge_write.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.discharge = Fault::Always;
     let (lease, lease_peer) = zx::EventPair::create();
     h.cc_alert(SRC_CC1, Some(lease)).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
@@ -192,7 +190,7 @@ async fn test_failed_discharge_disarm_at_attach_retries_then_holds_partner() {
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(tcpc.is_vbus_discharge_armed());
 
-    tcpc.fail_discharge_write_once.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.discharge = Fault::Once;
     tcpc.set_vsafe0v(true);
     tcpc.handle_vbus_change(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
@@ -207,7 +205,7 @@ async fn test_failed_discharge_disarm_at_attach_retries_then_holds_partner() {
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(tcpc.is_vbus_discharge_armed());
 
-    tcpc.fail_discharge_write.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.discharge = Fault::Always;
     tcpc.set_vsafe0v(true);
     assert!(tcpc.handle_vbus_change(None).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
@@ -256,14 +254,14 @@ fn test_held_attach_wait_src_discharge_timeout_stays_held() {
     h.run(async move { tcpc.handle_vbus_fault(None).await }).unwrap();
     assert!(h.tcpc.port.state.lock().machine.is_partner_held());
     assert!(h.tcpc.is_vbus_discharge_armed());
-    h.tcpc.role_writes.lock().clear();
+    h.tcpc.clear_role_writes();
 
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
 
     assert!(!h.tcpc.is_vbus_discharge_armed());
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(h.tcpc.port.state.lock().machine.is_partner_held());
-    assert!(h.tcpc.role_writes.lock().is_empty());
+    assert!(h.tcpc.role_writes().is_empty());
 }
 
 /// Verifies that a port-type change requested during `ErrorRecovery` defers behind
@@ -282,11 +280,11 @@ fn test_port_type_change_during_error_recovery_waits_for_t_error_recovery() {
     h.advance_to_expiry(DEFAULT_T_CC_DEBOUNCE);
     h.advance_to_expiry(DISCHARGE_TIMEOUT - DEFAULT_T_CC_DEBOUNCE);
     assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
-    h.tcpc.role_writes.lock().clear();
+    h.tcpc.clear_role_writes();
 
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.set_port_type(PortType::Sink, None).await }).unwrap();
-    assert!(h.tcpc.role_writes.lock().is_empty());
+    assert!(h.tcpc.role_writes().is_empty());
 
     h.advance_to_expiry(DEFAULT_T_ERROR_RECOVERY);
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -304,14 +302,14 @@ async fn test_retry_source_attach_after_failed_attach() {
     tcpc.retry_source_attach(None).await.unwrap();
     assert!(tcpc.typec_state().is_unattached());
 
-    tcpc.fail_attach.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.attach = Fault::Always;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(tcpc.port.state.lock().machine.is_partner_held());
     assert!(!tcpc.is_vbus_source_enabled());
 
     // Residual VBUS is loaded down first; the attach completes only at `vSafe0V`.
-    tcpc.fail_attach.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.attach = Fault::Ok;
     tcpc.set_vsafe0v(false);
     tcpc.retry_source_attach(None).await.unwrap();
     tcpc.wait_for_debounce().await;
@@ -351,14 +349,14 @@ async fn test_retry_source_attach_ignores_vbus_fault_hold() {
     assert!(!tcpc.is_vbus_source_enabled());
     assert!(tcpc.is_vbus_discharge_armed());
 
-    tcpc.events.lock().clear();
+    tcpc.hw().events.clear();
     tcpc.set_vsafe0v(true);
     tcpc.handle_vbus_change(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert!(!tcpc.is_vbus_discharge_armed());
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(tcpc.port.state.lock().machine.is_partner_held());
-    assert!(tcpc.events.lock().is_empty());
+    assert!(tcpc.hw().events.is_empty());
 
     tcpc.retry_source_attach(None).await.unwrap();
     tcpc.wait_for_debounce().await;
@@ -410,7 +408,7 @@ fn test_source_teardown_during_src_disconnect_preserves_hold_or_exits_on_unplug(
     h.cc_alert(OPEN, None).unwrap();
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "disconnect");
 
-    h.tcpc.set_cc_err_once("transient CC read failure");
+    h.tcpc.hw().faults.cc_read = Fault::Once;
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.handle_source_supply_lost(None).await }).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -458,7 +456,7 @@ fn test_unheld_attach_wait_src_reaching_vsafe0v_at_discharge_timeout_attaches() 
     assert!(!h.tcpc.port.state.lock().machine.is_partner_held());
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert!(!is_lease_closed(&lease_peer));
-    h.tcpc.events.lock().clear();
+    h.tcpc.hw().events.clear();
 
     // VBUS reaches `vSafe0V` silently before the bound expires.
     h.tcpc.set_vsafe0v(true);
@@ -468,7 +466,7 @@ fn test_unheld_attach_wait_src_reaching_vsafe0v_at_discharge_timeout_attaches() 
     assert!(!h.tcpc.is_vbus_discharge_armed());
     assert!(h.tcpc.is_vbus_source_enabled());
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.discharge_timeout_count, 0);
-    assert_eq!(*h.tcpc.events.lock(), vec!["attached:Source:lease=true"]);
+    assert_eq!(h.tcpc.hw().events, vec!["attached:Source:lease=true"]);
     assert!(is_lease_closed(&lease_peer));
 }
 
@@ -479,12 +477,12 @@ fn test_retry_source_attach_bounds_late_vbus_rise() {
     let mut h = FakeTimeHarness::new(OPEN, |port| port.with_discharge_timeout(DISCHARGE_TIMEOUT));
     h.sync(None).unwrap();
 
-    h.tcpc.fail_attach.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.attach = Fault::Always;
     h.cc_alert(SRC_CC1, None).unwrap();
     assert!(h.tcpc.port.state.lock().machine.is_held_for(crate::state::HoldReason::AttachFailed));
-    h.tcpc.fail_attach.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.attach = Fault::Ok;
 
-    let vsafe0v_read = h.tcpc.vsafe0v_read.clone();
+    let vsafe0v_read = h.tcpc.vsafe0v_read_gate().clone();
     let mut arm_gate = pin!(vsafe0v_read.arm());
     let Poll::Ready((guard, rx)) = h.exec.run_until_stalled(&mut arm_gate) else {
         panic!("vsafe0v_read.arm() should succeed immediately");
@@ -526,7 +524,7 @@ fn test_retry_source_attach_read_error_restores_held_reason() {
     h.run(async move { tcpc.handle_source_supply_lost(None).await }).unwrap();
     assert!(h.tcpc.port.state.lock().machine.is_held_for(crate::state::HoldReason::SupplyLost));
 
-    h.tcpc.set_cc_err_once("transient CC read failure");
+    h.tcpc.hw().faults.cc_read = Fault::Once;
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.retry_source_attach(None).await }).is_err());
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
@@ -550,7 +548,7 @@ fn test_discharge_timeout_vsafe0v_read_error_recovers_to_unattached() {
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
 
     h.tcpc.set_vsafe0v(true);
-    h.tcpc.set_cc_err_once("transient CC read failure at discharge timeout");
+    h.tcpc.hw().faults.cc_read = Fault::Once;
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
 }
@@ -562,12 +560,12 @@ fn test_discharge_timeout_vsafe0v_read_error_recovers_to_unattached() {
 async fn test_vbus_fault_holds_source_partner() {
     let scope = fasync::Scope::new();
     let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
-    tcpc.source_writes.lock().clear();
+    tcpc.clear_source_writes();
     settle_cc(&tcpc, SRC_CC1).await;
 
     tcpc.handle_vbus_fault(None).await.unwrap();
-    assert_eq!(*tcpc.source_enabled_at_detach.lock(), Some(false));
-    assert_eq!(*tcpc.source_writes.lock(), vec![true, false]);
+    assert_eq!(tcpc.hw().source_enabled_at_detach, Some(false));
+    assert_eq!(tcpc.source_writes(), vec![true, false]);
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert_eq!(tcpc.port_type(), PortType::Drp(TryRole::None));
     assert_eq!(tcpc.port.state.lock().machine.telemetry.disconnect_count, 1);
@@ -575,12 +573,12 @@ async fn test_vbus_fault_holds_source_partner() {
     assert_eq!(tcpc.port.state.lock().machine.partner_held_reason(), "vbus_fault");
 
     // A repeated fault while already held for `vbus_fault` does not re-count or re-write VBUS.
-    let discharge_writes = tcpc.discharge_writes.lock().len();
+    let discharge_writes = tcpc.discharge_writes().len();
     tcpc.handle_vbus_fault(None).await.unwrap();
     assert_eq!(tcpc.port.state.lock().machine.telemetry.vbus_fault_count, 1);
     assert_eq!(tcpc.port.state.lock().machine.partner_held_reason(), "vbus_fault");
-    assert_eq!(*tcpc.source_writes.lock(), vec![true, false]);
-    assert_eq!(tcpc.discharge_writes.lock().len(), discharge_writes);
+    assert_eq!(tcpc.source_writes(), vec![true, false]);
+    assert_eq!(tcpc.discharge_writes().len(), discharge_writes);
 
     settle_cc(&tcpc, OPEN).await;
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -595,8 +593,8 @@ async fn test_vbus_fault_holds_source_partner() {
 async fn test_attach_wait_src_discharges_until_vsafe0v() {
     let scope = fasync::Scope::new();
     let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
-    tcpc.discharge_writes.lock().clear();
-    tcpc.source_writes.lock().clear();
+    tcpc.clear_discharge_writes();
+    tcpc.clear_source_writes();
 
     tcpc.set_vsafe0v(false);
     settle_cc(&tcpc, SRC_CC1).await;
@@ -608,8 +606,8 @@ async fn test_attach_wait_src_discharges_until_vsafe0v() {
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert!(!tcpc.is_vbus_discharge_armed());
-    assert_eq!(*tcpc.discharge_writes.lock(), vec![true, false]);
-    assert_eq!(*tcpc.source_writes.lock(), vec![true]);
+    assert_eq!(tcpc.discharge_writes(), vec![true, false]);
+    assert_eq!(tcpc.source_writes(), vec![true]);
 }
 
 /// Verifies that a VBUS fault during `AttachWait.SRC` (before callbacks committed) holds the
@@ -618,15 +616,15 @@ async fn test_attach_wait_src_discharges_until_vsafe0v() {
 async fn test_vbus_fault_during_attach_wait_src_holds_without_detach() {
     let scope = fasync::Scope::new();
     let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
-    tcpc.source_writes.lock().clear();
+    tcpc.clear_source_writes();
 
     tcpc.set_vsafe0v(false);
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     tcpc.handle_vbus_fault(None).await.unwrap();
-    assert!(!tcpc.events.lock().iter().any(|e| e.starts_with("detached")));
+    assert!(!tcpc.hw().events.iter().any(|e| e.starts_with("detached")));
     assert!(tcpc.port.state.lock().machine.is_partner_held());
-    assert!(tcpc.source_writes.lock().is_empty());
+    assert!(tcpc.source_writes().is_empty());
 }
 
 /// Verifies that Inspect reports the Source-side state: the `PortType`, the last `ROLE_CONTROL`
@@ -647,9 +645,9 @@ async fn test_inspect_source_session_and_held_partner() {
         partner_held_reason: "none",
     });
 
-    tcpc.fail_attach.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.attach = Fault::Always;
     settle_cc(&tcpc, SRC_CC1).await;
-    tcpc.fail_attach.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.attach = Fault::Ok;
     assert_data_tree!(inspect(&tcpc), root: contains {
         typec_state: "AttachWait.SRC",
         partner_held: true,
@@ -688,15 +686,15 @@ async fn test_failed_vbus_cut_disables_port() {
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
 
-    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
-    let toggles = tcpc.toggle_count.load(Ordering::SeqCst);
+    tcpc.hw().faults.source_disable = Fault::Always;
+    let toggles = tcpc.hw().toggle_count;
     settle_cc(&tcpc, OPEN).await;
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.is_vbus_source_enabled());
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
-    assert_eq!(tcpc.toggle_count.load(Ordering::SeqCst), toggles);
-    assert!(tcpc.events.lock().iter().any(|e| e.starts_with("detached")));
-    assert!(tcpc.events.lock().contains(&format!(
+    assert_eq!(tcpc.hw().toggle_count, toggles);
+    assert!(tcpc.hw().events.iter().any(|e| e.starts_with("detached")));
+    assert!(tcpc.hw().events.contains(&format!(
         "port_disabled:{:?}:{:?}:lease=false",
         DisableReason::VbusSourceStuck { detached_partner: true },
         Some(RoleControl::FORCE_OPEN)
@@ -706,26 +704,26 @@ async fn test_failed_vbus_cut_disables_port() {
         assert_eq!((telemetry.disconnect_count, telemetry.vbus_source_stuck_count), (1, 1));
     }
 
-    tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.source_disable = Fault::Ok;
     tcpc.set_enabled(true, None).await.unwrap();
     assert!(!tcpc.is_vbus_source_enabled());
     assert!(tcpc.typec_state().is_unattached());
-    assert_eq!(tcpc.toggle_count.load(Ordering::SeqCst), toggles + 1);
+    assert_eq!(tcpc.hw().toggle_count, toggles + 1);
 
     settle_cc(&tcpc, SRC_CC1).await;
-    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
-    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.source_disable = Fault::Always;
+    tcpc.hw().faults.role_write = Fault::Always;
     assert!(tcpc.set_port_type(PortType::Sink, None).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(!tcpc.is_role_control_synced());
     assert_eq!(tcpc.role_control(), None);
     assert_eq!(tcpc.port.state.lock().machine.telemetry.disable_failure_count, 1);
 
-    tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Ok;
     tcpc.handle_cc_status(None).await.unwrap();
     assert!(tcpc.is_role_control_synced());
     assert_eq!(tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
-    tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.source_disable = Fault::Ok;
 }
 
 /// Verifies that a VBUS fault whose cut keeps failing disables the port after
@@ -737,24 +735,24 @@ async fn test_vbus_fault_with_stuck_source_disables_port() {
     let tcpc = FakeTcpc::new(&scope, OPEN);
     tcpc.sync_initial_state(None).await.unwrap();
     settle_cc(&tcpc, SRC_CC1).await;
-    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
-    tcpc.sink_writes.lock().clear();
+    tcpc.hw().faults.source_disable = Fault::Always;
+    tcpc.clear_sink_writes();
     assert!(tcpc.handle_vbus_fault(None).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.is_vbus_source_enabled());
-    let events = tcpc.events.lock().clone();
+    let events = tcpc.hw().events.clone();
     let detached = events.iter().position(|e| e.starts_with("detached")).unwrap();
     let disabled = events.iter().position(|e| e.starts_with("port_disabled")).unwrap();
     assert!(detached < disabled, "{events:?}");
 
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
-    assert!(tcpc.sink_writes.lock().is_empty());
+    assert!(tcpc.sink_writes().is_empty());
     {
         let telemetry = &tcpc.port.state.lock().machine.telemetry;
         assert_eq!((telemetry.disconnect_count, telemetry.vbus_source_stuck_count), (1, 1));
     }
-    tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.source_disable = Fault::Ok;
 }
 
 /// Verifies that `handle_vbus_fault` while the port is `Disabled` with VBUS sourcing stuck on
@@ -768,9 +766,10 @@ async fn test_vbus_fault_while_disabled_with_stuck_source_cuts_and_discharges() 
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
 
-    // Detach with `fail_source_disable` so the port self-disables with VBUS stuck on.
+    // Detach with `faults.source_disable = Fault::Always` so the port self-disables with VBUS
+    // stuck on.
     tcpc.set_vsafe0v(false);
-    tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.source_disable = Fault::Always;
     settle_cc(&tcpc, OPEN).await;
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(tcpc.is_vbus_source_enabled());
@@ -785,13 +784,13 @@ async fn test_vbus_fault_while_disabled_with_stuck_source_cuts_and_discharges() 
 
     // Once the supply can be cut, `handle_vbus_fault` cuts VBUS, arms discharge, and counts 1 fault
     // without re-running `on_port_disabled`.
-    tcpc.fail_source_disable.store(false, Ordering::SeqCst);
-    tcpc.events.lock().clear();
+    tcpc.hw().faults.source_disable = Fault::Ok;
+    tcpc.hw().events.clear();
     tcpc.handle_vbus_fault(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(!tcpc.is_vbus_source_enabled());
     assert!(tcpc.is_vbus_discharge_armed());
-    assert!(tcpc.events.lock().is_empty());
+    assert!(tcpc.hw().events.is_empty());
     {
         let telemetry = &tcpc.port.state.lock().machine.telemetry;
         assert_eq!((telemetry.vbus_fault_count, telemetry.vbus_source_stuck_count), (2, 1));
@@ -820,12 +819,12 @@ async fn test_source_supply_lost_holds_partner_for_retry() {
     tcpc.wait_for_debounce().await;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
-    tcpc.events.lock().clear();
+    tcpc.hw().events.clear();
     tcpc.handle_source_supply_lost(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(!tcpc.is_vbus_source_enabled());
-    assert_eq!(*tcpc.source_enabled_at_detach.lock(), Some(false));
-    assert_eq!(*tcpc.events.lock(), vec!["detached:lease=false"]);
+    assert_eq!(tcpc.hw().source_enabled_at_detach, Some(false));
+    assert_eq!(tcpc.hw().events, vec!["detached:lease=false"]);
     assert_eq!(tcpc.port.state.lock().machine.partner_held_reason(), "supply_lost");
     {
         let telemetry = &tcpc.port.state.lock().machine.telemetry;
@@ -859,7 +858,7 @@ fn test_self_disable_recovery_vbus_source_stuck_backoff_and_exhaustion() {
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
 
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     h.tcpc.set_vsafe0v(false);
     h.cc_alert(OPEN, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
@@ -876,7 +875,7 @@ fn test_self_disable_recovery_vbus_source_stuck_backoff_and_exhaustion() {
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "self_disable_recovery");
 
     // Attempt 3 (100ms) succeeds: cuts VBUS, arms discharge, and re-enables into `Unattached.SNK`.
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
     h.advance_to_expiry(RECOVERY_MAX_DELAY);
     assert!(!h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_source_enabled());
@@ -887,12 +886,12 @@ fn test_self_disable_recovery_vbus_source_stuck_backoff_and_exhaustion() {
     h.tcpc.set_vsafe0v(true);
     h.vbus_alert(None).unwrap();
     assert!(!h.tcpc.is_vbus_discharge_armed());
-    assert!(h.tcpc.toggling.load(Ordering::SeqCst));
+    assert!(h.tcpc.hw().toggling);
 
     // 2. If cutting keeps failing through `max_attempts` (3), retries stop without looping.
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     h.cc_alert(OPEN, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
 
@@ -905,7 +904,7 @@ fn test_self_disable_recovery_vbus_source_stuck_backoff_and_exhaustion() {
     assert!(!h.advance(RECOVERY_MAX_DELAY));
 
     // Explicit `set_enabled(true)` still recovers after automatic retries are exhausted.
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.set_enabled(true, None).await }).unwrap();
     assert!(!h.tcpc.is_disabled());
@@ -930,7 +929,7 @@ fn test_self_disable_recovery_client_disable_precedence_and_non_blocking_wait() 
     // (a) `set_enabled(false)` with stuck VBUS cuts VBUS via recovery without re-enabling.
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     h.tcpc.set_vsafe0v(false);
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
@@ -947,14 +946,14 @@ fn test_self_disable_recovery_client_disable_precedence_and_non_blocking_wait() 
     assert!(h.tcpc.is_disabled());
     assert!(h.tcpc.is_vbus_source_enabled());
 
-    h.tcpc.events.lock().clear();
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    h.tcpc.hw().events.clear();
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
     h.advance_to_expiry(RecoveryConfig::DEFAULT.initial_delay * 2);
     assert!(h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "discharge_timeout");
-    assert!(!h.tcpc.events.lock().iter().any(|e| e.starts_with("port_enabling")));
+    assert!(!h.tcpc.hw().events.iter().any(|e| e.starts_with("port_enabling")));
 }
 
 /// Verifies that `RecoveryConfig::DEFAULT` clamps backoff at `max_delay` (`25 -> 50 -> 100 -> 200
@@ -981,7 +980,7 @@ fn test_self_disable_recovery_max_delay_clamp_wake_lease_and_enable_retry() {
     // attempt 4, and releases the lease once attempt 5 finishes re-enabling.
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     let (lease, peer) = zx::EventPair::create();
     h.cc_alert(OPEN, Some(lease)).unwrap();
     assert!(h.tcpc.is_disabled());
@@ -994,15 +993,15 @@ fn test_self_disable_recovery_max_delay_clamp_wake_lease_and_enable_retry() {
 
     // Attempt 4 clamps `25ms << 3 = 200ms` to `max_delay` (200ms); VBUS cuts, but `enable_port`
     // fails `ROLE_CONTROL`, rescheduling attempt 5 (also clamped to `200ms` instead of `400ms`).
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
-    h.tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
+    h.tcpc.hw().faults.role_write = Fault::Always;
     h.advance_to_expiry(CLAMPED_MAX);
     assert!(h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "self_disable_recovery");
     assert!(!is_lease_closed(&peer));
 
-    h.tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.role_write = Fault::Ok;
     h.advance_to_expiry(CLAMPED_MAX);
     assert!(!h.tcpc.is_disabled());
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
@@ -1031,18 +1030,18 @@ fn test_attach_wait_src_disarm_retry_and_second_timeout_hold() {
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(h.tcpc.is_vbus_discharge_armed());
 
-    h.tcpc.fail_discharge_write.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.discharge = Fault::Always;
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::DRP_RD));
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "discharge_timeout");
 
-    h.tcpc.fail_discharge_write.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.discharge = Fault::Ok;
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
     assert!(!h.tcpc.is_vbus_discharge_armed());
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::DRP_RD));
-    assert!(h.tcpc.toggling.load(Ordering::SeqCst));
+    assert!(h.tcpc.hw().toggling);
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "none");
 
     // 2. Trigger the second consecutive `AttachWait.SRC` timeout with a wake lease: the Sink
@@ -1071,14 +1070,14 @@ async fn test_retry_source_attach_ignores_failed_disable_hold() {
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert!(tcpc.is_vbus_source_enabled());
 
-    tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Always;
     assert!(tcpc.set_enabled(false, None).await.is_err());
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert!(!tcpc.is_vbus_source_enabled());
     assert!(tcpc.port.state.lock().machine.is_held_for(crate::state::HoldReason::DisableFailed));
     assert_eq!(tcpc.port.state.lock().machine.partner_held_reason(), "disable_failed");
 
-    tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    tcpc.hw().faults.role_write = Fault::Ok;
     tcpc.retry_source_attach(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
@@ -1119,7 +1118,7 @@ fn test_self_disable_recovery_retries_keep_budget_and_look4connection_failure_st
     h.sync(None).unwrap();
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     h.cc_alert(OPEN, None).unwrap();
     assert!(h.tcpc.is_disabled());
     assert!(h.tcpc.is_vbus_source_enabled());
@@ -1146,14 +1145,14 @@ fn test_self_disable_recovery_retries_keep_budget_and_look4connection_failure_st
     // Re-trigger stuck source, allow VBUS cut + `ROLE_CONTROL` on attempt 1, fail only
     // `Look4Connection`: port must stay enabled with `is_detection_pending() == true` and no
     // recovery timer.
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.set_enabled(true, None).await }).unwrap();
     h.cc_alert(SRC_CC1, None).unwrap();
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     h.cc_alert(OPEN, None).unwrap();
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
-    h.tcpc.fail_look_for_connection.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
+    h.tcpc.hw().faults.look_for_connection = Fault::Always;
     h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
     assert!(!h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_source_enabled());
@@ -1173,8 +1172,8 @@ fn test_client_disable_force_open_and_cut_failure_preserves_client_origin() {
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
 
-    h.tcpc.fail_role_write.store(true, Ordering::SeqCst);
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.role_write = Fault::Always;
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     h.tcpc.set_vsafe0v(false);
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
@@ -1189,21 +1188,21 @@ fn test_client_disable_force_open_and_cut_failure_preserves_client_origin() {
     assert!(h.tcpc.is_disabled());
     assert!(h.tcpc.is_vbus_source_enabled());
 
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
-    h.tcpc.fail_role_write.store(false, Ordering::SeqCst);
-    h.tcpc.events.lock().clear();
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
+    h.tcpc.hw().faults.role_write = Fault::Ok;
+    h.tcpc.hw().events.clear();
     h.advance_to_expiry(RECOVERY_MID_DELAY);
     assert!(h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "discharge_timeout");
-    assert!(!h.tcpc.events.lock().iter().any(|e| e.starts_with("port_enabling")));
+    assert!(!h.tcpc.hw().events.iter().any(|e| e.starts_with("port_enabling")));
 
     h.tcpc.set_vsafe0v(true);
     h.vbus_alert(None).unwrap();
     assert!(h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_discharge_armed());
-    assert!(!h.tcpc.events.lock().iter().any(|e| e.starts_with("port_enabling")));
+    assert!(!h.tcpc.hw().events.iter().any(|e| e.starts_with("port_enabling")));
     assert!(h.tcpc.is_role_control_synced());
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
 }
@@ -1227,13 +1226,13 @@ fn test_attach_wait_src_disarm_retry_reentry_full_window_and_single_count() {
         h.sync(None).unwrap();
         h.tcpc.set_vsafe0v(false);
         h.cc_alert(SRC_CC1, None).unwrap();
-        h.tcpc.fail_discharge_write.store(true, Ordering::SeqCst);
+        h.tcpc.hw().faults.discharge = Fault::Always;
         h.advance_to_expiry(DISCHARGE_TIMEOUT);
         assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
         assert_eq!(h.tcpc.port.state.lock().machine.telemetry.discharge_timeout_count, 1);
         assert_eq!(h.tcpc.port.state.lock().pending_timer(), "discharge_timeout");
 
-        h.tcpc.fail_discharge_write.store(false, Ordering::SeqCst);
+        h.tcpc.hw().faults.discharge = Fault::Ok;
         h.advance_to_expiry(DISCHARGE_TIMEOUT);
         assert!(!h.tcpc.is_vbus_discharge_armed());
         assert_eq!(h.tcpc.port.state.lock().machine.telemetry.discharge_timeout_count, 1);
@@ -1249,12 +1248,12 @@ fn test_attach_wait_src_disarm_retry_reentry_full_window_and_single_count() {
     h2.sync(None).unwrap();
     h2.tcpc.set_vsafe0v(false);
     h2.cc_alert(SRC_CC1, None).unwrap();
-    h2.tcpc.fail_discharge_write.store(true, Ordering::SeqCst);
+    h2.tcpc.hw().faults.discharge = Fault::Always;
     h2.advance_to_expiry(DISCHARGE_TIMEOUT);
     assert_eq!(h2.tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(h2.tcpc.port.state.lock().pending_timer(), "discharge_timeout");
 
-    h2.tcpc.fail_discharge_write.store(false, Ordering::SeqCst);
+    h2.tcpc.hw().faults.discharge = Fault::Ok;
     assert!(!h2.advance(HALF_TIMEOUT));
     let (lease, peer) = zx::EventPair::create();
     h2.cc_alert(SRC_CC1, Some(lease)).unwrap();
@@ -1292,7 +1291,7 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_schedules_recovery()
     // controller reset still retries cutting VBUS without re-enabling the port (`Client` origin).
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     let tcpc = Arc::clone(&h.tcpc);
     assert!(h.run(async move { tcpc.set_enabled(false, None).await }).is_err());
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.vbus_source_stuck_count, 1);
@@ -1307,7 +1306,7 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_schedules_recovery()
     assert!(h.tcpc.is_vbus_source_enabled());
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.vbus_source_stuck_count, 1);
 
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
     h.vbus_alert(None).unwrap();
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(h.tcpc.is_disabled());
@@ -1319,7 +1318,7 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_schedules_recovery()
     let tcpc = Arc::clone(&h.tcpc);
     h.run(async move { tcpc.set_enabled(true, None).await }).unwrap();
     h.cc_alert(SRC_CC1, None).unwrap();
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     h.cc_alert(OPEN, None).unwrap();
     assert!(h.tcpc.is_disabled());
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "self_disable_recovery");
@@ -1329,7 +1328,7 @@ fn test_recover_from_reset_while_disabled_with_stuck_source_schedules_recovery()
     assert!(h.tcpc.is_disabled());
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "self_disable_recovery");
 
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
     h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
     assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(!h.tcpc.is_disabled());
@@ -1394,7 +1393,7 @@ fn test_error_recovery_inspect_timer_and_role_write_failures() {
     // then recover via `vbus_alert`.
     h.tcpc.set_vsafe0v(false);
     h.cc_alert(SRC_CC1, None).unwrap();
-    h.tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.role_write = Fault::Always;
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
 
     assert_eq!(h.tcpc.typec_state(), TypecState::ErrorRecovery);
@@ -1408,13 +1407,13 @@ fn test_error_recovery_inspect_timer_and_role_write_failures() {
     assert!(h.tcpc.is_detection_pending());
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.enable_failure_count, 1);
 
-    h.tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.role_write = Fault::Ok;
     h.tcpc.set_cc(OPEN);
     h.tcpc.set_vsafe0v(true);
     h.vbus_alert(None).unwrap();
     assert!(h.tcpc.is_role_control_synced());
     assert!(!h.tcpc.is_detection_pending());
-    assert!(h.tcpc.toggling.load(Ordering::SeqCst));
+    assert!(h.tcpc.hw().toggling);
 
     // Case 2: `FORCE_OPEN` succeeds on entry, only exit `DRP_RD` fails: `on_unattached()` runs on
     // `Unattached.SNK` entry, `FORCE_OPEN` stays in hardware, and a VBUS alert restores `DRP_RD`.
@@ -1425,24 +1424,24 @@ fn test_error_recovery_inspect_timer_and_role_write_failures() {
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
     assert!(h.tcpc.is_role_control_synced());
 
-    let unattached_before = h.tcpc.unattached_count.load(Ordering::SeqCst);
-    h.tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    let unattached_before = h.tcpc.hw().unattached_count;
+    h.tcpc.hw().faults.role_write = Fault::Always;
     h.advance_to_expiry(T_ERROR_RECOVERY);
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::FORCE_OPEN));
     assert!(h.tcpc.is_role_control_synced());
     assert!(h.tcpc.is_detection_pending());
-    assert_eq!(h.tcpc.unattached_count.load(Ordering::SeqCst), unattached_before + 1);
+    assert_eq!(h.tcpc.hw().unattached_count, unattached_before + 1);
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.enable_failure_count, 2);
 
-    h.tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.role_write = Fault::Ok;
     h.tcpc.set_cc(OPEN);
     h.tcpc.set_vsafe0v(true);
     h.vbus_alert(None).unwrap();
     assert_eq!(h.tcpc.role_control(), Some(RoleControl::DRP_RD));
     assert!(!h.tcpc.is_detection_pending());
-    assert!(h.tcpc.toggling.load(Ordering::SeqCst));
-    assert_eq!(h.tcpc.unattached_count.load(Ordering::SeqCst), unattached_before + 1);
+    assert!(h.tcpc.hw().toggling);
+    assert_eq!(h.tcpc.hw().unattached_count, unattached_before + 1);
 
     // Case 3: `recover_from_source_qualify_error` hitting a `ROLE_CONTROL` write failure while
     // switching back from `Unattached.SRC` (`DRP_RP`) to `Unattached.SNK` (`DRP_RD`).
@@ -1457,15 +1456,15 @@ fn test_error_recovery_inspect_timer_and_role_write_failures() {
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     h.tcpc.set_vsafe0v(true);
-    h.tcpc.set_cc_err_once("transient CC read failure at qualify");
-    h.tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.cc_read = Fault::Once;
+    h.tcpc.hw().faults.role_write = Fault::Always;
     h.advance_to_expiry(DISCHARGE_TIMEOUT);
 
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
     assert!(h.tcpc.is_detection_pending());
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.enable_failure_count, 3);
 
-    h.tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.role_write = Fault::Ok;
     h.tcpc.set_cc(OPEN);
     h.vbus_alert(None).unwrap();
     assert!(!h.tcpc.is_detection_pending());
@@ -1642,7 +1641,7 @@ fn test_self_disable_to_detection_retry_handoff_resets_budget_and_releases_lease
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
 
     // Attempt 1 fails to cut VBUS, advancing `SelfDisable` to attempt 2 while holding `lease`.
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     let (lease, peer) = zx::EventPair::create();
     h.cc_alert(OPEN, Some(lease)).unwrap();
     assert!(h.tcpc.is_disabled());
@@ -1657,8 +1656,8 @@ fn test_self_disable_to_detection_retry_handoff_resets_budget_and_releases_lease
     // Attempt 2 cuts VBUS and writes `ROLE_CONTROL`, but `Look4Connection` fails: the port exits
     // `Disabled`, releases the `SelfDisable` wake lease, and arms `Detection` at attempt 1's
     // `DET_INITIAL_DELAY` (not a carried-over attempt 3 delay).
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
-    h.tcpc.fail_look_for_connection.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
+    h.tcpc.hw().faults.look_for_connection = Fault::Always;
     h.advance_to_expiry(RECOVERY_MID_DELAY);
     assert!(!h.tcpc.is_disabled());
     assert!(h.tcpc.is_detection_pending());
@@ -1666,7 +1665,7 @@ fn test_self_disable_to_detection_retry_handoff_resets_budget_and_releases_lease
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "detection_retry");
 
     // Advancing `DET_INITIAL_DELAY` fires attempt 1 of `Detection`, clearing detection pending.
-    h.tcpc.fail_look_for_connection.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.look_for_connection = Fault::Ok;
     h.advance_to_expiry(DET_INITIAL_DELAY);
     assert!(!h.tcpc.is_detection_pending());
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "none");
@@ -1694,7 +1693,7 @@ fn test_self_disable_recovery_pauses_during_enable_hold() {
 
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    h.tcpc.fail_source_disable.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Always;
     let (lease, peer) = zx::EventPair::create();
     h.cc_alert(OPEN, Some(lease)).unwrap();
     assert!(h.tcpc.is_disabled());
@@ -1703,8 +1702,8 @@ fn test_self_disable_recovery_pauses_during_enable_hold() {
 
     // Attempt 1 cuts VBUS while `tErrorRecovery` still remains, parking in `EnableHold`
     // (`"error_recovery"`) with `SelfDisable` backoff disarmed and `lease` retained.
-    h.tcpc.fail_source_disable.store(false, Ordering::SeqCst);
-    h.tcpc.fail_role_write.store(true, Ordering::SeqCst);
+    h.tcpc.hw().faults.source_disable = Fault::Ok;
+    h.tcpc.hw().faults.role_write = Fault::Always;
     h.advance_to_expiry(RECOVERY_INITIAL_DELAY);
     assert!(h.tcpc.is_disabled());
     assert!(!h.tcpc.is_vbus_source_enabled());
@@ -1719,7 +1718,7 @@ fn test_self_disable_recovery_pauses_during_enable_hold() {
     assert_eq!(h.tcpc.port.state.lock().pending_timer(), "self_disable_recovery");
     assert!(!is_lease_closed(&peer));
 
-    h.tcpc.fail_role_write.store(false, Ordering::SeqCst);
+    h.tcpc.hw().faults.role_write = Fault::Ok;
     h.advance_to_expiry(RECOVERY_MID_DELAY);
     assert!(!h.tcpc.is_disabled());
     assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
