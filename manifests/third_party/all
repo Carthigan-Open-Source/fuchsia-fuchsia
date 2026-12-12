@@ -191,7 +191,7 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="0a49ef0a00baa3ab520ddc452f0e3b1e099c5589"/>
     <project name="third_party/github.com/ARM-software/HWCPipe"
-             path="third_party/github.com/ARM-software/HWCPipe"
+             path="third_party/github.com/ARM-software/HWCPipe/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe"
              revision="94b0784edae07fc80d03567bb2c5addde397e184"/>
     <project name="external/github.com/g-truc/glm"
