@@ -127,8 +127,11 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
     instead.)
   - **Rust:** Load `rustc_*()` from `//build/bazel/rules/rust/...`, never
     `rust_*` from `@rules_rust//`.
-  - **Go and Python:** Fuchsia has no custom wrappers; load directly from
-    `@io_bazel_rules_go//go...` and `@rules_python//python...`.
+  - **Host tests:** Load `host_go_test()`, `host_py_test()`, and `host_test()`
+    from `//build/bazel/rules/host_tests/...`, never `go_test()`, `py_test()`,
+    or `sh_test()`.
+  - **Non-test Go and Python rules:** Fuchsia has no custom wrappers; load
+    directly from `@io_bazel_rules_go//go...` and `@rules_python//python...`.
 - **Python Pyrefly checks (`no-pyrefly` policy):** `pyrefly_aspect`
   (`//build/bazel/aspects/pyrefly.bzl`) automatically type-checks first-party
   Bazel Python targets against `//:pyproject.toml`. Declare direct Python

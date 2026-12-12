@@ -549,8 +549,8 @@ _bazel_disallowed_workspace_root_package_labels = _make_bazel_lint_check(
     applies_to_globs = _ALL_BAZEL_FILES,
 )
 
-# Reports an error when upstream C/C++ or Rust rules are loaded or called
-# instead of their Fuchsia-specific wrapper macros.
+# Reports an error when upstream rules are loaded or called instead of their
+# Fuchsia-specific wrapper macros.
 _bazel_fuchsia_wrappers = _make_bazel_lint_check(
     "bazel_fuchsia_wrappers",
     applies_to_globs = _BUILD_AND_BZL_FILES,

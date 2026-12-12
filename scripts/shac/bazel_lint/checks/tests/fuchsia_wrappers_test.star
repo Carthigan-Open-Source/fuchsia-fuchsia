@@ -46,6 +46,77 @@ def _call_msg(rule_name, wrapper, wrapper_module, alt_wrapper = None, alt_module
         )
     )
 
+def test_disallowed_host_test_wrappers():
+    res = _run_fuchsia_wrappers_test({
+        "src/BUILD.bazel": (
+            'load("@io_bazel_rules_go//go:def.bzl", "go_test")\n' +
+            'load("@rules_go//go:def.bzl", "go_test")\n' +
+            'load("@rules_python//python:defs.bzl", "py_test")\n' +
+            'load("@rules_shell//shell:sh_test.bzl", "sh_test")\n' +
+            'go_test(name = "unwrapped_go_test")\n' +
+            'py_test(name = "unwrapped_py_test")\n' +
+            'sh_test(name = "unwrapped_sh_test")\n'
+        ),
+    })
+    asserts.eq(res.findings, (
+        testing.finding(
+            level = "error",
+            message = _load_msg("go_test", "@io_bazel_rules_go//go:def.bzl", "host_go_test", "//build/bazel/rules/host_tests:host_go_test.bzl"),
+            filepath = "src/BUILD.bazel",
+            line = 1,
+            col = 40,
+            end_col = 49,
+        ),
+        testing.finding(
+            level = "error",
+            message = _load_msg("go_test", "@rules_go//go:def.bzl", "host_go_test", "//build/bazel/rules/host_tests:host_go_test.bzl"),
+            filepath = "src/BUILD.bazel",
+            line = 2,
+            col = 31,
+            end_col = 40,
+        ),
+        testing.finding(
+            level = "error",
+            message = _load_msg("py_test", "@rules_python//python:defs.bzl", "host_py_test", "//build/bazel/rules/host_tests:host_py_test.bzl"),
+            filepath = "src/BUILD.bazel",
+            line = 3,
+            col = 40,
+            end_col = 49,
+        ),
+        testing.finding(
+            level = "error",
+            message = _load_msg("sh_test", "@rules_shell//shell:sh_test.bzl", "host_test", "//build/bazel/rules/host_tests:host_test.bzl"),
+            filepath = "src/BUILD.bazel",
+            line = 4,
+            col = 41,
+            end_col = 50,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("go_test", "host_go_test", "//build/bazel/rules/host_tests:host_go_test.bzl"),
+            filepath = "src/BUILD.bazel",
+            line = 5,
+            col = 1,
+            end_col = 36,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("py_test", "host_py_test", "//build/bazel/rules/host_tests:host_py_test.bzl"),
+            filepath = "src/BUILD.bazel",
+            line = 6,
+            col = 1,
+            end_col = 36,
+        ),
+        testing.finding(
+            level = "error",
+            message = _call_msg("sh_test", "host_test", "//build/bazel/rules/host_tests:host_test.bzl"),
+            filepath = "src/BUILD.bazel",
+            line = 7,
+            col = 1,
+            end_col = 36,
+        ),
+    ))
+
 def test_disallowed_cc_wrappers():
     res = _run_fuchsia_wrappers_test({
         "src/BUILD.bazel": (
@@ -938,6 +1009,10 @@ cc_library(
 def test_policy_exempt_directories():
     res = _run_fuchsia_wrappers_test({
         "build/bazel/rules/cc/fx_cc_library.bzl": _VIOLATION_CALL,
+        "build/bazel/rules/host_tests/host_go_test.bzl": (
+            'load("@io_bazel_rules_go//go:def.bzl", "go_test")\n' +
+            "def host_go_test(name):\n    go_test(name = name)\n"
+        ),
         "build/bazel/rules/rust/rustc_library.bzl": _VIOLATION_CALL,
         "build/bazel/update-rustc-third-party/cargo_gnaw.BUILD.bazel": (
             'load("@rules_rust//rust:defs.bzl", "rust_binary")\n' +

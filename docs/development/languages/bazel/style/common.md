@@ -271,8 +271,12 @@ Specifically, there are wrappers for the following languages:
 * Rust: Use `rustc_...()` from `//build/bazel/rules/rust/...` rather than
   `rust_...` from `@rules_rust//`.
 
-Fuchsia does not have wrappers for the following languages. Load from the
-following paths for consistency:
+* Host tests: Use `host_go_test()`, `host_py_test()`, and `host_test()` from
+  `//build/bazel/rules/host_tests/...` rather than `go_test()`, `py_test()`,
+  or `sh_test()`.
+
+Fuchsia does not have wrappers for non-test rules in the following languages.
+Load from the following paths for consistency:
 
 * Go: `@io_bazel_rules_go//go...`
 

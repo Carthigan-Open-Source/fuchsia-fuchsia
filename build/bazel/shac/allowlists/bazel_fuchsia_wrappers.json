@@ -23,6 +23,13 @@
             ]
         },
         {
+            "path": "build/bazel/examples/hello_python/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "test"
+            ]
+        },
+        {
             "path": "build/bazel/examples/hello_world/BUILD.bazel",
             "bug": "https://fxbug.dev/590197976",
             "targets": [
@@ -764,6 +771,41 @@
             ]
         },
         {
+            "path": "src/sys/pkg/tests/system-tests/reboot_test/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "system_tests_reboot"
+            ]
+        },
+        {
+            "path": "src/sys/pkg/tests/system-tests/recovery_test/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "system_tests_recovery"
+            ]
+        },
+        {
+            "path": "src/sys/pkg/tests/system-tests/upgrade_test/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "system_tests_upgrade"
+            ]
+        },
+        {
+            "path": "src/testing/host-target-testing/omaha_tool/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "host-target-testing-omaha_tool-test"
+            ]
+        },
+        {
+            "path": "src/testing/host-target-testing/packages/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "host-target-testing-packages-test"
+            ]
+        },
+        {
             "path": "src/ui/input/lib/input-report-reader/BUILD.bazel",
             "bug": "https://fxbug.dev/590197976",
             "targets": [
@@ -876,6 +918,13 @@
             "bug": "https://fxbug.dev/590197976",
             "targets": [
                 "zstd"
+            ]
+        },
+        {
+            "path": "tools/build/BUILD.bazel",
+            "bug": "https://fxbug.dev/590197976",
+            "targets": [
+                "build_tests"
             ]
         },
         {
