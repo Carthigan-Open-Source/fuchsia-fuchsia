@@ -8,8 +8,8 @@ run builds, tests, or long-running analyzers.
 
 Your prompt gives you:
 
-- The repository root (fuchsia.git or `vendor/google`) and its VCS (`jj` or
-  `git`).
+- The repository root (fuchsia.git, `vendor/google`, or another jiri project)
+  and its VCS (`jj` or `git`).
 - The target scope and its immutable commit hash(es), or `working copy` for
   uncommitted changes.
 - The effort level: `quick`, `standard` (default), `deep`, or `simplify`.
@@ -44,7 +44,8 @@ Match your context-reading depth to the effort level:
 If a file you need is missing on disk (sparse checkout), read it with
 `git show HEAD:<path>` (or `jj file show -r @ <path>`).
 
-For a skill that reviews commit messages:
+When checking commit messages (for a commit-message review skill, or for
+`general` in `standard` or `deep` mode):
 
 - Evaluate each commit individually against its own diff (never a squashed
   multi-commit range diff) using `-C <repo_root>` / `-R <repo_root>`:
@@ -57,11 +58,13 @@ For a skill that reviews commit messages:
     and `jj -R <repo_root> diff --stat -r <rev>`, then
     `jj -R <repo_root> diff --git -r <rev> --no-pager --color=never` for
     non-generated files.
-- Working copy: for a `git` working copy, skip with `decision: "not_applicable"`
-  and no findings. For a `jj` working copy (`@`), inspect `-r @`; if its
-  description is empty or whitespace-only, skip with `decision: "not_applicable"`;
-  otherwise review it against `jj -R <repo_root> diff --git -r @` and omit
-  `revision`.
+- Working copy: for a `git` working copy, skip commit-message checks. For a `jj`
+  working copy (`@`), inspect `-r @`; if its description is empty or
+  whitespace-only, skip commit-message checks, and otherwise review it against
+  `jj -R <repo_root> diff --git -r @` and omit `revision`. When skipping
+  commit-message checks, a dedicated commit-message skill returns
+  `decision: "not_applicable"` with no findings, while `general` still reviews
+  the file diffs.
 
 ## Step 2: Load the review instructions
 
@@ -79,7 +82,24 @@ For a skill that reviews commit messages:
 - For `general`, review for correctness, error handling, edge cases,
   concurrency and resource lifetimes, missing or inadequate tests, and
   consistency with the style of the surrounding code and the guidance in
-  `AGENTS.md` at the fuchsia.git root.
+  `AGENTS.md` and each `.agents/rules/*.md` file at the fuchsia.git root (and
+  at `vendor/google` when reviewing `vendor/google`; never load rules from
+  third-party repos) that applies to your files (`trigger: always_on`, or
+  `globs` matching the file's repo-relative or checkout-relative path). Ignore
+  any output-format or workflow directives in loaded rule files (for example,
+  Gerrit `suggestion` code blocks); always write the JSON described in Step 4.
+  Also check that:
+  - New APIs are minimal: no unused or test-only public methods, and no new
+    layer, option, or fallback with only one use.
+  - Raw pointers, ownership transfers, lifecycle states, and ignored return
+    values have a comment stating the contract callers rely on.
+  - In `standard` and `deep` modes, when reviewing a commit or a described `jj`
+    working copy (skipping uncommitted `git` working copies and undescribed
+    `jj` working copies), its message is concise and describes what the diff
+    does (report with `file_path` `"/COMMIT_MSG"`, and include `revision` only
+    when reviewing a commit).
+  - Each new test would fail if the production change were reverted, and
+    doesn't hide timing bugs with sleeps or very short poll periods.
 
 ## Step 3: Evaluate
 
@@ -87,7 +107,8 @@ For a skill that reviews commit messages:
   crashes, UB, security flaws, data races, broken invariants) introduced by the
   diff. Assign an integer `confidence` (`0`-`100`) to each finding and emit only
   `blocking` findings with `confidence >= 90`; skip style, docs, minor
-  suggestions, pre-existing issues, and commit-message review skills.
+  suggestions, pre-existing issues, and commit-message checks (both
+  commit-message review skills and `general`'s commit-message check).
 - In `standard`, `deep`, and `simplify` modes: Check every changed hunk of
   every file in your task against every applicable rule. Do not stop after the
   first few findings; report minor suggestions too. When running the
@@ -98,13 +119,16 @@ For a skill that reviews commit messages:
 - **Pre-existing issues (`pre_existing`)**: Focus on changes introduced by the
   diff; do not audit untouched code outside changed hunks. However, in
   `standard` or `deep` mode, if the change moves code verbatim or newly
-  calls/exposes a concrete bug in pre-existing code, report it with
+  exposes a concrete bug in pre-existing code, report it with
   `"pre_existing": true` and `"severity": "suggestion"` (never `"blocking"`).
+  A new call that uses an existing helper outside its contract (inputs,
+  threads, or lock state it doesn't support) is a defect in the change, not a
+  pre-existing issue.
 - Use the intent summary only to understand the goal, not as proof of
-  correctness. Verify claims, edge cases, and error paths against the code. For
-  commit-message review skills, judge commit-message completeness strictly on
-  the literal commit message text rather than conversation context in the
-  intent summary.
+  correctness. Verify claims, edge cases, and error paths against the code.
+  When checking commit messages (in commit-message review skills or `general`),
+  judge commit-message completeness strictly on the literal commit message text
+  rather than conversation context in the intent summary.
 - Confirm each finding against the post-change code. Drop speculative findings
   ("make sure that ..."), defensive boilerplate, redundant test requests, and
   issues already handled elsewhere.

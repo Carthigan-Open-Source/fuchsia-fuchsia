@@ -11,8 +11,8 @@ long-running analyzers.
 
 Your prompt gives you:
 
-- The repository root (fuchsia.git or `vendor/google`) and its VCS (`jj` or
-  `git`).
+- The repository root (fuchsia.git, `vendor/google`, or another jiri project)
+  and its VCS (`jj` or `git`).
 - The target scope and its immutable commit hash(es), or `working copy` for
   uncommitted changes.
 - The effort level: `standard` (default), `deep`, or `simplify`.
@@ -56,24 +56,32 @@ codebase and diff:
 1.  **Guaranteed by invariants or callers**: Is the failure condition prevented
     by upstream validation, type invariants, assertions, or caller guards (for
     example, a private helper whose callers already guarantee non-empty input)?
+    Rely on caller guards only for private or file-local helpers whose callers
+    are all in the checkout; current callers don't make a public or
+    cross-component API safe.
 1.  **Pre-existing or moved code**: Check the pre-change code to see whether the
     flagged issue predates this change:
     - **Unrelated pre-existing code or pre-existing style/nitpicks** (untouched
       lines outside the diff's blast radius, or stylistic/refactoring nits in
       verbatim-moved code): **reject** (`confidence` 0-50).
     - **Concrete pre-existing bug (`>= 80` confidence) moved or newly exposed by
-      this change** (for example, a real bug inside verbatim-moved code or an
-      existing helper newly called on a wider input path): **accept** with
-      `"pre_existing": true` and `"adjusted_severity": "suggestion"` so the
-      author gets a `[Pre-existing]` heads-up without blocking approval.
+      this change** (for example, a real bug inside verbatim-moved code):
+      **accept** with `"pre_existing": true` and `"adjusted_severity":
+      "suggestion"` so the author gets a `[Pre-existing]` heads-up without
+      blocking approval.
+    - **Existing helper newly called outside its contract** (the change adds a
+      call with inputs, threads, or lock state the helper doesn't support): the
+      defect is the new call, so judge it like any other finding with
+      `"pre_existing": false`.
 1.  **Already handled**: Is the edge case handled in an enclosing scope, error
     path, or automated formatter (`fx format-code` / `clang-format` /
     `rustfmt`)?
 1.  **Speculative or low-signal nitpick**: Is the comment speculative ("make
     sure...", "if a future caller..."), asking for defensive boilerplate or
     redundant tests on unreachable or already-tested paths, pure formatting
-    trivia, or personal preference not backed by `AGENTS.md` or the cited skill
-    rule?
+    trivia, or personal preference not backed by `AGENTS.md`, an applicable
+    `.agents/rules/*.md` file at the fuchsia.git root (or `vendor/google` when
+    reviewing `vendor/google`), or the cited skill rule?
 1.  **Unreachable peer behavior**: Does the failure only happen if an external
     peer (firmware, hardware, a remote component or service) behaves a certain
     way, such as sending an unexpected message, repeating a handshake,

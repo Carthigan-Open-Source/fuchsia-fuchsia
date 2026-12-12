@@ -78,9 +78,26 @@ _COMMIT_MSG_LABELS = frozenset({"COMMIT_MSG", "vendor/google/COMMIT_MSG"})
 _SHORT_REVISION_LEN = 12
 
 
-def _commit_msg_label(path):
+def _commit_msg_label(path, workspace_root=""):
     normalized = re.sub(r"/+", "/", path).lstrip("/")
-    return normalized if normalized in _COMMIT_MSG_LABELS else None
+    if normalized in _COMMIT_MSG_LABELS:
+        return normalized
+    if not workspace_root or not os.path.isdir(workspace_root):
+        return None
+    parts = normalized.split("/")
+    if (
+        len(parts) < 2
+        or parts[-1] != "COMMIT_MSG"
+        or any(part in (".", "..") for part in parts)
+    ):
+        return None
+    repo_dir = os.path.join(workspace_root, *parts[:-1])
+    if any(
+        os.path.exists(os.path.join(repo_dir, marker))
+        for marker in (".git", ".jj")
+    ) and not os.path.exists(os.path.join(repo_dir, "COMMIT_MSG")):
+        return normalized
+    return None
 
 
 class ReportError(ValueError):
@@ -326,11 +343,11 @@ def _initial_suffix_index(parts, workspace_root):
     return len(parts) - 2
 
 
-def _collect_distinct_part_tuples(report):
+def _collect_distinct_part_tuples(report, workspace_root=""):
     seen = {}
     for finding in report.get("findings") or ():
         path = finding.get("file_path")
-        if path is not None and _commit_msg_label(path) is None:
+        if path is not None and _commit_msg_label(path, workspace_root) is None:
             parts = tuple(p for p in path.split("/") if p)
             if parts:
                 seen[parts] = None
@@ -339,7 +356,7 @@ def _collect_distinct_part_tuples(report):
             raw := entry.get("file_path"), str
         ):
             cleaned = " ".join(raw.split())
-            if _commit_msg_label(cleaned) is not None:
+            if _commit_msg_label(cleaned, workspace_root) is not None:
                 continue
             parts = tuple(p for p in cleaned.split("/") if p)
             if parts:
@@ -350,7 +367,7 @@ def _collect_distinct_part_tuples(report):
 def _build_short_paths(report, workspace_root):
     indices = {
         parts: _initial_suffix_index(parts, workspace_root)
-        for parts in _collect_distinct_part_tuples(report)
+        for parts in _collect_distinct_part_tuples(report, workspace_root)
     }
     while True:
         by_suffix = {}
@@ -383,7 +400,7 @@ def _format_location_label(base_label, finding):
 
 def _short_location_link(finding, workspace_root, short_paths):
     path = finding["file_path"]
-    if (commit_label := _commit_msg_label(path)) is not None:
+    if (commit_label := _commit_msg_label(path, workspace_root)) is not None:
         label, _ = _format_location_label(commit_label, finding)
         revision = finding.get("revision")
         if revision is not None:
@@ -600,7 +617,8 @@ def render(payload, workspace_root="", min_confidence=None, effort=None):
         key=lambda f: (
             0 if f["severity"] == "blocking" else 1,
             (
-                _commit_msg_label(f["file_path"]) or f["file_path"]
+                _commit_msg_label(f["file_path"], workspace_root)
+                or f["file_path"]
                 if f.get("file_path") is not None
                 else ""
             ),

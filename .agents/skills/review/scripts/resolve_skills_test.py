@@ -1244,6 +1244,78 @@ configs: {
             self.assertEqual(envelope["retained_files"], ["Cargo.lock"])
             self.assertEqual(envelope["skipped_files"], [])
 
+    def test_main_nested_jiri_project_envelope(self):
+        nested_config = r"""
+configs: {
+  id: "fuchsia-only"
+  skills: "fuchsia-only"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: ".*\\.rs"
+  }
+}
+configs: {
+  id: "vendor-only"
+  skills: "vendor-only"
+  include_filters: {
+    project: "vendor/google"
+    path_regex: ".*\\.rs"
+  }
+}
+configs: {
+  id: "shared"
+  skills: "shared-rust"
+  include_filters: {
+    path_regex: ".*\\.rs"
+  }
+}
+"""
+        with tempfile.TemporaryDirectory() as root:
+            config_path = os.path.join(root, resolve_skills.CONFIG)
+            os.makedirs(os.path.dirname(config_path), exist_ok=True)
+            with open(config_path, "w", encoding="utf-8") as f:
+                f.write(nested_config)
+            for skill in ("fuchsia-only", "vendor-only", "shared-rust"):
+                skill_path = os.path.join(
+                    root, ".agents", "skills", skill, "SKILL.md"
+                )
+                os.makedirs(os.path.dirname(skill_path), exist_ok=True)
+                with open(skill_path, "w", encoding="utf-8") as f:
+                    f.write("---\nname: " + skill + "\n---\n")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(
+                io.StringIO()
+            ):
+                resolve_skills.main(
+                    [
+                        f"--repo_root={root}",
+                        "--files=src/foo.rs,src/bar.cc,Cargo.lock",
+                        "--project=third_party/example",
+                        "--output_format=envelope",
+                    ]
+                )
+            envelope = json.loads(out.getvalue())
+            self.assertEqual(
+                envelope["retained_files"], ["src/foo.rs", "src/bar.cc"]
+            )
+            self.assertEqual(envelope["skipped_files"], ["Cargo.lock"])
+            self.assertEqual(
+                [
+                    {
+                        "skill_path": os.path.relpath(t["skill_path"], root),
+                        "files": t["files"],
+                    }
+                    for t in envelope["tasks"]
+                ],
+                [
+                    {
+                        "skill_path": ".agents/skills/shared-rust/SKILL.md",
+                        "files": ["src/foo.rs"],
+                    }
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
