@@ -2872,11 +2872,11 @@ group("xml-1.4.0") {
 }
 
 group("zerocopy") {
-  public_deps = [ ":zerocopy-v0_8_64" ]
+  public_deps = [ ":zerocopy-v0_8_65" ]
 }
 
-group("zerocopy-0.8.64") {
-  public_deps = [ ":zerocopy-v0_8_64" ]
+group("zerocopy-0.8.65") {
+  public_deps = [ ":zerocopy-v0_8_65" ]
 }
 
 if (current_os == "fuchsia") {
@@ -3187,7 +3187,7 @@ rustc_library("ahash-v0_8_13") {
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":getrandom-v0_4_3" ]
   deps += [ ":serde-v1_0_229" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_65" ]
   if (!(false && false)) {
     deps += [ ":once_cell-v1_21_4" ]
   }
@@ -9736,7 +9736,7 @@ rustc_library("fuse3-v0_10_0") {
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":tracing-v0_1_44" ]
   deps += [ ":which-v8_0_6" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_65" ]
 
   rustenv = []
 
@@ -10721,7 +10721,7 @@ rustc_library("half-v2_7_1") {
 
   deps = []
   deps += [ ":cfg-if-v1_0_5" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_65" ]
   if (false) {
     deps += [ ":crunchy-v0_2_4" ]
   }
@@ -13262,7 +13262,7 @@ rustc_library("magma-gpu-v0_1_90") {
   deps += [ ":remain-v0_2_16($host_toolchain)" ]
   deps += [ ":rustix-v1_1_6" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_65" ]
   if (false || current_os == "linux") {
     deps += [ ":rustix-v1_1_6" ]
   }
@@ -16591,7 +16591,7 @@ rustc_library("ppv-lite86-v0_2_21") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_65" ]
 
   rustenv = []
 
@@ -19480,7 +19480,7 @@ rustc_library("rutabaga_gfx-v0_1_90") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":thiserror-v1_0_69" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_65" ]
 
   rustenv = []
 
@@ -19873,7 +19873,7 @@ rustc_library("sapphire-gatt-v0_1_0") {
   deps += [ ":sapphire-sync-v0_1_0" ]
   deps += [ ":futures-v0_3_34" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_65" ]
 
   rustenv = []
 
@@ -19906,7 +19906,7 @@ rustc_test("sapphire-gatt-v0_1_0.test") {
   deps += [ ":futures-v0_3_34" ]
   deps += [ ":proptest-v1_12_0" ]
   deps += [ ":thiserror-v2_0_21" ]
-  deps += [ ":zerocopy-v0_8_64" ]
+  deps += [ ":zerocopy-v0_8_65" ]
 
   rustenv = []
 
@@ -26136,19 +26136,19 @@ rustc_macro("yoke-derive-v0_8_4") {
   applicable_licenses = [ ":yoke-derive-v0_8_4.license" ]
 }
 
-license("zerocopy-v0_8_64.license") {
+license("zerocopy-v0_8_65.license") {
   public_package_name = "zerocopy"
   license_files = [
-    "//third_party/rust_crates/vendor/zerocopy-0.8.64/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/zerocopy-0.8.64/LICENSE-BSD",
-    "//third_party/rust_crates/vendor/zerocopy-0.8.64/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/zerocopy-0.8.65/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/zerocopy-0.8.65/LICENSE-BSD",
+    "//third_party/rust_crates/vendor/zerocopy-0.8.65/LICENSE-MIT",
   ]
 }
 
-rustc_library("zerocopy-v0_8_64") {
+rustc_library("zerocopy-v0_8_65") {
   crate_name = "zerocopy"
-  source_root = "//third_party/rust_crates/vendor/zerocopy-0.8.64/src/lib.rs"
-  output_name = "zerocopy-5b2b33714dc4e832"
+  source_root = "//third_party/rust_crates/vendor/zerocopy-0.8.65/src/lib.rs"
+  output_name = "zerocopy-3bde35295aaa2ddd"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -26159,17 +26159,17 @@ rustc_library("zerocopy-v0_8_64") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":zerocopy-derive-v0_8_64($host_toolchain)" ]
+  deps += [ ":zerocopy-derive-v0_8_65($host_toolchain)" ]
   if (true) {
-    deps += [ ":zerocopy-derive-v0_8_64($host_toolchain)" ]
+    deps += [ ":zerocopy-derive-v0_8_65($host_toolchain)" ]
   }
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=5b2b33714dc4e832",
-    "-Cextra-filename=-5b2b33714dc4e832",
+    "-Cmetadata=3bde35295aaa2ddd",
+    "-Cextra-filename=-3bde35295aaa2ddd",
     "--cfg=feature=\"derive\"",
     "--cfg=feature=\"zerocopy-derive\"",
     "--cfg=zerocopy_inline_always",
@@ -26184,23 +26184,23 @@ rustc_library("zerocopy-v0_8_64") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zerocopy-v0_8_64.license" ]
+  applicable_licenses = [ ":zerocopy-v0_8_65.license" ]
 }
 
-license("zerocopy-derive-v0_8_64.license") {
+license("zerocopy-derive-v0_8_65.license") {
   public_package_name = "zerocopy_derive"
   license_files = [
-    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.64/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.64/LICENSE-BSD",
-    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.64/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.65/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.65/LICENSE-BSD",
+    "//third_party/rust_crates/vendor/zerocopy-derive-0.8.65/LICENSE-MIT",
   ]
 }
 
-rustc_macro("zerocopy-derive-v0_8_64") {
+rustc_macro("zerocopy-derive-v0_8_65") {
   crate_name = "zerocopy_derive"
   source_root =
-      "//third_party/rust_crates/vendor/zerocopy-derive-0.8.64/src/lib.rs"
-  output_name = "zerocopy_derive-47947ba86f290d94"
+      "//third_party/rust_crates/vendor/zerocopy-derive-0.8.65/src/lib.rs"
+  output_name = "zerocopy_derive-6a17555ce803a3c0"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -26215,14 +26215,14 @@ rustc_macro("zerocopy-derive-v0_8_64") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=47947ba86f290d94",
-    "-Cextra-filename=-47947ba86f290d94",
+    "-Cmetadata=6a17555ce803a3c0",
+    "-Cextra-filename=-6a17555ce803a3c0",
     "--cfg=zerocopy_derive_union_into_bytes",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zerocopy-derive-v0_8_64.license" ]
+  applicable_licenses = [ ":zerocopy-derive-v0_8_65.license" ]
 }
 
 license("zerofrom-v0_1_8.license") {

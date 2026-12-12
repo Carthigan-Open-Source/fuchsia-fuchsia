@@ -78,6 +78,6 @@ rust_library(
         "//third_party/rust_crates/vendor/log-0.4.35:log",
         "//third_party/rust_crates/vendor/rustix-1.1.6:rustix",
         "//third_party/rust_crates/vendor/thiserror-2.0.21:thiserror",
-        "//third_party/rust_crates/vendor/zerocopy-0.8.64:zerocopy",
+        "//third_party/rust_crates/vendor/zerocopy-0.8.65:zerocopy",
     ],
 )
