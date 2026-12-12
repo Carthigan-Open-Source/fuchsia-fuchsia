@@ -109,17 +109,6 @@ zx::result<fuchsia_power_broker::LevelDependency> ClonePowerDependencyOverride(
   }});
 }
 
-zx::result<> RegistrationErrorToResult(fuchsia_power_broker::RegisterDependencyTokenError e) {
-  switch (e) {
-    case fuchsia_power_broker::RegisterDependencyTokenError::kAlreadyInUse:
-      return zx::error(ZX_ERR_ALREADY_EXISTS);
-    case fuchsia_power_broker::RegisterDependencyTokenError::kInternal:
-      return zx::error(ZX_ERR_INTERNAL);
-    default:
-      ZX_PANIC("Unknown register dependency token error");
-  }
-}
-
 template <typename DictionaryType>
 zx::result<std::optional<std::unordered_set<std::string>>> ParseAllowedDevfsClassNames(
     const DictionaryType& program, std::string_view url) {
@@ -2419,19 +2408,9 @@ void Node::StartDriver(
 
         PowerElementStartArgs pe_args;
         // Package up power-related args for sending to the driver host.
-        if (self->pe_handles_.has_value()) {
-          auto element_control_channel =
-              self->pe_handles_->element_control.UnbindMaybeGetEndpoint();
-          ZX_ASSERT_MSG(element_control_channel.is_ok(),
-                        "Failed unbinding element control channel for transfer");
-          pe_args.element_control = std::move(*element_control_channel);
-
-          zx::event token_copy = self->DuplicatePowerToken();
-          ZX_ASSERT_MSG(token_copy.is_valid(),
-                        "Power element token invalid on suspend-enabled platform.");
-          pe_args.power_element_token = std::move(token_copy);
-
-          pe_args.element_runner = std::move(self->pe_handles_->element_runner);
+        if (self->power_element_endpoints_.has_value()) {
+          pe_args = std::move(*self->power_element_endpoints_);
+          self->power_element_endpoints_.reset();
         }
 
         // If we're using the dynamic linker, we don't continue
@@ -2630,19 +2609,6 @@ void Node::StartDriver(
   ZX_ASSERT_MSG(power_element_token_.duplicate(ZX_RIGHT_SAME_RIGHTS, &clone) == ZX_OK,
                 "Event duplication failed while collecting power element dependencies");
 
-  auto [element_control_client, element_control_server] =
-      fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
-  auto [element_runner_client, element_runner_server] =
-      fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
-
-  // Create a shared pointer because we want to create a callbacks below that have access to these
-  // handles and then after these callbacks are created we use one of the handles to make a FIDL
-  // call.
-  std::shared_ptr<PowerElementHandles> handles_ptr =
-      std::make_shared<PowerElementHandles>(fidl::Client<fuchsia_power_broker::ElementControl>(
-                                                std::move(element_control_client), dispatcher_),
-                                            std::move(element_runner_server));
-
   std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override;
   if (cpu_token_override_.has_value()) {
     fuchsia_power_broker::DependencyToken clone_token;
@@ -2679,116 +2645,68 @@ void Node::StartDriver(
   }
 
   fit::callback<void(zx::result<std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>>>)>
-      do_start_driver = [weak_self = weak_from_this(), handles_ptr = handles_ptr,
-                         create_host_and_start_driver_cb =
-                             std::move(create_host_and_start_driver_cb),
-                         url = url_str, clone = std::move(clone), deps = std::move(deps),
-                         element_control_server = std::move(element_control_server),
-                         element_runner_client = std::move(element_runner_client),
-                         cpu_token_override = std::move(cpu_token_override)](
-                            zx::result<
-                                std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>>>
-                                topology_client) mutable {
-        std::shared_ptr<driver_manager::Node> self = weak_self.lock();
-        if (!self) {
-          create_host_and_start_driver_cb(zx::error(ZX_ERR_CANCELED));
-          return;
-        }
+      do_start_driver =
+          [weak_self = weak_from_this(),
+           create_host_and_start_driver_cb = std::move(create_host_and_start_driver_cb),
+           url = url_str, clone = std::move(clone), deps = std::move(deps),
+           cpu_token_override = std::move(cpu_token_override)](
+              zx::result<std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>>>
+                  topology_client) mutable {
+            std::shared_ptr<driver_manager::Node> self = weak_self.lock();
+            if (!self) {
+              create_host_and_start_driver_cb(zx::error(ZX_ERR_CANCELED));
+              return;
+            }
 
-        std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_channel =
-            std::nullopt;
-        if (topology_client.is_ok()) {
-          topology_channel = std::move(topology_client.value());
-        }
+            std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_channel =
+                std::nullopt;
+            if (topology_client.is_ok()) {
+              topology_channel = std::move(topology_client.value());
+            }
 
-        bool create_startup_lease =
-            (*self->node_manager_)->SuspendEnabled() && !self->IsHermeticPowerTest();
-        std::optional<zx::eventpair> startup_lease_peer;
-        if (create_startup_lease) {
-          zx::eventpair startup_lease, lease_peer;
-          zx_status_t status = zx::eventpair::create(0, &startup_lease, &lease_peer);
-          ZX_ASSERT(status == ZX_OK);
-          self->startup_lease_ = std::move(startup_lease);
-          startup_lease_peer = std::move(lease_peer);
-        }
+            bool create_startup_lease =
+                (*self->node_manager_)->SuspendEnabled() && !self->IsHermeticPowerTest();
+            std::optional<zx::eventpair> startup_lease_peer;
+            if (create_startup_lease) {
+              zx::eventpair startup_lease, lease_peer;
+              zx_status_t status = zx::eventpair::create(0, &startup_lease, &lease_peer);
+              ZX_ASSERT(status == ZX_OK);
+              self->startup_lease_ = std::move(startup_lease);
+              startup_lease_peer = std::move(lease_peer);
+            }
 
-        (*self->node_manager_)
-            ->CreatePowerElement(
-                std::move(topology_channel), self->name_, std::move(clone), std::move(deps),
-                std::move(element_control_server), std::move(element_runner_client),
-                self->collection(), std::move(cpu_token_override), std::move(startup_lease_peer),
-                self->IsHermeticPowerTest(),
-                [weak_self = self->weak_from_this(), handles_ptr = handles_ptr,
-                 create_host_and_start_driver_cb = std::move(create_host_and_start_driver_cb),
-                 url = url](zx::result<bool> pe_created) mutable {
-                  std::shared_ptr<driver_manager::Node> self = weak_self.lock();
-                  if (!self) {
-                    create_host_and_start_driver_cb(zx::error(ZX_ERR_CANCELED));
-                    return;
-                  }
+            (*self->node_manager_)
+                ->CreatePowerElement(
+                    std::move(topology_channel), self->name_, std::move(clone), std::move(deps),
+                    self->collection(), std::move(cpu_token_override),
+                    std::move(startup_lease_peer), self->IsHermeticPowerTest(),
+                    [weak_self = self->weak_from_this(),
+                     create_host_and_start_driver_cb = std::move(create_host_and_start_driver_cb),
+                     url =
+                         url](zx::result<std::optional<PowerElementEndpoints>> pe_created) mutable {
+                      std::shared_ptr<driver_manager::Node> self = weak_self.lock();
+                      if (!self) {
+                        create_host_and_start_driver_cb(zx::error(ZX_ERR_CANCELED));
+                        return;
+                      }
 
-                  if (pe_created.is_error()) {
-                    fdf_log::warn("Failed creating power element for driver {}", url);
-                    self->ResetPowerHandles();
-                    create_host_and_start_driver_cb(pe_created.take_error());
-                    return;
-                  }
-                  zx::event copy;
-                  ZX_ASSERT_MSG(
-                      self->power_element_token_.duplicate(ZX_RIGHT_SAME_RIGHTS, &copy) == ZX_OK,
-                      "Power element token duplication failed after element creation.");
+                      if (pe_created.is_error()) {
+                        fdf_log::warn("Failed creating power element for driver {}: {}", url,
+                                      pe_created.status_string());
+                        self->ResetPowerHandles();
+                        create_host_and_start_driver_cb(pe_created.take_error());
+                        return;
+                      }
 
-                  // If this is a suspend-enabled platform, CreatePowerElement returns
-                  // zx::result<true>. If suspend isn't enabled, we get a zx::result<false>, which
-                  // is not an error, but the element channels are not valid, so we shouldn't stash
-                  // them and we shouldn't register a dependency token or lease the power element
-                  // since we didn't create it.
-                  if (pe_created.value()) {
-                    // Now that the power element is created, move the handles for it into the node
-                    self->pe_handles_ = std::move(*handles_ptr);
-
-                    // Register a dependency token on the power element so other elements can depend
-                    // on it. After doing this we'll call the start callback.
-                    self->pe_handles_->element_control
-                        ->RegisterDependencyToken({{
-                            .token = std::move(copy),
-                        }})
-                        .Then([weak_self = self->weak_from_this(),
-                               create_host_and_start_driver_cb =
-                                   std::move(create_host_and_start_driver_cb),
-                               url](fidl::Result<
-                                    fuchsia_power_broker::ElementControl::RegisterDependencyToken>
-                                        call_result) mutable {
-                          std::shared_ptr<driver_manager::Node> self = weak_self.lock();
-                          if (!self) {
-                            create_host_and_start_driver_cb(zx::error(ZX_ERR_CANCELED));
-                            return;
-                          }
-                          if (call_result.is_error()) {
-                            fdf_log::warn(
-                                "Failed creating power dependency token for {}, this may lead to improper ",
-                                std::string(url), "power management behavior.");
-                            self->ResetPowerHandles();
-                            self->power_element_token_.reset();
-                            if (call_result.error_value().is_framework_error()) {
-                              create_host_and_start_driver_cb(
-                                  zx::error(call_result.error_value().framework_error().status()));
-                            } else {
-                              create_host_and_start_driver_cb(RegistrationErrorToResult(
-                                  call_result.error_value().domain_error()));
-                            }
-                            return;
-                          }
-                          self->has_power_element_ = true;
-                          create_host_and_start_driver_cb(zx::ok());
-                        });
-                  } else {
-                    // CreatePowerElement returned zx::ok(false).
-                    self->ResetPowerHandles();
-                    create_host_and_start_driver_cb(zx::ok());
-                  }
-                });
-      };
+                      if (pe_created.value().has_value()) {
+                        self->power_element_endpoints_ = std::move(*pe_created.value());
+                        self->has_power_element_ = true;
+                      } else {
+                        self->ResetPowerHandles();
+                      }
+                      create_host_and_start_driver_cb(zx::ok());
+                    });
+          };
 
   // Skip the directory search if the driver doesn't have a svc dir.
   if (!svc_dir.is_valid()) {

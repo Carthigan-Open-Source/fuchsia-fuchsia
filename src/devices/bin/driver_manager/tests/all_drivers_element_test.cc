@@ -25,6 +25,10 @@ class FakeTopology : public fidl::Server<fuchsia_power_broker::Topology> {
   }
 
   void AddElement(AddElementRequest& request, AddElementCompleter::Sync& completer) override {
+    if (add_element_error_.has_value()) {
+      completer.Reply(fit::error(*add_element_error_));
+      return;
+    }
     if (on_add_element_) {
       on_add_element_(request);
     }
@@ -36,6 +40,7 @@ class FakeTopology : public fidl::Server<fuchsia_power_broker::Topology> {
                              fidl::UnknownMethodCompleter::Sync& completer) override {}
 
   fit::function<void(AddElementRequest&)> on_add_element_;
+  std::optional<fuchsia_power_broker::AddElementError> add_element_error_;
   std::vector<LeaseRequest> lease_requests_;
   std::vector<AddElementRequest> added_elements_;
 };
@@ -44,6 +49,14 @@ class FakeElementControl : public fidl::Server<fuchsia_power_broker::ElementCont
  public:
   void RegisterDependencyToken(RegisterDependencyTokenRequest& request,
                                RegisterDependencyTokenCompleter::Sync& completer) override {
+    if (!auto_reply_register_token_) {
+      register_token_completers_.push_back(completer.ToAsync());
+      return;
+    }
+    if (register_token_error_.has_value()) {
+      completer.Reply(fit::error(*register_token_error_));
+      return;
+    }
     completer.Reply(fit::ok());
   }
 
@@ -135,6 +148,9 @@ class FakeElementControl : public fidl::Server<fuchsia_power_broker::ElementCont
 
   bool auto_reply_add_dependency_ = true;
   bool auto_reply_remove_dependency_ = true;
+  bool auto_reply_register_token_ = true;
+  std::optional<fuchsia_power_broker::RegisterDependencyTokenError> register_token_error_;
+  std::vector<RegisterDependencyTokenCompleter::Async> register_token_completers_;
   std::optional<fuchsia_power_broker::ModifyDependencyError> add_dependency_error_;
   std::optional<fuchsia_power_broker::ModifyDependencyError> remove_dependency_error_;
   std::optional<zx_koid_t> fail_remove_dependency_koid_;
@@ -1137,6 +1153,65 @@ TEST_F(PowerManagerBootupTest, TestTokensArriveAfterBootupComplete) {
   RunLoopUntilIdle();
   EXPECT_TRUE(IsPeerClosed(child_lease_peer));
   EXPECT_TRUE(IsPeerClosed(bootup_lease_peer));
+}
+
+TEST_F(PowerManagerBootupTest, TestCreatePowerElementFailurePaths) {
+  auto create_element = [&](std::string_view name,
+                            std::optional<zx::result<std::optional<PowerElementEndpoints>>>* out) {
+    zx::event token, cpu_override;
+    ASSERT_EQ(zx::event::create(0, &token), ZX_OK);
+    ASSERT_EQ(zx::event::create(0, &cpu_override), ZX_OK);
+    power_manager_->CreatePowerElement(
+        std::nullopt, name, std::move(token), {}, Collection::kBoot, std::move(cpu_override),
+        std::nullopt, /*is_hermetic_power_test=*/false,
+        [out](zx::result<std::optional<PowerElementEndpoints>> res) { *out = std::move(res); });
+  };
+
+  // 1. AddElement failure maps the Power Broker error and returns without endpoints.
+  {
+    fake_topology_.add_element_error_ = fuchsia_power_broker::AddElementError::kInvalid;
+    std::optional<zx::result<std::optional<PowerElementEndpoints>>> res;
+    ASSERT_NO_FATAL_FAILURE(create_element("add_fail", &res));
+    RunLoopUntilIdle();
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->status_value(), ZX_ERR_INVALID_ARGS);
+    fake_topology_.add_element_error_.reset();
+  }
+
+  // 2. RegisterDependencyToken failures map to ZX_ERR_ALREADY_EXISTS / ZX_ERR_INTERNAL.
+  for (const auto& [pb_err, expected] : std::initializer_list<
+           std::pair<fuchsia_power_broker::RegisterDependencyTokenError, zx_status_t>>{
+           {fuchsia_power_broker::RegisterDependencyTokenError::kAlreadyInUse,
+            ZX_ERR_ALREADY_EXISTS},
+           {fuchsia_power_broker::RegisterDependencyTokenError::kInternal, ZX_ERR_INTERNAL},
+       }) {
+    storage_control_.register_token_error_ = pb_err;
+    std::optional<zx::result<std::optional<PowerElementEndpoints>>> res;
+    ASSERT_NO_FATAL_FAILURE(create_element("reg_fail", &res));
+    RunLoopUntilIdle();
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->status_value(), expected);
+  }
+  storage_control_.register_token_error_.reset();
+
+  // 3. Destroying PowerManager while RegisterDependencyToken is in flight cancels cleanly.
+  {
+    storage_control_.auto_reply_register_token_ = false;
+    std::optional<zx::result<std::optional<PowerElementEndpoints>>> res;
+    ASSERT_NO_FATAL_FAILURE(create_element("destroyed_in_flight", &res));
+    RunLoopUntilIdle();
+    ASSERT_EQ(storage_control_.register_token_completers_.size(), 1u);
+    EXPECT_FALSE(res.has_value());
+
+    power_manager_bindings_.CloseAll(ZX_OK);
+    power_manager_.reset();
+    auto completer = std::move(storage_control_.register_token_completers_.front());
+    storage_control_.register_token_completers_.clear();
+    completer.Reply(fit::ok());
+    RunLoopUntilIdle();
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res->status_value(), ZX_ERR_CANCELED);
+  }
 }
 
 TEST_F(AllDriversElementTest, TestStartSuspendSessionAndResume) {

@@ -16,11 +16,12 @@
 #include "src/devices/bin/driver_loader/loader.h"
 
 namespace driver_manager {
-struct PowerElementStartArgs {
+struct PowerElementEndpoints {
   fidl::ClientEnd<fuchsia_power_broker::ElementControl> element_control;
   fidl::ServerEnd<fuchsia_power_broker::ElementRunner> element_runner;
   fuchsia_power_broker::DependencyToken power_element_token;
 };
+using PowerElementStartArgs = PowerElementEndpoints;
 class DriverHost {
  public:
   using StartCallback = fit::callback<void(zx::result<>)>;

@@ -47,7 +47,6 @@ struct NodeInfo;
 class NodeRemovalTracker;
 class BootupTracker;
 class Resource;
-struct PowerElementStartArgs;
 
 class DriverHostConnection : public fidl::WireAsyncEventHandler<fuchsia_driver_host::Driver> {
  public:
@@ -159,19 +158,18 @@ class NodeManager {
   // element. |deps| are the level dependencies this element should depend on.
   // |is_hermetic_power_test| indicates whether power dependencies or token overrides are active.
   // |cb| is called with:
-  //   - `zx::ok(true)` if the power element was successfully created
-  //   - `zx::ok(false)` if the power element could not be created because this is not a suspend-
-  //     enabled platform.
+  //   - `zx::ok(endpoints)` if the power element was successfully created and its dependency token
+  //     was registered.
+  //   - `zx::ok(std::nullopt)` if the power element could not be created because this is not a
+  //     suspend-enabled platform.
   //   - `zx::error` if an error happens creating the element on a suspend-enabled platform.
   virtual void CreatePowerElement(
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
-      std::vector<fuchsia_power_broker::LevelDependency> deps,
-      fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner, Collection for_collection,
+      std::vector<fuchsia_power_broker::LevelDependency> deps, Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
-      fit::callback<void(zx::result<bool>)> cb) {
+      fit::callback<void(zx::result<std::optional<PowerElementEndpoints>>)> cb) {
     cb(zx::error(ZX_ERR_NOT_SUPPORTED));
   }
 
@@ -1045,7 +1043,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
   /// Resets the power handles for this node. This should be called when the
   /// power element needs to be recreated.
   void ResetPowerHandles() {
-    pe_handles_ = std::nullopt;
+    power_element_endpoints_ = std::nullopt;
     startup_lease_ = std::nullopt;
     has_power_element_ = false;
   }
@@ -1118,7 +1116,7 @@ class Node : public fidl::WireServer<fuchsia_driver_framework::NodeController>,
   ComponentControllerConnection component_controller_handler_;
 
   fuchsia_power_broker::DependencyToken power_element_token_;
-  std::optional<PowerElementHandles> pe_handles_;
+  std::optional<PowerElementEndpoints> power_element_endpoints_;
   std::optional<zx::eventpair> startup_lease_;
 
   // True once the node's power element is created. Notably it is false when

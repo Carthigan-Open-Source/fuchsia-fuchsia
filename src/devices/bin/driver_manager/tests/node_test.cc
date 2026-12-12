@@ -294,28 +294,53 @@ class FakeNodeManager : public TestNodeManagerBase {
       std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> topology_client,
       std::string_view name, fuchsia_power_broker::DependencyToken element_token,
       std::vector<fuchsia_power_broker::LevelDependency> deps,
-      fidl::ServerEnd<fuchsia_power_broker::ElementControl> control,
-      fidl::ClientEnd<fuchsia_power_broker::ElementRunner> runner,
       driver_manager::Collection for_collection,
       std::optional<fuchsia_power_broker::DependencyToken> cpu_token_override,
       std::optional<zx::eventpair> initial_lease_token, bool is_hermetic_power_test,
-      fit::callback<void(zx::result<bool>)> cb) override {
+      fit::callback<void(zx::result<std::optional<driver_manager::PowerElementEndpoints>>)> cb)
+      override {
     create_power_element_calls_++;
     last_topology_client_ = std::move(topology_client);
     last_element_token_ = std::move(element_token);
     last_deps_ = std::move(deps);
     last_cpu_token_override_ = std::move(cpu_token_override);
-    element_controls_.AddBinding(dispatcher_, std::move(control), &fake_element_control_,
-                                 fidl::kIgnoreBindingClosure);
-    runners_.push_back(std::move(runner));
     if (defer_power_element_creation_) {
       power_element_callbacks_.push_back(std::move(cb));
       return;
     }
-    cb(zx::ok(true));
+    CompletePowerElementCreation(std::move(cb));
+  }
+
+  void CompletePowerElementCreation(
+      fit::callback<void(zx::result<std::optional<driver_manager::PowerElementEndpoints>>)> cb) {
+    if (create_power_element_error_.has_value()) {
+      cb(zx::error(*create_power_element_error_));
+      return;
+    }
+    auto [control_client, control_server] =
+        fidl::Endpoints<fuchsia_power_broker::ElementControl>::Create();
+    auto [runner_client, runner_server] =
+        fidl::Endpoints<fuchsia_power_broker::ElementRunner>::Create();
+    element_controls_.AddBinding(dispatcher_, std::move(control_server), &fake_element_control_,
+                                 fidl::kIgnoreBindingClosure);
+    runners_.push_back(std::move(runner_client));
+    zx::event token_copy;
+    if (last_element_token_.has_value() && last_element_token_->is_valid()) {
+      ZX_ASSERT(last_element_token_->duplicate(ZX_RIGHT_SAME_RIGHTS, &token_copy) == ZX_OK);
+    } else {
+      ZX_ASSERT(zx::event::create(0, &token_copy) == ZX_OK);
+    }
+    cb(zx::ok(driver_manager::PowerElementEndpoints{
+        .element_control = std::move(control_client),
+        .element_runner = std::move(runner_server),
+        .power_element_token = std::move(token_copy),
+    }));
   }
 
   int create_power_element_calls() const { return create_power_element_calls_; }
+  void set_create_power_element_error(std::optional<zx_status_t> error) {
+    create_power_element_error_ = error;
+  }
 
   std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>>& last_topology_client() {
     return last_topology_client_;
@@ -365,10 +390,11 @@ class FakeNodeManager : public TestNodeManagerBase {
   void set_suspend_enabled(bool enabled) { suspend_enabled_ = enabled; }
 
   void RunPendingPowerElementCallbacks() {
-    for (auto& cb : power_element_callbacks_) {
-      cb(zx::ok(true));
-    }
+    auto callbacks = std::move(power_element_callbacks_);
     power_element_callbacks_.clear();
+    for (auto& cb : callbacks) {
+      CompletePowerElementCreation(std::move(cb));
+    }
   }
 
  private:
@@ -386,10 +412,12 @@ class FakeNodeManager : public TestNodeManagerBase {
   std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> runners_;
   std::unordered_map<std::string, driver_manager::DriverHost*> hosts_;
   bool defer_power_element_creation_ = false;
+  std::optional<zx_status_t> create_power_element_error_;
   std::optional<fuchsia_component::Error> start_error_;
   int start_calls_ = 0;
   bool suspend_enabled_ = false;
-  std::vector<fit::callback<void(zx::result<bool>)>> power_element_callbacks_;
+  std::vector<fit::callback<void(zx::result<std::optional<driver_manager::PowerElementEndpoints>>)>>
+      power_element_callbacks_;
   std::optional<fidl::ClientEnd<fuchsia_power_broker::Topology>> last_topology_client_;
   std::optional<fuchsia_power_broker::DependencyToken> last_element_token_;
   std::vector<fuchsia_power_broker::LevelDependency> last_deps_;
@@ -518,8 +546,8 @@ class Dfv2NodeTest : public DriverManagerTestBase {
     DriverManagerTestBase::SetUp();
   }
 
-  void StartTestDriver(std::shared_ptr<driver_manager::Node> node,
-                       StartDriverOptions options = {}) {
+  std::optional<zx::result<>> StartTestDriverWithResult(std::shared_ptr<driver_manager::Node> node,
+                                                        StartDriverOptions options = {}) {
     std::vector<fuchsia_data::DictionaryEntry> program_entries = {
         {{
             .key = "binary",
@@ -569,15 +597,27 @@ class Dfv2NodeTest : public DriverManagerTestBase {
         fidl::Endpoints<fuchsia_component_runner::ComponentController>::Create();
     node_manager->AddClient(node->name(), std::move(component_controller_endpoints.client));
 
-    auto controller_endpoints = fidl::Endpoints<fuchsia_component::Controller>::Create();
-    node_manager->StoreComponentHandle(node->name(), std::move(controller_endpoints.server));
-    node->SetController(std::move(controller_endpoints.client));
+    if (!node->HasDriverComponentController()) {
+      auto controller_endpoints = fidl::Endpoints<fuchsia_component::Controller>::Create();
+      node_manager->StoreComponentHandle(node->name(), std::move(controller_endpoints.server));
+      node->SetController(std::move(controller_endpoints.client));
+    }
 
+    auto start_result = std::make_shared<std::optional<zx::result<>>>();
     fidl::Arena arena;
     node->StartDriver(fidl::ToWire(arena, std::move(start_info)),
                       std::move(component_controller_endpoints.server),
-                      [node](zx::result<> result) { node->CompleteBind(result); });
+                      [node, start_result](zx::result<> result) {
+                        *start_result = result;
+                        node->CompleteBind(result);
+                      });
     RunLoopUntilIdle();
+    return *start_result;
+  }
+
+  void StartTestDriver(std::shared_ptr<driver_manager::Node> node,
+                       StartDriverOptions options = {}) {
+    (void)StartTestDriverWithResult(std::move(node), std::move(options));
   }
 
  protected:
@@ -3578,4 +3618,23 @@ TEST_F(Dfv2NodeTest, CompleteBindErrorWhenAlreadyQuarantinedDoesNotCrash) {
   EXPECT_TRUE(node->quarantined());
   EXPECT_FALSE(node->HasDriverComponent());
   EXPECT_EQ(driver_manager::NodeState::kRunning, node->GetNodeState());
+}
+
+TEST_F(Dfv2NodeTest, RegisterDependencyTokenFailurePreservesPowerTokenAcrossRestart) {
+  node_manager->set_suspend_enabled(true);
+  auto node = CreateNode("reg_fail");
+
+  node_manager->set_create_power_element_error(ZX_ERR_INTERNAL);
+  auto res1 = StartTestDriverWithResult(node, {.suspend_enabled = true});
+  ASSERT_TRUE(res1.has_value());
+  EXPECT_EQ(ZX_ERR_INTERNAL, res1->status_value());
+  EXPECT_FALSE(node->HasActivePowerElement());
+  EXPECT_TRUE(node->DuplicatePowerToken().is_valid());
+
+  // Clearing the error and starting again must succeed without asserting on an invalid token.
+  node_manager->set_create_power_element_error(std::nullopt);
+  auto res2 = StartTestDriverWithResult(node, {.suspend_enabled = true});
+  ASSERT_TRUE(res2.has_value());
+  EXPECT_EQ(ZX_OK, res2->status_value());
+  EXPECT_TRUE(node->HasActivePowerElement());
 }
