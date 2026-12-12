@@ -55,6 +55,7 @@ type LastReboot = table {
     4: planned bool;
 };
 
+// LINT.IfChange
 /// Reasons why a device last rebooted.
 type RebootReason = strict(removed=9) flexible(added=9) enum : uint16 {
     /// The client will get this value if the server is sending a new enum value that the client
@@ -188,6 +189,7 @@ type RebootReason = strict(removed=9) flexible(added=9) enum : uint16 {
     @available(added=26, removed=33)
     NETSTACK_MIGRATION = 20;
 };
+// LINT.ThenChange(//docs/concepts/process/why_fuchsia_devices_reboot.md)
 
 /// How a device last shutdown.
 @available(added=29)
