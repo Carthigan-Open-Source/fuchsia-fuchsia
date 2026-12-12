@@ -39,7 +39,7 @@ Read the authoritative crate rubric before reviewing:
       `#[derive(Default)]` (when all fields use standard Rust type defaults) or
       manual `impl Default` (when any field has a non-type-standard default) --
       never field-level `#[serde(default = "fn")]`, no `Default` on structs with
-      required fields, and no `derivative` in new structs.
+      required fields, and no `derivative` crate.
     - `#[serde(skip_serializing_if = ...)]` on all defaulted, optional, and
       collection fields, and never using `crate::common::is_default` on fields
       whose struct default differs from `T::default()`.

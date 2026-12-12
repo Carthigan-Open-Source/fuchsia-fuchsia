@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use derivative::Derivative;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -61,24 +60,22 @@ pub struct PlatformStarnixConfig {
 }
 
 /// How starnix treats socket marks.
-#[derive(Debug, Deserialize, Serialize, PartialEq, JsonSchema, Derivative)]
-#[derivative(Default)]
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SocketMarkTreatment {
     /// Marks are propagated to the networking stack.
-    #[derivative(Default)]
+    #[default]
     SharedWithNetstack,
 }
 
 /// Whether the network manager feature should be included in the Starnix container.
-#[derive(Debug, Deserialize, Serialize, PartialEq, JsonSchema, Derivative)]
-#[derivative(Default)]
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkManagerTreatment {
     /// Do not include the network manager feature.
     Disabled,
     /// Include the network manager feature.
-    #[derivative(Default)]
+    #[default]
     Enabled,
 }
 

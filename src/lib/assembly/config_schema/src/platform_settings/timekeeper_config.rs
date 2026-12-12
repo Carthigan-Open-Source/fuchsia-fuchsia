@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use derivative::Derivative;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -28,13 +27,11 @@ fn is_default_min_acceptable_boot_time_for_utc_update_minutes(val: &u64) -> bool
 }
 
 /// Platform configuration options for the input area.
-#[derive(Debug, Deserialize, Serialize, PartialEq, JsonSchema, Derivative)]
-#[derivative(Default)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct TimekeeperConfig {
     /// The time to wait until retrying to sample the pull time source,
     /// expressed in seconds.
-    #[derivative(Default(value = "DEFAULT_BACK_OFF_TIME_BETWEEN_PULL_SAMPLES_SEC"))]
     #[serde(skip_serializing_if = "is_default_back_off_time_between_pull_samples_sec")]
     pub back_off_time_between_pull_samples_sec: i64,
     /// The time to wait before sampling the time source for the first time,
@@ -43,7 +40,6 @@ pub struct TimekeeperConfig {
     pub first_sampling_delay_sec: i64,
     /// If set, the device's real time clock is only ever read from, but
     /// not written to.
-    #[derivative(Default(value = "DEFAULT_TIME_SOURCE_ENDPOINT_URL.into()"))]
     #[serde(skip_serializing_if = "is_default_time_source_endpoint_url")]
     pub time_source_endpoint_url: String,
     /// If set, Timekeeper will serve test-only protocols from the library
@@ -100,12 +96,10 @@ pub struct TimekeeperConfig {
     pub use_connectivity: bool,
     /// If we receive a UTC reference timestamp that is less than this amount of time away from
     /// backstop, we reject it.
-    #[derivative(Default(value = "DEFAULT_MIN_UTC_REFERENCE_TO_BACKSTOP_DIFF_MINUTES"))]
     #[serde(skip_serializing_if = "is_default_min_utc_reference_to_backstop_diff_minutes")]
     pub min_utc_reference_to_backstop_diff_minutes: u64,
     /// If we receive a UTC reference timestamp when boot time is less than
     /// this threshold, we reject it.
-    #[derivative(Default(value = "DEFAULT_MIN_ACCEPTABLE_BOOT_TIME_FOR_UTC_UPDATE_MINUTES"))]
     #[serde(skip_serializing_if = "is_default_min_acceptable_boot_time_for_utc_update_minutes")]
     pub min_acceptable_boot_time_for_utc_update_minutes: u64,
     /// The policy for how to handle RTC readings that are in the past with respect
@@ -115,6 +109,32 @@ pub struct TimekeeperConfig {
     /// The interval at which the RTC is updated from the UTC clock,
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub periodic_rtc_update: PeriodicRtcUpdate,
+}
+
+impl Default for TimekeeperConfig {
+    fn default() -> Self {
+        Self {
+            back_off_time_between_pull_samples_sec: DEFAULT_BACK_OFF_TIME_BETWEEN_PULL_SAMPLES_SEC,
+            first_sampling_delay_sec: 0,
+            time_source_endpoint_url: DEFAULT_TIME_SOURCE_ENDPOINT_URL.into(),
+            serve_test_protocols: false,
+            utc_start_at_startup_when_invalid_rtc: false,
+            serve_fuchsia_time_alarms: false,
+            always_on_counter: false,
+            use_persistent_storage: false,
+            serve_fuchsia_time_external_adjust: false,
+            utc_max_allowed_delta_past_sec: 0,
+            utc_max_allowed_delta_future_sec: 0,
+            power_topology_integration_enabled: false,
+            use_connectivity: false,
+            min_utc_reference_to_backstop_diff_minutes:
+                DEFAULT_MIN_UTC_REFERENCE_TO_BACKSTOP_DIFF_MINUTES,
+            min_acceptable_boot_time_for_utc_update_minutes:
+                DEFAULT_MIN_ACCEPTABLE_BOOT_TIME_FOR_UTC_UPDATE_MINUTES,
+            rtc_allow_setting_past_utc: RtcInitializationPolicy::default(),
+            periodic_rtc_update: PeriodicRtcUpdate::default(),
+        }
+    }
 }
 
 /// Used to turn on updating the UTC value recorded in the RTC with the most current UTC estimate

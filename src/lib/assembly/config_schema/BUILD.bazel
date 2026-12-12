@@ -67,7 +67,6 @@ rustc_library(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     proc_macro_deps = [
         "//src/lib/include_str_from_working_dir",
-        "//third_party/rust_crates/vendor:derivative",
     ],
     # `include_str_from_working_dir_env!` reads the file relative to the
     # compiler's working directory: the execroot in Bazel, the build

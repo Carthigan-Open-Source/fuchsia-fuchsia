@@ -358,7 +358,7 @@ pub struct MySubsystemConfig {
   struct already carries `#[serde(default)]`.
 - **Always** add `#[serde(deny_unknown_fields)]` to config structs and
   `#[serde(rename_all = "snake_case")]` (never `kebab-case`) to enums.
-- **Avoid the `derivative` crate** in new structs.
+- **Do not use the `derivative` crate** (unmaintained, `RUSTSEC-2024-0388`).
 
 #### Derived defaults on enums {#enum-defaults}
 
