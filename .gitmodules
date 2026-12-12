@@ -83,11 +83,6 @@
 	url = https://fuchsia.googlesource.com/third_party/github.com/fmtlib/fmt
 	name = third_party/fmtlib
 	ignore = all
-[submodule "third_party/github.com/ARM-software/HWCPipe"]
-	path = third_party/github.com/ARM-software/HWCPipe
-	url = https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe
-	name = third_party/github.com/ARM-software/HWCPipe
-	ignore = all
 [submodule "third_party/github.com/google/emboss/src"]
 	path = third_party/github.com/google/emboss/src
 	url = https://fuchsia.googlesource.com/third_party/github.com/google/emboss
@@ -732,4 +727,9 @@
 	path = third_party/android/platform/external/aac/src
 	url = https://fuchsia.googlesource.com/third_party/android/platform/external/aac
 	name = third_party/android/platform/external/aac
+	ignore = all
+[submodule "third_party/github.com/ARM-software/HWCPipe/src"]
+	path = third_party/github.com/ARM-software/HWCPipe/src
+	url = https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe
+	name = third_party/github.com/ARM-software/HWCPipe
 	ignore = all
