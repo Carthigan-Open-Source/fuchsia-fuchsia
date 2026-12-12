@@ -78,7 +78,6 @@ rustc_library("system-image") {
     "//src/lib/collections/sorted-vec-map",
     "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fuchsia-url",
-    "//src/sys/pkg/lib/blobfs",
     "//src/sys/pkg/lib/fuchsia-hash",
     "//src/sys/pkg/lib/fuchsia-pkg",
     "//src/sys/pkg/lib/package-directory",
@@ -105,7 +104,6 @@ rustc_test("system-image_test") {
            "//src/lib/collections/sorted-vec-map",
            "//src/lib/diagnostics/inspect/rust",
            "//src/lib/fuchsia-url",
-           "//src/sys/pkg/lib/blobfs",
            "//src/sys/pkg/lib/fuchsia-hash",
            "//src/sys/pkg/lib/fuchsia-pkg",
            "//src/sys/pkg/lib/package-directory",
@@ -117,6 +115,7 @@ rustc_test("system-image_test") {
          ] + [
            "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
            "//src/lib/fuchsia",
+           "//src/sys/pkg/lib/blobfs",
            "//src/sys/pkg/lib/fuchsia-pkg-testing",
            "//src/sys/pkg/testing/blobfs-ramdisk",
            "//third_party/rust_crates:proptest",

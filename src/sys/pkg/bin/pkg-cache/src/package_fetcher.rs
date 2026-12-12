@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::blob_storage::PersistentBlobWriter;
 use fidl_fuchsia_pkg as fpkg;
 use fuchsia_inspect as finspect;
 use fuchsia_inspect::NumericProperty as _;
@@ -18,7 +19,7 @@ pub struct PackageFetcher {
 #[derive(Debug)]
 struct Inner {
     package_index: Arc<crate::index::PackageIndex>,
-    blobfs_client: blobfs::Client,
+    persistent_writer: PersistentBlobWriter,
     blob_fetcher: crate::blob_fetcher::BlobFetcher,
     root_dir_factory: crate::root_dir::RootDirFactory,
     open_packages: crate::RootDirCache,
@@ -35,7 +36,7 @@ enum MaybeCachedRootDir {
 impl PackageFetcher {
     pub(crate) fn new(
         package_index: Arc<crate::index::PackageIndex>,
-        blobfs_client: blobfs::Client,
+        persistent_writer: PersistentBlobWriter,
         blob_fetcher: crate::blob_fetcher::BlobFetcher,
         root_dir_factory: crate::root_dir::RootDirFactory,
         open_packages: crate::RootDirCache,
@@ -44,7 +45,7 @@ impl PackageFetcher {
         Self {
             inner: Arc::new(Inner {
                 package_index,
-                blobfs_client,
+                persistent_writer,
                 blob_fetcher,
                 root_dir_factory,
                 open_packages,
@@ -100,7 +101,7 @@ impl PackageFetcher {
             blob_source,
             gc_protection,
             self.inner.package_index.as_ref(),
-            &self.inner.blobfs_client,
+            &self.inner.persistent_writer,
             &self.inner.blob_fetcher,
             &self.inner.root_dir_factory,
             &self.inner.open_packages,
@@ -116,7 +117,7 @@ async fn fetch_impl(
     blob_source: http::Uri,
     gc_protection: fpkg::GcProtection,
     package_index: &crate::index::PackageIndex,
-    blobfs_client: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     blob_fetcher: &crate::blob_fetcher::BlobFetcher,
     root_dir_factory: &crate::root_dir::RootDirFactory,
     open_packages: &crate::RootDirCache,
@@ -152,7 +153,7 @@ async fn fetch_impl(
         // of an already cached package on a full blob fetch queue.
         let present_and_up_to_date = {
             let _guard = ftrace::async_enter!(trace_id, c"app", c"check meta.far presence");
-            blobfs_client.blob_present_and_up_to_date(&blob_id).await
+            persistent_writer.is_up_to_date(&blob_id).await
         };
         if !present_and_up_to_date {
             let _guard = ftrace::async_enter!(
@@ -199,7 +200,7 @@ async fn fetch_impl(
             let _guard = ftrace::async_enter!(trace_id, c"app", c"check content blob presence");
             for content_id in content.into_iter() {
                 if all_blobs.insert(content_id)
-                    && !blobfs_client.blob_present_and_up_to_date(&content_id).await
+                    && !persistent_writer.is_up_to_date(&content_id).await
                 {
                     missing_content.push(content_id);
                 }
@@ -392,24 +393,19 @@ mod tests {
         ) -> Self {
             let (blobfs_client, blobfs_dir_stream, blob_reader_stream, blob_creator_stream) =
                 blobfs::Client::new_test();
-            let package_index = Arc::new(PackageIndex::new(blobfs_client.clone(), None));
+            let (root_dir_factory, open_packages) =
+                crate::root_dir::new_test(blobfs_client.clone());
+            let package_index = Arc::new(PackageIndex::new(root_dir_factory.clone(), None));
             let initialized = match executor.run_until_stalled(&mut pin!(
                 package_index.wait_until_upgradable_packages_initialized()
             )) {
                 Poll::Ready(initialized) => initialized,
                 Poll::Pending => panic!("wait_until_upgradable_packages_initialized stalled"),
             };
-            let (root_dir_factory, open_packages) = {
-                let bootfs = fidl::endpoints::create_proxy::<fio::DirectoryMarker>().0;
-                let mut setup_future = pin!(crate::root_dir::new(bootfs, blobfs_client.clone()));
-                match executor.run_until_stalled(&mut setup_future) {
-                    Poll::Ready(Ok(helpers)) => helpers,
-                    other => panic!("unexpected root_dir::new result: {other:?}"),
-                }
-            };
             let (http_proxy, http_client_stream) =
                 fidl::endpoints::create_proxy_and_stream::<fpkg_http::ClientMarker>();
             let inspector = finspect::Inspector::default();
+            let persistent_writer = PersistentBlobWriter::new_test(blobfs_client);
             let blob_fetcher = BlobFetcher::new(
                 concurrency_limit,
                 BlobFetcherParams::builder()
@@ -421,13 +417,13 @@ mod tests {
                     ))
                     .download_resumption_attempts_limit(TEST_RESUMPTION_ATTEMPTS_LIMIT)
                     .build(),
-                blobfs_client.clone(),
+                persistent_writer.clone(),
                 FixedProxyConnector(http_proxy),
                 inspector.root().create_child("blob_fetcher"),
             );
             let package_fetcher = PackageFetcher::new(
                 Arc::clone(&package_index),
-                blobfs_client,
+                persistent_writer,
                 blob_fetcher,
                 root_dir_factory,
                 open_packages.clone(),

@@ -44,6 +44,7 @@ use vfs::remote::remote_dir;
 
 mod base_package_resolver;
 mod blob_fetcher;
+mod blob_storage;
 mod cache_service;
 mod compat;
 mod component_resolver;
@@ -220,21 +221,37 @@ async fn main_inner() -> Result<(), Error> {
         None
     };
     let blobfs = blobfs_builder.build().await.context("error opening blobfs")?;
+    // Serve fuchsia.fxfs/BlobReader directly from persistent blobfs (never bootfs) so external
+    // clients such as system-updater's verify_existing_blobs check on-disk blobs rather than
+    // current-boot RAM bootfs.
+    let blob_reader_handler = get_blob_reader_handler(use_driver_blob_paging, &blobfs);
+    let bootfs_blobs = fuchsia_fs::directory::open_in_namespace(
+        "/bootfs-blobs",
+        fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+    )
+    .context("open bootfs blobs dir")?;
+    let blob_storage::BlobStorage { current_boot_blobs, persistent_writer, persistent_reclaimer } =
+        blob_storage::BlobStorage::new(bootfs_blobs, blobfs)
+            .await
+            .context("initializing blob storage")?;
+    let (root_dir_factory, open_packages) = root_dir::new(current_boot_blobs.clone());
 
     let authenticator = context_authenticator::ContextAuthenticator::new();
 
     let system_image_result =
-        system_image::SystemImage::new(blobfs.clone(), &system_image_hash).await;
+        system_image::SystemImage::new(current_boot_blobs.clone(), &system_image_hash).await;
     let (executability_restrictions, base_index, cache_index) = match system_image_result {
         Ok(system_image) => {
             info!("system_image package: {}", system_image.hash());
             inspector.root().record_string("system_image", system_image.hash().to_string());
 
             let (base_index_res, cache_index_res) =
-                join!(BaseIndex::new(&blobfs, &system_image), async {
+                join!(BaseIndex::new(&root_dir_factory, &system_image), async {
                     let cache_index =
                         system_image.cache_packages().await.context("reading cache_packages")?;
-                    CacheIndex::new(&blobfs, &cache_index).await.context("creating CacheIndex")
+                    CacheIndex::new(&root_dir_factory, &cache_index)
+                        .await
+                        .context("creating CacheIndex")
                 });
             let base_index = match base_index_res {
                 Ok(base_index) => base_index,
@@ -276,7 +293,7 @@ async fn main_inner() -> Result<(), Error> {
     inspector.root().record_lazy_child("base-packages", base_index.record_lazy_inspect());
     inspector.root().record_lazy_child("cache-packages", cache_index.record_lazy_inspect());
     let package_index = Arc::new(PackageIndex::new(
-        blobfs.clone(),
+        root_dir_factory.clone(),
         enable_upgradable_packages.then(|| Arc::clone(&cache_index)),
     ));
     inspector.root().record_lazy_child("index", package_index.record_lazy_inspect());
@@ -288,22 +305,12 @@ async fn main_inner() -> Result<(), Error> {
     .serve_and_log_errors();
     let cobalt_fut = Task::spawn(cobalt_fut);
 
-    let (root_dir_factory, open_packages) = root_dir::new(
-        fuchsia_fs::directory::open_in_namespace(
-            "/bootfs-blobs",
-            fio::PERM_READABLE | fio::PERM_EXECUTABLE,
-        )
-        .context("open bootfs blobs dir")?,
-        blobfs.clone(),
-    )
-    .await
-    .context("creating root dir helpers")?;
     inspector.root().record_lazy_child("open-packages", open_packages.record_lazy_inspect());
 
     let commit_status_provider = connect_to_protocol::<CommitStatusProviderMarker>()
         .context("while connecting to commit status provider")?;
     let gc_service = gc_service::GcService::new(
-        blobfs.clone(),
+        persistent_reclaimer,
         Arc::clone(&base_index),
         Arc::clone(&cache_index),
         Arc::clone(&package_index),
@@ -317,7 +324,7 @@ async fn main_inner() -> Result<(), Error> {
     let cache_inspect_node = inspector.root().create_child("fuchsia.pkg.PackageCache");
     {
         let package_index = Arc::clone(&package_index);
-        let blobfs = blobfs.clone();
+        let persistent_writer = persistent_writer.clone();
         let root_dir_factory = root_dir_factory.clone();
         let open_packages = open_packages.clone();
         let base_index = Arc::clone(&base_index);
@@ -333,7 +340,7 @@ async fn main_inner() -> Result<(), Error> {
                 vfs::service::host(move |stream: fpkg::PackageCacheRequestStream| {
                     cache_service::serve(
                         Arc::clone(&package_index),
-                        blobfs.clone(),
+                        persistent_writer.clone(),
                         root_dir_factory.clone(),
                         Arc::clone(&base_index),
                         Arc::clone(&cache_index),
@@ -353,10 +360,7 @@ async fn main_inner() -> Result<(), Error> {
             .context("adding fuchsia.pkg/PackageCache to /svc")?;
     }
     let () = svc_dir
-        .add_entry(
-            ffxfs::BlobReaderMarker::PROTOCOL_NAME,
-            get_blob_reader_handler(use_driver_blob_paging, &blobfs),
-        )
+        .add_entry(ffxfs::BlobReaderMarker::PROTOCOL_NAME, blob_reader_handler)
         .context("adding fuchsia.fxfs/BlobReader to /svc")?;
     if let Some(blob_verifier) = blob_verifier {
         let () = svc_dir
@@ -497,7 +501,7 @@ async fn main_inner() -> Result<(), Error> {
             ))
             .download_resumption_attempts_limit(blob_download_resumption_attempts_limit)
             .build(),
-        blobfs.clone(),
+        persistent_writer.clone(),
         fidl_connector::ServiceReconnector::<fpkg_http::ClientMarker>::new(),
         inspector.root().create_child("blob_fetcher"),
     );
@@ -517,7 +521,7 @@ async fn main_inner() -> Result<(), Error> {
     }
     let package_fetcher = package_fetcher::PackageFetcher::new(
         Arc::clone(&package_index),
-        blobfs.clone(),
+        persistent_writer,
         blob_fetcher,
         root_dir_factory.clone(),
         open_packages.clone(),
@@ -648,7 +652,7 @@ async fn main_inner() -> Result<(), Error> {
         "pkgfs" =>
             crate::compat::pkgfs::make_dir(
                 Arc::clone(&base_index),
-                blobfs.clone(),
+                current_boot_blobs,
             ),
         "specific-base-packages" => vfs::pseudo_directory! {
             "build-info" => base_package_entry("build-info").await?,

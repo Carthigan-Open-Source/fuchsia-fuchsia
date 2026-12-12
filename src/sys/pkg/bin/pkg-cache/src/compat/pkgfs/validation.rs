@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::BaseIndex;
+use crate::blob_storage::CurrentBootBlobs;
 use fidl_fuchsia_io as fio;
 use log::{error, info};
 use std::sync::Arc;
@@ -16,25 +17,29 @@ use vfs::{ObjectRequestRef, ProtocolsExt as _, immutable_attributes};
 /// The pkgfs /ctl/validation directory, except it contains only the "missing" file (e.g. does not
 /// have the "present" file).
 pub(crate) struct Validation {
-    blobfs: blobfs::Client,
+    current_boot_blobs: CurrentBootBlobs,
     base_packages: Arc<BaseIndex>,
 }
 
 impl Validation {
-    pub(crate) fn new(blobfs: blobfs::Client, base_packages: Arc<BaseIndex>) -> Arc<Self> {
-        Arc::new(Self { blobfs, base_packages })
+    pub(crate) fn new(
+        current_boot_blobs: CurrentBootBlobs,
+        base_packages: Arc<BaseIndex>,
+    ) -> Arc<Self> {
+        Arc::new(Self { current_boot_blobs, base_packages })
     }
 
-    // The contents of the "missing" file. The hex-encoded hashes of all the base blobs missing
-    // from blobfs, separated and terminated by the newline character, '\n'.
+    // The contents of the "missing" file. The hex-encoded hashes of all the base blobs unreadable
+    // in the current boot (present in neither bootfs nor blobfs), separated and terminated by the
+    // newline character, '\n'.
     async fn make_missing_contents(&self) -> Vec<u8> {
         let base_blobs = self.base_packages.list_blobs();
 
         info!("checking if any of the {} base package blobs are missing", base_blobs.len());
 
         let mut missing = self
-            .blobfs
-            .filter_to_missing_blobs(base_blobs.iter().copied())
+            .current_boot_blobs
+            .filter_unreadable(base_blobs.iter().copied())
             .await
             .into_iter()
             .collect::<Vec<_>>();
@@ -166,6 +171,7 @@ mod tests {
     use std::collections::HashSet;
     use vfs::directory::entry::GetEntryInfo;
     use vfs::directory::entry_container::Directory;
+    use vfs::directory::helper::DirectlyMutable as _;
     use vfs::node::Node;
 
     struct TestEnv {
@@ -189,7 +195,8 @@ mod tests {
             for (hash, contents) in blobfs_contents.into_iter() {
                 blobfs.add_blob_from(hash, contents.as_slice()).await.unwrap()
             }
-            let validation = Validation::new(blobfs.client(), base_packages);
+            let validation =
+                Validation::new(CurrentBootBlobs::new_test(blobfs.client()), base_packages);
             (Self { _blobfs: blobfs }, validation)
         }
     }
@@ -488,5 +495,51 @@ mod tests {
             validation.make_missing_contents().await,
             format!("{missing_hash}\n").into_bytes()
         );
+    }
+
+    #[fuchsia::test]
+    async fn make_missing_contents_treats_bootfs_only_blob_as_present() {
+        let bootfs_blob = b"bootfs-only-blob";
+        let bootfs_hash = fuchsia_merkle::root_from_slice(bootfs_blob);
+        let missing_hash = fuchsia_hash::Hash::from([0xaa; 32]);
+
+        let bootfs_dir = vfs::directory::immutable::simple();
+        bootfs_dir.add_entry(bootfs_hash.to_string(), vfs::file::read_only(bootfs_blob)).unwrap();
+        let bootfs_proxy = vfs::directory::serve_read_only(bootfs_dir, ExecutionScope::new());
+
+        let blobfs = BlobfsRamdisk::start().await.unwrap();
+        let current_boot_blobs =
+            CurrentBootBlobs::new_test_with_bootfs(bootfs_proxy, blobfs.client()).await;
+        let validation = Validation::new(
+            current_boot_blobs,
+            Arc::new(BaseIndex::new_test_only(
+                HashSet::from([bootfs_hash, missing_hash]),
+                std::iter::empty(),
+            )),
+        );
+
+        assert_eq!(
+            validation.make_missing_contents().await,
+            format!("{missing_hash}\n").into_bytes()
+        );
+    }
+
+    #[fuchsia::test]
+    async fn make_missing_contents_treats_needs_overwrite_blob_as_present() {
+        let needs_overwrite = fuchsia_hash::Hash::from([1; 32]);
+        let (blobfs, mut mock) = blobfs::Client::new_mock();
+        let validation = Validation::new(
+            CurrentBootBlobs::new_test(blobfs),
+            Arc::new(BaseIndex::new_test_only(
+                HashSet::from([needs_overwrite]),
+                std::iter::empty(),
+            )),
+        );
+
+        let (contents, ()) = futures::join!(validation.make_missing_contents(), async {
+            mock.expect_needs_overwrite(needs_overwrite, Ok(true)).await;
+        });
+
+        assert_eq!(contents, Vec::<u8>::new());
     }
 }

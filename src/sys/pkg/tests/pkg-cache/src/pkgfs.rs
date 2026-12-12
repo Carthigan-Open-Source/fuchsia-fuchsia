@@ -62,3 +62,43 @@ async fn expose_system_image_package_as_system_directory() {
 
     let () = env.stop().await;
 }
+
+#[fuchsia::test]
+async fn pkgfs_ctl_validation_missing_considers_bootfs_blobs_and_reports_absent_blobs() {
+    let in_bootfs_content = b"in-bootfs-contents";
+    let in_bootfs_hash = fuchsia_merkle::root_from_slice(in_bootfs_content);
+    let absent_content = b"absent-from-both-contents";
+    let absent_hash = fuchsia_merkle::root_from_slice(absent_content);
+
+    let base_pkg = PackageBuilder::new("partial-bootfs-base")
+        .add_resource_at("in-bootfs", in_bootfs_content.as_slice())
+        .add_resource_at("absent", absent_content.as_slice())
+        .build()
+        .await
+        .unwrap();
+    let system_image = SystemImageBuilder::new().static_packages(&[&base_pkg]).build().await;
+    let (base_meta_far, _) = base_pkg.contents();
+
+    let blobfs = blobfs_ramdisk::BlobfsRamdisk::builder().impl_from_env().start().await.unwrap();
+    let env = TestEnv::builder()
+        .blobfs_and_system_image_hash(blobfs, Some(*system_image.hash()))
+        .add_bootfs_package(&system_image)
+        .add_bootfs_blob(base_meta_far.merkle, base_meta_far.contents)
+        .add_bootfs_blob(in_bootfs_hash, in_bootfs_content.to_vec())
+        .build()
+        .await;
+
+    let missing = fuchsia_fs::directory::open_file(
+        &env.proxies.pkgfs,
+        "ctl/validation/missing",
+        fio::PERM_READABLE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fuchsia_fs::file::read(&missing).await.unwrap(),
+        format!("{absent_hash}\n").into_bytes()
+    );
+
+    let () = env.stop().await;
+}

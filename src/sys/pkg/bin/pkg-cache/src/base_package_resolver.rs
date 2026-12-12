@@ -161,7 +161,7 @@ mod tests {
                 [("fuchsia-pkg://fuchsia.test/name".parse().unwrap(), [0; 32].into())],
             )),
             context_authenticator::ContextAuthenticator::new(),
-            crate::root_dir::new_test(blobfs::Client::new_test().0).await.1,
+            crate::root_dir::new_test(blobfs::Client::new_test().0).1,
             vfs::execution_scope::ExecutionScope::new(),
         );
         assert_matches!(
@@ -183,7 +183,7 @@ mod tests {
         let pkg = fuchsia_pkg_testing::PackageBuilder::new("name").build().await.unwrap();
         let blobfs = blobfs_ramdisk::BlobfsRamdisk::start().await.unwrap();
         pkg.write_to_blobfs(&blobfs).await;
-        let open_packages = crate::root_dir::new_test(blobfs.client()).await.1;
+        let open_packages = crate::root_dir::new_test(blobfs.client()).1;
         let resolver = Resolver::new(
             Arc::new(crate::BaseIndex::new_test_only(
                 HashSet::new(),
@@ -205,7 +205,7 @@ mod tests {
         let pkg = fuchsia_pkg_testing::PackageBuilder::new("name").build().await.unwrap();
         let blobfs = blobfs_ramdisk::BlobfsRamdisk::start().await.unwrap();
         pkg.write_to_blobfs(&blobfs).await;
-        let open_packages = crate::root_dir::new_test(blobfs.client()).await.1;
+        let open_packages = crate::root_dir::new_test(blobfs.client()).1;
         let resolver = Resolver::new(
             Arc::new(crate::BaseIndex::new_test_only(
                 HashSet::new(),
@@ -230,7 +230,7 @@ mod tests {
                 [("fuchsia-pkg://fuchsia.test/name".parse().unwrap(), [0u8; 32].into())],
             )),
             context_authenticator::ContextAuthenticator::new(),
-            crate::root_dir::new_test(blobfs::Client::new_test().0).await.1,
+            crate::root_dir::new_test(blobfs::Client::new_test().0).1,
             vfs::execution_scope::ExecutionScope::new(),
         );
         assert_matches!(

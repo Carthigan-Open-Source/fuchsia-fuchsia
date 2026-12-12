@@ -56,9 +56,9 @@ enum OnPackageLoadError {
 }
 
 impl FrozenIndex<Base> {
-    pub async fn new(
-        blobfs: &blobfs::Client,
-        system_image: &system_image::SystemImage,
+    pub async fn new<S: package_directory::NonMetaStorage>(
+        root_dir_factory: &crate::RootDirFactory,
+        system_image: &system_image::SystemImage<S>,
     ) -> Result<Self, anyhow::Error> {
         let base_repo = fuchsia_url::RepositoryUrl::parse_host("fuchsia.com".into())
             .expect("valid repository hostname");
@@ -68,7 +68,7 @@ impl FrozenIndex<Base> {
             .context("failed to determine static packages")?
             .into_contents()
             .into_iter()
-            .chain([(system_image::SystemImage::package_path(), *system_image.hash())])
+            .chain([(system_image::package_path(), *system_image.hash())])
             .map(|(path, hash)| {
                 let (name, variant) = path.into_name_and_variant();
                 // TODO(https://fxbug.dev/42131375) Remove variant checks when variant concept is deleted.
@@ -78,13 +78,14 @@ impl FrozenIndex<Base> {
                 (UnpinnedAbsolutePackageUrl::new(base_repo.clone(), name, None), hash)
             })
             .collect::<SortedVecMap<_, _>>();
-        Self::from_urls(blobfs, root_package_urls_and_hashes, OnPackageLoadError::Fail).await
+        Self::from_urls(root_dir_factory, root_package_urls_and_hashes, OnPackageLoadError::Fail)
+            .await
     }
 }
 
 impl FrozenIndex<Cache> {
     pub async fn new(
-        blobfs: &blobfs::Client,
+        root_dir_factory: &crate::RootDirFactory,
         cache_packages: &system_image::CachePackages,
     ) -> Result<Self, anyhow::Error> {
         let root_package_urls_and_hashes = cache_packages
@@ -100,20 +101,22 @@ impl FrozenIndex<Cache> {
                 (url, hash)
             })
             .collect();
-        Self::from_urls(blobfs, root_package_urls_and_hashes, OnPackageLoadError::Log).await
+        Self::from_urls(root_dir_factory, root_package_urls_and_hashes, OnPackageLoadError::Log)
+            .await
     }
 }
 
 impl<Marker: Send + Sync + 'static> FrozenIndex<Marker> {
     /// Create a `FrozenIndex` from a mapping of root package URLs to their hashes.
-    /// Determines the content and subpackage blobs by reading the meta.fars from `blobfs`.
+    /// Determines the content and subpackage blobs by reading the meta.fars from
+    /// `root_dir_factory`.
     async fn from_urls(
-        blobfs: &blobfs::Client,
+        root_dir_factory: &crate::RootDirFactory,
         root_package_urls_and_hashes: SortedVecMap<UnpinnedAbsolutePackageUrl, Hash>,
         on_package_load_error: OnPackageLoadError,
     ) -> Result<Self, anyhow::Error> {
         let (packages, blobs) = Self::load_packages_and_blobs(
-            blobfs,
+            root_dir_factory,
             root_package_urls_and_hashes.values().copied(),
             on_package_load_error,
         )
@@ -131,13 +134,13 @@ impl<Marker: Send + Sync + 'static> FrozenIndex<Marker> {
     /// Returns the hashes of all packages including subpackages and the hashes of all blobs
     /// including subpackages.
     async fn load_packages_and_blobs(
-        blobfs: &blobfs::Client,
+        root_dir_factory: &crate::RootDirFactory,
         root_packages: impl Iterator<Item = Hash>,
         on_package_load_error: OnPackageLoadError,
     ) -> Result<(HashSet<Hash>, HashSet<Hash>), anyhow::Error> {
         let memoized_packages = async_lock::RwLock::new(HashMap::new());
         let mut futures = futures::stream::iter(
-            root_packages.map(|p| Self::package_blobs(blobfs, p, &memoized_packages)),
+            root_packages.map(|p| Self::package_blobs(root_dir_factory, p, &memoized_packages)),
         )
         .buffer_unordered(1000);
 
@@ -158,13 +161,13 @@ impl<Marker: Send + Sync + 'static> FrozenIndex<Marker> {
     // Returns all blobs of `package`: the meta.far, the content blobs, and the transitive
     // closure of subpackage blobs.
     async fn package_blobs(
-        blobfs: &blobfs::Client,
+        root_dir_factory: &crate::RootDirFactory,
         package: Hash,
         memoized_packages: &async_lock::RwLock<HashMap<Hash, HashSet<Hash>>>,
     ) -> Result<impl Iterator<Item = Hash>, anyhow::Error> {
         Ok(std::iter::once(package).chain(
             crate::required_blobs::find_required_blobs_recursive(
-                blobfs,
+                root_dir_factory,
                 &package,
                 memoized_packages,
             )
@@ -283,8 +286,9 @@ mod tests {
 
             let inspector = finspect::Inspector::default();
 
+            let (root_dir_factory, _) = crate::root_dir::new_test(blobfs_client.clone());
             let base_packages = FrozenIndex::<Base>::new(
-                &blobfs_client,
+                &root_dir_factory,
                 &system_image::SystemImage::from_root_dir(
                     package_directory::RootDir::new(blobfs_client.clone(), *system_image.hash())
                         .await
@@ -472,8 +476,9 @@ mod tests {
         let system_image = PackageBuilder::new("system_image").build().await.unwrap();
         system_image.write_to_blobfs(&blobfs).await;
 
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs_client.clone());
         let base_packages_res = FrozenIndex::<Base>::new(
-            &blobfs_client,
+            &root_dir_factory,
             &system_image::SystemImage::from_root_dir(
                 package_directory::RootDir::new(blobfs_client.clone(), *system_image.hash())
                     .await
@@ -504,9 +509,10 @@ mod tests {
         system_image.write_to_blobfs(&blobfs).await;
         present.write_to_blobfs(&blobfs).await;
 
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs_client.clone());
         assert_matches!(
             FrozenIndex::<Base>::new(
-                &blobfs_client,
+                &root_dir_factory,
                 &system_image::SystemImage::from_root_dir(
                     package_directory::RootDir::new(blobfs_client.clone(), *system_image.hash())
                         .await
@@ -537,8 +543,9 @@ mod tests {
         system_image.write_to_blobfs(&blobfs).await;
         present.write_to_blobfs(&blobfs).await;
 
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs_client.clone());
         let cache_packages = FrozenIndex::<Cache>::new(
-            &blobfs_client,
+            &root_dir_factory,
             &system_image::SystemImage::from_root_dir(
                 package_directory::RootDir::new(blobfs_client.clone(), *system_image.hash())
                     .await

@@ -59,7 +59,7 @@ use std::sync::Arc;
 pub struct PackageIndex {
     indices: locked::LockedIndices,
     upgradable: Option<UpgradableConfig>,
-    blobfs: blobfs::Client,
+    root_dir_factory: crate::RootDirFactory,
 }
 
 #[derive(Debug)]
@@ -131,15 +131,18 @@ impl Drop for CleanupGuard {
 }
 
 impl PackageIndex {
-    /// Creates an empty `PackageIndex` that reads meta.fars from `blobfs` to determine the
-    /// required blobs of retained and upgradable packages. Upgradable packages are disabled if
+    /// Creates an empty `PackageIndex` that reads meta.fars via `root_dir_factory` to determine
+    /// the required blobs of retained and upgradable packages. Upgradable packages are disabled if
     /// `upgradable_packages` is `None`.
-    pub fn new(blobfs: blobfs::Client, upgradable_packages: Option<Arc<CacheIndex>>) -> Self {
+    pub fn new(
+        root_dir_factory: crate::RootDirFactory,
+        upgradable_packages: Option<Arc<CacheIndex>>,
+    ) -> Self {
         let upgradable = upgradable_packages.map(|cache_packages| UpgradableConfig {
             cache_packages,
             initialized: async_lock::OnceCell::new(),
         });
-        Self { indices: locked::LockedIndices::new(Indices::new()), upgradable, blobfs }
+        Self { indices: locked::LockedIndices::new(Indices::new()), upgradable, root_dir_factory }
     }
 
     /// Notifies the appropriate indices that the package with the given hash is going to be
@@ -188,7 +191,7 @@ impl PackageIndex {
     /// Replaces the retained index with one that tracks the given meta.far hashes.
     ///
     /// The packages are protected from garbage collection as soon as the new retained index is
-    /// swapped in. This then determines their required blobs from the meta.fars already in blobfs,
+    /// swapped in. This then determines their required blobs from readable meta.fars,
     /// so that garbage collection passes don't have to. A pass that runs in between determines them
     /// itself (see [`GcGuard::protected_blobs`]).
     pub async fn set_retained_index(&self, meta_hashes: HashSet<Hash>) {
@@ -202,15 +205,15 @@ impl PackageIndex {
         }
 
         // Read and parse the meta.fars without holding the index lock.
-        let populated = super::retained::populate_retained_index(&self.blobfs, partial).await;
+        let populated =
+            super::retained::populate_retained_index(&self.root_dir_factory, partial).await;
         let () = self.indices.lock().await.retained.add_known_blobs(populated);
     }
 
     /// Adds the package with the given meta.far hash to the retained index.
     ///
     /// The package is protected from garbage collection as soon as it is added. As with
-    /// `Self::set_retained_index`, this then determines its required blobs from the meta.fars
-    /// already in blobfs.
+    /// `Self::set_retained_index`, this then determines its required blobs from readable meta.fars.
     pub async fn retain_package(&self, meta_hash: Hash) {
         let already_complete = {
             let mut indices = self.indices.lock().await;
@@ -223,7 +226,7 @@ impl PackageIndex {
 
         // Read and parse the meta.fars without holding the index lock.
         let blobs = find_required_blobs_best_effort(
-            &self.blobfs,
+            &self.root_dir_factory,
             &meta_hash,
             &async_lock::RwLock::new(HashMap::new()),
         )
@@ -304,7 +307,7 @@ impl PackageIndex {
     /// index accesses wait until the [`GcGuard`] is dropped, so the pass must keep it until blob
     /// deletion completes.
     pub async fn acquire_gc_lock(&self, _: UpgradablePackagesInitialized) -> GcGuard<'_> {
-        GcGuard { blobfs: &self.blobfs, indices: self.indices.lock().await }
+        GcGuard { root_dir_factory: &self.root_dir_factory, indices: self.indices.lock().await }
     }
 
     /// Returns a callback to be given to `finspect::Node::record_lazy_child`.
@@ -346,7 +349,7 @@ impl PackageIndex {
 #[derive(Debug)]
 #[must_use = "dropping GcGuard immediately unblocks index mutations during GC"]
 pub struct GcGuard<'a> {
-    blobfs: &'a blobfs::Client,
+    root_dir_factory: &'a crate::RootDirFactory,
     indices: locked::IndicesGuard<'a>,
 }
 
@@ -355,8 +358,8 @@ impl GcGuard<'_> {
     /// of the retained packages, the blobs known to be required by those packages, the retained
     /// blobs, and the upgradable and opening packages and their required blobs.
     ///
-    /// Reads meta.fars from blobfs to determine the required blobs of upgradable and opening
-    /// packages and of retained packages whose required blobs were not yet complete.
+    /// Reads meta.fars via `root_dir_factory` to determine the required blobs of upgradable and
+    /// opening packages and of retained packages whose required blobs were not yet complete.
     pub async fn protected_blobs(&self) -> HashSet<Hash> {
         // `find_required_blobs_best_effort` only returns content and subpackage blobs; the root
         // `meta_hash`es are already in `protected` from `self.indices.all_known_blobs()`.
@@ -364,13 +367,22 @@ impl GcGuard<'_> {
 
         let memoized_packages = async_lock::RwLock::new(HashMap::new());
         for meta_hash in self.indices.retained.packages_with_partial_blobs() {
-            let blobs =
-                find_required_blobs_best_effort(self.blobfs, &meta_hash, &memoized_packages).await;
+            let blobs = find_required_blobs_best_effort(
+                self.root_dir_factory,
+                &meta_hash,
+                &memoized_packages,
+            )
+            .await;
             protected.extend(blobs.into_hashes());
         }
 
         for meta_hash in self.indices.upgradable.protected_packages() {
-            match find_required_blobs_best_effort(self.blobfs, &meta_hash, &memoized_packages).await
+            match find_required_blobs_best_effort(
+                self.root_dir_factory,
+                &meta_hash,
+                &memoized_packages,
+            )
+            .await
             {
                 RequiredBlobs::Complete(blobs) => protected.extend(blobs),
                 RequiredBlobs::Partial(blobs) => {
@@ -796,7 +808,7 @@ mod tests {
     #[fuchsia::test]
     async fn dropping_writing_guard_stops_writing() {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
 
         let guard = index.start_writing(hash(0), fpkg::GcProtection::OpenPackageTracking).await;
         assert_eq!(
@@ -810,7 +822,7 @@ mod tests {
     #[fuchsia::test]
     async fn retained_gc_protection_writing_guard_is_noop() {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
 
         let guard = index.start_writing(hash(0), fpkg::GcProtection::Retained).await;
         assert_eq!(index.indices.lock().await.writing.packages(), hashmap! {});
@@ -875,7 +887,7 @@ mod tests {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
         add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(11)], [hash(2)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [hash(21)], []);
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
 
         index.set_retained_index(HashSet::from([hash(0), hash(1)])).await;
 
@@ -898,7 +910,7 @@ mod tests {
         add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(11)], [hash(2)]);
         add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [hash(21)], []);
 
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
         index.set_retained_index(HashSet::from([hash(0)])).await;
 
         index.retain_package(hash(1)).await;
@@ -921,7 +933,7 @@ mod tests {
     #[fuchsia::test]
     async fn retain_package_upgrades_partial_to_complete_and_preserves_existing_blobs() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
         index.indices.lock().await.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(1) => RequiredBlobs::Partial(HashSet::from_iter([hash(10)])),
         }));
@@ -947,7 +959,7 @@ mod tests {
     async fn retain_package_records_partial_blobs_when_subpackage_missing() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
         add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(11)], [hash(2)]);
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
 
         index.retain_package(hash(1)).await;
 
@@ -963,7 +975,7 @@ mod tests {
     async fn acquire_gc_lock_protects_required_blobs_of_retained_packages_with_partial_blobs() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
         add_meta_far_to_blobfs(&blobfs_fake, hash(4), "pkg-4", [hash(41)], [hash(5)]);
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
 
         // Retain the packages before `hash(1)`'s meta.far and `hash(5)`'s subpackage meta.far are
         // in blobfs so their required blobs remain `Partial` in the retained index until
@@ -1002,7 +1014,7 @@ mod tests {
         // best-effort lookup still protects the root hashes and all readable blobs.
         add_meta_far_to_blobfs(&blobfs_fake, hash(3), "upgradable-partial", [hash(31)], [hash(4)]);
         let index = PackageIndex::new(
-            blobfs,
+            crate::root_dir::new_test(blobfs).0,
             Some(Arc::new(CacheIndex::new_test_only(HashSet::new(), []))),
         );
         let () = index
@@ -1052,7 +1064,7 @@ mod tests {
     #[fuchsia::test]
     async fn upgradable_packages_disabled() {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
 
         assert!(!index.upgradable_packages_enabled());
         assert_eq!(
@@ -1081,7 +1093,7 @@ mod tests {
     #[fuchsia::test(allow_stalls = false)]
     async fn retain_package_and_set_retained_index_skip_blobfs_for_complete_packages() {
         let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
         index.indices.lock().await.set_retained_index(RetainedIndex::from_packages(hashmap! {
             hash(1) => RequiredBlobs::Complete(HashSet::from_iter([hash(11)])),
         }));
@@ -1127,7 +1139,7 @@ mod tests {
     #[fuchsia::test(allow_stalls = false)]
     async fn in_flight_blobfs_reads_do_not_resurrect_removed_retained_packages() {
         let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
 
         // Pause `retain_package(hash(1))` while its meta.far read is in flight, then clear the
         // retained index before the read completes.
@@ -1159,7 +1171,7 @@ mod tests {
         let (blobfs, _blobfs_dir_stream, mut blob_reader_stream, _) = blobfs::Client::new_test();
         let base_packages = BaseIndex::new_test_only(HashSet::new(), []);
         let index = Arc::new(PackageIndex::new(
-            blobfs,
+            crate::root_dir::new_test(blobfs).0,
             Some(Arc::new(CacheIndex::new_test_only(HashSet::new(), []))),
         ));
         // Initialize upgradable packages so `acquire_gc_lock` can proceed, while leaving a
@@ -1478,7 +1490,7 @@ mod tests {
     #[fuchsia::test]
     async fn drain_on_lock_processes_queued_drops_before_gc_and_retries() {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
-        let index = PackageIndex::new(blobfs, None);
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, None);
         let initialized = index.wait_until_upgradable_packages_initialized().await;
 
         // Dropping a guard immediately before `acquire_gc_lock` drains on lock so GC does not treat
@@ -1554,7 +1566,7 @@ mod tests {
             HashSet::from([hash(9)]),
             [(cache_url.clone(), hash(9))],
         ));
-        let index = PackageIndex::new(blobfs, Some(cache_packages));
+        let index = PackageIndex::new(crate::root_dir::new_test(blobfs).0, Some(cache_packages));
 
         // Both `open_upgradable` and `wait_until_upgradable_packages_initialized` wait until the
         // first `set_upgradable_urls` call.
@@ -1626,7 +1638,7 @@ mod tests {
         let upgradable_url: UnpinnedAbsolutePackageUrl =
             "fuchsia-pkg://fuchsia.com/upgradable".parse().unwrap();
         let index = PackageIndex::new(
-            blobfs,
+            crate::root_dir::new_test(blobfs).0,
             Some(Arc::new(CacheIndex::new_test_only(HashSet::new(), []))),
         );
         index

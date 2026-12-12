@@ -36,7 +36,7 @@ async fn resolve_system_image() {
             .await
             .unwrap()
             .into_path(),
-        system_image::SystemImage::package_path()
+        system_image::package_path()
     );
 }
 

@@ -587,6 +587,20 @@ where
         self
     }
 
+    fn add_bootfs_package(mut self, pkg: &Package) -> Self {
+        let (meta_far, _) = pkg.contents();
+        if let Some(existing) = self.bootfs_blobs.insert(meta_far.merkle, meta_far.contents.clone())
+        {
+            assert_eq!(existing, meta_far.contents);
+        }
+        for (hash, contents) in pkg.content_and_subpackage_blobs().unwrap() {
+            if let Some(existing) = self.bootfs_blobs.insert(hash, contents.clone()) {
+                assert_eq!(existing, contents);
+            }
+        }
+        self
+    }
+
     async fn build(self) -> TestEnv<ConcreteBlobfs> {
         let blob_implementation = match self.blob_implementation {
             Some(blob_implementation) => blob_implementation,

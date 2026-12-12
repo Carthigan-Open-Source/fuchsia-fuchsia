@@ -21,24 +21,22 @@ pub enum ExecutabilityRestrictions {
 }
 
 /// System image package.
-pub struct SystemImage {
-    root_dir: Arc<RootDir<blobfs::Client>>,
+#[derive(Debug)]
+pub struct SystemImage<S> {
+    root_dir: Arc<RootDir<S>>,
 }
 
-impl SystemImage {
-    pub async fn new(
-        blobfs: blobfs::Client,
-        system_image_hash: &str,
-    ) -> Result<Self, anyhow::Error> {
+impl<S: package_directory::NonMetaStorage> SystemImage<S> {
+    pub async fn new(non_meta_storage: S, system_image_hash: &str) -> Result<Self, anyhow::Error> {
         let hash = get_system_image_hash(system_image_hash).context("getting system_image hash")?;
-        let root_dir = RootDir::new(blobfs, hash)
+        let root_dir = RootDir::new(non_meta_storage, hash)
             .await
             .with_context(|| format!("creating RootDir for system_image: {hash}"))?;
         Ok(SystemImage { root_dir })
     }
 
     /// Make a `SystemImage` from a `RootDir` for the `system_image` package.
-    pub fn from_root_dir(root_dir: Arc<RootDir<blobfs::Client>>) -> Self {
+    pub fn from_root_dir(root_dir: Arc<RootDir<S>>) -> Self {
         Self { root_dir }
     }
 
@@ -85,17 +83,17 @@ impl SystemImage {
     }
 
     /// Consume self and return the contained `package_directory::RootDir`.
-    pub fn into_root_dir(self) -> Arc<RootDir<blobfs::Client>> {
+    pub fn into_root_dir(self) -> Arc<RootDir<S>> {
         self.root_dir
     }
+}
 
-    /// The package path of the system image package.
-    pub fn package_path() -> fuchsia_pkg::PackagePath {
-        fuchsia_pkg::PackagePath::from_name_and_variant(
-            "system_image".parse().expect("valid package name"),
-            fuchsia_pkg::PackageVariant::zero(),
-        )
-    }
+/// The package path of the system image package.
+pub fn package_path() -> fuchsia_pkg::PackagePath {
+    fuchsia_pkg::PackagePath::from_name_and_variant(
+        "system_image".parse().expect("valid package name"),
+        fuchsia_pkg::PackageVariant::zero(),
+    )
 }
 
 #[cfg(test)]
@@ -116,7 +114,7 @@ mod tests {
     }
 
     impl TestEnv {
-        async fn new(system_image: SystemImageBuilder) -> (Self, SystemImage) {
+        async fn new(system_image: SystemImageBuilder) -> (Self, SystemImage<blobfs::Client>) {
             let blobfs = blobfs_ramdisk::BlobfsRamdisk::start().await.unwrap();
             let system_image = system_image.build().await;
             system_image.write_to_blobfs(&blobfs).await;

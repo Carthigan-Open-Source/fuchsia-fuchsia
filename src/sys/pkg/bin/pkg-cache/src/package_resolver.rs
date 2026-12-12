@@ -530,7 +530,7 @@ mod tests {
             [Hash::from(SUBPACKAGE)],
         );
         add_meta_far_to_blobfs(&blobfs_fake, SUBPACKAGE, "subpackage", [], []);
-        let (_, open_packages) = crate::root_dir::new_test(blobfs).await;
+        let (_, open_packages) = crate::root_dir::new_test(blobfs);
         (open_packages, blobfs_fake)
     }
 

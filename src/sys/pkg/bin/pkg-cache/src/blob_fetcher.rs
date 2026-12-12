@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::blob_storage::PersistentBlobWriter;
 use anyhow::anyhow;
 use blobfs::BlobStatus;
 use fidl_fuchsia_pkg as fpkg;
@@ -74,7 +75,7 @@ impl BlobFetcher {
     pub(crate) fn new(
         max_concurrency: NonZeroUsize,
         params: Params,
-        blobfs_client: blobfs::Client,
+        persistent_writer: PersistentBlobWriter,
         http_client: impl fidl_connector::Connect<Proxy = fpkg_http::ClientProxy>
         + Clone
         + Send
@@ -91,7 +92,7 @@ impl BlobFetcher {
                   parent_trace_id: ftrace::Id,
                   mut cancel: queue::CancelSignal| {
                 let http_client = http_client.clone();
-                let blobfs_client = blobfs_client.clone();
+                let persistent_writer = persistent_writer.clone();
                 let inspect = Arc::clone(&inspect);
                 async move {
                     let trace_id = ftrace::Id::new();
@@ -110,7 +111,7 @@ impl BlobFetcher {
                         blob_id,
                         fetch_params,
                         params,
-                        &blobfs_client,
+                        &persistent_writer,
                         &http_client,
                         &inspect_fetch,
                         trace_id,
@@ -181,7 +182,7 @@ async fn fetch_blob_with_retry(
     blob_id: pkg::BlobId,
     FetchParams { blob_base_url, conflict_behavior }: FetchParams,
     params: Params,
-    blobfs_client: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     http_client: &impl fidl_connector::Connect<Proxy = fpkg_http::ClientProxy>,
     inspect: &InspectFetch,
     trace_id: ftrace::Id,
@@ -190,7 +191,7 @@ async fn fetch_blob_with_retry(
     match conflict_behavior {
         ConflictBehavior::AskBlobfs => {
             let _guard = ftrace::async_enter!(trace_id, c"app", c"pre-check presence");
-            if blobfs_client.blob_present_and_up_to_date(&blob_id.into()).await {
+            if persistent_writer.is_up_to_date(&blob_id.into()).await {
                 return Ok(None);
             }
         }
@@ -210,7 +211,7 @@ async fn fetch_blob_with_retry(
             blob_id,
             &blob_url,
             params,
-            blobfs_client,
+            persistent_writer,
             http_client,
             inspect,
             trace_id,
@@ -242,7 +243,7 @@ async fn fetch_blob_attempt(
         body_network_timeout,
         download_resumption_attempts_limit,
     }: Params,
-    blobfs_client: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     http_client: &impl fidl_connector::Connect<Proxy = fpkg_http::ClientProxy>,
     inspect: &InspectFetch,
     trace_id: ftrace::Id,
@@ -251,8 +252,8 @@ async fn fetch_blob_attempt(
     inspect.attempt();
     let blob = {
         let _guard = ftrace::async_enter!(trace_id, c"app", c"open blob");
-        blobfs_client
-            .open_blob_for_write(&blob_id.into(), true)
+        persistent_writer
+            .open_for_write(&blob_id.into(), true)
             .await
             .map_err(FetchError::CreateBlob)?
     };
@@ -278,7 +279,7 @@ async fn fetch_blob_attempt(
         // have been intended by the remote blobstore to pass blobfs' up-to-date
         // requirements. This check can be tightened to UpToDate if we implement blob format
         // negotiation.
-        match blobfs_client
+        match persistent_writer
             .blob_status(&blob_id.into())
             .await
             .map_err(FetchError::PostWriteStatusCheck)?
@@ -574,7 +575,7 @@ mod tests {
         let fetcher = BlobFetcher::new(
             TEST_CONCURRENCY_LIMIT,
             test_params(),
-            blobfs_client,
+            PersistentBlobWriter::new_test(blobfs_client),
             FixedProxyConnector(http_proxy),
             inspector.root().create_child("blob_fetcher"),
         );
@@ -626,7 +627,7 @@ mod tests {
         let fetcher = BlobFetcher::new(
             TEST_CONCURRENCY_LIMIT,
             test_params(),
-            blobfs_client,
+            PersistentBlobWriter::new_test(blobfs_client),
             FixedProxyConnector(http_proxy),
             inspector.root().create_child("blob_fetcher"),
         );
@@ -758,7 +759,7 @@ mod tests {
         let fetcher = BlobFetcher::new(
             TEST_CONCURRENCY_LIMIT,
             test_params(),
-            blobfs_client,
+            PersistentBlobWriter::new_test(blobfs_client),
             FixedProxyConnector(http_proxy),
             inspector.root().create_child("blob_fetcher"),
         );
@@ -821,7 +822,7 @@ mod tests {
         let fetcher = BlobFetcher::new(
             TEST_CONCURRENCY_LIMIT,
             test_params(),
-            blobfs_client,
+            PersistentBlobWriter::new_test(blobfs_client),
             FixedProxyConnector(http_proxy),
             inspector.root().create_child("blob_fetcher"),
         );

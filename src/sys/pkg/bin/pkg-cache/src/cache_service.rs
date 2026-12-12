@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::blob_storage::PersistentBlobWriter;
 use crate::frozen_index::{BaseIndex, CacheIndex};
 use crate::index::PackageIndex;
 use anyhow::{Error, anyhow};
@@ -38,7 +39,7 @@ mod missing_blobs;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve(
     package_index: Arc<PackageIndex>,
-    blobfs: blobfs::Client,
+    persistent_writer: PersistentBlobWriter,
     root_dir_factory: crate::RootDirFactory,
     base_packages: Arc<BaseIndex>,
     cache_packages: Arc<CacheIndex>,
@@ -82,7 +83,7 @@ pub(crate) async fn serve(
                         base_packages.as_ref(),
                         cache_packages.as_ref(),
                         executability_restrictions,
-                        &blobfs,
+                        &persistent_writer,
                         &root_dir_factory,
                         &open_packages,
                         meta_far_blob,
@@ -133,7 +134,7 @@ pub(crate) async fn serve(
                             .await;
                 }
                 PackageCacheRequest::Sync { responder } => {
-                    responder.send(blobfs.sync().await.map_err(|e| {
+                    responder.send(persistent_writer.sync().await.map_err(|e| {
                         error!("error syncing blobfs: {:#}", anyhow!(e));
                         Status::INTERNAL.into_raw()
                     }))?;
@@ -148,7 +149,9 @@ pub(crate) async fn serve(
                 PackageCacheRequest::WriteBlobs { needed_blobs, control_handle: _ } => {
                     let id = serve_id.fetch_add(1, Ordering::SeqCst);
                     let node = get_node.create_child(id.to_string());
-                    if let Err(e) = write_blobs(needed_blobs.into_stream(), &blobfs, &node).await {
+                    if let Err(e) =
+                        write_blobs(needed_blobs.into_stream(), &persistent_writer, &node).await
+                    {
                         error!("error while writing blobs: {:#}", anyhow!(e));
                     }
                 }
@@ -225,7 +228,7 @@ async fn get(
     base_packages: &BaseIndex,
     cache_packages: &CacheIndex,
     executability_restrictions: system_image::ExecutabilityRestrictions,
-    blobfs: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     root_dir_factory: &crate::RootDirFactory,
     open_packages: &crate::RootDirCache,
     meta_far_blob: BlobInfo,
@@ -257,7 +260,7 @@ async fn get(
                 meta_far_blob,
                 gc_protection,
                 package_index,
-                blobfs,
+                persistent_writer,
                 root_dir_factory,
                 node,
             )
@@ -282,7 +285,7 @@ async fn get(
                         meta_far_blob,
                         gc_protection,
                         package_index,
-                        blobfs,
+                        persistent_writer,
                         root_dir_factory,
                         node,
                     )
@@ -321,7 +324,7 @@ async fn get(
 
 async fn write_blobs(
     mut stream: NeededBlobsRequestStream,
-    blobfs: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     node: &finspect::Node,
 ) -> Result<(), ServeNeededBlobsError> {
     let mut open_blobs = HashSet::new();
@@ -334,7 +337,7 @@ async fn write_blobs(
         match request {
             NeededBlobsRequest::OpenBlob { blob_id, allow_existing, responder } => {
                 let blob_id = Hash::from(BlobId::from(blob_id));
-                match open_blob(responder, blobfs, blob_id, allow_existing).await {
+                match open_blob(responder, persistent_writer, blob_id, allow_existing).await {
                     Ok(OpenBlobSuccess::AlreadyCached) => {
                         // A prior call to OpenBlob may have added the blob to the set.
                         open_blobs.remove(&blob_id);
@@ -357,7 +360,7 @@ async fn write_blobs(
                     return Err(ServeNeededBlobsError::BlobWrittenBeforeOpened(blob_id.into()));
                 }
                 open_counter.set(open_blobs.len() as u64);
-                if !blobfs.blob_present_and_up_to_date(&blob_id).await {
+                if !persistent_writer.is_up_to_date(&blob_id).await {
                     let _: Result<(), _> = responder.send(Err(fpkg::BlobWrittenError::NotWritten));
                     return Err(ServeNeededBlobsError::BlobWrittenButMissing(blob_id.into()));
                 }
@@ -481,19 +484,24 @@ async fn serve_needed_blobs(
     meta_far_info: BlobInfo,
     gc_protection: fpkg::GcProtection,
     package_index: &PackageIndex,
-    blobfs: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     root_dir_factory: &crate::RootDirFactory,
     node: &finspect::Node,
 ) -> Result<crate::RootDir, ServeNeededBlobsError> {
     let state = node.create_string("state", "need-meta-far");
     let res = async {
         // Step 1: Open and write the meta.far, or determine it is not needed.
-        let root_dir =
-            handle_open_meta_blob(&mut stream, meta_far_info, blobfs, root_dir_factory, &state)
-                .await?;
+        let root_dir = handle_open_meta_blob(
+            &mut stream,
+            meta_far_info,
+            persistent_writer,
+            root_dir_factory,
+            &state,
+        )
+        .await?;
 
         let (missing_blobs, missing_blobs_recv) = missing_blobs::MissingBlobs::new(
-            blobfs.clone(),
+            persistent_writer.clone(),
             root_dir_factory.clone(),
             &root_dir,
             Box::new(IndexBlobRecorder {
@@ -510,7 +518,7 @@ async fn serve_needed_blobs(
         state.set("need-content-blobs");
 
         // Step 3: Open and write all needed data blobs.
-        let () = handle_open_blobs(&mut stream, missing_blobs, blobfs, node).await?;
+        let () = handle_open_blobs(&mut stream, missing_blobs, persistent_writer, node).await?;
 
         let () = serve_iterator.await;
         Ok(root_dir)
@@ -533,7 +541,7 @@ async fn serve_needed_blobs(
 async fn handle_open_meta_blob(
     stream: &mut NeededBlobsRequestStream,
     meta_far_info: BlobInfo,
-    blobfs: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     root_dir_factory: &crate::RootDirFactory,
     state: &finspect::StringProperty,
 ) -> Result<crate::RootDir, ServeNeededBlobsError> {
@@ -545,7 +553,7 @@ async fn handle_open_meta_blob(
             Some(NeededBlobsRequest::OpenMetaBlob { responder }) => {
                 // Do not fail if already opened to allow retries.
                 opened = true;
-                match open_blob(responder, blobfs, hash, false).await? {
+                match open_blob(responder, persistent_writer, hash, false).await? {
                     OpenBlobSuccess::AlreadyCached => break,
                     OpenBlobSuccess::Needed => Ok(()),
                 }
@@ -567,7 +575,7 @@ async fn handle_open_meta_blob(
                         meta_far_info.blob_id,
                     ));
                 }
-                if !blobfs.blob_present_and_up_to_date(&blob_id.into()).await {
+                if !persistent_writer.is_up_to_date(&blob_id.into()).await {
                     let _: Result<(), _> = responder.send(Err(fpkg::BlobWrittenError::NotWritten));
                     return Err(ServeNeededBlobsError::BlobWrittenButMissing(
                         meta_far_info.blob_id,
@@ -627,7 +635,7 @@ async fn handle_get_missing_blobs(
 async fn handle_open_blobs(
     stream: &mut NeededBlobsRequestStream,
     mut missing_blobs: missing_blobs::MissingBlobs<'_>,
-    blobfs: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     node: &finspect::Node,
 ) -> Result<(), ServeNeededBlobsError> {
     let known_remaining_counter =
@@ -643,7 +651,7 @@ async fn handle_open_blobs(
                 if !missing_blobs.should_cache(&blob_id) {
                     return Err(ServeNeededBlobsError::BlobNotNeeded(blob_id));
                 }
-                match open_blob(responder, blobfs, blob_id, allow_existing).await {
+                match open_blob(responder, persistent_writer, blob_id, allow_existing).await {
                     Ok(OpenBlobSuccess::AlreadyCached) => {
                         // A prior call to OpenBlob may have added the blob to the set.
                         open_blobs.remove(&blob_id);
@@ -668,7 +676,7 @@ async fn handle_open_blobs(
                     return Err(ServeNeededBlobsError::BlobWrittenBeforeOpened(blob_id.into()));
                 }
                 open_counter.set(open_blobs.len() as u64);
-                if !blobfs.blob_present_and_up_to_date(&blob_id).await {
+                if !persistent_writer.is_up_to_date(&blob_id).await {
                     let _: Result<(), _> = responder.send(Err(fpkg::BlobWrittenError::NotWritten));
                     return Err(ServeNeededBlobsError::BlobWrittenButMissing(blob_id.into()));
                 }
@@ -731,7 +739,7 @@ enum OpenBlobSuccess {
 
 async fn open_blob(
     responder: impl OpenBlobResponder,
-    blobfs: &blobfs::Client,
+    persistent_writer: &PersistentBlobWriter,
     blob_id: Hash,
     allow_existing: bool,
 ) -> Result<OpenBlobSuccess, ServeNeededBlobsError> {
@@ -742,7 +750,7 @@ async fn open_blob(
 
     // If the caller already requested an overwrite, don't ask Blobfs.
     let allow_existing = allow_existing
-        || match blobfs.blob_status(&blob_id).await {
+        || match persistent_writer.blob_status(&blob_id).await {
             Ok(BlobStatus::UpToDate) => {
                 // It is found and readable. Return early.
                 let () = responder.send(Ok(None)).map_err(ServeNeededBlobsError::SendResponse)?;
@@ -762,13 +770,13 @@ async fn open_blob(
                 return Ok(Needed);
             }
         };
-    let create_res = blobfs.open_blob_for_write(&blob_id, allow_existing).await;
+    let create_res = persistent_writer.open_for_write(&blob_id, allow_existing).await;
     let is_readable = match &create_res {
         Err(blobfs::CreateError::AlreadyExists) => {
             // The blob may exist and be readable, or it may be in the process of being written.
             // Ensure we only indicate the blob is already present if we can actually open it for
             // read.
-            blobfs.blob_present_and_up_to_date(&blob_id).await
+            persistent_writer.is_up_to_date(&blob_id).await
         }
         _ => false,
     };
@@ -927,7 +935,9 @@ mod serve_needed_blobs_tests {
 
         let (blobfs, _, _, _) = blobfs::Client::new_test();
         let inspector = finspect::Inspector::default();
-        let package_index = PackageIndex::new(blobfs.clone(), None);
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs.clone());
+        let persistent_writer = PersistentBlobWriter::new_test(blobfs);
+        let package_index = PackageIndex::new(root_dir_factory.clone(), None);
 
         assert_matches!(
             serve_needed_blobs(
@@ -935,8 +945,8 @@ mod serve_needed_blobs_tests {
                 meta_blob_info,
                 gc_protection,
                 &package_index,
-                &blobfs,
-                &crate::root_dir::new_test(blobfs.clone()).await.0,
+                &persistent_writer,
+                &root_dir_factory,
                 &inspector.root().create_child("test-node-name"),
             )
             .await,
@@ -952,12 +962,12 @@ mod serve_needed_blobs_tests {
 
         let (blobfs, blobfs_mock) = blobfs::Client::new_mock();
         let inspector = finspect::Inspector::default();
-        let package_index = PackageIndex::new(blobfs.clone(), None);
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs.clone());
+        let persistent_writer = PersistentBlobWriter::new_test(blobfs);
+        let package_index = PackageIndex::new(root_dir_factory.clone(), None);
 
         (
             Task::spawn(async move {
-                let (root_dir_factory, _) = crate::root_dir::new_test(blobfs.clone()).await;
-
                 let _writing_guard =
                     package_index.start_writing(meta_blob_info.blob_id.into(), gc_protection).await;
                 serve_needed_blobs(
@@ -965,7 +975,7 @@ mod serve_needed_blobs_tests {
                     meta_blob_info,
                     gc_protection,
                     &package_index,
-                    &blobfs,
+                    &persistent_writer,
                     &root_dir_factory,
                     &inspector.root().create_child("test-node-name"),
                 )
@@ -1007,9 +1017,10 @@ mod serve_needed_blobs_tests {
         // Provide open_write_blob a closed blobfs and file stream to trigger a PEER_CLOSED IO
         // error.
         let (blobfs, _, _, _) = blobfs::Client::new_test();
+        let persistent_writer = PersistentBlobWriter::new_test(blobfs);
 
         let mut response = FakeOpenBlobResponse::new();
-        let res = open_blob(response.responder(), &blobfs, [0; 32].into(), false).await;
+        let res = open_blob(response.responder(), &persistent_writer, [0; 32].into(), false).await;
 
         // The operation should succeed, to allow retries, but it should report the failure to the
         // fidl responder.
@@ -1477,9 +1488,7 @@ mod serve_needed_blobs_tests {
 
         let ((), ()) = future::join(
             async {
-                blobfs
-                    .expect_filter_to_missing_blobs_with_readable_missing_ids(&[], &expected[..])
-                    .await;
+                blobfs.expect_readable_missing_checks(&[], &expected[..]).await;
             },
             async {
                 let (missing_blobs_iter, missing_blobs_iter_server_end) =
@@ -1594,9 +1603,7 @@ mod serve_needed_blobs_tests {
 
         let ((), ()) = future::join(
             async {
-                blobfs
-                    .expect_filter_to_missing_blobs_with_readable_missing_ids(&[], &missing[..])
-                    .await;
+                blobfs.expect_readable_missing_checks(&[], &missing[..]).await;
             },
             async {
                 let (missing_blobs_iter, missing_blobs_iter_server_end) =
@@ -1639,9 +1646,7 @@ mod serve_needed_blobs_tests {
         // Enumerate the needs successfully once.
         let ((), ()) = future::join(
             async {
-                blobfs
-                    .expect_filter_to_missing_blobs_with_readable_missing_ids(&[], &missing[..])
-                    .await;
+                blobfs.expect_readable_missing_checks(&[], &missing[..]).await;
             },
             async {
                 let (missing_blobs_iter, missing_blobs_iter_server_end) =
@@ -1680,12 +1685,7 @@ mod serve_needed_blobs_tests {
 
         let ((), ()) = future::join(
             async {
-                blobfs
-                    .expect_filter_to_missing_blobs_with_readable_missing_ids(
-                        &readable[..],
-                        &missing[..],
-                    )
-                    .await;
+                blobfs.expect_readable_missing_checks(&readable[..], &missing[..]).await;
             },
             async {
                 let (missing_blobs_iter, missing_blobs_iter_server_end) =
@@ -2392,8 +2392,9 @@ mod get_handler_tests {
         let meta_blob_info = BlobInfo { blob_id: [0; 32].into(), length: 0 };
         let (blobfs, _, _, _) = blobfs::Client::new_test();
         let inspector = fuchsia_inspect::Inspector::default();
-        let package_index = PackageIndex::new(blobfs.clone(), None);
-        let (root_dir_factory, open_packages) = crate::root_dir::new_test(blobfs.clone()).await;
+        let (root_dir_factory, open_packages) = crate::root_dir::new_test(blobfs.clone());
+        let persistent_writer = PersistentBlobWriter::new_test(blobfs);
+        let package_index = PackageIndex::new(root_dir_factory.clone(), None);
 
         std::assert_matches!(
             get(
@@ -2401,7 +2402,7 @@ mod get_handler_tests {
                 &BaseIndex::new_test_only(HashSet::new(), vec![]),
                 &CacheIndex::new_test_only(HashSet::new(), vec![]),
                 system_image::ExecutabilityRestrictions::DoNotEnforce,
-                &blobfs,
+                &persistent_writer,
                 &root_dir_factory,
                 &open_packages,
                 meta_blob_info,
@@ -2430,8 +2431,9 @@ mod get_handler_tests {
         let meta_blob_info = BlobInfo { blob_id: package_hash.into(), length: 0 };
         let (blobfs, _, _, _) = blobfs::Client::new_test();
         let inspector = fuchsia_inspect::Inspector::default();
-        let package_index = PackageIndex::new(blobfs.clone(), None);
-        let (root_dir_factory, open_packages) = crate::root_dir::new_test(blobfs.clone()).await;
+        let (root_dir_factory, open_packages) = crate::root_dir::new_test(blobfs.clone());
+        let persistent_writer = PersistentBlobWriter::new_test(blobfs);
+        let package_index = PackageIndex::new(root_dir_factory.clone(), None);
         let base_packages = BaseIndex::new_test_only(HashSet::new(), vec![]);
         let cache_packages = CacheIndex::new_test_only(HashSet::new(), vec![]);
         let get_node = inspector.root().create_child("get");
@@ -2442,7 +2444,7 @@ mod get_handler_tests {
                 &base_packages,
                 &cache_packages,
                 system_image::ExecutabilityRestrictions::DoNotEnforce,
-                &blobfs,
+                &persistent_writer,
                 &root_dir_factory,
                 &open_packages,
                 meta_blob_info,

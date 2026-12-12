@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::blob_storage::CurrentBootBlobs;
 use std::sync::Arc;
 
 mod validation;
@@ -10,12 +11,12 @@ mod validation;
 ///   ./ctl/validation/missing
 pub fn make_dir(
     base_packages: Arc<crate::BaseIndex>,
-    blobfs: blobfs::Client,
+    current_boot_blobs: CurrentBootBlobs,
 ) -> Arc<dyn vfs::directory::entry::DirectoryEntry> {
     vfs::pseudo_directory! {
         "ctl" => vfs::pseudo_directory! {
             "validation" => validation::Validation::new(
-                blobfs,
+                current_boot_blobs,
                 base_packages,
             )
         },

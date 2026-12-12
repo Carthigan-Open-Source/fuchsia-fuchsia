@@ -101,7 +101,7 @@ pub(crate) enum FindRequiredBlobsError {
 ///
 /// TODO(https://fxbug.dev/42064108) Replace with an iterative implementation to avoid stack overflows.
 pub(crate) fn find_required_blobs_recursive<'a>(
-    blobfs: &'a blobfs::Client,
+    root_dir_factory: &'a crate::RootDirFactory,
     meta_hash: &'a Hash,
     memoized_packages: &'a async_lock::RwLock<HashMap<Hash, HashSet<Hash>>>,
 ) -> futures::future::BoxFuture<'a, Result<HashSet<Hash>, FindRequiredBlobsError>> {
@@ -110,10 +110,9 @@ pub(crate) fn find_required_blobs_recursive<'a>(
             return Ok(required_blobs.clone());
         }
 
-        let root_dir =
-            package_directory::RootDir::new(blobfs.clone(), *meta_hash).await.map_err(|e| {
-                FindRequiredBlobsError::CreateRootDir { source: e, meta_far: *meta_hash }
-            })?;
+        let root_dir = root_dir_factory.create(*meta_hash).await.map_err(|e| {
+            FindRequiredBlobsError::CreateRootDir { source: e, meta_far: *meta_hash }
+        })?;
 
         let mut required_blobs = root_dir.external_file_hashes().copied().collect::<HashSet<_>>();
 
@@ -128,7 +127,8 @@ pub(crate) fn find_required_blobs_recursive<'a>(
         for subpackage in subpackages.values() {
             required_blobs.insert(*subpackage);
             let subpackage_required_blobs =
-                find_required_blobs_recursive(blobfs, subpackage, memoized_packages).await?;
+                find_required_blobs_recursive(root_dir_factory, subpackage, memoized_packages)
+                    .await?;
             required_blobs.extend(subpackage_required_blobs);
         }
 
@@ -140,9 +140,9 @@ pub(crate) fn find_required_blobs_recursive<'a>(
 }
 
 /// Best-effort version of [`find_required_blobs_recursive`] that returns
-/// [`RequiredBlobs::Complete`] if `meta_hash` and all of its transitive subpackages are readable in
-/// `blobfs`, or [`RequiredBlobs::Partial`] with whatever required blobs could be determined
-/// otherwise.
+/// [`RequiredBlobs::Complete`] if `meta_hash` and all of its transitive subpackages are readable
+/// from `root_dir_factory`, or [`RequiredBlobs::Partial`] with whatever required blobs could be
+/// determined otherwise.
 ///
 /// Logs errors other than a missing meta.far, which is expected while a package is being cached.
 ///
@@ -151,7 +151,7 @@ pub(crate) fn find_required_blobs_recursive<'a>(
 ///
 /// TODO(https://fxbug.dev/42064108) Replace with an iterative implementation to avoid stack overflows.
 pub(crate) fn find_required_blobs_best_effort<'a>(
-    blobfs: &'a blobfs::Client,
+    root_dir_factory: &'a crate::RootDirFactory,
     meta_hash: &'a Hash,
     memoized_packages: &'a async_lock::RwLock<HashMap<Hash, RequiredBlobs>>,
 ) -> futures::future::BoxFuture<'a, RequiredBlobs> {
@@ -160,7 +160,7 @@ pub(crate) fn find_required_blobs_best_effort<'a>(
             return required_blobs.clone();
         }
 
-        let root_dir = match package_directory::RootDir::new(blobfs.clone(), *meta_hash).await {
+        let root_dir = match root_dir_factory.create(*meta_hash).await {
             Ok(root_dir) => root_dir,
             Err(package_directory::Error::MissingMetaFar) => {
                 return RequiredBlobs::Partial(HashSet::new());
@@ -187,7 +187,9 @@ pub(crate) fn find_required_blobs_best_effort<'a>(
         let mut complete = true;
         for subpackage in subpackages.into_subpackages().into_values() {
             hashes.insert(subpackage);
-            match find_required_blobs_best_effort(blobfs, &subpackage, memoized_packages).await {
+            match find_required_blobs_best_effort(root_dir_factory, &subpackage, memoized_packages)
+                .await
+            {
                 RequiredBlobs::Complete(subpackage_hashes) => hashes.extend(subpackage_hashes),
                 RequiredBlobs::Partial(subpackage_hashes) => {
                     complete = false;
@@ -208,9 +210,14 @@ pub(crate) fn find_required_blobs_best_effort<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{add_meta_far_to_blobfs, get_meta_far_with_subpackages_bytes};
+    use crate::blob_storage::CurrentBootBlobs;
+    use crate::test_utils::{
+        add_meta_far_to_blobfs, get_meta_far, get_meta_far_with_subpackages_bytes,
+    };
     use async_lock::RwLock;
     use std::assert_matches;
+    use vfs::directory::helper::DirectlyMutable as _;
+    use vfs::execution_scope::ExecutionScope;
 
     fn hash(n: u8) -> Hash {
         Hash::from([n; 32])
@@ -230,11 +237,14 @@ mod tests {
     #[fuchsia::test]
     async fn strict_success_no_subpackages() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", [hash(1)], []);
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_eq!(
-            find_required_blobs_recursive(&blobfs, &hash(0), &memoized_packages).await.unwrap(),
+            find_required_blobs_recursive(&root_dir_factory, &hash(0), &memoized_packages)
+                .await
+                .unwrap(),
             HashSet::from_iter([hash(1)]),
         );
         assert_eq!(
@@ -246,11 +256,12 @@ mod tests {
     #[fuchsia::test]
     async fn best_effort_success_no_subpackages() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", [hash(1)], []);
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_eq!(
-            find_required_blobs_best_effort(&blobfs, &hash(0), &memoized_packages).await,
+            find_required_blobs_best_effort(&root_dir_factory, &hash(0), &memoized_packages).await,
             RequiredBlobs::Complete(HashSet::from_iter([hash(1)])),
         );
         assert_eq!(
@@ -262,6 +273,7 @@ mod tests {
     #[fuchsia::test]
     async fn strict_success_recursive_subpackages() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", [], [hash(1), hash(2)]);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(3)], []);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [], [hash(4)]);
@@ -269,7 +281,9 @@ mod tests {
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_eq!(
-            find_required_blobs_recursive(&blobfs, &hash(0), &memoized_packages).await.unwrap(),
+            find_required_blobs_recursive(&root_dir_factory, &hash(0), &memoized_packages)
+                .await
+                .unwrap(),
             HashSet::from_iter([hash(1), hash(2), hash(3), hash(4), hash(5)]),
         );
         assert_eq!(
@@ -286,6 +300,7 @@ mod tests {
     #[fuchsia::test]
     async fn best_effort_success_recursive_subpackages() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", [], [hash(1), hash(2)]);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(1), "pkg-1", [hash(3)], []);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(2), "pkg-2", [], [hash(4)]);
@@ -293,7 +308,7 @@ mod tests {
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_eq!(
-            find_required_blobs_best_effort(&blobfs, &hash(0), &memoized_packages).await,
+            find_required_blobs_best_effort(&root_dir_factory, &hash(0), &memoized_packages).await,
             RequiredBlobs::Complete(HashSet::from_iter([
                 hash(1),
                 hash(2),
@@ -325,10 +340,11 @@ mod tests {
     #[fuchsia::test]
     async fn strict_missing_meta_far() {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_matches!(
-            find_required_blobs_recursive(&blobfs, &hash(0), &memoized_packages).await,
+            find_required_blobs_recursive(&root_dir_factory, &hash(0), &memoized_packages).await,
             Err(FindRequiredBlobsError::CreateRootDir { .. })
         );
         assert!(memoized_packages.read().await.is_empty());
@@ -337,10 +353,11 @@ mod tests {
     #[fuchsia::test]
     async fn best_effort_missing_meta_far() {
         let (_blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_eq!(
-            find_required_blobs_best_effort(&blobfs, &hash(0), &memoized_packages).await,
+            find_required_blobs_best_effort(&root_dir_factory, &hash(0), &memoized_packages).await,
             RequiredBlobs::Partial(HashSet::new()),
         );
         assert!(memoized_packages.read().await.is_empty());
@@ -349,6 +366,7 @@ mod tests {
     #[fuchsia::test]
     async fn best_effort_missing_subpackage_meta_far() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", [hash(1)], [hash(2)]);
         // A second package sharing `pkg-0` as a subpackage must also observe `Partial` through
         // `memoized_packages`.
@@ -356,11 +374,11 @@ mod tests {
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_eq!(
-            find_required_blobs_best_effort(&blobfs, &hash(0), &memoized_packages).await,
+            find_required_blobs_best_effort(&root_dir_factory, &hash(0), &memoized_packages).await,
             RequiredBlobs::Partial(HashSet::from_iter([hash(1), hash(2)])),
         );
         assert_eq!(
-            find_required_blobs_best_effort(&blobfs, &hash(3), &memoized_packages).await,
+            find_required_blobs_best_effort(&root_dir_factory, &hash(3), &memoized_packages).await,
             RequiredBlobs::Partial(HashSet::from_iter([hash(0), hash(1), hash(2)])),
         );
         assert_eq!(
@@ -375,11 +393,12 @@ mod tests {
     #[fuchsia::test]
     async fn strict_missing_subpackage_meta_far() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
         let () = add_meta_far_to_blobfs(&blobfs_fake, hash(0), "pkg-0", [hash(1)], [hash(2)]);
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_matches!(
-            find_required_blobs_recursive(&blobfs, &hash(0), &memoized_packages).await,
+            find_required_blobs_recursive(&root_dir_factory, &hash(0), &memoized_packages).await,
             Err(FindRequiredBlobsError::CreateRootDir { .. })
         );
         assert!(memoized_packages.read().await.is_empty());
@@ -388,6 +407,7 @@ mod tests {
     #[fuchsia::test]
     async fn best_effort_invalid_subpackages_manifest() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
         let () = add_meta_far_with_invalid_subpackages_to_blobfs(
             &blobfs_fake,
             hash(0),
@@ -400,11 +420,11 @@ mod tests {
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_eq!(
-            find_required_blobs_best_effort(&blobfs, &hash(0), &memoized_packages).await,
+            find_required_blobs_best_effort(&root_dir_factory, &hash(0), &memoized_packages).await,
             RequiredBlobs::Partial(HashSet::from_iter([hash(1)])),
         );
         assert_eq!(
-            find_required_blobs_best_effort(&blobfs, &hash(2), &memoized_packages).await,
+            find_required_blobs_best_effort(&root_dir_factory, &hash(2), &memoized_packages).await,
             RequiredBlobs::Partial(HashSet::from_iter([hash(0), hash(1), hash(3)])),
         );
         assert_eq!(
@@ -419,6 +439,7 @@ mod tests {
     #[fuchsia::test]
     async fn strict_invalid_subpackages_manifest() {
         let (blobfs_fake, blobfs) = fuchsia_pkg_testing::blobfs::Fake::new();
+        let (root_dir_factory, _) = crate::root_dir::new_test(blobfs);
         let () = add_meta_far_with_invalid_subpackages_to_blobfs(
             &blobfs_fake,
             hash(0),
@@ -428,10 +449,47 @@ mod tests {
 
         let memoized_packages = RwLock::new(HashMap::new());
         assert_matches!(
-            find_required_blobs_recursive(&blobfs, &hash(0), &memoized_packages).await,
+            find_required_blobs_recursive(&root_dir_factory, &hash(0), &memoized_packages).await,
             Err(FindRequiredBlobsError::InvalidSubpackagesManifest { meta_far, .. })
                 if meta_far == hash(0)
         );
         assert!(memoized_packages.read().await.is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn finds_required_blobs_for_bootfs_only_meta_fars() {
+        let super_meta = get_meta_far("super-pkg", [hash(1)], [hash(2)]);
+        let sub_meta = get_meta_far("sub-pkg", [hash(3)], []);
+
+        let bootfs_dir = vfs::directory::immutable::simple();
+        bootfs_dir.add_entry(hash(0).to_string(), vfs::file::read_only(super_meta)).unwrap();
+        bootfs_dir.add_entry(hash(2).to_string(), vfs::file::read_only(sub_meta)).unwrap();
+        let bootfs_proxy = vfs::directory::serve_read_only(bootfs_dir, ExecutionScope::new());
+
+        // Blobfs streams are unserved; all meta.fars must be resolved from bootfs alone.
+        let (blobfs, _, _, _) = blobfs::Client::new_test();
+        let current_boot_blobs = CurrentBootBlobs::new_test_with_bootfs(bootfs_proxy, blobfs).await;
+        let (root_dir_factory, _) = crate::root_dir::new(current_boot_blobs);
+
+        let expected = HashSet::from([hash(1), hash(2), hash(3)]);
+        assert_eq!(
+            find_required_blobs_recursive(
+                &root_dir_factory,
+                &hash(0),
+                &RwLock::new(HashMap::new())
+            )
+            .await
+            .unwrap(),
+            expected,
+        );
+        assert_eq!(
+            find_required_blobs_best_effort(
+                &root_dir_factory,
+                &hash(0),
+                &RwLock::new(HashMap::new()),
+            )
+            .await,
+            RequiredBlobs::Complete(expected),
+        );
     }
 }

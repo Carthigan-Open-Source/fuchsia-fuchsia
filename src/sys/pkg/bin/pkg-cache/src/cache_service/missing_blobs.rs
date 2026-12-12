@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use super::ServeNeededBlobsError;
+use crate::blob_storage::PersistentBlobWriter;
 use fidl_fuchsia_pkg as fpkg;
 use fidl_fuchsia_pkg_ext as fpkg_ext;
 use fuchsia_hash::Hash;
@@ -26,7 +27,7 @@ pub(super) struct MissingBlobs<'a> {
     /// Should not be an issue with memory use because the channel will contain at most all the
     /// unique hashes of the package being cached.
     sender: futures::channel::mpsc::UnboundedSender<Vec<fpkg::BlobInfo>>,
-    blobfs: blobfs::Client,
+    persistent_writer: PersistentBlobWriter,
     root_dir_factory: crate::RootDirFactory,
     /// The hashes (both content blobs and subpackage meta.fars) that have been sent with `sender`.
     sent_hashes: HashSet<Hash>,
@@ -62,7 +63,7 @@ pub(super) trait BlobRecorder: std::fmt::Debug + Send + Sync {
 
 impl<'a> MissingBlobs<'a> {
     pub(super) async fn new(
-        blobfs: blobfs::Client,
+        persistent_writer: PersistentBlobWriter,
         root_dir_factory: crate::RootDirFactory,
         root_dir: &crate::RootDir,
         blob_recorder: Box<dyn BlobRecorder + 'a>,
@@ -73,7 +74,7 @@ impl<'a> MissingBlobs<'a> {
         let (sender, recv) = futures::channel::mpsc::unbounded();
         let mut self_ = Self {
             sender,
-            blobfs,
+            persistent_writer,
             root_dir_factory,
             sent_hashes: HashSet::new(),
             sent_subpackages: HashSet::new(),
@@ -162,7 +163,7 @@ impl<'a> MissingBlobs<'a> {
                 .map_err(ServeNeededBlobsError::RecordingSubpackageBlobs)?;
 
             let mut missing =
-                self.blobfs.filter_to_missing_blobs(subpackages.iter().copied()).await;
+                self.persistent_writer.filter_needing_write(subpackages.iter().copied()).await;
 
             for present in subpackages.difference(&missing) {
                 let () = self.visit(RootDirOrHash::Hash(*present)).await?;
@@ -198,7 +199,7 @@ impl<'a> MissingBlobs<'a> {
         for hash in &self.sent_hashes {
             to_send.remove(hash);
         }
-        let to_send = self.blobfs.filter_to_missing_blobs(to_send.iter().copied()).await;
+        let to_send = self.persistent_writer.filter_needing_write(to_send.iter().copied()).await;
         let () = self
             .sender
             .unbounded_send(to_sorted_vec(&to_send))
@@ -309,7 +310,7 @@ mod tests {
         async fn new() -> Self {
             let blob_recorder = MockBlobRecorder::new();
             let blobfs = BlobfsRamdisk::start().await.unwrap();
-            let (root_dir_factory, _) = crate::root_dir::new_test(blobfs.client()).await;
+            let (root_dir_factory, _) = crate::root_dir::new_test(blobfs.client());
 
             Self { blob_recorder, blobfs, root_dir_factory }
         }
@@ -328,7 +329,7 @@ mod tests {
         let root_dir = env.root_dir_factory.create(*pkg.hash()).await.unwrap();
 
         let (missing_blobs, recv) = MissingBlobs::new(
-            env.blobfs.client(),
+            PersistentBlobWriter::new_test(env.blobfs.client()),
             env.root_dir_factory,
             &root_dir,
             Box::new(env.blob_recorder.clone()),
@@ -357,7 +358,7 @@ mod tests {
         let root_dir = env.root_dir_factory.create(*pkg.hash()).await.unwrap();
 
         let (missing_blobs, recv) = MissingBlobs::new(
-            env.blobfs.client(),
+            PersistentBlobWriter::new_test(env.blobfs.client()),
             env.root_dir_factory,
             &root_dir,
             Box::new(env.blob_recorder.clone()),
@@ -388,7 +389,7 @@ mod tests {
         let root_dir = env.root_dir_factory.create(*pkg.hash()).await.unwrap();
 
         let (missing_blobs, recv) = MissingBlobs::new(
-            env.blobfs.client(),
+            PersistentBlobWriter::new_test(env.blobfs.client()),
             env.root_dir_factory,
             &root_dir,
             Box::new(env.blob_recorder.clone()),
@@ -428,7 +429,7 @@ mod tests {
             env.root_dir_factory.create(*superpackage.hash()).await.unwrap();
 
         let (missing_blobs, recv) = MissingBlobs::new(
-            env.blobfs.client(),
+            PersistentBlobWriter::new_test(env.blobfs.client()),
             env.root_dir_factory,
             &superpackage_root_dir,
             Box::new(env.blob_recorder.clone()),
@@ -461,7 +462,7 @@ mod tests {
             env.root_dir_factory.create(*superpackage.hash()).await.unwrap();
 
         let (missing_blobs, recv) = MissingBlobs::new(
-            env.blobfs.client(),
+            PersistentBlobWriter::new_test(env.blobfs.client()),
             env.root_dir_factory,
             &superpackage_root_dir,
             Box::new(env.blob_recorder.clone()),
@@ -499,7 +500,7 @@ mod tests {
             env.root_dir_factory.create(*superpackage.hash()).await.unwrap();
 
         let (missing_blobs, recv) = MissingBlobs::new(
-            env.blobfs.client(),
+            PersistentBlobWriter::new_test(env.blobfs.client()),
             env.root_dir_factory,
             &superpackage_root_dir,
             Box::new(env.blob_recorder.clone()),
@@ -537,7 +538,7 @@ mod tests {
             env.root_dir_factory.create(*superpackage.hash()).await.unwrap();
 
         let (missing_blobs, recv) = MissingBlobs::new(
-            env.blobfs.client(),
+            PersistentBlobWriter::new_test(env.blobfs.client()),
             env.root_dir_factory,
             &superpackage_root_dir,
             Box::new(env.blob_recorder.clone()),
@@ -584,7 +585,7 @@ mod tests {
 
         // Sends the subsubpackage meta.far but only as a content blob.
         let (mut missing_blobs, recv) = MissingBlobs::new(
-            env.blobfs.client(),
+            PersistentBlobWriter::new_test(env.blobfs.client()),
             env.root_dir_factory,
             &superpackage_root_dir,
             Box::new(env.blob_recorder.clone()),
