@@ -5264,6 +5264,15 @@ assembly_input_bundle(
             ],
         },
     ],
+    shell_commands = [
+        {
+            # Provided by `core_realm_development_access` in utility::{userdebug,eng}.
+            "package": "log_listener_shell",
+            "components": [
+                "logcat",
+            ],
+        },
+    ],
 )
 
 # buildifier: leave-alone
