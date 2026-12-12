@@ -26,8 +26,8 @@
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb-inspect/usb-inspect.h>
 #include <usb/cdc.h>
+#include <usb/descriptors.h>
 #include <usb/request-fidl.h>
-#include <usb/usb.h>
 
 namespace usb_cdc_function {
 
@@ -71,11 +71,10 @@ class UsbCdcFunction : public fdf::DriverBase2,
   UsbCdcFunction()
       : fdf::DriverBase2(kDriverName),
         vmo_store_({
-            .map =
-                vmo_store::MapOptions{
-                    .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
-                    .vmar = nullptr,
-                },
+            .map = vmo_store::MapOptions{
+                .vm_option = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_REQUIRE_NON_RESIZABLE,
+                .vmar = nullptr,
+            },
         }) {}
 
   // Unhide the inherited Start and Stop methods to avoid ambiguity with the
@@ -252,125 +251,114 @@ class UsbCdcFunction : public fdf::DriverBase2,
 
   struct __attribute__((packed)) {
     usb_interface_assoc_descriptor_t iad;
-    usb_interface_descriptor_t comm_intf;
+    usb_interface_info_descriptor_t comm_intf;
     usb_cs_header_interface_descriptor_t cdc_header;
     usb_cs_union_interface_descriptor_1_t cdc_union;
     usb_cs_ethernet_interface_descriptor_t cdc_eth;
-    usb_endpoint_descriptor_t intr_ep;
-    usb_interface_descriptor_t cdc_intf_0;
-    usb_interface_descriptor_t cdc_intf_1;
-    usb_endpoint_descriptor_t bulk_out_ep;
-    usb_endpoint_descriptor_t bulk_in_ep;
+    usb_endpoint_info_descriptor_t intr_ep;
+    usb_interface_info_descriptor_t cdc_intf_0;
+    usb_interface_info_descriptor_t cdc_intf_1;
+    usb_endpoint_info_descriptor_t bulk_out_ep;
+    usb_endpoint_info_descriptor_t bulk_in_ep;
   } descriptors_ = {
-      .iad =
-          {
-              .b_length = sizeof(usb_interface_assoc_descriptor_t),
-              .b_descriptor_type =
-                  fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-              .b_first_interface = 0,  // set later
-              .b_interface_count = 2,
-              .b_function_class = fidl::ToUnderlying(fdescriptor::UsbClass::kComm),
-              .b_function_sub_class = fidl::ToUnderlying(fdescriptor::CdcSubclass::kEthernet),
-              .b_function_protocol = 0,
-              .i_function = 0,
-          },
-      .comm_intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,  // set later
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 1,
-              .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kComm),
-              .b_interface_sub_class = fidl::ToUnderlying(fdescriptor::CdcSubclass::kEthernet),
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
-      .cdc_header =
-          {
-              .bLength = sizeof(usb_cs_header_interface_descriptor_t),
-              .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
-              .bDescriptorSubType = fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kHeader),
-              .bcdCDC = 0x120,
-          },
-      .cdc_union =
-          {
-              .bLength = sizeof(usb_cs_union_interface_descriptor_1_t),
-              .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
-              .bDescriptorSubType = fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kUnion),
-              .bControlInterface = 0,      // set later
-              .bSubordinateInterface = 0,  // set later
-          },
-      .cdc_eth =
-          {
-              .bLength = sizeof(usb_cs_ethernet_interface_descriptor_t),
-              .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
-              .bDescriptorSubType =
-                  fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kEthernet),
-              .iMACAddress = 0,  // set later
-              .bmEthernetStatistics = 0,
-              .wMaxSegmentSize = ETH_MTU,
-              .wNumberMCFilters = 0,
-              .bNumberPowerFilters = 0,
-          },
-      .intr_ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0,  // set later
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
-              .w_max_packet_size = htole16(INTR_MAX_PACKET),
-              .b_interval = 8,
-          },
-      .cdc_intf_0 =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,  // set later
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 0,
-              .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kCdc),
-              .b_interface_sub_class = 0,
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
-      .cdc_intf_1 =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,  // set later
-              .b_alternate_setting = 1,
-              .b_num_endpoints = 2,
-              .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kCdc),
-              .b_interface_sub_class = 0,
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
-      .bulk_out_ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0,  // set later
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(BULK_MAX_PACKET),
-              .b_interval = 0,
-          },
-      .bulk_in_ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0,  // set later
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(BULK_MAX_PACKET),
-              .b_interval = 0,
-          },
+      .iad = {
+          .b_length = sizeof(usb_interface_assoc_descriptor_t),
+          .b_descriptor_type =
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+          .b_first_interface = 0,  // set later
+          .b_interface_count = 2,
+          .b_function_class = fidl::ToUnderlying(fdescriptor::UsbClass::kComm),
+          .b_function_sub_class = fidl::ToUnderlying(fdescriptor::CdcSubclass::kEthernet),
+          .b_function_protocol = 0,
+          .i_function = 0,
+      },
+      .comm_intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,  // set later
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kComm),
+          .b_interface_sub_class = fidl::ToUnderlying(fdescriptor::CdcSubclass::kEthernet),
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
+      .cdc_header = {
+          .bLength = sizeof(usb_cs_header_interface_descriptor_t),
+          .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
+          .bDescriptorSubType = fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kHeader),
+          .bcdCDC = 0x120,
+      },
+      .cdc_union = {
+          .bLength = sizeof(usb_cs_union_interface_descriptor_1_t),
+          .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
+          .bDescriptorSubType = fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kUnion),
+          .bControlInterface = 0,      // set later
+          .bSubordinateInterface = 0,  // set later
+      },
+      .cdc_eth = {
+          .bLength = sizeof(usb_cs_ethernet_interface_descriptor_t),
+          .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kCsInterface),
+          .bDescriptorSubType = fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kEthernet),
+          .iMACAddress = 0,  // set later
+          .bmEthernetStatistics = 0,
+          .wMaxSegmentSize = ETH_MTU,
+          .wNumberMCFilters = 0,
+          .bNumberPowerFilters = 0,
+      },
+      .intr_ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0,  // set later
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
+          .w_max_packet_size = htole16(INTR_MAX_PACKET),
+          .b_interval = 8,
+      },
+      .cdc_intf_0 = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,  // set later
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+          .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kCdc),
+          .b_interface_sub_class = 0,
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
+      .cdc_intf_1 = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,  // set later
+          .b_alternate_setting = 1,
+          .b_num_endpoints = 2,
+          .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kCdc),
+          .b_interface_sub_class = 0,
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
+      .bulk_out_ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0,  // set later
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(BULK_MAX_PACKET),
+          .b_interval = 0,
+      },
+      .bulk_in_ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0,  // set later
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(BULK_MAX_PACKET),
+          .b_interval = 0,
+      },
   };
   static_assert(sizeof(descriptors_) == sizeof(usb_interface_assoc_descriptor_t) +
-                                            3 * sizeof(usb_interface_descriptor_t) +
+                                            (3 * sizeof(usb_interface_info_descriptor_t)) +
                                             sizeof(usb_cs_header_interface_descriptor_t) +
                                             sizeof(usb_cs_union_interface_descriptor_1_t) +
                                             sizeof(usb_cs_ethernet_interface_descriptor_t) +
-                                            3 * sizeof(usb_endpoint_descriptor_t),
+                                            (3 * sizeof(usb_endpoint_info_descriptor_t)),
                 "Descriptors struct must be packed without compiler padding");
 
   std::optional<inspect::ComponentInspector> inspector_;

@@ -13,7 +13,6 @@
 #include <zircon/status.h>
 
 #include <usb/descriptors.h>
-#include <usb/request-cpp.h>
 
 #include "src/connectivity/ethernet/lib/rndis/rndis.h"
 
@@ -598,7 +597,7 @@ void RndisFunction::SetConfigured(SetConfiguredRequest& request,
     return;
   }
 
-  auto config_ep = [&](const usb_endpoint_descriptor_t& desc) -> zx_status_t {
+  auto config_ep = [&](const usb_endpoint_info_descriptor_t& desc) -> zx_status_t {
     fuchsia_hardware_usb_function::EndpointConfiguration ep_config;
     fuchsia_hardware_usb_function::EndpointDescriptor ep_desc;
     ep_desc.bm_attributes(desc.bm_attributes);
@@ -1289,8 +1288,8 @@ zx::result<> RndisFunction::Start(fdf::DriverContext context) {
       .b_function_protocol = fidl::ToUnderlying(fdescriptor::WirelessProtocol::kMiscRndis),
       .i_function = response.string_indices()[2],
   };
-  descriptors_.communication_interface = usb_interface_descriptor_t{
-      .b_length = sizeof(usb_interface_descriptor_t),
+  descriptors_.communication_interface = usb_interface_info_descriptor_t{
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = comm_intf_num,
       .b_alternate_setting = 0,
@@ -1327,16 +1326,16 @@ zx::result<> RndisFunction::Start(fdf::DriverContext context) {
       .bControlInterface = comm_intf_num,
       .bSubordinateInterface = data_intf_num,
   };
-  descriptors_.notification_ep = usb_endpoint_descriptor_t{
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  descriptors_.notification_ep = usb_endpoint_info_descriptor_t{
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = notification_addr,
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
       .w_max_packet_size = htole16(kNotificationMaxPacketSize),
       .b_interval = 1,
   };
-  descriptors_.data_interface = usb_interface_descriptor_t{
-      .b_length = sizeof(usb_interface_descriptor_t),
+  descriptors_.data_interface = usb_interface_info_descriptor_t{
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = data_intf_num,
       .b_alternate_setting = 0,
@@ -1346,16 +1345,16 @@ zx::result<> RndisFunction::Start(fdf::DriverContext context) {
       .b_interface_protocol = 0,
       .i_interface = response.string_indices()[1],
   };
-  descriptors_.in_ep = usb_endpoint_descriptor_t{
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  descriptors_.in_ep = usb_endpoint_info_descriptor_t{
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = bulk_in_addr,
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
       .w_max_packet_size = htole16(512),
       .b_interval = 0,
   };
-  descriptors_.out_ep = usb_endpoint_descriptor_t{
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  descriptors_.out_ep = usb_endpoint_info_descriptor_t{
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = bulk_out_addr,
       .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),

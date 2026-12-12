@@ -33,14 +33,12 @@
 
 #include <gtest/gtest.h>
 #include <usb-inspect/usb-inspect-test-helper.h>
+#include <usb/descriptors.h>
 #include <usb/peripheral.h>
-#include <usb/request-cpp.h>
-#include <usb/usb.h>
 
 #include "src/devices/usb/drivers/usb-peripheral/usb-function.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-peripheral.h"
 #include "src/lib/testing/predicates/status.h"
-#include "usb/descriptors.h"
 
 namespace fdci = fuchsia_hardware_usb_dci;
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -1468,8 +1466,8 @@ class UsbPeripheralFunctionTest : public ManagedUsbPeripheralTest {
     }
     auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
 
-    usb_interface_descriptor_t intf_desc = {
-        .b_length = sizeof(usb_interface_descriptor_t),
+    usb_interface_info_descriptor_t intf_desc = {
+        .b_length = sizeof(usb_interface_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
         .b_interface_number = interface_num,
         .b_alternate_setting = 0,
@@ -1478,8 +1476,8 @@ class UsbPeripheralFunctionTest : public ManagedUsbPeripheralTest {
         .b_interface_sub_class = 6,
         .b_interface_protocol = 80,
     };
-    usb_endpoint_descriptor_t ep_desc = {
-        .b_length = sizeof(usb_endpoint_descriptor_t),
+    usb_endpoint_info_descriptor_t ep_desc = {
+        .b_length = sizeof(usb_endpoint_info_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
         .b_endpoint_address = ep_addr,
         .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),

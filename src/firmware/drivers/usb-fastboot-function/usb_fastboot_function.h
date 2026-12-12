@@ -20,9 +20,6 @@
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb-inspect/usb-inspect.h>
 #include <usb/descriptors.h>
-#include <usb/request-cpp.h>
-#include <usb/usb-request.h>
-#include <usb/usb.h>
 
 namespace usb_fastboot_function {
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
@@ -128,9 +125,9 @@ class UsbFastbootFunction
 
   // USB Fastboot interface descriptor.
   struct {
-    usb_interface_descriptor_t fastboot_intf;
-    usb_endpoint_descriptor_t bulk_out_ep;
-    usb_endpoint_descriptor_t bulk_in_ep;
+    usb_interface_info_descriptor_t fastboot_intf;
+    usb_endpoint_info_descriptor_t bulk_out_ep;
+    usb_endpoint_info_descriptor_t bulk_in_ep;
 
     // Fastboot tool checks only up to `bNumInterfaces` of interfaces in each USB device's
     // descriptor to see if it supports fastboot. One issue is that `alternate` interfaces don't
@@ -146,52 +143,46 @@ class UsbFastbootFunction
     //
     // This should be changed if/when the fastboot CLI logic (ffx and upstream fastboot tool) knows
     // how to handle interface alt-configs.
-    usb_interface_descriptor_t placeholder_intf;
+    usb_interface_info_descriptor_t placeholder_intf;
   } descriptors_ [[maybe_unused]] = {
-      .fastboot_intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,  // set later
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 2,
-              .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
-              .b_interface_sub_class =
-                  fidl::ToUnderlying(fdescriptor::VendorSubclass::kAdbFastboot),
-              .b_interface_protocol =
-                  fidl::ToUnderlying(fdescriptor::AdbFastbootProtocol::kFastboot),
-              .i_interface = 0,
-          },
-      .bulk_out_ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0,  // set later during AllocEp
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(uint16_t{kPacketSize}),
-              .b_interval = 0,
-          },
-      .bulk_in_ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0,  // set later during AllocEp
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(uint16_t{kPacketSize}),
-              .b_interval = 0,
-          },
-      .placeholder_intf =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 0,
-              .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
-              .b_interface_sub_class = 0,
-              .b_interface_protocol = 0,
-              .i_interface = 0,
-          },
+      .fastboot_intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,  // set later
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 2,
+          .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
+          .b_interface_sub_class = fidl::ToUnderlying(fdescriptor::VendorSubclass::kAdbFastboot),
+          .b_interface_protocol = fidl::ToUnderlying(fdescriptor::AdbFastbootProtocol::kFastboot),
+          .i_interface = 0,
+      },
+      .bulk_out_ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0,  // set later during AllocEp
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(uint16_t{kPacketSize}),
+          .b_interval = 0,
+      },
+      .bulk_in_ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0,  // set later during AllocEp
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(uint16_t{kPacketSize}),
+          .b_interval = 0,
+      },
+      .placeholder_intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+          .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
+          .b_interface_sub_class = 0,
+          .b_interface_protocol = 0,
+          .i_interface = 0,
+      },
   };
 };
 

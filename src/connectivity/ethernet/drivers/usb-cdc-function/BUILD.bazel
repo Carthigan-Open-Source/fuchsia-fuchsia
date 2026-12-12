@@ -43,14 +43,11 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
         "//sdk/lib/driver/compat/cpp",
-        # Required in Bazel because usb-fidl-dfv2-compat-logging headers
-        # include <lib/driver/compat/cpp/logging.h> without depending on :logging.
-        "//sdk/lib/driver/compat/cpp:logging",
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//sdk/lib/inspect/component/cpp",
-        "//src/devices/usb/lib/usb",
         "//src/devices/usb/lib/usb:cdc",
+        "//src/devices/usb/lib/usb:descriptors",
         "//src/devices/usb/lib/usb:peripheral",
         "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
         "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",

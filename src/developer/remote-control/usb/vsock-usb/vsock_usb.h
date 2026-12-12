@@ -36,9 +36,6 @@
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb-inspect/usb-inspect.h>
 #include <usb/descriptors.h>
-#include <usb/request-cpp.h>
-#include <usb/usb-request.h>
-#include <usb/usb.h>
 
 namespace fdf {
 using namespace fuchsia_driver_framework;
@@ -399,34 +396,31 @@ class VsockUsb : public fdf::DriverBase2,
   std::optional<usb_inspect::ThroughputTracker> throughput_tracker_;
 
   struct {
-    usb_interface_descriptor_t data_interface;
-    usb_endpoint_descriptor_t out_ep;
-    usb_endpoint_descriptor_t in_ep;
+    usb_interface_info_descriptor_t data_interface;
+    usb_endpoint_info_descriptor_t out_ep;
+    usb_endpoint_info_descriptor_t in_ep;
   } __PACKED descriptors_ [[maybe_unused]] = {
-      .data_interface =
-          {
-              .b_length = sizeof(usb_interface_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              .b_interface_number = 0,  // set later
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 2,
-              .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
-              .b_interface_sub_class =
-                  fidl::ToUnderlying(fdescriptor::VendorSubclass::kVsockBridge),
-              .b_interface_protocol = fidl::ToUnderlying(fdescriptor::VsockProtocol::kVsockBridge),
-              .i_interface = 0,
-          },
-      .out_ep =
-          {
-              .b_length = sizeof(usb_endpoint_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              .b_endpoint_address = 0,  // set later
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(kMaxPacketSize),
-              .b_interval = 0,
-          },
+      .data_interface = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 0,  // set later
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 2,
+          .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kVendor),
+          .b_interface_sub_class = fidl::ToUnderlying(fdescriptor::VendorSubclass::kVsockBridge),
+          .b_interface_protocol = fidl::ToUnderlying(fdescriptor::VsockProtocol::kVsockBridge),
+          .i_interface = 0,
+      },
+      .out_ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0,  // set later
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(kMaxPacketSize),
+          .b_interval = 0,
+      },
       .in_ep = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = 0,  // set later
           .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),

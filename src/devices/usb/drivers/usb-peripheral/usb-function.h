@@ -19,7 +19,7 @@
 
 #include <fbl/array.h>
 #include <usb-inspect/usb-inspect.h>
-#include <usb/usb.h>
+#include <usb/descriptors.h>
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
@@ -60,7 +60,7 @@ class UsbFunction : public fidl::Server<fuchsia_hardware_usb_function::UsbFuncti
   //   * `ZX_ERR_CANCELED`: Request was superseded by a subsequent `Configure()`, `Unconfigure()`,
   //     or disconnect before the configure RPC completed.
   //   * Other error codes returned by the function driver or FIDL transport.
-  void Configure(usb_speed_t speed, fit::callback<void(zx_status_t)> completer);
+  void Configure(fdescriptor::UsbSpeed speed, fit::callback<void(zx_status_t)> completer);
 
   // Unconfigures the function (`UsbFunctionInterface::SetConfigured(false)`), coalescing
   // concurrent callers onto a single in-flight RPC and canceling any queued `Configure()` request.

@@ -462,7 +462,7 @@ TEST_F(UsbPeripheralReadyTest, GetConfigurationDescriptor) {
 
   auto& desc = result->value()->read;
   ASSERT_GE(desc.size(),
-            sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_descriptor_t));
+            sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_info_descriptor_t));
   ASSERT_EQ(desc[0], sizeof(usb_configuration_descriptor_t));
   ASSERT_EQ(desc[1], fdescriptor::DescriptorType::kConfiguration);
   usb_configuration_descriptor_t config_desc;
@@ -470,10 +470,10 @@ TEST_F(UsbPeripheralReadyTest, GetConfigurationDescriptor) {
   EXPECT_EQ(le16toh(config_desc.w_total_length), desc.size());
   EXPECT_GE(config_desc.b_num_interfaces, 1);
   size_t config_len = config_desc.b_length;
-  ASSERT_LE(config_len + sizeof(usb_interface_descriptor_t), desc.size());
-  usb_interface_descriptor_t intf_desc;
+  ASSERT_LE(config_len + sizeof(usb_interface_info_descriptor_t), desc.size());
+  usb_interface_info_descriptor_t intf_desc;
   std::memcpy(&intf_desc, desc.data() + config_len, sizeof(intf_desc));
-  EXPECT_EQ(intf_desc.b_length, sizeof(usb_interface_descriptor_t));
+  EXPECT_EQ(intf_desc.b_length, sizeof(usb_interface_info_descriptor_t));
   EXPECT_EQ(intf_desc.b_descriptor_type, fdescriptor::DescriptorType::kInterface);
   EXPECT_EQ(intf_desc.b_interface_number, 0);
 }
@@ -485,9 +485,9 @@ TEST_F(UsbPeripheralReadyTest, GetOtherSpeedConfigurationRewritesBulkToHighSpeed
   ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kFull).status());
 
   constexpr size_t kEp0Offset =
-      sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_descriptor_t);
-  constexpr size_t kEp1Offset = kEp0Offset + sizeof(usb_endpoint_descriptor_t);
-  constexpr size_t kExpectedTotalLen = kEp1Offset + sizeof(usb_endpoint_descriptor_t);
+      sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_info_descriptor_t);
+  constexpr size_t kEp1Offset = kEp0Offset + sizeof(usb_endpoint_info_descriptor_t);
+  constexpr size_t kExpectedTotalLen = kEp1Offset + sizeof(usb_endpoint_info_descriptor_t);
 
   fidl::Arena arena;
   auto fetch_desc = [&](fdescriptor::DescriptorType desc_type, std::vector<uint8_t>* out) {
@@ -511,7 +511,7 @@ TEST_F(UsbPeripheralReadyTest, GetOtherSpeedConfigurationRewritesBulkToHighSpeed
   EXPECT_EQ(other_desc[1],
             fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration));
   for (size_t offset : {kEp0Offset, kEp1Offset}) {
-    usb_endpoint_descriptor_t ep;
+    usb_endpoint_info_descriptor_t ep;
     std::memcpy(&ep, other_desc.data() + offset, sizeof(ep));
     EXPECT_EQ(le16toh(ep.w_max_packet_size), 512u);
   }
@@ -521,7 +521,7 @@ TEST_F(UsbPeripheralReadyTest, GetOtherSpeedConfigurationRewritesBulkToHighSpeed
   ASSERT_EQ(active_desc.size(), kExpectedTotalLen);
   EXPECT_EQ(active_desc[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration));
   for (size_t offset : {kEp0Offset, kEp1Offset}) {
-    usb_endpoint_descriptor_t ep;
+    usb_endpoint_info_descriptor_t ep;
     std::memcpy(&ep, active_desc.data() + offset, sizeof(ep));
     EXPECT_EQ(le16toh(ep.w_max_packet_size), 64u);
   }
@@ -537,7 +537,7 @@ TEST_F(UsbPeripheralReadyTest, GetDeviceDescriptor) {
   setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor);
   setup.w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice);
   setup.w_index = 0;
-  setup.w_length = sizeof(usb_device_descriptor_t);
+  setup.w_length = sizeof(usb_device_descriptor_info_t);
 
   fidl::Arena arena;
   auto result = dci().buffer(arena)->Control(setup, fidl::VectorView<uint8_t>());
@@ -546,10 +546,10 @@ TEST_F(UsbPeripheralReadyTest, GetDeviceDescriptor) {
   ASSERT_TRUE(result->is_ok());
 
   auto& desc = result->value()->read;
-  ASSERT_EQ(desc.size(), sizeof(usb_device_descriptor_t));
-  EXPECT_EQ(desc[0], sizeof(usb_device_descriptor_t));
+  ASSERT_EQ(desc.size(), sizeof(usb_device_descriptor_info_t));
+  EXPECT_EQ(desc[0], sizeof(usb_device_descriptor_info_t));
   EXPECT_EQ(desc[1], fdescriptor::DescriptorType::kDevice);
-  usb_device_descriptor_t dev_desc;
+  usb_device_descriptor_info_t dev_desc;
   std::memcpy(&dev_desc, desc.data(), sizeof(dev_desc));
   EXPECT_EQ(le16toh(dev_desc.bcd_usb), USB_2_0);
   EXPECT_EQ(dev_desc.b_max_packet_size0, 64);
@@ -948,12 +948,11 @@ TEST_F(UnmanagedUsbPeripheralTest, KbootFunctionsOverrideFunctions) {
   StartDriverWithConfig(config);
 
   fdescriptor::wire::UsbSetup setup;
-  setup.w_length = sizeof(usb_device_descriptor_t);
   setup.bm_request_type = fdescriptor::kStandardDeviceRequestIn;
   setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor);
   setup.w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kDevice);
   setup.w_index = 0;
-  setup.w_length = sizeof(usb_device_descriptor_t);
+  setup.w_length = sizeof(usb_device_descriptor_info_t);
 
   fidl::Arena arena;
   std::vector<uint8_t> unused;
@@ -962,10 +961,10 @@ TEST_F(UnmanagedUsbPeripheralTest, KbootFunctionsOverrideFunctions) {
 
   ASSERT_TRUE(result.ok());
   ASSERT_FALSE(result->is_error());
-  ASSERT_EQ(sizeof(usb_device_descriptor_t), result->value()->read.size());
+  ASSERT_EQ(sizeof(usb_device_descriptor_info_t), result->value()->read.size());
 
-  usb_device_descriptor_t desc;
-  std::memcpy(&desc, result->value()->read.data(), sizeof(usb_device_descriptor_t));
+  usb_device_descriptor_info_t desc;
+  std::memcpy(&desc, result->value()->read.data(), sizeof(usb_device_descriptor_info_t));
 
   // Determined by config.kboot_functions() above.
   ASSERT_EQ(GOOGLE_USB_CDC_AND_ADB_PID, desc.id_product);

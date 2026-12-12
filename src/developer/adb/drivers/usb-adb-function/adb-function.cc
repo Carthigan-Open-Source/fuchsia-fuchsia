@@ -17,7 +17,6 @@
 #include <utility>
 
 #include <usb/peripheral.h>
-#include <usb/request-cpp.h>
 
 #include "zircon/status.h"
 
@@ -1033,7 +1032,8 @@ zx::result<> UsbAdbDevice::EnableEndpoints() {
   }
 
   fidl::Arena arena;
-  auto configure_ep = [&](const usb_endpoint_descriptor_t& ep, const char* name) -> zx::result<> {
+  auto configure_ep = [&](const usb_endpoint_info_descriptor_t& ep,
+                          const char* name) -> zx::result<> {
     auto ep_config = ffunction::wire::EndpointConfiguration::Builder(arena)
                          .descriptor(ffunction::wire::EndpointDescriptor{
                              .bm_attributes = ep.bm_attributes,

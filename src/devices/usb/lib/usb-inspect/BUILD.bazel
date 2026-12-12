@@ -22,7 +22,7 @@ fx_cc_library(
     ],
     includes = ["include"],
     public_configs = [":usb_inspect_config"],
-    # Headers and sources unconditionally include Zircon and Banjo USB headers.
+    # Headers and sources unconditionally include Zircon and USB descriptor headers.
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/connectivity/ethernet/drivers/rndis-function:__pkg__",
@@ -33,12 +33,6 @@ fx_cc_library(
         "//src/firmware/drivers/usb-fastboot-function:__pkg__",
     ],
     deps = [
-        # We depend on Banjo strictly to retrieve the generated C-struct layouts of
-        # USB descriptors (usb_interface_descriptor_t, usb_endpoint_descriptor_t)
-        # for the lazy inspect parser, without pulling in any compiled helper
-        # library object code (which would cause duplicate symbol linker errors).
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
-        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/fit",
         "//sdk/lib/fit-promise",

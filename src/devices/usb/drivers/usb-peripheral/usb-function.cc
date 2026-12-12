@@ -7,8 +7,9 @@
 #include <fidl/fuchsia.driver.framework/cpp/natural_types.h>
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/wire.h>
 #include <lib/async/cpp/task.h>
-#include <lib/ddk/metadata.h>
 #include <lib/trace/event.h>
+
+#include <cstring>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
@@ -586,8 +587,7 @@ void UsbFunction::CompletePendingUnconfigures(zx_status_t status) {
     if (status != ZX_OK || !function_intf_.is_valid()) {
       pending_config->completer(status != ZX_OK ? status : ZX_ERR_BAD_STATE);
     } else {
-      Configure(static_cast<usb_speed_t>(pending_config->speed),
-                std::move(pending_config->completer));
+      Configure(pending_config->speed, std::move(pending_config->completer));
     }
   }
 }
@@ -747,7 +747,8 @@ void UsbFunction::SendSetConfiguredTrue(fdescriptor::wire::UsbSpeed fspeed,
       });
 }
 
-void UsbFunction::Configure(usb_speed_t speed, fit::callback<void(zx_status_t)> completer) {
+void UsbFunction::Configure(fdescriptor::UsbSpeed speed,
+                            fit::callback<void(zx_status_t)> completer) {
   TRACE_DURATION("usb-peripheral", __func__);
   if (!function_intf_.is_valid()) {
     fdf::error("Configure failed as the interface is invalid.");
@@ -755,11 +756,10 @@ void UsbFunction::Configure(usb_speed_t speed, fit::callback<void(zx_status_t)> 
     return;
   }
 
-  fdescriptor::wire::UsbSpeed fspeed = static_cast<fdescriptor::wire::UsbSpeed>(speed);
   switch (state_) {
     case FunctionState::kBound:
     case FunctionState::kUnconfigured:
-      SendSetConfiguredTrue(fspeed, std::move(completer));
+      SendSetConfiguredTrue(speed, std::move(completer));
       return;
     case FunctionState::kConfiguring:
     case FunctionState::kConfigured:
@@ -784,11 +784,11 @@ void UsbFunction::Configure(usb_speed_t speed, fit::callback<void(zx_status_t)> 
         canceled_configure = std::move(pending_configure_->completer);
       }
       pending_configure_ = PendingConfigure{
-          .speed = fspeed,
+          .speed = speed,
           .completer = std::move(completer),
       };
       if (state_ != FunctionState::kUnconfiguring) {
-        StartUnconfigure(fspeed);
+        StartUnconfigure(speed);
       }
       if (canceled_configure) {
         canceled_configure(ZX_ERR_CANCELED);
@@ -947,39 +947,36 @@ std::optional<std::vector<uint8_t>> UsbFunction::GetEndpointsForInterface(
   }
   std::vector<uint8_t> endpoints;
 
-  const auto* header = reinterpret_cast<const usb_descriptor_header_t*>(descriptors_.data());
-  const auto* end =
-      reinterpret_cast<const usb_descriptor_header_t*>(descriptors_.data() + descriptors_.size());
+  const uint8_t* ptr = descriptors_.data();
+  const uint8_t* end = ptr + descriptors_.size();
 
   std::optional<uint8_t> cur_interface;
   std::optional<uint8_t> cur_alt;
 
-  while (reinterpret_cast<const uint8_t*>(header) + sizeof(usb_descriptor_header_t) <=
-         reinterpret_cast<const uint8_t*>(end)) {
-    if (header->b_length < sizeof(usb_descriptor_header_t) ||
-        reinterpret_cast<const uint8_t*>(header) + header->b_length >
-            reinterpret_cast<const uint8_t*>(end)) {
+  while (ptr + sizeof(usb_descriptor_header_t) <= end) {
+    usb_descriptor_header_t header{};
+    std::memcpy(&header, ptr, sizeof(header));
+    if (header.b_length < sizeof(usb_descriptor_header_t) || ptr + header.b_length > end) {
       break;
     }
-    if (header->b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
-      if (header->b_length >= sizeof(usb_interface_descriptor_t)) {
-        const auto* desc = reinterpret_cast<const usb_interface_descriptor_t*>(header);
-        cur_interface = desc->b_interface_number;
-        cur_alt = desc->b_alternate_setting;
+    if (header.b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
+      if (header.b_length >= sizeof(usb_interface_info_descriptor_t)) {
+        usb_interface_info_descriptor_t desc{};
+        std::memcpy(&desc, ptr, sizeof(desc));
+        cur_interface = desc.b_interface_number;
+        cur_alt = desc.b_alternate_setting;
       } else {
         cur_interface.reset();
         cur_alt.reset();
       }
-    } else if (header->b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
-      if (cur_interface == interface_num && cur_alt == alt_setting) {
-        if (header->b_length >= sizeof(usb_endpoint_descriptor_t)) {
-          const auto* desc = reinterpret_cast<const usb_endpoint_descriptor_t*>(header);
-          endpoints.push_back(desc->b_endpoint_address);
-        }
-      }
+    } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kEndpoint &&
+               cur_interface == interface_num && cur_alt == alt_setting &&
+               header.b_length >= sizeof(usb_endpoint_info_descriptor_t)) {
+      usb_endpoint_info_descriptor_t desc{};
+      std::memcpy(&desc, ptr, sizeof(desc));
+      endpoints.push_back(desc.b_endpoint_address);
     }
-    header = reinterpret_cast<const usb_descriptor_header_t*>(
-        reinterpret_cast<const uint8_t*>(header) + header->b_length);
+    ptr += header.b_length;
   }
 
   return endpoints;

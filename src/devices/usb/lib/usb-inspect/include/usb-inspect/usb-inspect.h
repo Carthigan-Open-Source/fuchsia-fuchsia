@@ -12,9 +12,6 @@
 #include <lib/zx/time.h>
 #include <zircon/assert.h>
 #include <zircon/types.h>
-// We include this legacy Banjo header strictly to retrieve the `usb_speed_t` enum type
-// used in our public API method signatures, allowing consumers to pass strongly-typed speed enums.
-#include <fuchsia/hardware/usb/c/banjo.h>
 
 #include <atomic>
 #include <deque>
@@ -27,7 +24,7 @@
 
 namespace usb_inspect {
 
-const char* SpeedToString(usb_speed_t speed);
+const char* SpeedToString(fuchsia_hardware_usb_descriptor::UsbSpeed speed);
 
 // Class to manage common USB endpoint diagnostics using a lazy inspect node.
 // Hot-path counters are atomic and VMO writes are completely eliminated from
@@ -177,8 +174,8 @@ class DciInspect {
             size_t event_capacity = kDefaultEventCapacity);
 
   void UpdateState(const std::string& state);
-  void UpdateSpeed(usb_speed_t speed);
-  void UpdateConnectionStatus(bool connected, usb_speed_t speed);
+  void UpdateSpeed(fuchsia_hardware_usb_descriptor::UsbSpeed speed);
+  void UpdateConnectionStatus(bool connected, fuchsia_hardware_usb_descriptor::UsbSpeed speed);
   void UpdateUsbMode(UsbMode usb_mode);
 
   void RecordEvent(const std::string& event_name);

@@ -27,7 +27,7 @@
 #include <utility>
 
 #include <usb-inspect/usb-inspect.h>
-#include <usb/request-cpp.h>
+#include <usb/descriptors.h>
 
 #include "src/devices/usb/drivers/usb-peripheral/usb-dci-interface-server.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-function.h"
@@ -297,7 +297,7 @@ class UsbPeripheral : public fdf::DriverBase2,
                          fit::callback<void(zx_status_t)> callback);
   void DisconnectEndpoint(uint8_t ep_address, fit::callback<void(zx_status_t)> callback);
 
-  const usb_device_descriptor_t& device_desc() { return device_desc_; }
+  const usb_device_descriptor_info_t& device_desc() { return device_desc_; }
   void SetBcdUsbForTesting(uint16_t bcd_usb) { device_desc_.bcd_usb = htole16(bcd_usb); }
   bool HasActiveFunctionsForTesting() const { return HasActiveFunctions(); }
   size_t functions_count_for_testing() const { return functions_.size(); }
@@ -525,7 +525,7 @@ class UsbPeripheral : public fdf::DriverBase2,
   std::vector<DciEndpointInfo> dci_endpoints_;
   bool has_dci_hardware_info_ = false;
   // USB device descriptor set via SetConfiguration()
-  usb_device_descriptor_t device_desc_ = {};
+  usb_device_descriptor_info_t device_desc_ = {};
   // Map from endpoint index to function index.
   std::optional<size_t> endpoint_map_[USB_MAX_EPS];
   // Strings for USB string descriptors.
@@ -542,7 +542,7 @@ class UsbPeripheral : public fdf::DriverBase2,
   // other than StandardRequest::SET_CONFIGURATION or requests targeting descriptors
   uint8_t configuration_ = 0;
   // USB connection speed.
-  usb_speed_t speed_ = 0;
+  fdescriptor::UsbSpeed speed_ = fdescriptor::UsbSpeed::kUndefined;
 
   // Registered listener
   fidl::WireSharedClient<fuchsia_hardware_usb_peripheral::Events> listener_;

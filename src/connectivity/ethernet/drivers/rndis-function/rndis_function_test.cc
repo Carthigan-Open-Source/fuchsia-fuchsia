@@ -16,8 +16,6 @@
 #include <lib/async/cpp/task.h>
 #include <lib/async/default.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
-#include <lib/ddk/driver.h>
-#include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
@@ -783,12 +781,11 @@ TEST_F(RndisFunctionTest, Receive) {
   constexpr uint32_t kRxBufferId = 111;
   fnetdev::wire::RxSpaceBuffer rx_buffer = {
       .id = kRxBufferId,
-      .region =
-          {
-              .vmo = kVmoId,
-              .offset = 0,
-              .length = 4096,
-          },
+      .region = {
+          .vmo = kVmoId,
+          .offset = 0,
+          .length = 4096,
+      },
   };
   fidl::OneWayStatus rx_result = net_impl_client_.buffer(arena)->QueueRxSpace(
       fidl::VectorView<fnetdev::wire::RxSpaceBuffer>::FromExternal(&rx_buffer, 1));
@@ -934,12 +931,11 @@ TEST_F(RndisFunctionTest, Inspect) {
   constexpr uint32_t kRxBufferId = 111;
   fnetdev::wire::RxSpaceBuffer rx_buffer = {
       .id = kRxBufferId,
-      .region =
-          {
-              .vmo = kVmoId,
-              .offset = 0,
-              .length = 4096,
-          },
+      .region = {
+          .vmo = kVmoId,
+          .offset = 0,
+          .length = 4096,
+      },
   };
   fidl::OneWayStatus rx_result = net_impl_client_.buffer(arena)->QueueRxSpace(
       fidl::VectorView<fnetdev::wire::RxSpaceBuffer>::FromExternal(&rx_buffer, 1));

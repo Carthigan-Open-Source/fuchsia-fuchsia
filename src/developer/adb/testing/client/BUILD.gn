@@ -42,7 +42,7 @@ source_set("adb_client_lib") {
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/syslog/cpp",
     "//sdk/lib/utf-utils",
-    "//src/devices/usb/lib/usb",
+    "//src/devices/usb/lib/usb:descriptors",
     "//src/zircon/lib/zircon",
   ]
   public_deps = [
@@ -100,6 +100,7 @@ cc_test_executable("adb-client-test-bin") {
     "//sdk/lib/fidl/cpp",
     "//src/developer/adb/testing/fidl:fuchsia.testing.adb_cpp",
     "//src/developer/adb/third_party/adb",
+    "//src/devices/usb/lib/usb:descriptors",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//third_party/googletest:gtest",

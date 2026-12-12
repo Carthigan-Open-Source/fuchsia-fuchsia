@@ -4,6 +4,8 @@
 
 #include <lib/fit/defer.h>
 
+#include <cstring>
+
 #include "src/devices/usb/drivers/usb-peripheral/usb-peripheral-test-harness.h"
 
 namespace usb_peripheral::test {
@@ -25,8 +27,8 @@ TEST_F(UsbPeripheralFunctionTest, ConfigureAndRouteFidlCalls) {
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
   // Valid descriptors for ValidateFunction (we pass UMS's descriptors)
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -135,8 +137,8 @@ TEST_F(UsbPeripheralFunctionTest, RepeatedSetConfigurationResetsFunction) {
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
   // Valid descriptors for ValidateFunction (we pass UMS's descriptors)
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -232,8 +234,8 @@ TEST_F(UsbPeripheralFunctionTest, ClearFunctionsWaitsForTeardown) {
   ASSERT_OK(alloc_res.value());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -282,8 +284,8 @@ TEST_F(UsbPeripheralFunctionTest, ConfigureFailsIfInterfaceNotAllocated) {
   auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
 
   // We use an interface number that hasn't been allocated (0, by default in descriptors).
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = 0,
       .b_alternate_setting = 0,
@@ -320,8 +322,8 @@ TEST_F(UsbPeripheralFunctionTest, ConfigureFailsIfAlreadyBound) {
   ASSERT_TRUE(alloc_res->is_ok()) << zx_status_get_string(alloc_res->error_value());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -404,8 +406,8 @@ TEST_F(UsbPeripheralFunctionTest, ConnectToEndpointSuccessAndSequencing) {
   uint8_t ep_addr = alloc_res->value()->endpoint_addrs[0];
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -414,8 +416,8 @@ TEST_F(UsbPeripheralFunctionTest, ConnectToEndpointSuccessAndSequencing) {
       .b_interface_sub_class = 6,
       .b_interface_protocol = 80,
   };
-  usb_endpoint_descriptor_t ep_desc = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = ep_addr,
       .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
@@ -510,10 +512,11 @@ TEST_F(UsbPeripheralFunctionTest, ConfigureFailsIfDescriptorsMalformed) {
   ASSERT_TRUE(alloc_res->is_ok());
 
   // Pass malformed descriptors (length byte = 5, but sizeof interface is 9).
-  std::vector<uint8_t> malformed_descriptors(sizeof(usb_interface_descriptor_t));
-  auto* intf = reinterpret_cast<usb_interface_descriptor_t*>(malformed_descriptors.data());
-  intf->b_length = 5;  // Invalid! Must be 9.
-  intf->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface);
+  usb_interface_info_descriptor_t intf{};
+  intf.b_length = 5;  // Invalid! Must be 9.
+  intf.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface);
+  std::vector<uint8_t> malformed_descriptors(sizeof(intf));
+  std::memcpy(malformed_descriptors.data(), &intf, sizeof(intf));
 
   fidl::WireResult configure_res =
       function_client->Configure(fidl::VectorView<uint8_t>::FromExternal(
@@ -630,8 +633,8 @@ TEST_F(UsbPeripheralFunctionTest, DeconfigureAllowsReconfigure) {
   ASSERT_TRUE(alloc_res->is_ok()) << zx_status_get_string(alloc_res->error_value());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -721,8 +724,8 @@ TEST_F(UsbPeripheralFunctionTest, ControllerStoppedOnFunctionClose) {
   ASSERT_TRUE(alloc_res->is_ok()) << zx_status_get_string(alloc_res->error_value());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -830,12 +833,12 @@ TEST_F(UsbPeripheralFunctionTest, AllocResources) {
   auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
 
   struct {
-    usb_interface_descriptor_t intf;
-    usb_endpoint_descriptor_t ep1;
-    usb_endpoint_descriptor_t ep2;
+    usb_interface_info_descriptor_t intf;
+    usb_endpoint_info_descriptor_t ep1;
+    usb_endpoint_info_descriptor_t ep2;
   } __PACKED combined_descriptors = {
       .intf = {
-          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_length = sizeof(usb_interface_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
           .b_interface_number = response->interface_nums[0],
           .b_num_endpoints = 2,
@@ -845,14 +848,14 @@ TEST_F(UsbPeripheralFunctionTest, AllocResources) {
           .i_interface = response->string_indices[0],
       },
       .ep1 = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = ep1_addr,
           .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
           .w_max_packet_size = 512,
       },
       .ep2 = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = ep2_addr,
           .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
@@ -1358,8 +1361,8 @@ TEST_F(UsbPeripheralFunctionTest, StateTransitionErrors) {
   ASSERT_OK(fake_function_result);
   auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = alloc_res->value()->interface_nums[0],
       .b_alternate_setting = 0,
@@ -1368,8 +1371,8 @@ TEST_F(UsbPeripheralFunctionTest, StateTransitionErrors) {
       .b_interface_sub_class = 6,
       .b_interface_protocol = 80,
   };
-  usb_endpoint_descriptor_t ep_desc = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = ep_addr,
       .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
@@ -1422,8 +1425,8 @@ TEST_F(UsbPeripheralFunctionTest, ConfigureEndpointDuringSetConfigured) {
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
   std::vector<uint8_t> descriptors;
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -1546,8 +1549,8 @@ TEST_F(UsbPeripheralFunctionTest, ConfigureFailsIfFirstDescriptorNotInterfaceOrI
   ASSERT_TRUE(alloc_res->is_ok());
 
   // Pass endpoint descriptor first instead of Interface.
-  usb_endpoint_descriptor_t ep_desc = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = 0x81,
       .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
@@ -1748,8 +1751,8 @@ TEST_F(UsbPeripheralFunctionTest, ControlStallsEp0OnError) {
   ASSERT_TRUE(alloc_res->is_ok());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -1826,8 +1829,8 @@ TEST_F(UsbPeripheralFunctionTest, SetConfiguredStallsEp0OnError) {
   ASSERT_TRUE(alloc_res->is_ok());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -1887,8 +1890,8 @@ TEST_F(UsbPeripheralFunctionTest, SetInterfaceStallsEp0OnError) {
   ASSERT_TRUE(alloc_res->is_ok());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -2051,18 +2054,18 @@ TEST_F(UsbPeripheralFunctionTest, SetConfigurationSkipsClearStallForReconfigured
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
   struct {
-    usb_interface_descriptor_t intf;
-    usb_endpoint_descriptor_t ep;
+    usb_interface_info_descriptor_t intf;
+    usb_endpoint_info_descriptor_t ep;
   } __PACKED desc = {
       .intf = {
-          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_length = sizeof(usb_interface_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
           .b_interface_number = interface_num,
           .b_alternate_setting = 0,
           .b_num_endpoints = 1,
       },
       .ep = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = ep_addr,
           .bm_attributes = 2,
@@ -2288,18 +2291,18 @@ TEST_F(UsbPeripheralFunctionTest, ReStallDuringSetConfigurationAndSetInterfaceSt
   uint8_t ep_addr = alloc_res->value()->endpoint_addrs[0];
 
   struct {
-    usb_interface_descriptor_t intf;
-    usb_endpoint_descriptor_t ep;
+    usb_interface_info_descriptor_t intf;
+    usb_endpoint_info_descriptor_t ep;
   } __PACKED desc = {
       .intf = {
-          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_length = sizeof(usb_interface_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
           .b_interface_number = interface_num,
           .b_alternate_setting = 0,
           .b_num_endpoints = 1,
       },
       .ep = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = ep_addr,
           .bm_attributes = 2,
@@ -2465,18 +2468,18 @@ TEST_F(UsbPeripheralFunctionTest, AsyncConfigureEndpointOrderingPreservesStallAn
   uint8_t ep_addr = alloc_res->value()->endpoint_addrs[0];
 
   struct {
-    usb_interface_descriptor_t intf;
-    usb_endpoint_descriptor_t ep;
+    usb_interface_info_descriptor_t intf;
+    usb_endpoint_info_descriptor_t ep;
   } __PACKED desc = {
       .intf = {
-          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_length = sizeof(usb_interface_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
           .b_interface_number = interface_num,
           .b_alternate_setting = 0,
           .b_num_endpoints = 1,
       },
       .ep = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = ep_addr,
           .bm_attributes = 2,
@@ -2831,8 +2834,8 @@ TEST_F(UsbPeripheralFunctionTest, RejectConfigureWhileStopping) {
   ASSERT_TRUE(alloc_res->is_ok()) << zx_status_get_string(alloc_res->error_value());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -2988,8 +2991,8 @@ TEST_F(UsbPeripheralFunctionTest, EndpointRecipientControlRequestsHandling) {
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
   uint8_t allocated_ep = alloc_res->value()->endpoint_addrs[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -3173,8 +3176,8 @@ TEST_F(UnmanagedUsbPeripheralTest, InspectPeripheralStateAndFunctions) {
   ASSERT_TRUE(alloc_res->is_ok()) << zx_status_get_string(alloc_res->error_value());
   uint8_t interface_num = alloc_res->value()->interface_nums[0];
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -3379,8 +3382,8 @@ TEST_F(UsbPeripheralDualFunctionTest, ControlRequestsBeforeConfigVsDuringTeardow
   ASSERT_OK(alloc1.value());
   uint8_t intf1 = alloc1->value()->interface_nums[0];
 
-  usb_interface_descriptor_t desc0 = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t desc0 = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = intf0,
       .b_alternate_setting = 0,
@@ -3398,7 +3401,7 @@ TEST_F(UsbPeripheralDualFunctionTest, ControlRequestsBeforeConfigVsDuringTeardow
                     std::move(fake0_ep))
                 .value());
 
-  usb_interface_descriptor_t desc1 = desc0;
+  usb_interface_info_descriptor_t desc1 = desc0;
   desc1.b_interface_number = intf1;
   desc1.b_num_endpoints = 0;
   std::vector<uint8_t> desc1_bytes(sizeof(desc1));
@@ -3961,8 +3964,8 @@ TEST_F(UsbPeripheralFunctionTest, FunctionInitiatedEndpointStallClearedAcrossLif
   auto [new_fake, new_fake_ep] = std::move(new_fake_res.value());
   fake_function = std::move(new_fake);
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -3971,8 +3974,8 @@ TEST_F(UsbPeripheralFunctionTest, FunctionInitiatedEndpointStallClearedAcrossLif
       .b_interface_sub_class = 6,
       .b_interface_protocol = 80,
   };
-  usb_endpoint_descriptor_t ep_desc = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = ep_addr,
       .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
@@ -4245,8 +4248,8 @@ TEST_F(UsbPeripheralFunctionTest, ConfigureRejectsEndpointAddressWithReservedBit
   ASSERT_OK(fake_res);
   auto [fake_fn, fake_ep] = std::move(fake_res.value());
 
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = interface_num,
       .b_alternate_setting = 0,
@@ -4255,8 +4258,8 @@ TEST_F(UsbPeripheralFunctionTest, ConfigureRejectsEndpointAddressWithReservedBit
       .b_interface_sub_class = 6,
       .b_interface_protocol = 80,
   };
-  usb_endpoint_descriptor_t ep_desc = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = static_cast<uint8_t>(ep_addr | 0x20u),
       .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
@@ -4498,8 +4501,8 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
   auto bind_res = BindFakeFunction();
   ASSERT_OK(bind_res);
   auto [fake_gen2, fake_gen2_ep] = std::move(bind_res.value());
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = gen2_intf,
       .b_alternate_setting = 0,
@@ -4509,8 +4512,8 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
       .b_interface_protocol = 0,
       .i_interface = gen2_str_idx,
   };
-  usb_endpoint_descriptor_t ep_desc = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = gen2_ep,
       .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
@@ -4695,8 +4698,8 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
   auto bind_res = BindFakeFunction();
   ASSERT_OK(bind_res);
   auto [fake_gen2, fake_gen2_ep] = std::move(bind_res.value());
-  usb_interface_descriptor_t intf_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
+  usb_interface_info_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
       .b_interface_number = gen2_intf,
       .b_alternate_setting = 0,
@@ -4706,8 +4709,8 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
       .b_interface_protocol = 0,
       .i_interface = gen2_str_idx,
   };
-  usb_endpoint_descriptor_t ep_desc = {
-      .b_length = sizeof(usb_endpoint_descriptor_t),
+  usb_endpoint_info_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
       .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
       .b_endpoint_address = gen2_ep,
       .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
@@ -5450,12 +5453,12 @@ TEST_F(UsbPeripheralFunctionTest, OtherSpeedConfigurationAdjustsBulkMaxPacketSiz
   ASSERT_EQ(alloc_res->value()->endpoint_addrs.size(), 2u);
 
   struct FunctionDesc {
-    usb_interface_descriptor_t intf;
-    usb_endpoint_descriptor_t bulk_ep;
-    usb_endpoint_descriptor_t intr_ep;
+    usb_interface_info_descriptor_t intf;
+    usb_endpoint_info_descriptor_t bulk_ep;
+    usb_endpoint_info_descriptor_t intr_ep;
   } __attribute__((packed)) func_desc = {
       .intf = {
-          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_length = sizeof(usb_interface_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
           .b_interface_number = alloc_res->value()->interface_nums[0],
           .b_alternate_setting = 0,
@@ -5466,7 +5469,7 @@ TEST_F(UsbPeripheralFunctionTest, OtherSpeedConfigurationAdjustsBulkMaxPacketSiz
           .i_interface = 0,
       },
       .bulk_ep = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = alloc_res->value()->endpoint_addrs[0],
           .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
@@ -5474,7 +5477,7 @@ TEST_F(UsbPeripheralFunctionTest, OtherSpeedConfigurationAdjustsBulkMaxPacketSiz
           .b_interval = 0,
       },
       .intr_ep = {
-          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
           .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
           .b_endpoint_address = alloc_res->value()->endpoint_addrs[1],
           .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
@@ -5496,8 +5499,8 @@ TEST_F(UsbPeripheralFunctionTest, OtherSpeedConfigurationAdjustsBulkMaxPacketSiz
   constexpr size_t kExpectedTotalLen =
       sizeof(usb_configuration_descriptor_t) + sizeof(FunctionDesc);
   constexpr size_t kBulkEpOffset =
-      sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_descriptor_t);
-  constexpr size_t kIntrEpOffset = kBulkEpOffset + sizeof(usb_endpoint_descriptor_t);
+      sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_info_descriptor_t);
+  constexpr size_t kIntrEpOffset = kBulkEpOffset + sizeof(usb_endpoint_info_descriptor_t);
 
   auto make_get_desc = [](fdescriptor::DescriptorType desc_type, uint8_t desc_idx = 0,
                           uint16_t w_index = 0, uint16_t w_length = 255) {
@@ -5525,11 +5528,11 @@ TEST_F(UsbPeripheralFunctionTest, OtherSpeedConfigurationAdjustsBulkMaxPacketSiz
     memcpy(&cfg_hdr, other_res->value()->read.data(), sizeof(cfg_hdr));
     EXPECT_EQ(le16toh(cfg_hdr.w_total_length), kExpectedTotalLen);
 
-    usb_endpoint_descriptor_t bulk_ep;
+    usb_endpoint_info_descriptor_t bulk_ep;
     memcpy(&bulk_ep, other_res->value()->read.data() + kBulkEpOffset, sizeof(bulk_ep));
     EXPECT_EQ(le16toh(bulk_ep.w_max_packet_size), 64u);
 
-    usb_endpoint_descriptor_t intr_ep;
+    usb_endpoint_info_descriptor_t intr_ep;
     memcpy(&intr_ep, other_res->value()->read.data() + kIntrEpOffset, sizeof(intr_ep));
     EXPECT_EQ(le16toh(intr_ep.w_max_packet_size), 16u);
 

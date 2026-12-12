@@ -26,7 +26,7 @@ fx_cc_library(
         "//sdk/lib/device-watcher/cpp",
         "//sdk/lib/syslog/cpp",
         "//sdk/lib/utf-utils",
-        "//src/devices/usb/lib/usb",
+        "//src/devices/usb/lib/usb:descriptors",
         "//src/zircon/lib/zircon",
     ],
     deps = [
@@ -96,6 +96,7 @@ fx_cc_test_binary(
         "//sdk/lib/fidl/cpp",
         "//src/developer/adb/testing/fidl:fuchsia.testing.adb_cpp",
         "//src/developer/adb/third_party/adb",
+        "//src/devices/usb/lib/usb:descriptors",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
         "@com_google_googletest//:gtest",

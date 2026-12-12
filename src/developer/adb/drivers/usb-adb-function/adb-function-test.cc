@@ -22,7 +22,6 @@
 
 #include <gtest/gtest.h>
 #include <usb-inspect/usb-inspect-test-helper.h>
-#include <usb/usb-request.h>
 
 #include "src/devices/usb/lib/usb-endpoint/testing/fake-usb-endpoint-server.h"
 

@@ -20,14 +20,89 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <usb/descriptors.h>
 
 #include "src/developer/adb/third_party/adb/adb-protocol.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 
 namespace {
 
+namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 namespace fendpoint = fuchsia_hardware_usb_endpoint;
 namespace frequest = fuchsia_hardware_usb_request;
+
+template <typename T>
+void AppendDescriptor(std::vector<uint8_t>& buf, const T& desc) {
+  const auto* bytes = reinterpret_cast<const uint8_t*>(&desc);
+  buf.insert(buf.end(), bytes, bytes + sizeof(T));
+}
+
+usb_configuration_descriptor_t MakeConfigDesc() {
+  return usb_configuration_descriptor_t{
+      .b_length = sizeof(usb_configuration_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+      .w_total_length = 0,
+      .b_num_interfaces = 1,
+      .b_configuration_value = 1,
+      .i_configuration = 0,
+      .bm_attributes = 0x80,
+      .b_max_power = 250,
+  };
+}
+
+usb_interface_info_descriptor_t MakeInterfaceDesc(uint8_t intf_num, uint8_t alt_setting,
+                                                  uint8_t cls, uint8_t sub_cls, uint8_t proto) {
+  return usb_interface_info_descriptor_t{
+      .b_length = sizeof(usb_interface_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = intf_num,
+      .b_alternate_setting = alt_setting,
+      .b_num_endpoints = 2,
+      .b_interface_class = cls,
+      .b_interface_sub_class = sub_cls,
+      .b_interface_protocol = proto,
+      .i_interface = 0,
+  };
+}
+
+usb_interface_info_descriptor_t MakeAdbInterfaceDesc(uint8_t intf_num = 0,
+                                                     uint8_t alt_setting = 0) {
+  return MakeInterfaceDesc(intf_num, alt_setting, 0xFF, 0x42, 0x01);
+}
+
+usb_interface_assoc_descriptor_t MakeIadDesc(uint8_t first_intf = 0, uint8_t intf_count = 1) {
+  return usb_interface_assoc_descriptor_t{
+      .b_length = sizeof(usb_interface_assoc_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+      .b_first_interface = first_intf,
+      .b_interface_count = intf_count,
+      .b_function_class = 0xEF,
+      .b_function_sub_class = 0x02,
+      .b_function_protocol = 0x01,
+      .i_function = 0,
+  };
+}
+
+usb_endpoint_info_descriptor_t MakeEndpointDesc(uint8_t address, fdescriptor::EndpointType type) {
+  return usb_endpoint_info_descriptor_t{
+      .b_length = sizeof(usb_endpoint_info_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = address,
+      .bm_attributes = fidl::ToUnderlying(type),
+      .w_max_packet_size = 512,
+      .b_interval = 0,
+  };
+}
+
+usb_ss_ep_comp_descriptor_info_t MakeSsEpCompDesc() {
+  return usb_ss_ep_comp_descriptor_info_t{
+      .b_length = sizeof(usb_ss_ep_comp_descriptor_info_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+      .b_max_burst = 0,
+      .bm_attributes = 0,
+      .w_bytes_per_interval = 0,
+  };
+}
 
 std::vector<uint8_t> MakeHeader(uint32_t command, uint32_t arg0, uint32_t arg1,
                                 uint32_t data_length) {
@@ -1035,6 +1110,427 @@ TEST_F(AdbClientTest, SendNextWriteFailureResetsSessionAndStopsBatch) {
   EXPECT_EQ(run_result->error_value().domain_error(), ZX_ERR_BAD_STATE);
   RunLoopUntilIdle();
   EXPECT_TRUE(bulk_in_server_.empty());
+}
+
+TEST(ParseAdbBulkEndpointsTest, FindsAdbInterfaceSkippingNonAdbAndNonBulkEndpoints) {
+  std::vector<uint8_t> descriptors;
+  AppendDescriptor(descriptors, MakeConfigDesc());
+
+  // Preceding non-ADB interfaces (protocol, class, and subclass mismatches) with bulk endpoints.
+  AppendDescriptor(descriptors, MakeInterfaceDesc(0, 0, 0xFF, 0x42, 0x03));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x01, fdescriptor::EndpointType::kBulk));
+
+  AppendDescriptor(descriptors, MakeInterfaceDesc(1, 0, 0x08, 0x42, 0x01));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x82, fdescriptor::EndpointType::kBulk));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+
+  AppendDescriptor(descriptors, MakeInterfaceDesc(2, 0, 0xFF, 0x43, 0x01));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x83, fdescriptor::EndpointType::kBulk));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x03, fdescriptor::EndpointType::kBulk));
+
+  // Only non-ADB interfaces so far must return ZX_ERR_NOT_FOUND.
+  auto non_adb_only = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+  ASSERT_TRUE(non_adb_only.is_error());
+  EXPECT_EQ(non_adb_only.status_value(), ZX_ERR_NOT_FOUND);
+
+  // Valid ADB interface with non-bulk (interrupt/isoch) and companion descriptors interleaved.
+  AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/3, /*alt_setting=*/0));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x84, fdescriptor::EndpointType::kInterrupt));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x04, fdescriptor::EndpointType::kIsochronous));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x06, fdescriptor::EndpointType::kBulk));
+  AppendDescriptor(descriptors, MakeSsEpCompDesc());
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x87, fdescriptor::EndpointType::kBulk));
+  AppendDescriptor(descriptors, MakeSsEpCompDesc());
+
+  auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result->bulk_in, 0x87u);
+  EXPECT_EQ(result->bulk_out, 0x06u);
+}
+
+TEST(ParseAdbBulkEndpointsTest, SkipsNonZeroAlternateSettingAndFindsAltZero) {
+  std::vector<uint8_t> descriptors;
+  AppendDescriptor(descriptors, MakeConfigDesc());
+
+  // Non-zero alternate setting must be ignored.
+  AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0, /*alt_setting=*/1));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x01, fdescriptor::EndpointType::kBulk));
+
+  auto alt_only = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+  ASSERT_TRUE(alt_only.is_error());
+  EXPECT_EQ(alt_only.status_value(), ZX_ERR_NOT_FOUND);
+
+  // Subsequent default alternate setting (0) is selected.
+  AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0, /*alt_setting=*/0));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x82, fdescriptor::EndpointType::kBulk));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+
+  auto found = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+  ASSERT_TRUE(found.is_ok());
+  EXPECT_EQ(found->bulk_in, 0x82u);
+  EXPECT_EQ(found->bulk_out, 0x02u);
+
+  // A trailing non-zero alt setting after the valid alt-0 interface must not override it.
+  AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0, /*alt_setting=*/2));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x85, fdescriptor::EndpointType::kBulk));
+  AppendDescriptor(descriptors, MakeEndpointDesc(0x05, fdescriptor::EndpointType::kBulk));
+
+  auto with_trailing_alt = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+  ASSERT_TRUE(with_trailing_alt.is_ok());
+  EXPECT_EQ(with_trailing_alt->bulk_in, 0x82u);
+  EXPECT_EQ(with_trailing_alt->bulk_out, 0x02u);
+}
+
+TEST(ParseAdbBulkEndpointsTest, InterfaceAssociationBoundaryTerminatesInterfaceScan) {
+  // Complete ADB interface followed by an IAD succeeds and stops before trailing descriptors.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeIadDesc(/*first_intf=*/1, /*intf_count=*/2));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x89, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/1));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x85, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x06, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->bulk_in, 0x81u);
+    EXPECT_EQ(result->bulk_out, 0x02u);
+  }
+
+  // Incomplete ADB interface (only bulk IN) followed by IAD + unrelated interface with bulk OUT
+  // must not pair across the IAD boundary.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeIadDesc(/*first_intf=*/1, /*intf_count=*/1));
+    AppendDescriptor(descriptors, MakeInterfaceDesc(1, 0, 0x0A, 0x00, 0x00));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Incomplete ADB interface (only bulk IN) followed directly by IAD + stray bulk OUT endpoint
+  // (without an intervening interface descriptor) must also fail, proving the IAD itself resets
+  // interface tracking.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeIadDesc(/*first_intf=*/1, /*intf_count=*/1));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+}
+
+TEST(ParseAdbBulkEndpointsTest, IncompleteAdbInterfaceSkipsToSecondValidOrReturnsNotFound) {
+  // Missing bulk OUT alone returns ZX_ERR_NOT_FOUND.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Missing bulk IN alone returns ZX_ERR_NOT_FOUND.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x01, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Two incomplete ADB interfaces (IN-only then OUT-only) must not pair across interfaces.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/1));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Incomplete ADB interface (missing bulk OUT) followed by a complete second ADB interface.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/1));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x82, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->bulk_in, 0x82u);
+    EXPECT_EQ(result->bulk_out, 0x02u);
+  }
+
+  // Incomplete ADB interface (missing bulk IN) followed by a complete second ADB interface.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x01, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/1));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x83, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x03, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->bulk_in, 0x83u);
+    EXPECT_EQ(result->bulk_out, 0x03u);
+  }
+}
+
+TEST(ParseAdbBulkEndpointsTest, MalformedAndTruncatedDescriptorsHandledSafely) {
+  auto append_valid_adb = [](std::vector<uint8_t>& buf) {
+    AppendDescriptor(buf, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(buf, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(buf, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+  };
+
+  // Empty buffer.
+  {
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints({});
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // 1-byte truncated header.
+  {
+    const std::vector<uint8_t> buf = {0x04};
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // b_length == 0 must break cleanly without looping.
+  {
+    std::vector<uint8_t> buf = {0x00, fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface)};
+    append_valid_adb(buf);
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // b_length == 1 (< sizeof(usb_descriptor_header_t)) must break cleanly without looping.
+  {
+    std::vector<uint8_t> buf = {0x01, fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface)};
+    append_valid_adb(buf);
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // b_length exceeding remaining buffer (at offset 0 and after a valid preceding descriptor).
+  {
+    const std::vector<uint8_t> buf = {
+        20, fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface), 0, 0, 0,
+    };
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+  {
+    std::vector<uint8_t> buf;
+    AppendDescriptor(buf, MakeConfigDesc());
+    buf.push_back(sizeof(usb_interface_info_descriptor_t));
+    buf.push_back(fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface));
+    buf.push_back(0);  // Only 3 bytes remain, less than declared b_length.
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Truncated kInterface (b_length < sizeof(usb_interface_info_descriptor_t)).
+  {
+    constexpr uint8_t kShortLen = sizeof(usb_interface_info_descriptor_t) - 1;
+    std::vector<uint8_t> buf(kShortLen, 0);
+    buf[0] = kShortLen;
+    buf[1] = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface);
+    append_valid_adb(buf);
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Truncated kInterfaceAssociation (b_length < sizeof(usb_interface_assoc_descriptor_t)).
+  {
+    constexpr uint8_t kShortLen = sizeof(usb_interface_assoc_descriptor_t) - 1;
+    std::vector<uint8_t> buf(kShortLen, 0);
+    buf[0] = kShortLen;
+    buf[1] = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation);
+    append_valid_adb(buf);
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Truncated kEndpoint (b_length < sizeof(usb_endpoint_info_descriptor_t)) inside ADB interface.
+  {
+    std::vector<uint8_t> buf;
+    AppendDescriptor(buf, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(buf, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+    constexpr uint8_t kShortLen = sizeof(usb_endpoint_info_descriptor_t) - 1;
+    const size_t ep_start = buf.size();
+    buf.resize(ep_start + kShortLen, 0);
+    buf[ep_start] = kShortLen;
+    buf[ep_start + 1] = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+    AppendDescriptor(buf, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Trailing malformed descriptor after an already-complete ADB interface returns the valid pair.
+  {
+    std::vector<uint8_t> buf;
+    append_valid_adb(buf);
+    buf.push_back(0x00);
+    buf.push_back(fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint));
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(buf);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->bulk_in, 0x81u);
+    EXPECT_EQ(result->bulk_out, 0x02u);
+  }
+}
+
+TEST(ParseAdbBulkEndpointsTest, ExtendedDescriptorsAdvanceByDeclaredLength) {
+  std::vector<uint8_t> descriptors;
+
+  // Extended IAD with 2 trailing bytes.
+  usb_interface_assoc_descriptor_t iad = MakeIadDesc(/*first_intf=*/0, /*intf_count=*/1);
+  iad.b_length = sizeof(usb_interface_assoc_descriptor_t) + 2;
+  AppendDescriptor(descriptors, iad);
+  descriptors.insert(descriptors.end(), {0x99, 0x88});
+
+  // Extended ADB interface descriptor with 3 trailing bytes.
+  usb_interface_info_descriptor_t intf = MakeAdbInterfaceDesc(/*intf_num=*/0, /*alt_setting=*/0);
+  intf.b_length = sizeof(usb_interface_info_descriptor_t) + 3;
+  AppendDescriptor(descriptors, intf);
+  descriptors.insert(descriptors.end(), {0xAA, 0xBB, 0xCC});
+
+  // Extended bulk IN endpoint descriptor with 2 trailing bytes.
+  usb_endpoint_info_descriptor_t ep_in = MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk);
+  ep_in.b_length = sizeof(usb_endpoint_info_descriptor_t) + 2;
+  AppendDescriptor(descriptors, ep_in);
+  descriptors.insert(descriptors.end(), {0xDD, 0xEE});
+
+  // Extended bulk OUT endpoint descriptor with 4 trailing bytes.
+  usb_endpoint_info_descriptor_t ep_out = MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk);
+  ep_out.b_length = sizeof(usb_endpoint_info_descriptor_t) + 4;
+  AppendDescriptor(descriptors, ep_out);
+  descriptors.insert(descriptors.end(), {0x11, 0x22, 0x33, 0x44});
+
+  auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(result->bulk_in, 0x81u);
+  EXPECT_EQ(result->bulk_out, 0x02u);
+}
+
+TEST(ParseAdbBulkEndpointsTest, RejectsEndpointZeroBulkAddresses) {
+  // Only EP0 IN (0x80) and EP0 OUT (0x00) must be rejected.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x80, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x00, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // EP0 IN (0x80) with valid bulk OUT must be rejected (0x80 is non-zero but ep_num == 0).
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x80, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x02, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Valid bulk IN with EP0 OUT (0x00) must be rejected.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x81, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x00, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // EP0 bulk endpoints are ignored when valid non-EP0 bulk endpoints follow (and do not overwrite
+  // them if they trail).
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x80, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x00, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x83, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x04, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x80, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x00, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->bulk_in, 0x83u);
+    EXPECT_EQ(result->bulk_out, 0x04u);
+  }
+}
+
+TEST(ParseAdbBulkEndpointsTest, IgnoresReservedBitEndpointAddresses) {
+  // Endpoints with reserved bits (0x70) set in b_endpoint_address must be ignored.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x91, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x12, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.status_value(), ZX_ERR_NOT_FOUND);
+  }
+
+  // Malformed reserved-bit endpoints must not overwrite or block valid bulk endpoints.
+  {
+    std::vector<uint8_t> descriptors;
+    AppendDescriptor(descriptors, MakeAdbInterfaceDesc(/*intf_num=*/0));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x91, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x22, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x83, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x04, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0xf1, fdescriptor::EndpointType::kBulk));
+    AppendDescriptor(descriptors, MakeEndpointDesc(0x42, fdescriptor::EndpointType::kBulk));
+
+    auto result = AdbClientImpl::ParseAdbBulkEndpoints(descriptors);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(result->bulk_in, 0x83u);
+    EXPECT_EQ(result->bulk_out, 0x04u);
+  }
 }
 
 }  // namespace

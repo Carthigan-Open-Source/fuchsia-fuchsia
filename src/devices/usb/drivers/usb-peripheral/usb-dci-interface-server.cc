@@ -84,7 +84,7 @@ void UsbDciInterfaceServer::SetConnected(SetConnectedRequestView req,
 
 void UsbDciInterfaceServer::SetSpeed(SetSpeedRequestView req, SetSpeedCompleter::Sync& completer) {
   TRACE_DURATION("usb-peripheral", __func__);
-  auto new_speed = static_cast<usb_speed_t>(req->speed);
+  const auto new_speed = req->speed;
   const char* speed_str = usb_inspect::SpeedToString(new_speed);
   drv_->speed_ = new_speed;
   drv_->dci_inspect().UpdateSpeed(new_speed);

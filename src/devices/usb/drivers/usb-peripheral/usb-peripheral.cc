@@ -26,7 +26,6 @@
 #include <usb/cdc.h>
 #include <usb/descriptors.h>
 #include <usb/peripheral.h>
-#include <usb/usb.h>
 
 #include "src/devices/usb/drivers/usb-peripheral/config-parser.h"
 #include "src/devices/usb/drivers/usb-peripheral/usb-function.h"
@@ -741,18 +740,18 @@ zx::result<uint8_t> UsbPeripheral::ValidateFunction(size_t function_index, void*
     fdf::error("ValidateFunction: descriptor buffer too short (length {})", length);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
-  auto* first_header = static_cast<const usb_descriptor_header_t*>(descriptors);
+  usb_descriptor_header_t first_header{};
+  memcpy(&first_header, descriptors, sizeof(first_header));
   uint8_t num_interfaces = 0;
-  if (first_header->b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
-    if (length < sizeof(usb_interface_descriptor_t) ||
-        first_header->b_length != sizeof(usb_interface_descriptor_t)) {
+  if (first_header.b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
+    if (length < sizeof(usb_interface_info_descriptor_t) ||
+        first_header.b_length != sizeof(usb_interface_info_descriptor_t)) {
       fdf::error("{}: interface descriptor is invalid", __func__);
       return zx::error(ZX_ERR_INVALID_ARGS);
     }
-  } else if (first_header->b_descriptor_type ==
-             fdescriptor::DescriptorType::kInterfaceAssociation) {
+  } else if (first_header.b_descriptor_type == fdescriptor::DescriptorType::kInterfaceAssociation) {
     if (length < sizeof(usb_interface_assoc_descriptor_t) ||
-        first_header->b_length != sizeof(usb_interface_assoc_descriptor_t)) {
+        first_header.b_length != sizeof(usb_interface_assoc_descriptor_t)) {
       fdf::error("{}: interface association descriptor is invalid", __func__);
       return zx::error(ZX_ERR_INVALID_ARGS);
     }
@@ -761,66 +760,66 @@ zx::result<uint8_t> UsbPeripheral::ValidateFunction(size_t function_index, void*
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  const uint8_t* end = static_cast<const uint8_t*>(descriptors) + length;
-  auto* header = reinterpret_cast<const usb_descriptor_header_t*>(descriptors);
+  const uint8_t* ptr = static_cast<const uint8_t*>(descriptors);
+  const uint8_t* end = ptr + length;
 
-  while (reinterpret_cast<const uint8_t*>(header) + sizeof(usb_descriptor_header_t) <=
-         reinterpret_cast<const uint8_t*>(end)) {
-    if (header->b_length < sizeof(usb_descriptor_header_t) ||
-        reinterpret_cast<const uint8_t*>(header) + header->b_length >
-            reinterpret_cast<const uint8_t*>(end)) {
-      fdf::error("{}: invalid or truncated descriptor length {}", __func__, header->b_length);
+  while (ptr + sizeof(usb_descriptor_header_t) <= end) {
+    usb_descriptor_header_t header{};
+    memcpy(&header, ptr, sizeof(header));
+    if (header.b_length < sizeof(usb_descriptor_header_t) || ptr + header.b_length > end) {
+      fdf::error("{}: invalid or truncated descriptor length {}", __func__, header.b_length);
       return zx::error(ZX_ERR_INVALID_ARGS);
     }
-    if (header->b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
-      if (header->b_length < sizeof(usb_interface_descriptor_t)) {
+    if (header.b_descriptor_type == fdescriptor::DescriptorType::kInterface) {
+      if (header.b_length < sizeof(usb_interface_info_descriptor_t)) {
         fdf::error("{}: interface descriptor too short", __func__);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
       if (function_index >= functions_.size() || functions_[function_index] == nullptr) {
         return zx::error(ZX_ERR_BAD_STATE);
       }
-      auto* desc = reinterpret_cast<const usb_interface_descriptor_t*>(header);
+      usb_interface_info_descriptor_t desc{};
+      memcpy(&desc, ptr, sizeof(desc));
       auto& function = GetFunction(function_index);
       ZX_ASSERT(function.configuration() < configurations_.size());
       const auto& configuration = configurations_[function.configuration()];
       const auto& interface_map = configuration.interface_map;
-      if (desc->b_interface_number >= std::size(interface_map)) {
-        fdf::error("Interface number {} too large", desc->b_interface_number);
+      if (desc.b_interface_number >= std::size(interface_map)) {
+        fdf::error("Interface number {} too large", desc.b_interface_number);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      auto mapped_index = interface_map[desc->b_interface_number];
+      auto mapped_index = interface_map[desc.b_interface_number];
       if (!mapped_index.has_value() || *mapped_index != function_index) {
         fdf::error("Function index mismatch at interface {}: expected {}, found {}",
-                   desc->b_interface_number, function_index,
+                   desc.b_interface_number, function_index,
                    mapped_index.has_value() ? std::to_string(*mapped_index) : "nullopt");
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      if (desc->b_alternate_setting == 0) {
+      if (desc.b_alternate_setting == 0) {
         if (num_interfaces == UINT8_MAX) {
           return zx::error(ZX_ERR_INVALID_ARGS);
         }
         num_interfaces++;
       }
-    } else if (header->b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
-      if (header->b_length < sizeof(usb_endpoint_descriptor_t)) {
+    } else if (header.b_descriptor_type == fdescriptor::DescriptorType::kEndpoint) {
+      if (header.b_length < sizeof(usb_endpoint_info_descriptor_t)) {
         fdf::error("{}: endpoint descriptor too short", __func__);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
-      auto* desc = reinterpret_cast<const usb_endpoint_descriptor_t*>(header);
-      std::optional<uint8_t> index = TryEndpointAddressToIndex(desc->b_endpoint_address);
+      usb_endpoint_info_descriptor_t desc{};
+      memcpy(&desc, ptr, sizeof(desc));
+      std::optional<uint8_t> index = TryEndpointAddressToIndex(desc.b_endpoint_address);
       if (!index.has_value() || *index == 0 || *index == 16 ||
           endpoint_map_[*index] != function_index) {
-        fdf::error("Bad endpoint address {:#x}", desc->b_endpoint_address);
+        fdf::error("Bad endpoint address {:#x}", desc.b_endpoint_address);
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
     }
 
-    header = reinterpret_cast<const usb_descriptor_header_t*>(
-        reinterpret_cast<const uint8_t*>(header) + header->b_length);
+    ptr += header.b_length;
   }
 
-  if (reinterpret_cast<const uint8_t*>(header) != end) {
+  if (ptr != end) {
     fdf::error("{}: trailing bytes in descriptor list", __func__);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
@@ -2040,11 +2039,10 @@ bool UsbPeripheral::ValidateEndpoint(size_t function_index, uint8_t ep_address) 
 }
 
 zx_status_t UsbPeripheral::ValidateDualSpeedSupport(std::string_view descriptor_name) const {
-  if (speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh) &&
-      speed_ != fidl::ToUnderlying(fdescriptor::UsbSpeed::kFull)) {
+  if (speed_ != fdescriptor::UsbSpeed::kHigh && speed_ != fdescriptor::UsbSpeed::kFull) {
     // USB 3.2 §9.2.6.6 / §9.4.3 & USB 2.0 §9.4.3 / §9.6.2 / §9.6.4: Dual-speed descriptors are
     // valid only for High-Speed-capable devices operating in High-Speed or Full-Speed.
-    fdf::debug("{} unsupported at speed {}", descriptor_name, speed_);
+    fdf::debug("{} unsupported at speed {}", descriptor_name, fidl::ToUnderlying(speed_));
     return ZX_ERR_NOT_SUPPORTED;
   }
   if (device_desc_.b_length != 0 && le16toh(device_desc_.bcd_usb) < USB_2_0) {
@@ -2088,8 +2086,7 @@ zx_status_t UsbPeripheral::GetConfigurationDescriptor(fdescriptor::DescriptorTyp
   // configuration descriptor if the device were operating at its other possible speed
   // (Full-Speed = 64-byte Bulk wMaxPacketSize when currently at High-Speed, and High-Speed =
   // 512-byte Bulk wMaxPacketSize when currently at Full-Speed).
-  const uint16_t other_bulk_mps =
-      htole16(speed_ == fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh) ? 64 : 512);
+  const uint16_t other_bulk_mps = htole16(speed_ == fdescriptor::UsbSpeed::kHigh ? 64 : 512);
   size_t offset = 0;
   while (offset + sizeof(usb_descriptor_header_t) <= full_copy.size()) {
     usb_descriptor_header_t hdr;
@@ -2099,8 +2096,8 @@ zx_status_t UsbPeripheral::GetConfigurationDescriptor(fdescriptor::DescriptorTyp
       break;
     }
     if (hdr.b_descriptor_type == fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint) &&
-        hdr.b_length >= sizeof(usb_endpoint_descriptor_t)) {
-      usb_endpoint_descriptor_t ep;
+        hdr.b_length >= sizeof(usb_endpoint_info_descriptor_t)) {
+      usb_endpoint_info_descriptor_t ep;
       memcpy(&ep, full_copy.data() + offset, sizeof(ep));
       if (usb_ep_is_bulk(&ep)) {
         ep.w_max_packet_size = other_bulk_mps;
@@ -2186,7 +2183,7 @@ zx_status_t UsbPeripheral::GetDeviceQualifierDescriptor(void* buffer, size_t len
   }
   const uint16_t bcd_usb = le16toh(device_desc_.bcd_usb);
   uint8_t max_packet_size0 = 64;
-  if (speed_ == fidl::ToUnderlying(fdescriptor::UsbSpeed::kHigh)) {
+  if (speed_ == fdescriptor::UsbSpeed::kHigh) {
     // USB 2.0 §5.5.3 / §9.6.2: When operating at High-Speed, DEVICE_QUALIFIER describes
     // Full-Speed operation, where valid bMaxPacketSize0 values are {8, 16, 32, 64}.
     switch (device_desc_.b_max_packet_size0) {
@@ -2345,7 +2342,7 @@ void UsbPeripheral::SetConfiguration(uint8_t configuration,
   }
 
   configuring_functions_ = true;
-  usb_speed_t speed = speed_;
+  fdescriptor::UsbSpeed speed = speed_;
   std::array<uint64_t, USB_MAX_EPS> ep_reset_gen_snapshot = ep_reset_gen_;
 
   std::vector<fpromise::promise<void, zx_status_t>> promises;
@@ -3344,7 +3341,7 @@ zx_status_t UsbPeripheral::SetDeviceDescriptor(DeviceDescriptor desc) {
     fdf::error("bNumConfigurations must be non-zero");
     return ZX_ERR_INVALID_ARGS;
   } else {
-    device_desc_.b_length = sizeof(usb_device_descriptor_t);
+    device_desc_.b_length = sizeof(usb_device_descriptor_info_t);
     device_desc_.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
     device_desc_.bcd_usb = desc.bcd_usb;
     device_desc_.b_device_class = desc.b_device_class;
@@ -3482,7 +3479,7 @@ zx_status_t UsbPeripheral::SetDefaultConfig(std::vector<FunctionDescriptor>& fun
   }
 
   auto& descriptor = configurations_.emplace_back(static_cast<uint8_t>(0));
-  device_desc_.b_length = sizeof(usb_device_descriptor_t),
+  device_desc_.b_length = sizeof(usb_device_descriptor_info_t);
   device_desc_.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice);
   device_desc_.bcd_usb = htole16(USB_2_0);
   device_desc_.b_device_class = 0;
