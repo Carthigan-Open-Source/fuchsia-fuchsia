@@ -3,20 +3,24 @@
 // found in the LICENSE file.
 
 //! Building blocks of the netemul realms of a [`crate::ThreadTestNetwork`], shared by its Thread
-//! nodes and Wi-Fi nodes: the netstack child, the WLAN client interface, and waits on the
-//! netstack's interfaces.
+//! nodes, Wi-Fi nodes and WLAN router: the netstack child, the WLAN client interface, and waits on
+//! the netstack's interfaces and routes.
 
 use anyhow::Context as _;
 use fidl_fuchsia_hardware_network as fhwnet;
 use fidl_fuchsia_net as fnet;
 use fidl_fuchsia_net_interfaces_ext as fnet_interfaces_ext;
+use fidl_fuchsia_net_routes as fnet_routes;
+use fidl_fuchsia_net_routes_ext as fnet_routes_ext;
 use fidl_fuchsia_netemul as fnetemul;
 use fidl_fuchsia_netemul_network as fnetemul_network;
-use std::collections::HashMap;
+use net_types::ip::{Ipv6, Subnet};
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
+use std::pin::pin;
 
-/// Name of the WLAN client interface installed in the netstack of a Thread Border Router or a
-/// Wi-Fi node.
+/// Name of the WLAN client interface installed in the netstack of a Thread Border Router, a Wi-Fi
+/// node or the WLAN router.
 pub const WLAN_INTERFACE_NAME: &str = "wlan0";
 
 /// Name of the netstack child of a realm.
@@ -33,7 +37,10 @@ const NETSTACK_PROTOCOLS: &[&str] = &[
     "fuchsia.net.interfaces.admin.Installer",
     "fuchsia.net.multicast.admin.Ipv6RoutingTableController",
     "fuchsia.net.root.Interfaces",
+    "fuchsia.net.root.RoutesV4",
+    "fuchsia.net.root.RoutesV6",
     "fuchsia.net.routes.State",
+    "fuchsia.net.routes.StateV6",
     "fuchsia.net.routes.admin.RouteTableV4",
     "fuchsia.net.routes.admin.RouteTableV6",
     "fuchsia.posix.socket.Provider",
@@ -165,4 +172,66 @@ pub(crate) async fn wait_for_routable_address(
         !addr.is_multicast() && !addr.is_unicast_link_local()
     })
     .await
+}
+
+/// Whether a route sends packets to their destination on the link, or through a router.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteKind {
+    /// The destination is on the link: the route has no next hop. The netstack installs such a
+    /// route for each prefix a Router Advertisement says is on-link.
+    OnLink,
+    /// The destination is off the link: the route's next hop is a router. The netstack installs
+    /// such a route for each Router Advertisement's default route and Route Information option.
+    OffLink,
+}
+
+/// Waits until the netstack of `realm` has an IPv6 forwarding route of `kind` for `destination`
+/// over the interface named `interface_name`.
+///
+/// The netstack installs the routes a Router Advertisement carries apart from the addresses it
+/// forms from it: an address does not show that the routes are in place.
+///
+/// Panics if the netstack's interface or route watcher fails.
+pub async fn wait_for_ipv6_route(
+    realm: &netemul::TestRealm<'_>,
+    interface_name: &str,
+    destination: Subnet<net_types::ip::Ipv6Addr>,
+    kind: RouteKind,
+) {
+    let interface_id = wait_for_interface_id(realm, interface_name).await.unwrap_or_else(|e| {
+        panic!("waiting for interface {interface_name:?} on {:?}: {e:?}", realm.name())
+    });
+    let state = realm.connect_to_protocol::<fnet_routes::StateV6Marker>().unwrap_or_else(|e| {
+        panic!("connecting to fuchsia.net.routes.StateV6 on {:?}: {e:?}", realm.name())
+    });
+    let stream = pin!(
+        fnet_routes_ext::event_stream_from_state::<Ipv6>(&state)
+            .unwrap_or_else(|e| panic!("opening IPv6 route watcher on {:?}: {e:?}", realm.name()))
+    );
+    let has_route = |routes: &HashSet<fnet_routes_ext::InstalledRoute<Ipv6>>| {
+        routes.iter().any(|installed| {
+            let fnet_routes_ext::RouteAction::Forward(fnet_routes_ext::RouteTarget {
+                outbound_interface,
+                next_hop,
+            }) = installed.route.action
+            else {
+                return false;
+            };
+            let next_hop_matches = match kind {
+                RouteKind::OnLink => next_hop.is_none(),
+                RouteKind::OffLink => next_hop.is_some(),
+            };
+            installed.route.destination == destination
+                && outbound_interface == interface_id
+                && next_hop_matches
+        })
+    };
+    fnet_routes_ext::wait_for_routes(stream, &mut HashSet::new(), has_route).await.unwrap_or_else(
+        |e| {
+            panic!(
+                "waiting for {kind:?} IPv6 route {destination} on {:?} ({interface_name:?}): {e:?}",
+                realm.name()
+            )
+        },
+    );
 }

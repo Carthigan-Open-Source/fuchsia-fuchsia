@@ -5,6 +5,7 @@
 load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load("//build/bazel/rules/components:expect_includes.bzl", "expect_includes")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -22,6 +23,7 @@ rustc_library(
         "src/test_services.rs",
         "src/utilities.rs",
         "src/wifi_node.rs",
+        "src/wlan_router.rs",
     ],
     aspect_hints = [":client_includes"],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
@@ -44,9 +46,13 @@ rustc_library(
         "//sdk/fidl/fuchsia.net.resources:fuchsia.net.resources_rust",
         "//sdk/fidl/fuchsia.net.root:fuchsia.net.root_rust",
         "//sdk/fidl/fuchsia.net.routes.admin:fuchsia.net.routes.admin_rust",
+        "//sdk/fidl/fuchsia.net.routes:fuchsia.net.routes_rust",
+        "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_rust",
+        "//sdk/fidl/fuchsia.posix.socket.raw:fuchsia.posix.socket.raw_rust",
         "//sdk/rust/zx",
         "//src/connectivity/lib/net-declare",
         "//src/connectivity/lib/net-types",
+        "//src/connectivity/lib/packet-formats",
         "//src/connectivity/lib/ping",
         "//src/connectivity/network/testing/netemul/fidl:fuchsia.netemul_rust",
         "//src/connectivity/network/testing/netemul/network-context/fidl:network_rust",
@@ -56,14 +62,28 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
+        "//src/lib/network/fidl_fuchsia_net_ext",
         "//src/lib/network/fidl_fuchsia_net_filter_ext",
         "//src/lib/network/fidl_fuchsia_net_interfaces_ext",
         "//src/lib/network/fidl_fuchsia_net_matchers_ext",
         "//src/lib/network/fidl_fuchsia_net_routes_ext",
+        "//src/lib/network/packet",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+# The fixture's own unit tests, packaged in BUILD.gn.
+rustc_test(
+    name = "thread_testing_common_test",
+    testonly = True,
+    aspect_hints = [":client_includes"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":thread_testing_common",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/lib/fuchsia"],
 )
 
 # Makes components that use the fixture include client.shard.cml.
