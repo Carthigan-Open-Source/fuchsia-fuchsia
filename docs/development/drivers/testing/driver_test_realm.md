@@ -150,7 +150,7 @@ drivers visible to DriverTestRealm.
 * {C++}
 
 ```
-{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/driver_test_realm/non_hermetic/cpp/BUILD.gn" region_tag="example" %}
+{% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/driver_test_realm/non_hermetic/cpp/BUILD.bazel" region_tag="example" %}
 ```
 
 Here's what the test setup would look like. Notice that you have to call
