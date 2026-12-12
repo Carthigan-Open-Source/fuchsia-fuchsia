@@ -17,7 +17,8 @@ fn format_vim3_metadata(id: &str, data: &[u8], indent: &str) -> Option<String> {
             Some(format!("{indent}sram_base = 0x{sram_base:x}\n"))
         }
         "fuchsia.hardware.usb.dwc2.Metadata" => {
-            let md = fidl::unpersist::<fidl_fuchsia_hardware_usb_dwc2::Metadata>(data).ok()?;
+            let md =
+                fidl::unpersist::<fidl_fuchsia_hardware_usb_dwc2_common::Metadata>(data).ok()?;
             let mut out = String::new();
             let _ = writeln!(out, "{indent}dma_burst_len = {:?}", md.dma_burst_len);
             let _ = writeln!(out, "{indent}usb_turnaround_time = {}", md.usb_turnaround_time);
@@ -27,8 +28,9 @@ fn format_vim3_metadata(id: &str, data: &[u8], indent: &str) -> Option<String> {
             Some(out)
         }
         "fuchsia.hardware.amlogic.metadata.CpuMetadata" => {
-            let md = fidl::unpersist::<fidl_fuchsia_hardware_amlogic_metadata::CpuMetadata>(data)
-                .ok()?;
+            let md =
+                fidl::unpersist::<fidl_fuchsia_hardware_amlogic_metadata_common::CpuMetadata>(data)
+                    .ok()?;
             let mut out = String::new();
             if let Some(pds) = &md.performance_domains {
                 for (i, pd) in pds.iter().enumerate() {
@@ -56,7 +58,8 @@ fn format_vim3_metadata(id: &str, data: &[u8], indent: &str) -> Option<String> {
             Some(out)
         }
         "fuchsia.hardware.serial.SerialPortInfo" => {
-            let md = fidl::unpersist::<fidl_fuchsia_hardware_serial::SerialPortInfo>(data).ok()?;
+            let md = fidl::unpersist::<fidl_fuchsia_hardware_serial_common::SerialPortInfo>(data)
+                .ok()?;
             let mut out = String::new();
             let _ = writeln!(out, "{indent}serial_class = {:?}", md.serial_class);
             let _ = writeln!(out, "{indent}serial_vid = {}", md.serial_vid);
@@ -64,7 +67,7 @@ fn format_vim3_metadata(id: &str, data: &[u8], indent: &str) -> Option<String> {
             Some(out)
         }
         "fuchsia.wlan.broadcom.WifiConfig" => {
-            use fidl_fuchsia_wlan_broadcom::{IovarEntry, WifiConfig};
+            use fidl_fuchsia_wlan_broadcom_common::{IovarEntry, WifiConfig};
             let md = fidl::unpersist::<WifiConfig>(data).ok()?;
             let mut out = String::new();
             let _ = writeln!(out, "{indent}oob_irq_mode = {}", md.oob_irq_mode);
@@ -96,7 +99,7 @@ fn format_vim3_metadata(id: &str, data: &[u8], indent: &str) -> Option<String> {
             Some(out)
         }
         "fuchsia.hardware.clockimpl.InitMetadata" => {
-            use fidl_fuchsia_hardware_clockimpl::{InitCall, InitMetadata};
+            use fidl_fuchsia_hardware_clockimpl_common::{InitCall, InitMetadata};
             let md = fidl::unpersist::<InitMetadata>(data).ok()?;
             let mut out = String::new();
             for (i, step) in md.steps.iter().enumerate() {
@@ -115,7 +118,8 @@ fn format_vim3_metadata(id: &str, data: &[u8], indent: &str) -> Option<String> {
             Some(out)
         }
         "fuchsia.hardware.sdmmc.SdmmcMetadata" => {
-            let md = fidl::unpersist::<fidl_fuchsia_hardware_sdmmc::SdmmcMetadata>(data).ok()?;
+            let md =
+                fidl::unpersist::<fidl_fuchsia_hardware_sdmmc_common::SdmmcMetadata>(data).ok()?;
             let mut out = String::new();
             if let Some(max_freq) = md.max_frequency {
                 let _ = writeln!(out, "{indent}max_frequency = {max_freq}");
