@@ -3019,7 +3019,7 @@ impl FileObject {
     }
 
     fn notify_write_completed(&self, bytes_written: usize) {
-        self.node().update_ctime_mtime();
+        self.node().update_ctime_mtime_for_write();
         if bytes_written > 0 {
             self.notify(InotifyMask::MODIFY);
         }
@@ -3084,7 +3084,7 @@ impl FileObject {
             write(data, offset)
         };
         let finish_write = |data: Data, bytes_written: usize| -> Result<usize, Errno> {
-            self.node().update_ctime_mtime();
+            self.node().update_ctime_mtime_for_write();
             if bytes_written > 0 {
                 after_write(data, bytes_written);
                 if sync {
@@ -3951,14 +3951,16 @@ mod tests {
     use crate::vfs::pseudo::simple_file::SimpleFileNode;
     use crate::vfs::{
         Anon, CacheMode, DirEntry, EpollFileObject, FdFlags, FdNumber, FileHandle, FileMapping,
-        FileSystem, FileSystemOps, FileSystemOptions, FileWriteGuardMode, FsNodeInfo, FsStr, Mount,
-        MountInfo, NamespaceNode, WdNumber, WeakFileHandle, WhatToMount, XattrOp, new_memfd,
+        FileSystem, FileSystemOps, FileSystemOptions, FileWriteGuardMode, FsNodeHandle, FsNodeInfo,
+        FsStr, Mount, MountInfo, NamespaceNode, OpenAccessCheck, TimestampPolicy, WdNumber,
+        WeakFileHandle, WhatToMount, XattrOp, new_memfd,
     };
     use fidl_fuchsia_hardware_inlineencryption::{
         DeviceMarker as InlineEncryptionDeviceMarker,
         DeviceRequest as InlineEncryptionDeviceRequest,
         DeviceSynchronousProxy as InlineEncryptionDeviceSynchronousProxy,
     };
+    use fuchsia_runtime::UtcInstant;
     use futures::StreamExt;
     use linux_uapi::{
         __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_REMOVE_ENCRYPTION_KEY,
@@ -9093,6 +9095,102 @@ mod tests {
                 Err(errno!(ENODATA)),
             );
             assert!(file.node().has_no_privileges());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_async_write_timestamp_policy() {
+        struct PolicyFs {
+            timestamp_policy: TimestampPolicy,
+        }
+
+        impl FileSystemOps for PolicyFs {
+            fn statfs(
+                &self,
+                _fs: &FileSystem,
+                _current_task: &CurrentTask,
+            ) -> Result<statfs, Errno> {
+                Ok(Default::default())
+            }
+
+            fn name(&self) -> &'static FsStr {
+                "async_write_policy_fs".into()
+            }
+
+            fn timestamp_policy(&self) -> TimestampPolicy {
+                self.timestamp_policy
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            let sentinel_ctime = UtcInstant::from_nanos(1);
+            let sentinel_mtime = UtcInstant::from_nanos(2);
+            let reset_timestamps = |node: &FsNodeHandle| {
+                node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                    info.time_modify = sentinel_mtime;
+                });
+            };
+
+            for timestamp_policy in [
+                TimestampPolicy::VfsManaged,
+                TimestampPolicy::SkipWriteUpdates,
+                TimestampPolicy::FilesystemManaged,
+            ] {
+                let expect_update = timestamp_policy == TimestampPolicy::VfsManaged;
+                let fs = FileSystem::new(
+                    current_task.kernel(),
+                    CacheMode::Uncached,
+                    PolicyFs { timestamp_policy },
+                    FileSystemOptions::default(),
+                )
+                .expect("create policy fs");
+                let ops = TestSeeklessAsyncIoFile::new();
+                let ops_for_node = Arc::clone(&ops);
+                let node = fs.create_node_and_allocate_node_id(
+                    SimpleFileNode::new(move |_| Ok(Arc::clone(&ops_for_node))),
+                    FsNodeInfo::new(mode!(IFREG, 0o666), current_task.current_fscred()),
+                );
+                let file = NamespaceNode::new_anonymous_unrooted(current_task, node.clone())
+                    .open(current_task, OpenAccessCheck::skip(OpenFlags::RDWR))
+                    .expect("open async node");
+
+                // Failed async_write never updates timestamps regardless of policy.
+                reset_timestamps(&node);
+                let (we, we_res) = submit_async_write(&file, current_task, None, b"err");
+                let _ce = we.expect("submit err").expect("supported");
+                ops.write_completer.lock().take().unwrap().complete(error!(EIO));
+                assert_eq!(*we_res.lock(), Some(error!(EIO)));
+                {
+                    let info = node.info();
+                    assert_eq!(info.time_status_change, sentinel_ctime);
+                    assert_eq!(info.time_modify, sentinel_mtime);
+                }
+
+                // Completed async_write updates ctime/mtime only under `VfsManaged`.
+                reset_timestamps(&node);
+                let (w, w_res) = submit_async_write(&file, current_task, None, TEST_PAYLOAD);
+                let _c = w.expect("submit ok").expect("supported");
+                ops.write_completer.lock().take().unwrap().complete(Ok(TEST_PAYLOAD.len()));
+                assert_eq!(*w_res.lock(), Some(Ok(TEST_PAYLOAD.len())));
+                {
+                    let info = node.info();
+                    assert_eq!(
+                        info.time_status_change != sentinel_ctime,
+                        expect_update,
+                        "async_write ctime for {timestamp_policy:?}"
+                    );
+                    assert_eq!(
+                        info.time_modify != sentinel_mtime,
+                        expect_update,
+                        "async_write mtime for {timestamp_policy:?}"
+                    );
+                    if expect_update {
+                        assert_eq!(info.time_status_change, info.time_modify);
+                    }
+                }
+            }
         })
         .await;
     }

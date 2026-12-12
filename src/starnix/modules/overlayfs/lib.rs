@@ -20,9 +20,9 @@ use starnix_core::vfs::{
     FileHandle, FileObject, FileOps, FileReleaser, FileSystem, FileSystemHandle, FileSystemOps,
     FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
     FsNodeInfo, FsNodeOps, FsNodeReleaser, FsStr, FsString, InputBuffer, MountInfo, OutputBuffer,
-    RenameContext, RenameFlags, SeekTarget, StatxFlags, SymlinkTarget, UnlinkKind, ValueOrSize,
-    VecInputBuffer, VecOutputBuffer, WeakFsNodeHandle, XattrOp, default_seek, emit_dotdot,
-    fileops_impl_directory, fileops_impl_seekable,
+    RenameContext, RenameFlags, SeekTarget, StatxFlags, SymlinkTarget, TimestampPolicy, UnlinkKind,
+    ValueOrSize, VecInputBuffer, VecOutputBuffer, WeakFsNodeHandle, XattrOp, default_seek,
+    emit_dotdot, fileops_impl_directory, fileops_impl_seekable,
 };
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
@@ -1954,8 +1954,8 @@ impl FileSystemOps for OverlayFs {
         "overlay".into()
     }
 
-    fn manages_timestamps(&self) -> bool {
-        self.stack.upper_fs.manages_timestamps()
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        self.stack.upper_fs.timestamp_policy()
     }
 
     fn is_storage_backed(&self) -> bool {
@@ -3417,8 +3417,8 @@ mod test {
             "managed_timestamps".into()
         }
 
-        fn manages_timestamps(&self) -> bool {
-            true
+        fn timestamp_policy(&self) -> TimestampPolicy {
+            TimestampPolicy::FilesystemManaged
         }
     }
 
@@ -3499,14 +3499,14 @@ mod test {
     }
 
     #[::fuchsia::test]
-    async fn test_overlay_manages_timestamps_delegates_to_upper() {
+    async fn test_overlay_timestamp_policy_delegates_to_upper() {
         spawn_kernel_and_run(async move |current_task| {
             let kernel = current_task.kernel();
             let (_, _, tmpfs_overlay) = mount_tmpfs_overlay(current_task);
-            assert!(!tmpfs_overlay.manages_timestamps());
+            assert_eq!(tmpfs_overlay.timestamp_policy(), TimestampPolicy::VfsManaged);
 
-            // `OverlayFs::manages_timestamps()` follows `upper_fs`, not `lower_fs`: when
-            // `lower_fs` manages timestamps but `upper_fs` is `TmpFs`, it remains `false`.
+            // `OverlayFs::timestamp_policy()` follows `upper_fs`, not `lower_fs`: when
+            // `lower_fs` manages timestamps but `upper_fs` is `TmpFs`, it remains `VfsManaged`.
             let managed_lower_fs = FileSystem::new(
                 kernel,
                 CacheMode::Uncached,
@@ -3518,16 +3518,16 @@ mod test {
             let managed_lower_overlay_fs =
                 OverlayStack::wrap_fs_in_writable_layer(current_task, managed_lower_fs)
                     .expect("wrap managed lower fs");
-            assert!(!managed_lower_overlay_fs.manages_timestamps());
+            assert_eq!(managed_lower_overlay_fs.timestamp_policy(), TimestampPolicy::VfsManaged);
 
-            // When `upper_fs` manages timestamps, `OverlayFs::manages_timestamps()` returns `true`
-            // and `overlay_node` skips local `ctime`/`mtime` updates, leaving sentinel timestamps
-            // untouched.
+            // When `upper_fs` manages timestamps, `OverlayFs::timestamp_policy()` returns
+            // `FilesystemManaged` and `overlay_node` skips local `ctime`/`mtime` updates, leaving
+            // sentinel timestamps untouched.
             let (overlay_fs, overlay_file, _upper_node, _recorded) = mount_managed_upper_overlay(
                 current_task,
                 FsNodeInfo::new(mode!(IFREG, 0o644), FsCred { uid: 1000, gid: 1000 }),
             );
-            assert!(overlay_fs.manages_timestamps());
+            assert_eq!(overlay_fs.timestamp_policy(), TimestampPolicy::FilesystemManaged);
             let overlay_node = &overlay_file.entry.node;
 
             let sentinel_mtime = zx::Instant::from_nanos(11);
@@ -3722,7 +3722,7 @@ mod test {
         let (fixture, remote, _commits, _hooks) = new_fxfs().await;
         spawn_kernel_and_run(async move |current_task| {
             let overlay = new_overlay(current_task, remote);
-            assert!(overlay.manages_timestamps());
+            assert_eq!(overlay.timestamp_policy(), TimestampPolicy::FilesystemManaged);
             let overlay_root = Namespace::new(overlay.clone()).root();
 
             let file_entry = overlay_root
@@ -4351,7 +4351,7 @@ mod test {
 
     struct RecordingCopyUpFs {
         state: Arc<RecordingCopyUpState>,
-        manages_timestamps: bool,
+        timestamp_policy: TimestampPolicy,
     }
     impl FileSystemOps for RecordingCopyUpFs {
         fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
@@ -4362,8 +4362,8 @@ mod test {
             "recording_copy_up".into()
         }
 
-        fn manages_timestamps(&self) -> bool {
-            self.manages_timestamps
+        fn timestamp_policy(&self) -> TimestampPolicy {
+            self.timestamp_policy
         }
 
         fn rename(
@@ -4387,14 +4387,14 @@ mod test {
     fn mount_recording_copy_up_overlay(
         current_task: &CurrentTask,
         state: Arc<RecordingCopyUpState>,
-        manages_timestamps: bool,
+        timestamp_policy: TimestampPolicy,
         lower_root: NamespaceNode,
     ) -> NamespaceNode {
         let kernel = current_task.kernel();
         let upper_fs = FileSystem::new(
             kernel,
             CacheMode::Permanent,
-            RecordingCopyUpFs { state: state.clone(), manages_timestamps },
+            RecordingCopyUpFs { state: state.clone(), timestamp_policy },
             FileSystemOptions::default(),
         )
         .expect("create recording upper fs");
@@ -4426,11 +4426,13 @@ mod test {
             const MATCHING_MTIME: i64 = 20_000_000_000;
             let kernel = current_task.kernel();
 
-            // Verify copy-up ordering, unconditional timestamp/SUID-SGID flag forwarding (whether
-            // or not `upper_fs.manages_timestamps()` is true) even when cached attributes match,
+            // Verify copy-up ordering, unconditional timestamp/SUID-SGID flag forwarding
+            // regardless of `upper_fs.timestamp_policy()` even when cached attributes match,
             // non-`FORCE` `check_setattr_access` on both child and parent, and best-effort
             // `parent_upper` restoration.
-            for manages_timestamps in [false, true] {
+            for timestamp_policy in
+                [TimestampPolicy::VfsManaged, TimestampPolicy::FilesystemManaged]
+            {
                 let state = Arc::new(RecordingCopyUpState {
                     events: starnix_sync::Mutex::new(Vec::new()),
                     deny_parent_setattr: AtomicBool::new(false),
@@ -4478,7 +4480,7 @@ mod test {
                 let overlay_root = mount_recording_copy_up_overlay(
                     current_task,
                     state.clone(),
-                    manages_timestamps,
+                    timestamp_policy,
                     lower_root,
                 );
 
@@ -4511,7 +4513,7 @@ mod test {
                         ),
                         CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::MODE),
                     ],
-                    "expected payload copy, child check+timestamps, parent refresh, rename, parent check+restore, and mode for reg (manages_timestamps={manages_timestamps})"
+                    "expected payload copy, child check+timestamps, parent refresh, rename, parent check+restore, and mode for reg (timestamp_policy={timestamp_policy:?})"
                 );
 
                 // SUID/SGID regular file copy-up forwards `MODE` alongside timestamps without an
@@ -4555,7 +4557,7 @@ mod test {
                         ),
                         CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::TIME_MODIFY),
                     ],
-                    "expected MODE + timestamps check/update without child refresh for suid_reg (manages_timestamps={manages_timestamps})"
+                    "expected MODE + timestamps check/update without child refresh for suid_reg (timestamp_policy={timestamp_policy:?})"
                 );
 
                 events.lock().clear();
@@ -4595,7 +4597,7 @@ mod test {
                         ),
                         CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::TIME_MODIFY),
                     ],
-                    "expected copy-up child check+timestamps, parent refresh, rename, and parent check+restore for lnk (manages_timestamps={manages_timestamps})"
+                    "expected copy-up child check+timestamps, parent refresh, rename, and parent check+restore for lnk (timestamp_policy={timestamp_policy:?})"
                 );
 
                 // When `parent_upper`'s `check_setattr_access` denies the restore, copy-up still
@@ -4631,7 +4633,7 @@ mod test {
                         ),
                         CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::MODE),
                     ],
-                    "expected best-effort copy-up success when parent check_setattr_access returns EACCES (manages_timestamps={manages_timestamps})"
+                    "expected best-effort copy-up success when parent check_setattr_access returns EACCES (timestamp_policy={timestamp_policy:?})"
                 );
             }
         })
@@ -4643,7 +4645,7 @@ mod test {
         let (fixture, remote, _commits, _hooks) = new_fxfs().await;
         spawn_kernel_and_run(async move |current_task| {
             let overlay = new_overlay(current_task, remote);
-            assert!(overlay.manages_timestamps());
+            assert_eq!(overlay.timestamp_policy(), TimestampPolicy::FilesystemManaged);
             let overlay_root = Namespace::new(overlay.clone()).root();
 
             // Copy-up onto Fxfs upper preserves `lower`'s `atime` and `mtime` even after
@@ -4845,8 +4847,12 @@ mod test {
                 drop(h);
             }
 
-            let overlay_root =
-                mount_recording_copy_up_overlay(current_task, state.clone(), true, lower_root);
+            let overlay_root = mount_recording_copy_up_overlay(
+                current_task,
+                state.clone(),
+                TimestampPolicy::FilesystemManaged,
+                lower_root,
+            );
             let overlay_child1 = overlay_root
                 .lookup_child(current_task, &mut LookupContext::default(), "child1".into())
                 .expect("lookup child1");
@@ -6151,7 +6157,7 @@ mod test {
         fixture.root().clone(server2.into()).expect("clone fxfs root");
         spawn_kernel_and_run(async move |current_task| {
             let overlay = new_overlay(current_task, remote);
-            assert!(overlay.manages_timestamps());
+            assert_eq!(overlay.timestamp_policy(), TimestampPolicy::FilesystemManaged);
             let overlay_root = Namespace::new(overlay.clone()).root();
 
             // 1. Reading updates `upper`'s pending `atime` directly; dirtying `upper` with an
@@ -6559,7 +6565,7 @@ mod test {
         let (fixture, remote, _commits, _hooks) = new_fxfs().await;
         spawn_kernel_and_run(async move |current_task| {
             let overlay = new_overlay(current_task, remote);
-            assert!(overlay.manages_timestamps());
+            assert_eq!(overlay.timestamp_policy(), TimestampPolicy::FilesystemManaged);
             let overlay_root = Namespace::new(overlay.clone()).root();
 
             let file_entry = overlay_root
@@ -6579,8 +6585,9 @@ mod test {
                 .time_status_change;
             assert_ne!(initial_ctime, sentinel_ctime);
 
-            // With `upper_fs.manages_timestamps() == true`, Starnix's VFS `FsNode::update_ctime()`
-            // must not overwrite cached `ctime` locally on either `overlay_node` or `upper`.
+            // With `upper_fs.timestamp_policy() == TimestampPolicy::FilesystemManaged`, Starnix's
+            // VFS `FsNode::update_ctime()` must not overwrite cached `ctime` locally on either
+            // `overlay_node` or `upper`.
             let assert_fxfs_xattr_op = |label: &str, op: &dyn Fn() -> Result<(), Errno>| {
                 overlay_node.update_info(|info| {
                     info.time_status_change = sentinel_ctime;

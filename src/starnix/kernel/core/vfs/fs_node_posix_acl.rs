@@ -83,7 +83,7 @@ pub enum PosixAclCachePolicy {
     /// Consistency precondition: VFS snapshot re-checking after an uncached ACL fetch detects
     /// concurrent mutations only when they go through `FsNode::info.write()` and advance
     /// `time_status_change`. That holds for `OverlayFs` over in-kernel timestamped layers,
-    /// whereas `OverlayFs` over an `fs_manages_timestamps` upper (where `xattr_set_posix_acl`
+    /// whereas `OverlayFs` over a `fs_manages_timestamps()` upper (where `xattr_set_posix_acl`
     /// skips `utc::utc_now()`) or a future uncached FUSE backend (where daemon-side updates
     /// bypass `FsNode::info`) requires backing-attribute revalidation or an epoch/ctime update
     /// to close ABA and stale-info windows.
@@ -385,7 +385,7 @@ impl FsNode {
     /// [`crate::vfs::FsNodeOps::update_attributes`] implementation that calls
     /// [`FsNode::xattr_sync_posix_acl_on_chmod`]). It is never invoked on
     /// [`PosixAclSetOp::OnCreate`]. On [`PosixAclSetOp::FromXattr`], it is invoked whenever mode
-    /// bits change (`mode_changed == true`) or `self.fs_manages_timestamps` is `true`
+    /// bits change (`mode_changed == true`) or `self.fs_manages_timestamps()` is `true`
     /// (`mode_changed == false`), allowing backing filesystems to persist raw attributes and
     /// refresh `new_info.time_status_change` atomically while `self.info.write()` is held (without
     /// re-acquiring `self.info`). `FsNodeOps::{validate_update_attributes, get_posix_acl,
@@ -420,7 +420,7 @@ impl FsNode {
         }
 
         let mode_changed = resolved.new_mode.is_some();
-        if !mode_changed && !self.fs_manages_timestamps {
+        if !mode_changed && !self.fs_manages_timestamps() {
             let mutation = self.begin_posix_acl_mutation(kind, WriteProofToken::from(&info));
             self.persist_posix_acl_xattr(current_task, kind, resolved.stored_acl.as_deref())?;
             info.time_status_change = Self::advance_ctime(info.time_status_change);
@@ -433,7 +433,7 @@ impl FsNode {
         if let Some(new_mode) = resolved.new_mode {
             new_info.mode = new_mode;
         }
-        if !self.fs_manages_timestamps {
+        if !self.fs_manages_timestamps() {
             new_info.time_status_change = Self::advance_ctime(prev_ctime);
         }
 
@@ -466,7 +466,7 @@ impl FsNode {
             None => {
                 let mutation = self.begin_posix_acl_mutation(kind, WriteProofToken::from(&info));
                 // Persist attributes before removing the xattr so mode minimization fails closed
-                // on crash/error and `fs_manages_timestamps` attribute failures abort before
+                // on crash/error and `fs_manages_timestamps()` attribute failures abort before
                 // removing the backing xattr.
                 persist_attrs(&mut new_info, mode_changed)?;
                 if let Err(err) = self.persist_posix_acl_xattr(current_task, kind, None) {
@@ -648,7 +648,7 @@ impl FsNode {
             self.sync_cached_mode(info.mode);
         }
         self.store_in_memory_posix_acl(kind, resolved.stored_acl);
-        if is_from_xattr && !self.fs_manages_timestamps {
+        if is_from_xattr && !self.fs_manages_timestamps() {
             info.time_status_change = utc::utc_now();
         }
         Ok(())

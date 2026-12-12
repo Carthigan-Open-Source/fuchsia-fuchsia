@@ -8,7 +8,8 @@ use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, Kernel};
 use crate::vfs::{
-    CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr, RenameContext,
+    CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr,
+    RenameContext, TimestampPolicy,
 };
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, SynchronousProxy, create_sync_proxy};
 use fidl_fuchsia_fshost::{
@@ -199,8 +200,8 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
         self.remotefs.sync(fs, current_task)
     }
 
-    fn manages_timestamps(&self) -> bool {
-        self.remotefs.manages_timestamps()
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        self.remotefs.timestamp_policy()
     }
 
     fn reconfigure(
@@ -722,14 +723,14 @@ mod test {
     }
 
     #[::fuchsia::test(threads = 2)]
-    async fn test_manages_timestamps() {
+    async fn test_timestamp_policy() {
         let fixture = TestFixture::new().await;
         let (server, client) = zx::Channel::create();
         fixture.root().clone(server.into()).expect("clone failed");
 
         spawn_kernel_and_run(async move |current_task| {
             let fs = new_test_remote_volume(&current_task, client);
-            assert!(fs.manages_timestamps());
+            assert_eq!(fs.timestamp_policy(), TimestampPolicy::FilesystemManaged);
 
             let ns = Namespace::new(fs);
             let child = ns

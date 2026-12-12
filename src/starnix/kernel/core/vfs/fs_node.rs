@@ -20,7 +20,8 @@ use crate::vfs::{
     DirEntryOps, FileObject, FileObjectState, FileOps, FileSystem, FileSystemHandle,
     FileWriteGuardMode, FileWriteGuardRef, FileWriteGuardState, FsLockDepType, FsStr, FsString,
     MAX_LFS_FILESIZE, MountInfo, MountWriteGuard, NamespaceNode, OPathOps, OpenAccessCheck,
-    PosixAcl, RecordLockCommand, RecordLockOwner, RecordLocks, WeakFileHandle, inotify_hook,
+    PosixAcl, RecordLockCommand, RecordLockOwner, RecordLocks, TimestampPolicy, WeakFileHandle,
+    inotify_hook,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -146,10 +147,9 @@ pub struct FsNode {
     /// Flags for this node.
     pub(super) flags: AtomicFsNodeFlags,
 
-    /// Whether the owning [`FileSystem`] manages inode timestamps (`manages_timestamps() ==
-    /// true`), so Starnix skips local ctime/mtime updates. Derived from the filesystem at node
-    /// creation and immutable thereafter.
-    pub(super) fs_manages_timestamps: bool,
+    /// How the owning [`FileSystem`] manages inode timestamps. Derived from
+    /// [`FileSystem::timestamp_policy`] at node creation and immutable thereafter.
+    timestamp_policy: TimestampPolicy,
 
     /// Copy of `info.mode` that can be read without taking the `info` lock. Every path that
     /// changes `info.mode` must update it through `sync_cached_mode`. Used for lock-free file type
@@ -978,7 +978,7 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
 
     /// Record a status-change-time update for `node`.
     ///
-    /// Invoked from [`FsNode::update_ctime`] when `!node.fs_manages_timestamps`. `node.info` is
+    /// Invoked from [`FsNode::update_ctime`] when `!node.fs_manages_timestamps()`. `node.info` is
     /// not held.
     ///
     /// The default implementation calls [`FsNode::default_update_ctime`]; stacking filesystems
@@ -1524,7 +1524,7 @@ impl FsNode {
         Self {
             ino,
             flags: flags.into(),
-            fs_manages_timestamps: fs.manages_timestamps(),
+            timestamp_policy: fs.timestamp_policy(),
             cached_mode,
             ops,
             fs: Arc::downgrade(fs),
@@ -3345,9 +3345,15 @@ impl FsNode {
         Ok(())
     }
 
+    /// Returns whether the owning [`FileSystem`] manages inode timestamps itself
+    /// ([`TimestampPolicy::FilesystemManaged`]).
+    pub(super) fn fs_manages_timestamps(&self) -> bool {
+        self.timestamp_policy == TimestampPolicy::FilesystemManaged
+    }
+
     /// Update the ctime and mtime of a file to now.
     pub fn update_ctime_mtime(&self) {
-        if self.fs_manages_timestamps {
+        if self.fs_manages_timestamps() {
             return;
         }
         let mut info = self.info.write();
@@ -3356,9 +3362,18 @@ impl FsNode {
         info.time_modify = now;
     }
 
+    /// Update the ctime and mtime of a file to now after a write, unless the owning
+    /// [`FileSystem`] skips write-path timestamp updates or manages timestamps itself.
+    pub(super) fn update_ctime_mtime_for_write(&self) {
+        match self.timestamp_policy {
+            TimestampPolicy::VfsManaged => self.update_ctime_mtime(),
+            TimestampPolicy::SkipWriteUpdates | TimestampPolicy::FilesystemManaged => {}
+        }
+    }
+
     /// Update the ctime of a file via [`FsNodeOps::update_ctime`].
     pub fn update_ctime(&self) {
-        if self.fs_manages_timestamps {
+        if self.fs_manages_timestamps() {
             return;
         }
         self.ops().update_ctime(self);
@@ -3650,10 +3665,10 @@ mod tests {
     use crate::device::mem::mem_device_init;
     use crate::task::Kernel;
     use crate::testing::*;
-    use crate::vfs::buffers::VecOutputBuffer;
+    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
     use crate::vfs::{
-        CacheMode, FileSystemOps, FileSystemOptions, MemoryXattrStorage, Mount, WhatToMount,
-        new_memfd,
+        CacheMode, FileSystemOps, FileSystemOptions, MemoryRegularNode, MemoryXattrStorage, Mount,
+        WhatToMount, new_memfd,
     };
     use linux_uapi::{
         VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_SELINUX, vfs_cap_data,
@@ -4293,29 +4308,20 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_update_ctime_mtime_manages_timestamps() {
-        struct ManagedTimestampsFs;
-
-        impl FileSystemOps for ManagedTimestampsFs {
-            fn statfs(
-                &self,
-                _fs: &FileSystem,
-                _current_task: &CurrentTask,
-            ) -> Result<starnix_uapi::statfs, Errno> {
-                Ok(Default::default())
-            }
-
-            fn name(&self) -> &'static FsStr {
-                "managed_ts".into()
-            }
-
-            fn manages_timestamps(&self) -> bool {
-                true
-            }
-        }
-
+    async fn test_update_ctime_mtime_timestamp_policy() {
         spawn_kernel_and_run(async |current_task| {
-            // Unmanaged filesystem (tmpfs): timestamps update locally.
+            let mount = current_task.fs().root().mount;
+            let sentinel_ctime = UtcInstant::from_nanos(1);
+            let sentinel_mtime = UtcInstant::from_nanos(2);
+            let reset_timestamps = |node: &FsNodeHandle| {
+                node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                    info.time_modify = sentinel_mtime;
+                });
+            };
+
+            // 1. `VfsManaged` (default, e.g., tmpfs): `update_ctime`, `update_ctime_mtime`, and
+            // `update_ctime_mtime_for_write` update timestamps locally.
             let unmanaged = current_task
                 .fs()
                 .root()
@@ -4327,15 +4333,10 @@ mod tests {
                 )
                 .expect("create_node");
             let node = &unmanaged.entry.node;
-            assert!(!node.fs_manages_timestamps);
+            assert_eq!(node.timestamp_policy, TimestampPolicy::VfsManaged);
+            assert!(!node.fs_manages_timestamps());
 
-            let sentinel_ctime = UtcInstant::from_nanos(1);
-            let sentinel_mtime = UtcInstant::from_nanos(2);
-            node.update_info(|info| {
-                info.time_status_change = sentinel_ctime;
-                info.time_modify = sentinel_mtime;
-            });
-
+            reset_timestamps(node);
             node.update_ctime();
             {
                 let info = node.info();
@@ -4359,11 +4360,93 @@ mod tests {
             }
             assert!(!node.has_no_privileges());
 
-            // Filesystem-managed timestamps: local updates are skipped.
+            reset_timestamps(node);
+            node.update_ctime_mtime_for_write();
+            {
+                let info = node.info();
+                assert_ne!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_status_change, info.time_modify);
+            }
+
+            // 2. `SkipWriteUpdates` (e.g., tracefs): `update_ctime`, `update_ctime_mtime`,
+            // `truncate`, and `truncate_after_open` (`O_TRUNC`) update timestamps locally, while
+            // `update_ctime_mtime_for_write` and `write` leave both `ctime` and `mtime` unchanged.
+            let skip_write_fs = FileSystem::new(
+                current_task.kernel(),
+                CacheMode::Uncached,
+                ConfigurableTimestampsFs { timestamp_policy: TimestampPolicy::SkipWriteUpdates },
+                FileSystemOptions::default(),
+            )
+            .expect("create skip_write fs");
+            let skip_write_node = FsNode::new_uncached(
+                1,
+                MemoryRegularNode::new().expect("memory regular node"),
+                &skip_write_fs,
+                FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
+                FsNodeFlags::empty(),
+            );
+            assert_eq!(skip_write_node.timestamp_policy, TimestampPolicy::SkipWriteUpdates);
+            assert!(!skip_write_node.fs_manages_timestamps());
+
+            reset_timestamps(&skip_write_node);
+            skip_write_node.update_ctime();
+            {
+                let info = skip_write_node.info();
+                assert_ne!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_modify, sentinel_mtime);
+            }
+
+            reset_timestamps(&skip_write_node);
+            skip_write_node.update_ctime_mtime();
+            {
+                let info = skip_write_node.info();
+                assert_ne!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_status_change, info.time_modify);
+            }
+
+            reset_timestamps(&skip_write_node);
+            skip_write_node.update_ctime_mtime_for_write();
+            {
+                let info = skip_write_node.info();
+                assert_eq!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_modify, sentinel_mtime);
+            }
+
+            let skip_write_file =
+                NamespaceNode::new_anonymous_unrooted(&current_task, skip_write_node.clone())
+                    .open(&current_task, OpenAccessCheck::skip(OpenFlags::RDWR))
+                    .expect("open skip_write node");
+            reset_timestamps(&skip_write_node);
+            let mut input = VecInputBuffer::new(b"hello");
+            assert_eq!(skip_write_file.write(&current_task, &mut input).expect("write"), 5);
+            {
+                let info = skip_write_node.info();
+                assert_eq!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_modify, sentinel_mtime);
+            }
+
+            reset_timestamps(&skip_write_node);
+            skip_write_node.truncate(&current_task, &mount, 0).expect("truncate");
+            {
+                let info = skip_write_node.info();
+                assert_ne!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_status_change, info.time_modify);
+            }
+
+            reset_timestamps(&skip_write_node);
+            skip_write_node.truncate_after_open(&current_task).expect("truncate_after_open");
+            {
+                let info = skip_write_node.info();
+                assert_ne!(info.time_status_change, sentinel_ctime);
+                assert_eq!(info.time_status_change, info.time_modify);
+            }
+
+            // 3. `FilesystemManaged`: `update_ctime`, `update_ctime_mtime`, and
+            // `update_ctime_mtime_for_write` skip local timestamp updates.
             let managed_fs = FileSystem::new(
                 current_task.kernel(),
                 CacheMode::Uncached,
-                ManagedTimestampsFs,
+                ConfigurableTimestampsFs { timestamp_policy: TimestampPolicy::FilesystemManaged },
                 FileSystemOptions::default(),
             )
             .expect("create managed fs");
@@ -4374,13 +4457,12 @@ mod tests {
                 FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
                 FsNodeFlags::empty(),
             );
-            assert!(managed_node.fs_manages_timestamps);
-            managed_node.update_info(|info| {
-                info.time_status_change = sentinel_ctime;
-                info.time_modify = sentinel_mtime;
-            });
+            assert_eq!(managed_node.timestamp_policy, TimestampPolicy::FilesystemManaged);
+            assert!(managed_node.fs_manages_timestamps());
+            reset_timestamps(&managed_node);
             managed_node.update_ctime();
             managed_node.update_ctime_mtime();
+            managed_node.update_ctime_mtime_for_write();
             {
                 let info = managed_node.info();
                 assert_eq!(info.time_status_change, sentinel_ctime);
@@ -4635,7 +4717,7 @@ mod tests {
     }
 
     struct ConfigurableTimestampsFs {
-        manages_timestamps: bool,
+        timestamp_policy: TimestampPolicy,
     }
 
     impl FileSystemOps for ConfigurableTimestampsFs {
@@ -4651,8 +4733,8 @@ mod tests {
             "configurable_ts".into()
         }
 
-        fn manages_timestamps(&self) -> bool {
-            self.manages_timestamps
+        fn timestamp_policy(&self) -> TimestampPolicy {
+            self.timestamp_policy
         }
     }
 
@@ -4698,13 +4780,13 @@ mod tests {
 
     fn make_recording_node(
         kernel: &Kernel,
-        manages_timestamps: bool,
+        timestamp_policy: TimestampPolicy,
         info: FsNodeInfo,
     ) -> RecordingNodeFixture {
         let fs = FileSystem::new(
             kernel,
             CacheMode::Uncached,
-            ConfigurableTimestampsFs { manages_timestamps },
+            ConfigurableTimestampsFs { timestamp_policy },
             FileSystemOptions::default(),
         )
         .expect("create recording fs");
@@ -4730,14 +4812,18 @@ mod tests {
 
             // Explicit timestamp updates matching Starnix's cached values must still advance
             // `time_status_change` and be forwarded to `FsNodeOps::update_attributes`, regardless
-            // of whether the filesystem reports `manages_timestamps() == true` or `false`.
-            for manages_timestamps in [true, false] {
+            // of the filesystem's `TimestampPolicy`.
+            for timestamp_policy in [
+                TimestampPolicy::FilesystemManaged,
+                TimestampPolicy::SkipWriteUpdates,
+                TimestampPolicy::VfsManaged,
+            ] {
                 let fixture = make_recording_node(
                     current_task.kernel(),
-                    manages_timestamps,
+                    timestamp_policy,
                     FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
                 );
-                assert_eq!(fixture.node.fs_manages_timestamps, manages_timestamps);
+                assert_eq!(fixture.node.timestamp_policy, timestamp_policy);
                 fixture.node.update_info(|info| {
                     info.time_access = cached_atime;
                     info.time_modify = cached_mtime;
@@ -4790,7 +4876,7 @@ mod tests {
             let mount = current_task.fs().root().mount;
             let fixture = make_recording_node(
                 current_task.kernel(),
-                false,
+                TimestampPolicy::VfsManaged,
                 FsNodeInfo::new(mode!(IFREG, 0o4755), FsCred { uid: 1000, gid: 1000 }),
             );
 
@@ -4940,7 +5026,7 @@ mod tests {
             for (label, initial_mode, update, expected_uid, expected_gid, expected_flags) in cases {
                 let fixture = make_recording_node(
                     current_task.kernel(),
-                    false,
+                    TimestampPolicy::VfsManaged,
                     FsNodeInfo::new(initial_mode, FsCred { uid: 1000, gid: 1000 }),
                 );
                 assert!(!fixture.node.has_no_privileges(), "{label}");
@@ -4957,7 +5043,7 @@ mod tests {
             // an unprivileged owner is not in the original group.
             let lock_fixture = make_recording_node(
                 current_task.kernel(),
-                false,
+                TimestampPolicy::VfsManaged,
                 FsNodeInfo::new(mode!(IFREG, 0o2644), FsCred { uid: 1000, gid: 2000 }),
             );
             lock_fixture
@@ -5005,7 +5091,7 @@ mod tests {
             current_task.set_creds(Credentials::with_ids(0, 0));
             let dir_fixture = make_recording_node(
                 current_task.kernel(),
-                false,
+                TimestampPolicy::VfsManaged,
                 FsNodeInfo::new(mode!(IFDIR, 0o6755), FsCred { uid: 1000, gid: 1000 }),
             );
             dir_fixture
@@ -5046,7 +5132,7 @@ mod tests {
 
             let managed = make_recording_node(
                 current_task.kernel(),
-                true,
+                TimestampPolicy::FilesystemManaged,
                 FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
             );
             managed.node.update_info(|info| {
@@ -5102,7 +5188,7 @@ mod tests {
             for initial_pending in [true, false] {
                 let unmanaged = make_recording_node(
                     current_task.kernel(),
-                    false,
+                    TimestampPolicy::VfsManaged,
                     FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
                 );
                 unmanaged.node.update_info(|info| {
@@ -5287,7 +5373,7 @@ mod tests {
             let initial_mtime = UtcInstant::from_nanos(200);
             let fixture = make_recording_node(
                 current_task.kernel(),
-                false,
+                TimestampPolicy::VfsManaged,
                 FsNodeInfo::new(mode!(IFREG, 0o644), FsCred { uid: 1000, gid: 2000 }),
             );
             fixture.node.update_info(|info| {
@@ -5378,7 +5464,7 @@ mod tests {
             let mount = current_task.fs().root().mount;
             let fixture = make_recording_node(
                 current_task.kernel(),
-                false,
+                TimestampPolicy::VfsManaged,
                 FsNodeInfo::new(mode!(IFREG, 0o644), FsCred { uid: 1000, gid: 2000 }),
             );
             let t1 = UtcInstant::from_nanos(500);
@@ -5508,7 +5594,7 @@ mod tests {
             let initial_mtime = UtcInstant::from_nanos(100);
             let fixture = make_recording_node(
                 current_task.kernel(),
-                false,
+                TimestampPolicy::VfsManaged,
                 FsNodeInfo::new(mode!(IFREG, 0o755), FsCred { uid: 1000, gid: 1000 }),
             );
             fixture.node.update_info(|info| {
@@ -5675,7 +5761,7 @@ mod tests {
 
             let fixture = make_recording_node(
                 current_task.kernel(),
-                true,
+                TimestampPolicy::FilesystemManaged,
                 FsNodeInfo::new(mode!(IFREG, 0o644), FsCred { uid: 1000, gid: 1000 }),
             );
             fixture.node.update_info(|info| {
@@ -5916,11 +6002,16 @@ mod tests {
             let cap_name: &FsStr = XATTR_NAME_CAPS.to_bytes().into();
             let cap_bytes = make_v2_file_cap(CAP_NET_RAW).as_bytes().to_vec();
 
-            for manages_timestamps in [false, true] {
+            for timestamp_policy in [
+                TimestampPolicy::VfsManaged,
+                TimestampPolicy::SkipWriteUpdates,
+                TimestampPolicy::FilesystemManaged,
+            ] {
+                let expect_ctime_update = timestamp_policy != TimestampPolicy::FilesystemManaged;
                 let fs = FileSystem::new(
                     current_task.kernel(),
                     CacheMode::Uncached,
-                    ConfigurableTimestampsFs { manages_timestamps },
+                    ConfigurableTimestampsFs { timestamp_policy },
                     FileSystemOptions::default(),
                 )
                 .expect("create xattr fs");
@@ -5935,7 +6026,8 @@ mod tests {
                     FsNodeInfo::new(mode!(IFREG, 0o755), FsCred::root()),
                     FsNodeFlags::empty(),
                 );
-                assert_eq!(node.fs_manages_timestamps, manages_timestamps);
+                assert_eq!(node.timestamp_policy, timestamp_policy);
+                assert_eq!(node.fs_manages_timestamps(), !expect_ctime_update);
 
                 let reset_sentinels = || {
                     node.update_info(|info| {
@@ -5963,7 +6055,7 @@ mod tests {
                 assert_eq!(node.info().time_modify, sentinel_mtime);
 
                 // Succeeding set_xattr and remove_xattr for both non-security.* and security.*
-                // attributes advance ctime iff `!manages_timestamps` and never alter mtime.
+                // attributes advance ctime unless `FilesystemManaged` and never alter mtime.
                 for (attr_name, val1, val2) in [
                     (user_name, b"v1".as_slice(), b"v2".as_slice()),
                     (cap_name, cap_bytes.as_slice(), cap_bytes.as_slice()),
@@ -5973,8 +6065,8 @@ mod tests {
                         .expect("create xattr");
                     assert_eq!(
                         node.info().time_status_change != sentinel_ctime,
-                        !manages_timestamps,
-                        "create {attr_name} manages_timestamps={manages_timestamps}"
+                        expect_ctime_update,
+                        "create {attr_name} timestamp_policy={timestamp_policy:?}"
                     );
                     assert_eq!(node.info().time_modify, sentinel_mtime);
 
@@ -5993,8 +6085,8 @@ mod tests {
                         .expect("replace xattr");
                     assert_eq!(
                         node.info().time_status_change != sentinel_ctime,
-                        !manages_timestamps,
-                        "replace {attr_name} manages_timestamps={manages_timestamps}"
+                        expect_ctime_update,
+                        "replace {attr_name} timestamp_policy={timestamp_policy:?}"
                     );
                     assert_eq!(node.info().time_modify, sentinel_mtime);
 
@@ -6002,15 +6094,15 @@ mod tests {
                     node.remove_xattr(current_task, &mount, attr_name).expect("remove xattr");
                     assert_eq!(
                         node.info().time_status_change != sentinel_ctime,
-                        !manages_timestamps,
-                        "remove {attr_name} manages_timestamps={manages_timestamps}"
+                        expect_ctime_update,
+                        "remove {attr_name} timestamp_policy={timestamp_policy:?}"
                     );
                     assert_eq!(node.info().time_modify, sentinel_mtime);
                 }
 
                 // Stripping `security.capability` (without SUID/SGID) via either
-                // `clear_privilege_bits` or a no-op `chown` advances ctime iff
-                // `!manages_timestamps` and leaves mtime unchanged; a repeat call with no
+                // `clear_privilege_bits` or a no-op `chown` advances ctime unless
+                // `FilesystemManaged` and leaves mtime unchanged; a repeat call with no
                 // remaining privileges, a failing `remove_xattr` (`EIO`), and ignored
                 // `ENODATA`/`ENOTSUP` returns leave ctime and mtime unchanged.
                 let killpriv_ops: [(&str, Box<dyn Fn(&FsNode) -> Result<(), Errno>>); 2] = [
@@ -6035,8 +6127,8 @@ mod tests {
                     );
                     assert_eq!(
                         node.info().time_status_change != sentinel_ctime,
-                        !manages_timestamps,
-                        "{op_label} manages_timestamps={manages_timestamps}"
+                        expect_ctime_update,
+                        "{op_label} timestamp_policy={timestamp_policy:?}"
                     );
                     assert_eq!(node.info().time_modify, sentinel_mtime, "{op_label}");
 

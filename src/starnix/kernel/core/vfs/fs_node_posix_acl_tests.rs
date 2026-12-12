@@ -7,7 +7,7 @@ use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::testing::spawn_kernel_and_run;
 use crate::vfs::{
     CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions,
-    FsNodeHandle, FsNodeInfo, FsNodeOps, FsString, PosixAclEntry, PosixAclTag,
+    FsNodeHandle, FsNodeInfo, FsNodeOps, FsString, PosixAclEntry, PosixAclTag, TimestampPolicy,
     fs_node_impl_not_dir, fs_node_impl_symlink,
 };
 use fuchsia_runtime::UtcInstant;
@@ -45,7 +45,7 @@ fn sample_extended_acl() -> PosixAcl {
 
 struct TestFsOps {
     supports_acl: bool,
-    manages_timestamps: bool,
+    timestamp_policy: TimestampPolicy,
 }
 
 impl FileSystemOps for TestFsOps {
@@ -61,20 +61,20 @@ impl FileSystemOps for TestFsOps {
         self.supports_acl
     }
 
-    fn manages_timestamps(&self) -> bool {
-        self.manages_timestamps
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        self.timestamp_policy
     }
 }
 
 fn create_test_fs_with_timestamps(
     current_task: &CurrentTask,
     supports_acl: bool,
-    manages_timestamps: bool,
+    timestamp_policy: TimestampPolicy,
 ) -> FileSystemHandle {
     let fs = FileSystem::new(
         current_task.kernel(),
         CacheMode::Uncached,
-        TestFsOps { supports_acl, manages_timestamps },
+        TestFsOps { supports_acl, timestamp_policy },
         FileSystemOptions::default(),
     )
     .expect("create test fs");
@@ -83,7 +83,7 @@ fn create_test_fs_with_timestamps(
 }
 
 fn create_test_fs(current_task: &CurrentTask, supports_acl: bool) -> FileSystemHandle {
-    create_test_fs_with_timestamps(current_task, supports_acl, false)
+    create_test_fs_with_timestamps(current_task, supports_acl, TimestampPolicy::VfsManaged)
 }
 
 /// Node ops testing `PosixAclCachePolicy::InMemory`. Panics if VFS ever calls
@@ -1430,7 +1430,7 @@ async fn xattr_helpers_cold_read_set_ctime_and_minimize() {
         assert!(dir.has_no_access_acl());
 
         // Removing an already-absent xattr ignores ENODATA and advances ctime strictly past
-        // a future timestamp even when `!fs_manages_timestamps`.
+        // a future timestamp even when `!fs_manages_timestamps()`.
         let future_ctime =
             UtcInstant::from_nanos(utc::utc_now().into_nanos().saturating_add(60_000_000_000));
         dir.update_info(|info| info.time_status_change = future_ctime);
@@ -1544,7 +1544,8 @@ async fn xattr_helpers_on_create_extended_access_and_default() {
 #[::fuchsia::test]
 async fn xattr_helpers_fs_manages_timestamps() {
     spawn_kernel_and_run(async |current_task| {
-        let managed_fs = create_test_fs_with_timestamps(&current_task, true, true);
+        let managed_fs =
+            create_test_fs_with_timestamps(&current_task, true, TimestampPolicy::FilesystemManaged);
         let sentinel_ctime = UtcInstant::from_nanos(1);
         let acl = Arc::new(sample_extended_acl());
         let same_mode_acl = Arc::new(
@@ -1558,10 +1559,10 @@ async fn xattr_helpers_fs_manages_timestamps() {
             .unwrap(),
         );
         let (managed_file, managed_state) = make_xattr_node(&managed_fs, mode!(IFREG, 0o600));
-        assert!(managed_file.fs_manages_timestamps);
+        assert!(managed_file.fs_manages_timestamps());
         managed_file.update_info(|info| info.time_status_change = sentinel_ctime);
 
-        // OnCreate never calls `persist_attrs` even when `fs_manages_timestamps` is true.
+        // OnCreate never calls `persist_attrs` even when `fs_manages_timestamps()` is true.
         managed_file
             .apply_posix_acl_op(
                 &current_task,
@@ -1622,6 +1623,24 @@ async fn xattr_helpers_fs_manages_timestamps() {
         assert_eq!(managed_file.info().time_status_change, UtcInstant::from_nanos(501));
         assert!(managed_file.has_no_access_acl());
         assert_eq!(managed_state.persisted_mode_changed.lock().as_slice(), &[true, false, false]);
+
+        // Under `SkipWriteUpdates`, `fs_manages_timestamps()` is false, so mode-preserving
+        // `FromXattr` updates advance `ctime` in VFS without invoking `persist_attrs`.
+        let skip_write_fs =
+            create_test_fs_with_timestamps(&current_task, true, TimestampPolicy::SkipWriteUpdates);
+        let (skip_write_dir, skip_write_state) =
+            make_xattr_node(&skip_write_fs, mode!(IFDIR, 0o755));
+        assert!(!skip_write_dir.fs_manages_timestamps());
+        skip_write_dir.update_info(|info| info.time_status_change = sentinel_ctime);
+        skip_write_dir
+            .apply_posix_acl_op(
+                &current_task,
+                PosixAclKind::Default,
+                PosixAclSetOp::FromXattr { acl: Some(acl), keep_sgid: false },
+            )
+            .expect("skip write updates default xattr set");
+        assert!(skip_write_state.persisted_modes.lock().is_empty());
+        assert!(skip_write_dir.info().time_status_change > sentinel_ctime);
     })
     .await;
 }
@@ -1629,7 +1648,8 @@ async fn xattr_helpers_fs_manages_timestamps() {
 #[::fuchsia::test]
 async fn xattr_helpers_fs_manages_timestamps_mode_preserving_rollback() {
     spawn_kernel_and_run(async |current_task| {
-        let managed_fs = create_test_fs_with_timestamps(&current_task, true, true);
+        let managed_fs =
+            create_test_fs_with_timestamps(&current_task, true, TimestampPolicy::FilesystemManaged);
         let acl_v1 = Arc::new(sample_extended_acl());
         let acl_v2_same_mode = Arc::new(
             PosixAcl::new(vec![

@@ -21,7 +21,7 @@ use crate::vfs::{
     DirentSink, FallocMode, FileHandle, FileObject, FileOps, FileSystem, FileSystemHandle,
     FileSystemOps, FileSystemOptions, FsNode, FsNodeAttrFlags, FsNodeFlags, FsNodeHandle,
     FsNodeInfo, FsNodeOps, FsStr, FsString, LookupVec, MemoryRegularFile, RenameContext,
-    SeekTarget, StatxFlags, SymlinkTarget, XattrOp, XattrStorage, default_seek,
+    SeekTarget, StatxFlags, SymlinkTarget, TimestampPolicy, XattrOp, XattrStorage, default_seek,
     fileops_impl_directory, fileops_impl_nonseekable, fileops_impl_noop_sync,
     fileops_impl_seekable, fs_node_impl_not_dir, fs_node_impl_symlink, fs_node_impl_xattr_delegate,
 };
@@ -287,8 +287,8 @@ impl<I: SyncIo> FileSystemOps for RemoteFs<I> {
         self.root_io.sync().map_err(map_sync_error)
     }
 
-    fn manages_timestamps(&self) -> bool {
-        true
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        TimestampPolicy::FilesystemManaged
     }
 
     fn reconfigure(
@@ -1127,8 +1127,8 @@ impl FileSystemOps for RemoteNullFs {
         RemoteNode::<RemoteIo>::rename(current_task, context, old_name, new_name)
     }
 
-    fn manages_timestamps(&self) -> bool {
-        true
+    fn timestamp_policy(&self) -> TimestampPolicy {
+        TimestampPolicy::FilesystemManaged
     }
 }
 
