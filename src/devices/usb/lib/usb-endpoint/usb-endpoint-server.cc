@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "usb-endpoint/internal/vmo-validation.h"
 
@@ -436,6 +438,38 @@ void EndpointServer::UnpinDeferredVmos() {
     deferred_vmos.swap(deferred_unpin_vmos_);
   }
   deferred_vmos.clear();
+}
+
+std::vector<std::shared_ptr<const void>> EndpointServer::TakePinnedVmosForQuarantine() {
+  std::vector<std::shared_ptr<const void>> out;
+  std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> binding;
+  std::vector<fendpoint::Completion> stale_completions;
+  {
+    std::scoped_lock lock(lock_);
+    binding = TakeActiveBindingLocked(ZX_ERR_PEER_CLOSED);
+    stale_completions = std::exchange(completions_, {});
+    out.reserve(registered_vmos_.size() + deferred_unpin_vmos_.size() +
+                unregistered_in_flight_vmos_.size());
+    for (auto& [id, vmo] : registered_vmos_) {
+      out.push_back(std::move(vmo));
+    }
+    registered_vmos_.clear();
+    for (auto& [id, vmo] : deferred_unpin_vmos_) {
+      out.push_back(std::move(vmo));
+    }
+    deferred_unpin_vmos_.clear();
+    for (auto& [id, weak_vmo] : unregistered_in_flight_vmos_) {
+      if (auto vmo = weak_vmo.lock()) {
+        out.push_back(std::move(vmo));
+      }
+    }
+    unregistered_in_flight_vmos_.clear();
+    total_pinned_bytes_ = 0;
+  }
+  if (binding.has_value()) {
+    binding->Unbind();
+  }
+  return out;
 }
 
 void EndpointServer::OnUnbound(fidl::UnbindInfo info,

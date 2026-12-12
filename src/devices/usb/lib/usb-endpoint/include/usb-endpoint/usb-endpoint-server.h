@@ -78,6 +78,25 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   // retired/unregistered VMOs has drained.
   void UnpinDeferredVmos();
 
+  // Retires any active binding (suppressing asynchronous OnUnbound(), matching
+  // ~EndpointServer()), discards queued completions, resets
+  // total_pinned_bytes_ to zero, and transfers ownership of all registered,
+  // deferred-unpin, and live unregistered-in-flight VMO pins and mappings
+  // without unpinning or unmapping them, so teardown can quarantine client DMA
+  // buffers until hardware halts. Dropping the returned tokens destroys each
+  // RegisteredVmo and calls zx_pmt_unpin(), so callers must retain them until
+  // hardware DMA has halted, and must not reuse this endpoint via Connect() or
+  // TryConnect() while quarantined tokens remain pinned.
+  //
+  // Must be serialized on the synchronized FIDL dispatcher (immediately before
+  // destruction or after Disconnect()) or called after dispatcher shutdown,
+  // with no concurrent UnpinDeferredVmos(). Calling after dispatcher shutdown
+  // only preserves registered/deferred VMOs if any active binding was already
+  // retired via Disconnect() or deferred by HasPendingRequests() (otherwise
+  // dispatcher shutdown synchronously runs OnUnbound(), which unmaps and unpins
+  // both containers).
+  [[nodiscard]] std::vector<std::shared_ptr<const void>> TakePinnedVmosForQuarantine();
+
   bool IsBound() const {
     std::scoped_lock lock(lock_);
     return binding_ref_.has_value();
