@@ -6,7 +6,6 @@ use assembly_container::WalkPaths;
 use camino::Utf8PathBuf;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU32;
 
 /// Amount of memory.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
@@ -74,10 +73,9 @@ pub struct PlatformSysmemConfig {
 
 /// Board configuration options for sysmem.
 ///
-/// Settings in this struct that also exist in PlatformSysmemConfig can be
-/// overridden by platform config. See also
-/// BoardProvidedConfig.sysmem_format_costs which can also be specified for the
-/// board.
+/// The settings in this struct can be overridden by settings in
+/// PlatformSysmemConfig. See also BoardProvidedConfig.sysmem_format_costs which
+/// can also be specified for the board.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct BoardSysmemConfig {
@@ -103,35 +101,6 @@ pub struct BoardSysmemConfig {
     /// previously used the page.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub contiguous_guard_pages_unused: bool,
-
-    /// If true, non-contiguous system RAM graphics buffers with no CPU usage
-    /// are eagerly committed with write-combining cache policy (when supported
-    /// by the kernel), and non-CPU Vulkan buffers prefer RAM coherency.
-    /// Intended for boards with non-coherent hardware GPUs. If unset, sysmem
-    /// chooses the default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub eager_commit_non_cpu_gfx: Option<bool>,
-
-    /// Maximum number of worker threads used by sysmem to offload eager
-    /// graphics VMO zeroing and cache maintenance (clamped at runtime to the
-    /// number of CPUs). If unset, sysmem chooses the default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vmo_zeroing_worker_count: Option<NonZeroU32>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_serialization_platform_sysmem_config() {
-        crate::common::tests::default_serialization_helper::<PlatformSysmemConfig>();
-    }
-
-    #[test]
-    fn test_default_serialization_board_sysmem_config() {
-        crate::common::tests::default_serialization_helper::<BoardSysmemConfig>();
-    }
 }
 
 #[cfg(test)]

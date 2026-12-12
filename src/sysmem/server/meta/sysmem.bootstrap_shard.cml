@@ -45,12 +45,10 @@
         {
             config: [
                 "fuchsia.sysmem.ContiguousGuardPagesUnused",
-                "fuchsia.sysmem.EagerCommitNonCpuGfx",
                 "fuchsia.sysmem.FixedContiguousMemorySize",
                 "fuchsia.sysmem.FixedProtectedMemorySize",
                 "fuchsia.sysmem.PercentContiguousMemorySize",
                 "fuchsia.sysmem.PercentProtectedMemorySize",
-                "fuchsia.sysmem.VmoZeroingWorkerCount",
             ],
             from: "parent",
             to: "#sysmem",
@@ -66,7 +64,9 @@
                 "fuchsia.sysmem.ContiguousGuardPagesInternal",
                 "fuchsia.sysmem.ContiguousGuardPagesUnusedCycleSeconds",
                 "fuchsia.sysmem.ContiguousGuardPagesUnusedFractionDenominator",
+                "fuchsia.sysmem.EagerCommitNonCpuGfx",
                 "fuchsia.sysmem.ProtectedRangesDisableDynamic",
+                "fuchsia.sysmem.VmoZeroingWorkerCount",
             ],
             from: "void",
             to: "#sysmem",
