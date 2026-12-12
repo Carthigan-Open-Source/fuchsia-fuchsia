@@ -23,11 +23,6 @@
 	url = https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/bionic
 	name = third_party/android.googlesource.com/platform/bionic
 	ignore = all
-[submodule "third_party/android/platform/external/aac"]
-	path = third_party/android/platform/external/aac
-	url = https://fuchsia.googlesource.com/third_party/android/platform/external/aac
-	name = third_party/android/platform/external/aac
-	ignore = all
 [submodule "third_party/android/platform/external/avb"]
 	path = third_party/android/platform/external/avb
 	url = https://fuchsia.googlesource.com/third_party/android/platform/external/avb
@@ -732,4 +727,9 @@
 	path = third_party/bluetooth/src
 	url = https://bluetooth.googlesource.com/bluetooth
 	name = bluetooth
+	ignore = all
+[submodule "third_party/android/platform/external/aac/src"]
+	path = third_party/android/platform/external/aac/src
+	url = https://fuchsia.googlesource.com/third_party/android/platform/external/aac
+	name = third_party/android/platform/external/aac
 	ignore = all
