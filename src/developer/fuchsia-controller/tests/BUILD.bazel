@@ -1,0 +1,90 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(fuchsia_controller_tests)
+host_py_test(
+    name = "fuchsia_controller_encode_test",
+    testonly = True,
+    srcs = ["encode.py"],
+    main = "encode.py",
+    deps = [
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/developer/fuchsia-controller/fidl:fuchsia.controller.othertest_python",
+        "//src/developer/fuchsia-controller/fidl:fuchsia.controller.test_python",
+    ],
+)
+
+host_py_test(
+    name = "fuchsia_controller_errors_test",
+    srcs = ["errors.py"],
+    main = "errors.py",
+    deps = ["//src/developer/fuchsia-controller:fuchsia_controller_py"],
+)
+
+host_py_test(
+    name = "fuchsia_controller_isolate_directory_test",
+    srcs = ["isolate_directory.py"],
+    main = "isolate_directory.py",
+    deps = ["//src/developer/fuchsia-controller:fuchsia_controller_py"],
+)
+
+host_py_test(
+    name = "fuchsia_controller_e2e_test",
+    testonly = True,
+    srcs = ["e2e.py"],
+    main = "e2e.py",
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly error in
+    # e2e.py (implicit-any-empty-container) and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
+    deps = [
+        "//src/developer/ffx/fidl:fuchsia.developer.ffx_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/developer/fuchsia-controller/fidl:fuchsia.controller.othertest_python",
+        "//src/developer/fuchsia-controller/fidl:fuchsia.controller.test_python",
+    ],
+)
+
+host_py_test(
+    name = "fuchsia_controller_fidl_channel_test",
+    srcs = ["fidl_channel.py"],
+    main = "fidl_channel.py",
+    deps = [
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+    ],
+)
+
+host_py_test(
+    name = "fuchsia_controller_socket_test",
+    srcs = ["socket_tests.py"],
+    main = "socket_tests.py",
+    deps = [
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+    ],
+)
+
+host_py_test(
+    name = "fuchsia_controller_fidl_common_test",
+    srcs = ["fidl_common.py"],
+    main = "fidl_common.py",
+    deps = [
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+    ],
+)
+
+host_py_test(
+    name = "fuchsia_controller_interruption_test",
+    srcs = ["interruption.py"],
+    main = "interruption.py",
+    deps = ["//src/developer/fuchsia-controller:fuchsia_controller_py"],
+)
+# LINT.ThenChange(BUILD.gn:fuchsia_controller_tests)
