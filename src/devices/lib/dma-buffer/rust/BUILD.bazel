@@ -21,6 +21,7 @@ rustc_library(
         "//src/connectivity/ethernet/drivers/gvnic:__pkg__",
         "//src/devices/block/drivers/cqhci:__pkg__",
         "//src/devices/block/drivers/nvme:__pkg__",
+        "//src/devices/pci/drivers/pci/test/e2e/driver:__pkg__",
         "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",
     ],
     deps = [

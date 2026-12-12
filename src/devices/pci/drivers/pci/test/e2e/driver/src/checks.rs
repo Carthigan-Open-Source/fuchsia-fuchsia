@@ -4,11 +4,14 @@
 
 use bitfield::bitfield;
 use core::fmt::{Debug, Display};
+use core::pin::Pin;
 use fidl_next::Client;
 use fidl_next_fuchsia_hardware_pci::{
     BarResult, CapabilityId, Command, Config, Device, DeviceInfo, ExtendedCapabilityId,
     InterruptMode, InterruptModes, MAX_BAR_COUNT,
 };
+use fuchsia_async::{MonotonicDuration, MonotonicInstant, OnInterrupt, TimeoutExt};
+use futures::StreamExt;
 use log::{error, info};
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
@@ -53,6 +56,22 @@ enum BarAttrs {
     Memory { memory_type: u8, prefetchable: bool },
 }
 
+// PCI Local Bus Specification v3.0 6.8.1.3.
+const MSI_CTRL_OFFSET: u16 = 2;
+
+// PCI Local Bus Specification v3.0 6.8.1.3.
+bitfield! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct MsiControl(u16);
+    impl Debug;
+    bool, enable, _: 0;
+    u8, multiple_message_capable, _: 3, 1;
+    u8, multiple_message_enable, _: 6, 4;
+    bool, can_be_64bit, _: 7;
+}
+
+const IRQ_TIMEOUT: MonotonicDuration = MonotonicDuration::from_seconds(5);
+
 type Pci = Client<Device>;
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +94,13 @@ pub async fn map_mmio_bar(pci: &Pci, bar_id: u32) -> Result<MmioRegion<VmoMemory
     };
     let size = usize::try_from(bar.size).map_err(|_| Status::OUT_OF_RANGE)?;
     VmoMapping::map(0, size, vmo)
+}
+
+pub async fn wait_irq(mut stream: Pin<&mut OnInterrupt>) -> Result<(), Status> {
+    match stream.next().on_timeout(MonotonicInstant::after(IRQ_TIMEOUT), || None).await {
+        Some(res) => res.map(|_| ()),
+        None => Err(Status::TIMED_OUT),
+    }
 }
 
 fn fidl_err<T, E: Debug>(res: Result<T, fidl_next::Error<E>>) -> Result<T, Status> {
@@ -345,6 +371,17 @@ impl Tester {
     pub async fn check_interrupt_modes(&mut self, pci: &Pci, expected: InterruptModes) {
         let modes = fidl_err(pci.get_interrupt_modes().await).map(|r| r.modes);
         self.check_eq("interrupt_modes", modes, Ok(expected));
+
+        if expected.msi_count > 0 {
+            let mmc: Result<u8, Status> = async {
+                let caps = fidl_err(pci.get_capabilities(CapabilityId::Msi).await)?;
+                let cap = *caps.offsets.first().ok_or(Status::NOT_FOUND)?;
+                let ctrl = MsiControl(cfg16(pci, u16::from(cap) + MSI_CTRL_OFFSET).await?);
+                Ok(1u8 << ctrl.multiple_message_capable())
+            }
+            .await;
+            self.check_eq("interrupt_msi_mmc", mmc, Ok(expected.msi_count));
+        }
 
         for (mode, count) in [
             (InterruptMode::Legacy, u32::from(expected.has_legacy)),
