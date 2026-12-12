@@ -113,11 +113,6 @@ if (is_host) {
     main_source = "tests/${test_name}_test.py"
 
     python_host_test(target) {
-      # TODO(https://fxbug.dev/329239255): Re-enable when flake is addressed
-      if (test_name != "main") {
-      } else {
-        enable_mypy = false
-      }
       main_source = main_source
       main_callable = "unittest.main"
       extra_args = [ "-v" ]

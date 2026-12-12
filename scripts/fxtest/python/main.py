@@ -5,21 +5,21 @@
 import argparse
 import asyncio
 import atexit
+import contextlib
 import enum
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
 import typing
-import uuid
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import List
 
 import agents.agents as agents_lib
 import args
@@ -47,11 +47,22 @@ import test_list_file
 import tests_json_file
 
 # Subprocess and probe timeout constants in seconds.
-_DEFAULT_PROBE_TIMEOUT_SECONDS: float = 30.0
-_PACKAGE_SERVER_PROBE_TIMEOUT_SECONDS: float = 15.0
-_DEFAULT_EMU_START_TIMEOUT_SECONDS: float = 60.0
-_EMU_START_TIMEOUT_PADDING_SECONDS: float = 15.0
-_TARGET_WAIT_TIMEOUT_SECONDS: float = 30.0
+_DEFAULT_PROBE_TIMEOUT_SECONDS = 30.0
+_PACKAGE_SERVER_PROBE_TIMEOUT_SECONDS = 15.0
+_DEFAULT_EMU_START_TIMEOUT_SECONDS = 60.0
+_EMU_START_TIMEOUT_PADDING_SECONDS = 15.0
+_TARGET_WAIT_TIMEOUT_SECONDS = 30.0
+
+_FAILED_TEST_SUITE_STATUSES = frozenset(
+    {
+        event.TestSuiteStatus.FAILED,
+        event.TestSuiteStatus.TIMEOUT,
+        event.TestSuiteStatus.FAILED_TO_START,
+    }
+)
+_SAFE_AGENT_LOG_NAME_RE = re.compile(r"[^A-Za-z0-9_.]")
+_MAX_AGENT_LOG_NAME_LENGTH = 180
+_GN_LABEL_TO_RULE_RE = re.compile(r"//([^()]+)\((.+)\)")
 
 
 def main() -> None:
@@ -104,6 +115,7 @@ async def async_main_wrapper(
     recorder: event.EventRecorder | None = None,
     config_file: config.ConfigFile | None = None,
     replay_mode: bool = False,
+    cli_args: Sequence[str] | None = None,
 ) -> int:
     """Wrapper for the main logic of fx test.
 
@@ -119,6 +131,9 @@ async def async_main_wrapper(
             that this configuration was loaded to set default flags.
         replay_mode (bool, optional): If set, load and replay the most recent log
             instead of running tests.
+        cli_args (Sequence[str] | None, optional): Explicit CLI arguments for
+            formatting hints and timestamp-artifact checks. Defaults to
+            sys.argv[1:].
 
     Returns:
         The return code of the program.
@@ -138,9 +153,10 @@ async def async_main_wrapper(
         termination_callback_event,
         config_file,
         replay_mode,
+        cli_args=cli_args,
     )
 
-    wrapper_task = asyncio.Task(wrapper.main())
+    wrapper_task = asyncio.create_task(wrapper.main())
 
     def terminate_handler() -> None:
         end_execution_request_event.set()
@@ -167,35 +183,63 @@ async def async_main_wrapper(
         await termination_callback_event.wait()
         wrapper_task.cancel()
 
-    terminate_callback_task = asyncio.Task(terminate_callback_handler())
+    terminate_callback_task = asyncio.create_task(terminate_callback_handler())
 
-    try:
-        ret = await wrapper_task
-    except asyncio.CancelledError:
-        ret = 1
-    finally:
-        terminate_callback_task.cancel()
-
-    if not tasks:
-        # Nothing to clean up, return.
-        return ret
-
-    # Ensure that queued tasks are cleaned up before returning.
-    to_wait = asyncio.Task(asyncio.wait(tasks), name="Drain tasks")
-    timeout_seconds = 5
-    try:
-        await asyncio.wait_for(to_wait, timeout=timeout_seconds)
-    except asyncio.TimeoutError:
-        print(
-            f"\n\nWaiting for tasks to complete for longer than {timeout_seconds} seconds...\n",
-            file=sys.stderr,
-        )
+    async def _cancel_and_drain(
+        drain_task: asyncio.Task[typing.Any] | None = None,
+    ) -> None:
         wrapper_task.cancel()
-        to_wait.cancel()
-    except asyncio.CancelledError:
-        pass
+        if drain_task is not None and not drain_task.done():
+            drain_task.cancel()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if drain_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await drain_task
+        to_gather: list[asyncio.Task[typing.Any]] = [wrapper_task, *tasks]
+        await asyncio.gather(*to_gather, return_exceptions=True)
 
-    return ret
+    try:
+        completed_normally = False
+        try:
+            ret = await wrapper_task
+            completed_normally = True
+        except asyncio.CancelledError:
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling() > 0:
+                raise
+            ret = 1
+            completed_normally = True
+        finally:
+            terminate_callback_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await terminate_callback_task
+            if not completed_normally:
+                await _cancel_and_drain()
+
+        if not tasks:
+            # Nothing to clean up, return.
+            return ret
+
+        # Ensure that queued tasks are cleaned up before returning.
+        to_wait = asyncio.create_task(asyncio.wait(tasks), name="Drain tasks")
+        timeout_seconds = 5
+        try:
+            await asyncio.wait_for(to_wait, timeout=timeout_seconds)
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if isinstance(exc, asyncio.TimeoutError):
+                print(
+                    f"\n\nWaiting for tasks to complete for longer than {timeout_seconds} seconds...\n",
+                    file=sys.stderr,
+                )
+            await _cancel_and_drain(to_wait)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+
+        return ret
+    finally:
+        signals.unregister_all_termination_signals()
 
 
 def assert_no_selection(flags: args.Flags, suggested_args: str) -> None:
@@ -215,114 +259,170 @@ def assert_no_selection(flags: args.Flags, suggested_args: str) -> None:
         sys.exit(1)
 
 
+def _resolve_previous_style(flags: args.Flags) -> bool:
+    """Resolve styling for --previous output without running full flags.validate()."""
+    if flags.simple and flags.style:
+        raise args.FlagError("--simple is incompatible with --style")
+    if flags.agent_output and flags.style:
+        raise args.FlagError("--agent-output is incompatible with --style")
+    if flags.simple or flags.agent_output:
+        return False
+    raw_style: object = flags.style
+    if raw_style is None:
+        return termout.is_valid()
+    return bool(raw_style)
+
+
+def _validate_artifact_output_directory(outdir: str) -> str | None:
+    """Validate an expanded artifact output directory path."""
+    probe = os.path.abspath(outdir)
+    while True:
+        if os.path.lexists(probe):
+            if not os.path.isdir(probe):
+                return (
+                    f"Artifact output directory '{outdir}' is invalid: "
+                    f"'{probe}' is not a directory."
+                )
+            break
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+
+    if os.path.exists(outdir):
+        try:
+            entries = os.listdir(outdir)
+        except OSError as e:
+            return (
+                f"Failed to inspect artifact output directory '{outdir}': {e}"
+            )
+        if len(entries) > 0:
+            return (
+                "Your output directory already exists and is not empty.\n"
+                "Use --timestamp-artifacts to create new subdirectories for each run, "
+                "and use `fx test --prev artifact-path` to get the path from the previous run."
+            )
+    return None
+
+
 def do_process_previous(flags: args.Flags) -> int:
     assert_no_selection(flags, f"-pr {flags.previous}")
-    if flags.previous is args.PrevOption.LOG:
-        return do_print_logs(flags)
-    elif flags.previous is args.PrevOption.PATH:
-        env = environment.ExecutionEnvironment.initialize_from_args(
-            flags, create_log_file=False
-        )
-        print(env.get_most_recent_log())
-        return 0
-    elif flags.previous is args.PrevOption.FAILED_TESTS:
-        return do_print_failed(flags)
-    elif flags.previous is args.PrevOption.ARTIFACT_PATH:
-        env = environment.ExecutionEnvironment.initialize_from_args(
-            flags, create_log_file=False
-        )
-        log_source = log.LogSource.from_env(env)
-        # Fast-path: Only parse the artifact_directory_path event, skipping
-        # JSON decoding and dataclass deserialization for all other events
-        # (such as program_output lines).
-        for element in log_source.read_log(
-            event_filter=lambda d: isinstance(d.get("payload"), dict)
-            and "artifact_directory_path" in d["payload"],
-            line_filter=lambda line: '"artifact_directory_path"' in line,
-        ):
-            if (warning := element.warning) is not None:
-                print(f"WARNING: {warning}", file=sys.stderr)
-                continue
-            if (error := element.error) is not None:
-                print(f"ERROR: {error}", file=sys.stderr)
-                return 1
-            if (event := element.log_event) is None:
-                continue
-            if event.payload is None:
-                continue
-            if (artifact_path := event.payload.artifact_directory_path) is None:
-                continue
-            if artifact_path == "":
-                print(
-                    "ERROR: The previous run did not specify --artifact-output-directory. Run again with that flag set to get the path.",
-                    file=sys.stderr,
-                )
-                return 1
-            if not os.path.isdir(artifact_path):
-                print(
-                    "ERROR: The artifact directory is missing, it may have been deleted.",
-                    file=sys.stderr,
-                )
-                return 1
-            print(artifact_path)
-            return 0
-        print(
-            "ERROR: The previous run is missing an artifact output directory. The log may be corrupt or incomplete.",
-            file=sys.stderr,
-        )
-        return 1
-    elif flags.previous is args.PrevOption.HELP:
-        print("--previous options:")
-        for arg in args.PrevOption:
-            prefix = f"{arg:>8}: "
-            print(
-                "\n".join(
-                    textwrap.wrap(
-                        prefix + arg.help(),
-                        width=70,
-                        initial_indent="  ",
-                        subsequent_indent="  " + " " * len(prefix),
-                    )
-                )
-                + "\n"
+    try:
+        if flags.previous is args.PrevOption.LOG:
+            return do_print_logs(flags)
+        elif flags.previous is args.PrevOption.PATH:
+            env = environment.ExecutionEnvironment.initialize_from_args(
+                flags, create_log_file=False
             )
-        return 0
-    elif flags.previous is args.PrevOption.STATS:
-        env = environment.ExecutionEnvironment.initialize_from_args(
-            flags, create_log_file=False
-        )
-        stats = log.compute_stats(log.LogSource.from_env(env))
-        print("\nLongest operations:")
-        print("-------------------")
-        for item in stats.top_n:
-            print(f"{item.duration:8.3f}s    {item.label}")
+            print(env.get_most_recent_log())
+            return 0
+        elif flags.previous is args.PrevOption.FAILED_TESTS:
+            return do_print_failed(flags)
+        elif flags.previous is args.PrevOption.ARTIFACT_PATH:
+            env = environment.ExecutionEnvironment.initialize_from_args(
+                flags, create_log_file=False
+            )
+            log_source = log.LogSource.from_env(env)
+            # Fast-path: Only parse the artifact_directory_path event, skipping
+            # JSON decoding and dataclass deserialization for all other events
+            # (such as program_output lines).
+            for element in log_source.read_log(
+                event_filter=lambda d: isinstance(d.get("payload"), dict)
+                and "artifact_directory_path" in d["payload"],
+                line_filter=lambda line: '"artifact_directory_path"' in line,
+            ):
+                if (warning := element.warning) is not None:
+                    print(f"WARNING: {warning}", file=sys.stderr)
+                    continue
+                if (error := element.error) is not None:
+                    print(f"ERROR: {error}", file=sys.stderr)
+                    return 1
+                if (log_event := element.log_event) is None:
+                    continue
+                if log_event.payload is None:
+                    continue
+                if (
+                    artifact_path := log_event.payload.artifact_directory_path
+                ) is None:
+                    continue
+                if artifact_path == "":
+                    print(
+                        "ERROR: The previous run did not specify --artifact-output-directory. Run again with that flag set to get the path.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if not os.path.isdir(artifact_path):
+                    print(
+                        "ERROR: The artifact directory is missing, it may have been deleted.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(artifact_path)
+                return 0
+            print(
+                "ERROR: The previous run is missing an artifact output directory. The log may be corrupt or incomplete.",
+                file=sys.stderr,
+            )
+            return 1
+        elif flags.previous is args.PrevOption.HELP:
+            print("--previous options:")
+            for arg in args.PrevOption:
+                prefix = f"{arg:>8}: "
+                print(
+                    "\n".join(
+                        textwrap.wrap(
+                            prefix + arg.help(),
+                            width=70,
+                            initial_indent="  ",
+                            subsequent_indent="  " + " " * len(prefix),
+                        )
+                    )
+                    + "\n"
+                )
+            return 0
+        elif flags.previous is args.PrevOption.STATS:
+            env = environment.ExecutionEnvironment.initialize_from_args(
+                flags, create_log_file=False
+            )
+            stats = log.compute_stats(log.LogSource.from_env(env))
+            print("\nLongest operations:")
+            print("-------------------")
+            for item in stats.top_n:
+                print(f"{item.duration:8.3f}s    {item.label}")
 
-        print("\nSummary:")
-        print("--------")
-        for category, data in sorted(
-            stats.summary.items(), key=lambda x: x[1].sum, reverse=True
-        ):
-            line = f"{category.value:<14}{data.sum:8.3f}s / {data.count:>3}"
-            if data.count > 1:
-                line += f"       mean {data.mean:.3f}s (SD {data.std:.3f})"
-            print(line)
-        return 0
-    elif flags.previous is args.PrevOption.STATS_ANALYTICS:
-        env = environment.ExecutionEnvironment.initialize_from_args(
-            flags, create_log_file=False
-        )
-        stats = log.compute_stats(log.LogSource.from_env(env))
-        print(json.dumps(stats.to_analytics_dict(), separators=(",", ":")))
-        return 0
-    else:
-        print(f"Unknown --previous option {flags.previous}")
+            print("\nSummary:")
+            print("--------")
+            for category, data in sorted(
+                stats.summary.items(), key=lambda x: x[1].sum, reverse=True
+            ):
+                line = f"{category.value:<14}{data.sum:8.3f}s / {data.count:>3}"
+                if data.count > 1:
+                    line += f"       mean {data.mean:.3f}s (SD {data.std:.3f})"
+                print(line)
+            return 0
+        elif flags.previous is args.PrevOption.STATS_ANALYTICS:
+            env = environment.ExecutionEnvironment.initialize_from_args(
+                flags, create_log_file=False
+            )
+            stats = log.compute_stats(log.LogSource.from_env(env))
+            print(json.dumps(stats.to_analytics_dict(), separators=(",", ":")))
+            return 0
+        else:
+            print(f"Unknown --previous option {flags.previous}")
+            return 1
+    except environment.EnvironmentError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
 
 def do_print_logs(flags: args.Flags) -> int:
-    env = environment.ExecutionEnvironment.initialize_from_args(
-        flags, create_log_file=False
-    )
+    try:
+        env = environment.ExecutionEnvironment.initialize_from_args(
+            flags, create_log_file=False
+        )
+    except environment.EnvironmentError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
     if log.pretty_print(log.LogSource.from_env(env)):
         return 0
     else:
@@ -330,13 +430,18 @@ def do_print_logs(flags: args.Flags) -> int:
 
 
 def do_print_failed(flags: args.Flags) -> int:
-    env = environment.ExecutionEnvironment.initialize_from_args(
-        flags, create_log_file=False
-    )
+    try:
+        use_style = _resolve_previous_style(flags)
+        env = environment.ExecutionEnvironment.initialize_from_args(
+            flags, create_log_file=False
+        )
+    except (args.FlagError, environment.EnvironmentError) as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
     log_source = log.LogSource.from_env(env)
 
     suite_names: dict[event.Id, str] = {}
-    failed_test_events: List[event.Event] = []
+    failed_test_events: list[event.Event] = []
 
     def is_suite_event(d: dict[str, typing.Any]) -> bool:
         payload = d.get("payload")
@@ -352,32 +457,46 @@ def do_print_failed(flags: args.Flags) -> int:
         line_filter=lambda line: '"test_suite_started"' in line
         or '"test_suite_ended"' in line,
     ):
+        if (warning := element.warning) is not None:
+            print(f"WARNING: {warning}", file=sys.stderr)
+            continue
+        if (error := element.error) is not None:
+            print(f"ERROR: {error}", file=sys.stderr)
+            return 1
         if (log_event := element.log_event) is None:
             continue
         if (payload := log_event.payload) is None:
             continue
 
-        if (e := payload.test_suite_started) is not None and log_event.id:
+        if (
+            e := payload.test_suite_started
+        ) is not None and log_event.id is not None:
             suite_names[log_event.id] = e.name
 
         if (
             payload.test_suite_ended is not None
-            and payload.test_suite_ended.status != event.TestSuiteStatus.PASSED
+            and payload.test_suite_ended.status in _FAILED_TEST_SUITE_STATUSES
         ):
             failed_test_events.append(log_event)
 
-    if len(failed_test_events) == 0:
+    failed_names = tuple(
+        dict.fromkeys(
+            suite_names[log_event.id]
+            for log_event in failed_test_events
+            if log_event.id is not None and log_event.id in suite_names
+        )
+    )
+
+    if not failed_names:
         print(
             statusinfo.green(
-                "The previous run had no failed tests", style=flags.style
+                "The previous run had no failed tests", style=use_style
             )
         )
     else:
         print("The following tests failed in the previous run:")
-        for log_event in failed_test_events:
-            if log_event.id and log_event.id in suite_names:
-                name = suite_names[log_event.id]
-                print(statusinfo.green(f" * fx test {name}", style=flags.style))
+        for name in failed_names:
+            print(statusinfo.green(f" * fx test {name}", style=use_style))
 
     return 0
 
@@ -385,13 +504,20 @@ def do_print_failed(flags: args.Flags) -> int:
 async def do_replay_log(
     flags: args.Flags, event_signal_for_printer: asyncio.Event
 ) -> int:
-    env = environment.ExecutionEnvironment.initialize_from_args(
-        flags, create_log_file=False
-    )
+    try:
+        env = environment.ExecutionEnvironment.initialize_from_args(
+            flags, create_log_file=False
+        )
+    except environment.EnvironmentError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
 
     content: list[event.Event] = []
+    replayed_log_path: str | None = None
     for log_element in log.LogSource.from_env(env).read_log():
-        if log_element.log_event is not None:
+        if log_element.log_path is not None:
+            replayed_log_path = log_element.log_path
+        elif log_element.log_event is not None:
             content.append(log_element.log_event)
         elif log_element.warning is not None:
             print(log_element.warning, file=sys.stderr)
@@ -434,28 +560,29 @@ async def do_replay_log(
     async def pump_events() -> None:
         test_suite_ids: set[event.Id] = set()
         test_suite_child_ids: set[event.Id] = set()
-        for event in content:
+        for log_event in content:
             # Wait until it is time to emit this event.
-            await wait_until_simulated_time(event.timestamp)
+            await wait_until_simulated_time(log_event.timestamp)
 
             # Keep track of which programs are part of test suites.
             # We need to override the "print_verbatim" parameter
             # to match the current setting of output for those events.
-            if event.parent in test_suite_ids and event.id is not None:
-                test_suite_child_ids.add(event.id)
+            if log_event.parent in test_suite_ids and log_event.id is not None:
+                test_suite_child_ids.add(log_event.id)
             if (
-                event.payload is not None
-                and event.payload.test_suite_started is not None
-                and event.id is not None
+                log_event.payload is not None
+                and log_event.payload.test_suite_started is not None
+                and log_event.id is not None
             ):
-                test_suite_ids.add(event.id)
+                test_suite_ids.add(log_event.id)
             if (
-                event.id in test_suite_child_ids
-                and event.payload is not None
-                and (output_payload := event.payload.program_output) is not None
+                log_event.id in test_suite_child_ids
+                and log_event.payload is not None
+                and (output_payload := log_event.payload.program_output)
+                is not None
             ):
                 output_payload.print_verbatim = flags.output
-            recorder._emit(event)
+            recorder._emit(log_event)
         recorder.end()
 
     tasks = [
@@ -465,7 +592,7 @@ async def do_replay_log(
     await asyncio.wait(tasks)
 
     print(
-        f"\nReplay complete: {len(content)} events from {env.get_most_recent_log()}"
+        f"\nReplay complete: {len(content)} events from {replayed_log_path or env.get_most_recent_log()}"
     )
 
     return 0
@@ -507,24 +634,29 @@ class AsyncMain:
         termination_callback_event: asyncio.Event,
         config_file: config.ConfigFile | None = None,
         replay_mode: bool = False,
+        cli_args: Sequence[str] | None = None,
     ):
         """Wrapper for main logic of fx test
 
         Args:
             flags (args.Flags): Flags controlling the behavior of fx test.
-            tasks (List[asyncio.Tasks]): List to add tasks to that must be awaited before termination.
-            recorder (event.Recorder): The recorder for events.
+            tasks (list[asyncio.Task[None]]): List to add tasks to that must be awaited before termination.
+            recorder (event.EventRecorder): The recorder for events.
             end_execution_request_event (asyncio.Event): Set by caller to gracefully stop execution.
             termination_callback_event (asyncio.Event): Set by callee to instruct caller to terminate execution.
             config_file (config.ConfigFile, optional): The loaded config, if one was set.
-            replay_mode (bool, optional): If set, load and replay the most recent log instead
+            replay_mode (bool, optional): If set, load and replay the most recent log instead.
+            cli_args (Sequence[str] | None, optional): Explicit CLI arguments; defaults to sys.argv[1:].
         """
         self._flags = flags
         self._tasks = tasks
         self._recorder = recorder
         self._config_file = config_file
         self._replay_mode = replay_mode
-        self._summary_val: summary.RunSummary = summary.RunSummary()
+        self._cli_args: Sequence[str] | None = (
+            tuple(cli_args) if cli_args is not None else None
+        )
+        self._summary: summary.RunSummary = summary.RunSummary()
         self._exec_env: environment.ExecutionEnvironment | None = None
         self._emu_instance_dir: tempfile.TemporaryDirectory[str] | None = None
         self._need_temporary_target: bool = False
@@ -536,8 +668,9 @@ class AsyncMain:
 
         self._package_server_task: asyncio.Task[typing.Any] | None = None
         self._package_server_event: asyncio.Event | None = None
-        self._summary_val = summary.RunSummary()
+        self._agent_dir: str | None = None
         self._agent_log_dir: str | None = None
+        self._agent_log_counter: int = 0
         # Holds the merged tests.json when Bazel tests that aren't in the
         # build's tests.json are selected. It's an attribute rather than a
         # local because `test_list_tool` reads it after the build.
@@ -553,60 +686,104 @@ class AsyncMain:
         # Map from selection argument to the exact Bazel test labels it
         # resolved to, so selection matches only those labels without dldist.
         self._exact_bazel_label_matches: dict[str, set[str]] = {}
-        if flags.agent_output:
-            self._agent_log_dir = (
-                f"/tmp/fx_agent_test_{uuid.uuid4().hex[:8]}/logs"
-            )
-            os.makedirs(self._agent_log_dir, exist_ok=True)
-            self._summary.summary_path = (
-                os.path.dirname(self._agent_log_dir) + "/summary.json"
-            )
-            self._flags.summary_json = self._summary.summary_path
+
+    def _effective_cli_args(self) -> Sequence[str]:
+        if self._cli_args is not None:
+            return self._cli_args
+        return sys.argv[1:]
+
+    def _ensure_agent_dir(self) -> str:
+        if self._agent_dir is None:
+            self._agent_dir = tempfile.mkdtemp(prefix="fx_agent_test_")
+        return self._agent_dir
+
+    def _ensure_agent_log_dir(self) -> str:
+        if self._agent_log_dir is None:
+            self._agent_log_dir = os.path.join(self._ensure_agent_dir(), "logs")
+        os.makedirs(self._agent_log_dir, exist_ok=True)
+        return self._agent_log_dir
 
     async def _teardown_resources(self) -> None:
         """Tear down all ephemeral resources (emulator, GCE target, package server) created by this run."""
-        if self._package_server_event and self._package_server_task:
-            self._package_server_event.set()
+        try:
+            if self._package_server_event and self._package_server_task:
+                package_server_task = self._package_server_task
+                self._package_server_event.set()
+                try:
+                    await asyncio.wait_for(package_server_task, timeout=15.0)
+                except TimeoutError:
+                    self._recorder.emit_warning_message(
+                        "Timed out waiting for package server to stop, cancelling task"
+                    )
+                    package_server_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await package_server_task
+                except Exception as e:
+                    self._recorder.emit_warning_message(
+                        f"Failed to stop package server cleanly: {e}"
+                    )
+                finally:
+                    self._package_server_event = None
+                    self._package_server_task = None
+        finally:
             try:
-                await asyncio.wait_for(self._package_server_task, timeout=15.0)
-            except TimeoutError:
-                self._recorder.emit_warning_message(
-                    "Timed out waiting for package server to stop, cancelling task"
-                )
-                self._package_server_task.cancel()
-            self._package_server_event = None
-            self._package_server_task = None
-        if self._emu_instance_dir is not None:
-            await self._teardown_emulator()
-        # Some unit tests construct AsyncMain via __new__ without __init__.
-        if (gce_manager := getattr(self, "_gce_manager", None)) is not None:
-            await gce_manager.teardown()
-        if getattr(self, "_on_demand_tests_dir", None) is not None:
-            assert self._on_demand_tests_dir is not None
-            self._on_demand_tests_dir.cleanup()
-            self._on_demand_tests_dir = None
-
-    @property
-    def _summary(self) -> summary.RunSummary:
-        if not hasattr(self, "_summary_val"):
-            self._summary_val = summary.RunSummary()
-        return self._summary_val
-
-    @_summary.setter
-    def _summary(self, val: summary.RunSummary) -> None:
-        self._summary_val = val
+                if self._emu_instance_dir is not None:
+                    try:
+                        await self._teardown_emulator()
+                    except Exception as e:
+                        self._recorder.emit_warning_message(
+                            f"Failed to stop emulator cleanly: {e}"
+                        )
+            finally:
+                try:
+                    try:
+                        await self._gce_manager.teardown()
+                    except Exception as e:
+                        self._recorder.emit_warning_message(
+                            f"Failed to stop GCE target cleanly: {e}"
+                        )
+                finally:
+                    if self._on_demand_tests_dir is not None:
+                        try:
+                            self._on_demand_tests_dir.cleanup()
+                        except OSError as e:
+                            self._recorder.emit_warning_message(
+                                "Failed to clean up on-demand tests directory at "
+                                f"{self._on_demand_tests_dir.name}: {e}"
+                            )
+                        finally:
+                            self._on_demand_tests_dir = None
 
     def _get_logs_dir(self) -> str | None:
-        return summary.get_logs_dir(
+        logs_dir = summary.get_logs_dir(
             summary_json=self._flags.summary_json,
             artifact_output_directory=self._flags.artifact_output_directory,
         )
+        if logs_dir is not None:
+            return logs_dir
+        if self._flags.agent_output:
+            return self._ensure_agent_log_dir()
+        return None
 
     def _emit_summary(self, error: str | None = None) -> None:
-        if self._flags.summary_json or self._flags.summary_to_stdout:
-            self._summary.finalize(error=error)
-            if self._flags.summary_json:
-                self._summary.write_to_file(self._flags.summary_json)
+        if not (
+            self._flags.summary_json
+            or self._flags.summary_to_stdout
+            or self._flags.agent_output
+        ):
+            return
+        self._summary.finalize(error=error)
+        target_summary_path = self._flags.summary_json
+        if target_summary_path is None and self._flags.agent_output:
+            target_summary_path = os.path.join(
+                self._ensure_agent_dir(), "summary.json"
+            )
+        if target_summary_path:
+            self._summary.write_to_file(target_summary_path)
+        stdout_streams_jsonl = (
+            self._flags.json or self._flags.logpath == args.LOG_TO_STDOUT_OPTION
+        )
+        if not stdout_streams_jsonl:
             if self._flags.summary_to_stdout:
                 print(self._summary.to_json())
             elif self._flags.agent_output:
@@ -627,6 +804,7 @@ class AsyncMain:
         do_status_output_signal: asyncio.Event = asyncio.Event()
         do_output_to_stdout = (
             self._flags.logpath == args.LOG_TO_STDOUT_OPTION
+            or self._flags.json
             or self._flags.summary_to_stdout
         )
         recorder = self._recorder
@@ -640,474 +818,548 @@ class AsyncMain:
 
         # Until the point this task is canceled below, any exit request will request
         # an immediate termination of the command.
-        _immediate_exit_task = asyncio.Task(immediate_exit_handler())
+        _immediate_exit_task = asyncio.create_task(immediate_exit_handler())
 
-        if not do_output_to_stdout and not self._replay_mode:
-            self._tasks.append(
-                asyncio.create_task(
-                    console.ConsoleOutput().console_printer(
-                        recorder, flags, do_status_output_signal
-                    )
-                )
-            )
-        elif flags.agent_output and not self._replay_mode:
-            pass  # Progress reporter suppressed for agents to keep output clean
-
-        # Initialize event recording.
-        if not self._replay_mode:
-            recorder.emit_init()
-
-        # Try to parse the flags. Emit one event before and another
-        # after flag post processing.
         try:
-            if self._config_file is not None and self._config_file.is_loaded():
-                if not self._replay_mode:
-                    recorder.emit_load_config(
-                        self._config_file.path or "UNKNOWN PATH",
-                        self._config_file.default_flags.__dict__,
-                        self._config_file.command_line,
-                    )
-                recorder.emit_parse_flags(flags.__dict__)
-            flags.validate()
-            if not self._replay_mode:
-                recorder.emit_parse_flags(flags.__dict__)
-        except args.FlagError as e:
-            if not self._replay_mode:
-                recorder.emit_end(f"Flags are invalid: {e}")
-            else:
-                print("Failed to load real flags")
-            return 1
-
-        if not do_output_to_stdout:
-            recorder.emit_verbatim_message(
-                statusinfo.highlight(
-                    "Welcome to fx test 🧪\n", style=flags.style
-                )
-            )
-
-            recorder.emit_instruction_message(
-                "Output too verbose? 🤔  Add `--quiet` to `~/.fxtestrc`!\n"
-                "See https://fuchsia.dev/fuchsia-src/reference/testing/fx-test for more tips!"
-            )
-
-        # Initialize status printing at this point, if desired.
-        if flags.status and not do_output_to_stdout:
-            do_status_output_signal.set()
-            termout.init()
-
-        if self._replay_mode:
-            return await do_replay_log(flags, do_status_output_signal)
-
-        # Process and initialize the incoming environment.
-        exec_env: environment.ExecutionEnvironment
-        try:
-            exec_env = environment.ExecutionEnvironment.initialize_from_args(
-                flags
-            )
-        except environment.EnvironmentError as e:
-            recorder.emit_end(
-                f"Failed to initialize environment: {e}\nDid you run fx set?"
-            )
-            return 1
-        self._exec_env = exec_env
-        recorder.emit_process_env(exec_env)
-
-        flags.update_artifacts_directory_with_out_path(
-            os.path.abspath(exec_env.out_dir)
-        )
-
-        recorder.emit_artifact_directory_path(
-            os.path.abspath(flags.artifact_output_directory)
-            if flags.artifact_output_directory
-            else None
-        )
-
-        if (
-            flags.artifact_output_directory
-            and not flags.timestamp_artifacts
-            and not set(sys.argv).intersection(
-                set(["--timestamp-artifacts", "--no-timestamp-artifacts"])
-            )
-        ):
-            recorder.emit_warning_message(
-                "You have not specified --[no-]timestamp-artifacts.\nArtifact output will overwrite previous runs.\nThe default will soon change to support timestamped directories."
-            )
-            recorder.emit_instruction_message(
-                "Specify --timestamp-artifacts to output in timestamped subdirectories. This will soon become the default."
-            )
-
-        # Check whether the artifact output directory is already non-empty
-        # before opening the log file so placing --logpath inside --outdir does
-        # not falsely trigger the non-empty check, while still logging the
-        # error below when pre-existing files are present.
-        outdir_already_non_empty = (
-            flags.artifact_output_directory is not None
-            and os.path.exists(flags.artifact_output_directory)
-            and len(os.listdir(flags.artifact_output_directory)) > 0
-        )
-
-        # Configure file logging based on flags.
-        if flags.log and exec_env.log_file:
-            output_file: typing.TextIO
-            if exec_env.log_to_stdout():
-                output_file = sys.stdout
-            else:
-                output_file, actual_log_path = log.open_exclusive_log_file(
-                    exec_env.log_file
-                )
-                if actual_log_path != exec_env.log_file:
-                    recorder.emit_warning_message(
-                        f"Log file '{exec_env.log_file}' is in use by another running test process. "
-                        f"Writing this run's logs to '{actual_log_path}' instead."
-                    )
-                    exec_env.log_file = actual_log_path
-
-                if flags.save_log_path_to_file:
-                    try:
-                        with open(flags.save_log_path_to_file, "w") as pf:
-                            pf.write(os.path.abspath(actual_log_path))
-                            pf.flush()
-                    except OSError as e:
-                        recorder.emit_warning_message(
-                            f"Failed to write log path to {flags.save_log_path_to_file}: {e}"
+            if not do_output_to_stdout and not self._replay_mode:
+                self._tasks.append(
+                    asyncio.create_task(
+                        console.ConsoleOutput().console_printer(
+                            recorder, flags, do_status_output_signal
                         )
-            self._tasks.append(
-                asyncio.create_task(log.writer(recorder, output_file))
-            )
-
-        # Validate output directory
-        if outdir_already_non_empty:
-            recorder.emit_end(
-                "Your output directory already exists and is not empty.\nUse --timestamp-artifacts to create new subdirectories for each run, and use `fx test --prev artifact-path` to get the path from the previous run.",
-            )
-            return 1
-
-        if flags.show_affected_tests:
-            await find_affected.show_affected_tests(exec_env, flags, recorder)
-            return 0
-
-        if flags.run_affected_tests:
-            targets = await find_affected.get_affected_targets(
-                exec_env, flags.affected_since, recorder
-            )
-            if targets:
-                labels = await self._add_affected_tests(
-                    targets, exec_env, recorder
-                )
-                if labels is None:
-                    recorder.emit_end(
-                        "Failed to add affected tests to build graph"
                     )
-                    return 1
-                if flags.selection is None:
-                    flags.selection = []
-                for label in labels:
-                    if label not in flags.selection:
-                        flags.selection.append(label)
-            else:
-                recorder.emit_info_message("\nNo affected tests found to run.")
+                )
+
+            # Initialize event recording.
+            if not self._replay_mode:
+                recorder.emit_init()
+
+            # Try to parse the flags. Emit one event before and another
+            # after flag post processing.
+            try:
+                if (
+                    self._config_file is not None
+                    and self._config_file.is_loaded()
+                ):
+                    if not self._replay_mode:
+                        recorder.emit_load_config(
+                            self._config_file.path or "UNKNOWN PATH",
+                            self._config_file.default_flags.__dict__,
+                            self._config_file.command_line,
+                        )
+                        recorder.emit_parse_flags(flags.__dict__)
+                flags.validate()
+                if not self._replay_mode:
+                    recorder.emit_parse_flags(flags.__dict__)
+            except args.FlagError as e:
+                if not self._replay_mode:
+                    recorder.emit_end(f"Flags are invalid: {e}")
+                else:
+                    print("Failed to load real flags")
+                return 1
+
+            if not do_output_to_stdout:
+                recorder.emit_verbatim_message(
+                    statusinfo.highlight(
+                        "Welcome to fx test 🧪\n", style=flags.style
+                    )
+                )
+
+                recorder.emit_instruction_message(
+                    "Output too verbose? 🤔  Add `--quiet` to `~/.fxtestrc`!\n"
+                    "See https://fuchsia.dev/fuchsia-src/reference/testing/fx-test for more tips!"
+                )
+
+            # Initialize status printing at this point, if desired.
+            if flags.status and not do_output_to_stdout:
+                do_status_output_signal.set()
+                termout.init()
+
+            if self._replay_mode:
+                return await do_replay_log(flags, do_status_output_signal)
+
+            # Process and initialize the incoming environment.
+            exec_env: environment.ExecutionEnvironment
+            try:
+                exec_env = (
+                    environment.ExecutionEnvironment.initialize_from_args(flags)
+                )
+            except environment.EnvironmentError as e:
+                error_message = (
+                    f"Failed to initialize environment: {e}\n"
+                    "Did you run fx set?"
+                )
+                recorder.emit_end(error_message)
+                self._emit_summary(error=error_message)
+                return 1
+            self._exec_env = exec_env
+            recorder.emit_process_env(exec_env)
+
+            flags.update_artifacts_directory_with_out_path(
+                os.path.abspath(exec_env.out_dir)
+            )
+
+            recorder.emit_artifact_directory_path(
+                os.path.abspath(flags.artifact_output_directory)
+                if flags.artifact_output_directory
+                else None
+            )
+
+            if (
+                flags.artifact_output_directory
+                and not flags.timestamp_artifacts
+                and not {
+                    "--timestamp-artifacts",
+                    "--no-timestamp-artifacts",
+                }.intersection(self._effective_cli_args())
+            ):
+                recorder.emit_warning_message(
+                    "You have not specified --[no-]timestamp-artifacts.\nArtifact output will overwrite previous runs.\nThe default will soon change to support timestamped directories."
+                )
+                recorder.emit_instruction_message(
+                    "Specify --timestamp-artifacts to output in timestamped subdirectories. This will soon become the default."
+                )
+
+            # Validate the artifact output directory before opening the log
+            # file so placing --logpath inside --outdir does not falsely
+            # trigger the non-empty check, while still logging any pre-existing
+            # error below.
+            outdir_error = (
+                _validate_artifact_output_directory(
+                    flags.artifact_output_directory
+                )
+                if flags.artifact_output_directory
+                else None
+            )
+
+            # Configure file logging based on flags.
+            if flags.log and exec_env.log_file:
+                output_file: typing.TextIO
+                if exec_env.log_to_stdout():
+                    output_file = sys.stdout
+                else:
+                    try:
+                        (
+                            output_file,
+                            actual_log_path,
+                        ) = log.open_exclusive_log_file(exec_env.log_file)
+                    except OSError as e:
+                        error_message = (
+                            f"Failed to open log file {exec_env.log_file}: {e}"
+                        )
+                        self._emit_summary(error=error_message)
+                        recorder.emit_end(error_message)
+                        return 1
+                    if actual_log_path != exec_env.log_file:
+                        recorder.emit_warning_message(
+                            f"Log file '{exec_env.log_file}' is in use by another running test process. "
+                            f"Writing this run's logs to '{actual_log_path}' instead."
+                        )
+                        exec_env.log_file = actual_log_path
+
+                    if flags.save_log_path_to_file:
+                        try:
+                            with open(flags.save_log_path_to_file, "w") as pf:
+                                pf.write(os.path.abspath(actual_log_path))
+                                pf.flush()
+                        except OSError as e:
+                            recorder.emit_warning_message(
+                                f"Failed to write log path to {flags.save_log_path_to_file}: {e}"
+                            )
+                self._tasks.append(
+                    asyncio.create_task(log.writer(recorder, output_file))
+                )
+
+            # Validate output directory
+            if outdir_error is not None:
+                self._emit_summary(error=outdir_error)
+                recorder.emit_end(outdir_error)
+                return 1
+
+            if flags.show_affected_tests:
+                await find_affected.show_affected_tests(
+                    exec_env, flags, recorder
+                )
+                recorder.emit_end()
                 return 0
 
-        # Load the list of tests to execute.
-        try:
-            tests = await self._load_test_list()
-            if flags.selection:
-                tests = await self._add_on_demand_bazel_tests(
-                    tests, flags.selection
+            if flags.run_affected_tests:
+                targets = await find_affected.get_affected_targets(
+                    exec_env, flags.affected_since, recorder
                 )
-        except Exception as e:
-            recorder.emit_end(f"Failed to load tests: {e}")
-            return 1
+                if targets:
+                    labels = await self._add_affected_tests(
+                        targets, exec_env, recorder
+                    )
+                    if labels is None:
+                        error_message = (
+                            "Failed to add affected tests to build graph"
+                        )
+                        self._emit_summary(error=error_message)
+                        recorder.emit_end(error_message)
+                        return 1
+                    for label in labels:
+                        if label not in flags.selection:
+                            flags.selection.append(label)
+                else:
+                    recorder.emit_info_message(
+                        "\nNo affected tests found to run."
+                    )
+                    recorder.emit_end()
+                    return 0
 
-        # Use flags to select which tests to run.
-        try:
-            mode = selection.SelectionMode.ANY
-            if flags.host:
-                mode = selection.SelectionMode.HOST
-            elif flags.device:
-                mode = selection.SelectionMode.DEVICE
-            elif flags.only_e2e:
-                mode = selection.SelectionMode.E2E
-            selections = await selection.select_tests(
-                tests,
-                flags.selection,
-                exec_env,
-                mode,
-                flags.fuzzy,
-                recorder=recorder,
-                exact_match=flags.exact,
-                exact_label_matches=self._exact_bazel_label_matches,
-            )
-            # Mutate the selections based on the command line flags.
-            selections.apply_flags(flags)
-            if len(selections.selected_but_not_run) != 0:
-                total_count = len(selections.selected) + len(
-                    selections.selected_but_not_run
-                )
-                recorder.emit_info_message(
-                    f"Selected {total_count} tests, but only running {len(selections.selected)} due to flags."
-                )
-            recorder.emit_test_selections(selections)
-        except selection.SelectionError as e:
-            recorder.emit_end(f"Selection is invalid: {e}")
-            return 1
-        except RuntimeError as e:
-            recorder.emit_end(
-                f"There was an internal error calling the selection matcher program: {e}"
-            )
-            return 1
-
-        # Check that the selected tests are valid.
-        try:
-            await self._validate_test_selections(selections)
-        except self._SelectionValidationError as e:
-            self._emit_summary(error=str(e))
-            recorder.emit_end(str(e))
-            return 1
-
-        # Don't actually run any tests if --dry was specified, instead just
-        # print which tests were selected and exit.
-        if flags.dry:
-            recorder.emit_verbatim_message("Selected the following tests:")
-            for s in selections.selected:
-                recorder.emit_verbatim_message(f"  {s.name()}")
-            recorder.emit_instruction_message(
-                "\nWill not run any tests, --dry specified"
-            )
-            recorder.emit_end()
-            return 0
-
-        need_temporary_target = False
-        if (
-            flags.preflight
-            and flags.allow_temporary_emulator
-            and selections.has_device_test()
-            and not await self._has_active_device()
-        ):
-            need_temporary_target = True
-        self._need_temporary_target = need_temporary_target
-
-        async def end_execution(
-            error: str | None = None, id: event.Id | None = None
-        ) -> None:
-            await self._teardown_resources()
-            recorder.emit_end(error=error, id=id)
-            self._emit_summary(error=error)
-
-        resolved_gce_name: gce.ResolvedGceName | None = None
-        if (
-            need_temporary_target
-            and flags.temporary_target_backend
-            is args.TemporaryTargetBackend.GCE
-        ):
+            # Load the list of tests to execute.
             try:
-                resolved_gce_name = gce.resolve_temporary_gce_name(
-                    flags, exec_env
+                tests = await self._load_test_list()
+                if flags.selection:
+                    tests = await self._add_on_demand_bazel_tests(
+                        tests, flags.selection
+                    )
+            except Exception as e:
+                error_message = f"Failed to load tests: {e}"
+                self._emit_summary(error=error_message)
+                recorder.emit_end(error_message)
+                return 1
+
+            # Use flags to select which tests to run.
+            try:
+                mode = selection.SelectionMode.ANY
+                if flags.host:
+                    mode = selection.SelectionMode.HOST
+                elif flags.device:
+                    mode = selection.SelectionMode.DEVICE
+                elif flags.only_e2e:
+                    mode = selection.SelectionMode.E2E
+                selections = await selection.select_tests(
+                    tests,
+                    flags.selection,
+                    exec_env,
+                    mode,
+                    flags.fuzzy,
+                    recorder=recorder,
+                    exact_match=flags.exact,
+                    exact_label_matches=self._exact_bazel_label_matches,
+                )
+                # Mutate the selections based on the command line flags.
+                selections.apply_flags(flags)
+                if len(selections.selected_but_not_run) != 0:
+                    total_count = len(selections.selected) + len(
+                        selections.selected_but_not_run
+                    )
+                    recorder.emit_info_message(
+                        f"Selected {total_count} tests, but only running {len(selections.selected)} due to flags."
+                    )
+                recorder.emit_test_selections(selections)
+            except selection.SelectionError as e:
+                error_message = f"Selection is invalid: {e}"
+                self._emit_summary(error=error_message)
+                recorder.emit_end(error_message)
+                return 1
+            except RuntimeError as e:
+                error_message = f"There was an internal error calling the selection matcher program: {e}"
+                self._emit_summary(error=error_message)
+                recorder.emit_end(error_message)
+                return 1
+
+            # Check that the selected tests are valid.
+            try:
+                await self._validate_test_selections(selections)
+            except self._SelectionValidationError as e:
+                self._emit_summary(error=str(e))
+                recorder.emit_end(str(e))
+                return 1
+
+            # Don't actually run any tests if --dry was specified, instead just
+            # print which tests were selected and exit.
+            if flags.dry:
+                recorder.emit_verbatim_message("Selected the following tests:")
+                for s in selections.selected:
+                    recorder.emit_verbatim_message(f"  {s.name()}")
+                recorder.emit_instruction_message(
+                    "\nWill not run any tests, --dry specified"
+                )
+                recorder.emit_end()
+                return 0
+
+            need_temporary_target = False
+            if (
+                flags.preflight
+                and flags.allow_temporary_emulator
+                and selections.has_device_test()
+                and not await self._has_active_device()
+            ):
+                need_temporary_target = True
+            self._need_temporary_target = need_temporary_target
+
+            async def end_execution(
+                error: str | None = None, id: event.Id | None = None
+            ) -> None:
+                try:
+                    await self._teardown_resources()
+                finally:
+                    recorder.emit_end(error=error, id=id)
+                    self._emit_summary(error=error)
+
+            resolved_gce_name: gce.ResolvedGceName | None = None
+            if (
+                need_temporary_target
+                and flags.temporary_target_backend
+                is args.TemporaryTargetBackend.GCE
+            ):
+                try:
+                    resolved_gce_name = gce.resolve_temporary_gce_name(
+                        flags, exec_env
+                    )
+                except ValueError as e:
+                    await end_execution(str(e))
+                    return 1
+                if pb_error := await gce.check_product_bundle_ready(
+                    exec_env, recorder
+                ):
+                    await end_execution(pb_error)
+                    return 1
+
+            # If enabled, try to build and update the selected tests.
+            if flags.build and not await self._do_build(selections):
+                await end_execution("Failed to build.")
+                return 1
+
+            if not flags.build and self._on_demand_package_manifests:
+                on_demand_set = set(self._on_demand_package_manifests)
+                selected_manifests = {
+                    m
+                    for t in selections.selected
+                    for m in (t.build.test.package_manifests or [])
+                    if m in on_demand_set
+                }
+                missing_manifests = [
+                    p
+                    for p in selected_manifests
+                    if not os.path.exists(os.path.join(exec_env.out_dir, p))
+                ]
+                if missing_manifests:
+                    await end_execution(
+                        "On-demand Bazel test package manifests are missing from the "
+                        "build directory. Rerun without --no-build to build and "
+                        "export them."
+                    )
+                    return 1
+
+            if flags.updateifinbase and not need_temporary_target:
+                try:
+                    has_tests_in_base = self._has_tests_in_base(selections)
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    await end_execution(f"Failed to check base packages: {e}")
+                    return 1
+            else:
+                has_tests_in_base = False
+
+            if has_tests_in_base:
+                recorder.emit_info_message("\nBuilding update package.")
+                recorder.emit_instruction_message(
+                    "Use --no-updateifinbase to skip updating base packages."
+                )
+                build_id = recorder.emit_build_start(
+                    targets=["//build/images/updates"]
+                )
+                update_build_error: str | None = None
+                try:
+                    output = await run_build(
+                        exec_env,
+                        ["//build/images/updates"],
+                        recorder=recorder,
+                        parent=build_id,
+                        abort_signal=self._end_execution_request_event,
+                    )
+                    if output is None or output.return_code != 0:
+                        update_build_error = _emit_build_failure(
+                            recorder, output
+                        )
+                except BaseException as e:
+                    update_build_error = str(e) or type(e).__name__
+                    raise
+                finally:
+                    recorder.emit_end(update_build_error, id=build_id)
+                if update_build_error is not None:
+                    await end_execution(
+                        f"Failed to build update package: {update_build_error}"
+                    )
+                    return 1
+                recorder.emit_info_message(
+                    "\nRunning an OTA before executing tests"
+                )
+                ota_result = await execution.run_command(
+                    *exec_env.fx_cmd_line("ota", "--no-build"),
+                    recorder=recorder,
+                    print_verbatim=True,
+                )
+                if ota_result is None or ota_result.return_code != 0:
+                    recorder.emit_warning_message(
+                        "OTA failed, attempting to run tests anyway"
+                    )
+
+            if not self._validate_package_merkle_hashes(selections):
+                await end_execution("Failed to validate package Merkle hashes.")
+                return 1
+
+            if need_temporary_target and flags.allow_temporary_emulator:
+                match flags.temporary_target_backend:
+                    case args.TemporaryTargetBackend.EMU:
+                        if not await self._start_emulator():
+                            await end_execution("Failed to start emulator.")
+                            return 1
+                    case args.TemporaryTargetBackend.GCE:
+                        if not await self._gce_manager.start(
+                            exec_env,
+                            resolve_target_ip=self._resolve_target_ip,
+                            resolved_name=resolved_gce_name,
+                        ):
+                            await end_execution("Failed to start GCE target.")
+                            return 1
+
+            if flags.preflight:
+                # If there is exactly one active device and no target is explicitly specified,
+                # set it as the default target via FUCHSIA_NODENAME so that all child commands
+                # (like the package server and tests) target this device.
+                if selections.has_device_test() and not os.environ.get(
+                    "FUCHSIA_NODENAME"
+                ):
+                    await self._bind_to_active_device()
+
+            if not flags.list_runtime_deps:
+                package_server_behavior = (
+                    await self._check_if_package_server_needed(
+                        selections, exec_env
+                    )
+                )
+                match package_server_behavior:
+                    case self._PackageServerBehavior.FAIL:
+                        await end_execution(
+                            "Could not find a running package server."
+                        )
+                        return 1
+                    case self._PackageServerBehavior.PRESENT:
+                        pass
+                    case self._PackageServerBehavior.START:
+                        await self._start_package_server()
+                        if selections.needs_package_server():
+                            recorder.emit_info_message(
+                                "Waiting for repository registration..."
+                            )
+                            if await self._wait_for_repository_registration():
+                                recorder.emit_info_message(
+                                    "Repository registered successfully!"
+                                )
+                            else:
+                                recorder.emit_warning_message(
+                                    "Timeout waiting for repository registration. Tests may fail to resolve package URLs."
+                                )
+
+            # Generate a new test-list.json file based on the built tests.
+            try:
+                test_list_entries = await self._generate_test_list()
+            except (
+                ValueError,
+                RuntimeError,
+                dataparse.DataParseError,
+                OSError,
+            ) as e:
+                await end_execution(
+                    f"Failed to generate and load test-list.json: {e}"
+                )
+                return 1
+
+            try:
+                test_list_file.Test.augment_tests_with_info(
+                    selections.selected, test_list_entries
                 )
             except ValueError as e:
-                await end_execution(str(e))
-                return 1
-            if pb_error := await gce.check_product_bundle_ready(
-                exec_env, recorder
-            ):
-                await end_execution(pb_error)
-                return 1
-
-        # If enabled, try to build and update the selected tests.
-        if flags.build and not await self._do_build(selections):
-            await end_execution("Failed to build.")
-            return 1
-
-        if not flags.build and self._on_demand_package_manifests:
-            on_demand_set = set(self._on_demand_package_manifests)
-            selected_manifests = {
-                m
-                for t in selections.selected
-                for m in (t.build.test.package_manifests or [])
-                if m in on_demand_set
-            }
-            missing_manifests = [
-                p
-                for p in selected_manifests
-                if not os.path.exists(os.path.join(exec_env.out_dir, p))
-            ]
-            if missing_manifests:
                 await end_execution(
-                    "On-demand Bazel test package manifests are missing from the "
-                    "build directory. Rerun without --no-build to build and "
-                    "export them."
+                    f"Generated test-list.json is inconsistent: {e}.\nThis is a bug."
                 )
                 return 1
 
-        if (
-            flags.updateifinbase
-            and not need_temporary_target
-            and self._has_tests_in_base(selections)
-        ):
-            recorder.emit_info_message("\nBuilding update package.")
-            recorder.emit_instruction_message(
-                "Use --no-updateifinbase to skip updating base packages."
-            )
-            build_id = recorder.emit_build_start(
-                targets=["//build/images/updates"]
-            )
-            output = await run_build(
-                exec_env,
-                ["//build/images/updates"],
-                recorder=recorder,
-                parent=build_id,
-                abort_signal=self._end_execution_request_event,
-            )
-            if output is None or output.return_code != 0:
-                error = _emit_build_failure(recorder, output)
-                recorder.emit_end(error, id=build_id)
-                await end_execution(f"Failed to build update package: {error}")
-                return 1
-            recorder.emit_end(id=build_id)
-            recorder.emit_info_message(
-                "\nRunning an OTA before executing tests"
-            )
-            ota_result = await execution.run_command(
-                *exec_env.fx_cmd_line("ota", "--no-build"),
-                recorder=recorder,
-                print_verbatim=True,
-            )
-            if ota_result is None or ota_result.return_code != 0:
-                recorder.emit_warning_message(
-                    "OTA failed, attempting to run tests anyway"
+            # Don't actually run tests if --list was specified, instead gather the
+            # list of test cases for each test and output to the user.
+            if flags.list:
+                recorder.emit_info_message("Enumerating all test cases...")
+                recorder.emit_instruction_message(
+                    "Will not run any tests, --list specified"
                 )
+                enumeration_result = await self._enumerate_test_cases(
+                    selections
+                )
+                await end_execution()
+                return enumeration_result
 
-        if not self._validate_package_merkle_hashes(selections):
-            await end_execution("Failed to validate package Merkle hashes.")
-            return 1
-
-        if need_temporary_target and flags.allow_temporary_emulator:
-            match flags.temporary_target_backend:
-                case args.TemporaryTargetBackend.EMU:
-                    if not await self._start_emulator():
-                        await end_execution("Failed to start emulator.")
-                        return 1
-                case args.TemporaryTargetBackend.GCE:
-                    if not await self._gce_manager.start(
-                        exec_env,
-                        resolve_target_ip=self._resolve_target_ip,
-                        resolved_name=resolved_gce_name,
-                    ):
-                        await end_execution("Failed to start GCE target.")
-                        return 1
-
-        if flags.preflight:
-            # If there is exactly one active device and no target is explicitly specified,
-            # set it as the default target via FUCHSIA_NODENAME so that all child commands
-            # (like the package server and tests) target this device.
-            if selections.has_device_test() and not os.environ.get(
-                "FUCHSIA_NODENAME"
-            ):
-                await self._bind_to_active_device()
-
-        if not flags.list_runtime_deps:
-            package_server_behavior = (
-                await self._check_if_package_server_needed(selections, exec_env)
-            )
-            match package_server_behavior:
-                case self._PackageServerBehavior.FAIL:
+            if flags.list_runtime_deps:
+                recorder.emit_info_message(
+                    "Listing runtime_deps for all tests..."
+                )
+                recorder.emit_instruction_message(
+                    "Will not run any tests, --list-runtime-deps specified"
+                )
+                try:
+                    self._list_runtime_deps(selections)
+                except (
+                    OSError,
+                    json.JSONDecodeError,
+                    ValueError,
+                    TypeError,
+                ) as e:
+                    await end_execution(str(e))
                     return 1
-                case self._PackageServerBehavior.PRESENT:
-                    pass
-                case self._PackageServerBehavior.START:
-                    await self._start_package_server()
-                    if selections.needs_package_server():
-                        recorder.emit_info_message(
-                            "Waiting for repository registration..."
-                        )
-                        if await self._wait_for_repository_registration():
-                            recorder.emit_info_message(
-                                "Repository registered successfully!"
-                            )
-                        else:
-                            recorder.emit_warning_message(
-                                "Timeout waiting for repository registration. Tests may fail to resolve package URLs."
-                            )
+                await end_execution()
+                return 0
 
-        # Generate a new test-list.json file based on the built tests.
-        try:
-            test_list_entries = await self._generate_test_list()
-        except (ValueError, RuntimeError) as e:
-            await end_execution(
-                f"Failed to generate and load test-list.json: {e}"
-            )
-            return 1
+            # From this point on, separately handle exit requests so that tests can
+            # close cleanly.
+            _immediate_exit_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _immediate_exit_task
+            if self._end_execution_request_event.is_set():
+                # We raced with an exit request.
+                # Complete teardown and exit cleanly.
+                await end_execution("Execution terminated by user")
+                return 1
 
-        try:
-            test_list_file.Test.augment_tests_with_info(
-                selections.selected, test_list_entries
-            )
-        except ValueError as e:
-            await end_execution(
-                f"Generated test-list.json is inconsistent: {e}.\nThis is a bug."
-            )
-            return 1
+            # Finally, run all selected tests.
+            try:
+                tests_passed = await self._run_all_tests(selections)
+            except execution.DeviceConfigError as e:
+                await end_execution(f"Failed to get device configuration: {e}")
+                return 1
 
-        # Don't actually run tests if --list was specified, instead gather the
-        # list of test cases for each test and output to the user.
-        if flags.list:
-            recorder.emit_info_message("Enumerating all test cases...")
-            recorder.emit_instruction_message(
-                "Will not run any tests, --list specified"
-            )
-            enumeration_result = await self._enumerate_test_cases(selections)
-            await end_execution()
-            return enumeration_result
+            if not tests_passed:
+                if (
+                    not flags.debugger_will_attach()
+                    and selections.has_device_test()
+                    and not flags.profiler
+                ):
+                    # Note: it is important that we put --break-on-failure before the rest of the command
+                    # line arguments so that it is ensured that this fx test argument comes before any extra
+                    # arguments are passed through to the test executable (e.g. after "--").
+                    quoted_args = shlex.join(self._effective_cli_args())
+                    args_suffix = f" {quoted_args}" if quoted_args else ""
+                    if agents_lib.is_invoked_by_agent() or flags.agent_output:
+                        msg = f"To debug with fx debug cli: fx test --agent-debugging-mode{args_suffix}"
+                    else:
+                        msg = f"To debug with zxdb: fx test --break-on-failure{args_suffix}"
 
-        if flags.list_runtime_deps:
-            recorder.emit_info_message("Listing runtime_deps for all tests...")
-            recorder.emit_instruction_message(
-                "Will not run any tests, --list-host-test-data specified"
-            )
-            self._list_runtime_deps(selections)
+                    self._summary.hints.append(msg)
+                    recorder.emit_instruction_message(msg)
+
+                await end_execution("Failed to run all tests")
+
+                return 1
+
             await end_execution()
             return 0
-
-        # From this point on, separately handle exit requests so that tests can
-        # close cleanly.
-        _immediate_exit_task.cancel()
-        if self._end_execution_request_event.is_set():
-            # We raced with an exit request.
-            # Request termination and await exit.
-            self._termination_callback_event.set()
-            await end_execution("Execution terminated by user")
-            return 1
-
-        # Finally, run all selected tests.
-        if not await self._run_all_tests(selections):
-            if (
-                not flags.debugger_will_attach()
-                and not flags.host
-                and not flags.profiler
-            ):
-                # Note: it is important that we put --break-on-failure before the rest of the command
-                # line arguments so that it is ensured that this fx test argument comes before any extra
-                # arguments are passed through to the test executable (e.g. after "--").
-                msg = (
-                    "To debug with zxdb: fx test --break-on-failure {}".format(
-                        " ".join(sys.argv[1:])
-                    )
-                )
-
-                if agents_lib.is_invoked_by_agent():
-                    msg = "To debug with fx debug cli: fx test --agent-debugging-mode {}".format(
-                        " ".join(sys.argv[1:])
-                    )
-
-                self._summary.hints.append(msg)
-                recorder.emit_instruction_message(msg)
-
-            await end_execution("Failed to run all tests")
-
-            return 1
-
-        await end_execution()
-        return 0
+        finally:
+            if not _immediate_exit_task.done():
+                _immediate_exit_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _immediate_exit_task
 
     async def _add_affected_tests(
         self,
@@ -1168,37 +1420,27 @@ class AsyncMain:
         assert exec_env is not None
 
         # Load the tests.json file.
-        parse_id: event.Id | None = None
+        parse_id = recorder.emit_start_file_parsing(
+            exec_env.relative_to_root(exec_env.test_json_file),
+            exec_env.test_json_file,
+        )
         try:
-            parse_id = recorder.emit_start_file_parsing(
-                exec_env.relative_to_root(exec_env.test_json_file),
-                exec_env.test_json_file,
-            )
             test_file_entries: list[
                 tests_json_file.TestEntry
             ] = tests_json_file.TestEntry.from_file(exec_env.test_json_file)
             recorder.emit_test_file_loaded(
                 test_file_entries, exec_env.test_json_file
             )
-            recorder.emit_end(id=parse_id)
-        except (
-            tests_json_file.TestFileError,
-            json.JSONDecodeError,
-            IOError,
-        ) as e:
-            recorder.emit_end("Failed to parse: " + str(e), id=parse_id)
-            raise e
+        except BaseException as e:
+            recorder.emit_end(
+                f"Failed to parse: {str(e) or type(e).__name__}", id=parse_id
+            )
+            raise
+        recorder.emit_end(id=parse_id)
 
         # Wrap contents of test.json in PartialTest, which supports matching but
         # still needs a lazily created test-list.json to be a full Test.
-        try:
-            tests = list(map(test_list_file.Test, test_file_entries))
-            return tests
-        except ValueError as e:
-            recorder.emit_end(
-                f"tests.json and test-list.json are inconsistent: {e}"
-            )
-            raise e
+        return [test_list_file.Test(e) for e in test_file_entries]
 
     async def _run_bazel_tests_json(
         self,
@@ -1245,7 +1487,11 @@ class AsyncMain:
 
         raw_entries: list[dict[str, typing.Any]] = json.loads(result.stdout)
         return [
-            (raw, tests_json_file.TestEntry.from_dict(raw))  # type: ignore[attr-defined]
+            (
+                raw,
+                # pyrefly: ignore[missing-attribute]
+                tests_json_file.TestEntry.from_dict(raw),  # type: ignore[attr-defined]
+            )
             for raw in raw_entries
         ]
 
@@ -1499,24 +1745,24 @@ class AsyncMain:
             exec_env.test_list_file = out_path
 
             # Load the generated test-list.json file.
+            parse_id = recorder.emit_start_file_parsing(
+                exec_env.relative_to_root(exec_env.test_list_file),
+                exec_env.test_list_file,
+            )
             try:
-                parse_id = recorder.emit_start_file_parsing(
-                    exec_env.relative_to_root(exec_env.test_list_file),
-                    exec_env.test_list_file,
-                )
                 test_list_entries = (
                     test_list_file.TestListFile.entries_from_file(
                         exec_env.test_list_file
                     )
                 )
-                recorder.emit_end(id=parse_id)
-                return test_list_entries
-            except (
-                dataparse.DataParseError,
-                json.JSONDecodeError,
-                IOError,
-            ) as e:
-                raise e
+            except BaseException as e:
+                recorder.emit_end(
+                    f"Failed to parse: {str(e) or type(e).__name__}",
+                    id=parse_id,
+                )
+                raise
+            recorder.emit_end(id=parse_id)
+            return test_list_entries
 
     class _SelectionValidationError(Exception):
         """A problem occurred when validating test selections.
@@ -1765,23 +2011,22 @@ class AsyncMain:
         # GN Labels start with // and end with a toolchain, starting with
         # '('. Both toolchain and '//' need to be omitted for building
         # device tests through fx build.
-        gn_label_to_rule = re.compile(r"//([^()]+)\((.+)\)")
         build_bazel_host_targets: list[str] = []
         build_bazel_device_targets: list[str] = []
         build_gn_targets_by_toolchain: defaultdict[
             str, list[str]
         ] = defaultdict(list)
-        for selection in tests.selected:
-            test_label = selection.build.test.label
+        for selected_test in tests.selected:
+            test_label = selected_test.build.test.label
             if test_label.startswith("@@"):
-                if selection.build.test.os == "fuchsia":
+                if selected_test.build.test.os == "fuchsia":
                     build_bazel_device_targets.append(test_label)
                 else:
                     build_bazel_host_targets.append(test_label)
                 continue
 
-            label = selection.build.test.package_label or test_label
-            match = gn_label_to_rule.match(label)
+            label = selected_test.build.test.package_label or test_label
+            match = _GN_LABEL_TO_RULE_RE.match(label)
 
             if match:
                 target = match.group(1)
@@ -1790,7 +2035,7 @@ class AsyncMain:
 
                 build_gn_targets_by_toolchain[toolchain].append(f"//{target}")
             else:
-                recorder.emit_warning_message(f"Unknown entry {selection}")
+                recorder.emit_warning_message(f"Unknown entry {selected_test}")
                 return False
 
         # First build a command line to build GN targets, if needed.
@@ -1886,124 +2131,144 @@ class AsyncMain:
             + build_bazel_host_targets
             + build_bazel_device_targets
         )
-        recorder.emit_instruction_message("Use --no-build to skip building")
+        try:
+            recorder.emit_instruction_message("Use --no-build to skip building")
 
-        recorder.emit_info_message("\nExecuting build.")
+            recorder.emit_info_message("\nExecuting build.")
 
-        logs_dir = self._get_logs_dir()
-        build_log_path = (
-            os.path.join(logs_dir, "build.log") if logs_dir else None
-        )
-
-        if build_command_line:
-            build_output = await run_build(
-                exec_env,
-                build_command_line,
-                recorder=self._recorder,
-                parent=build_id,
-                abort_signal=self._end_execution_request_event,
+            logs_dir = self._get_logs_dir()
+            build_log_path = (
+                os.path.join(logs_dir, "build.log") if logs_dir else None
             )
+            wrote_build_log = False
 
-            if build_log_path and build_output:
-                if build_log_path:
-                    os.makedirs(os.path.dirname(build_log_path), exist_ok=True)
-                with open(build_log_path, "w") as f:
-                    stdout = getattr(build_output, "stdout", "")
-                    stderr = getattr(build_output, "stderr", "")
-                    f.write(stdout if stdout else "")
-                    if stderr:
-                        f.write("\n" + stderr)
-
-            if build_output is None or build_output.return_code != 0:
-                error = _emit_build_failure(recorder, build_output)
-                self._summary.build = summary.BuildResult(
-                    status="FAILED",
-                    exit_code=build_output.return_code if build_output else -1,
-                    log_path=build_log_path,
-                    error=error,
-                )
-                recorder.emit_end(error, id=build_id)
-                return False
-            else:
-                self._summary.build = summary.BuildResult(
-                    status="PASSED",
-                    exit_code=build_output.return_code,
-                    log_path=build_log_path,
+            if build_command_line:
+                build_output = await run_build(
+                    exec_env,
+                    build_command_line,
+                    recorder=self._recorder,
+                    parent=build_id,
+                    abort_signal=self._end_execution_request_event,
                 )
 
-        # Second, launch more command lines to build and export Bazel tests.
-        # Host and device tests must be built in different Bazel
-        # configurations, so they cannot share an invocation.
-        for build_flag, bazel_targets in (
-            ("--host", build_bazel_host_targets),
-            ("--fuchsia_platform", build_bazel_device_targets),
-        ):
-            if not bazel_targets:
-                continue
-
-            # `fx build --fuchsia_platform` only exports the packages listed in
-            # bazel_test_packages.list, so ask it to also export the packages
-            # of selected tests that aren't in tests.json, which publishing and
-            # test_list_tool read.
-            export_args: list[str] = []
-            if build_flag == "--fuchsia_platform":
-                on_demand_set = set(self._on_demand_package_manifests)
-                export_args = [
-                    f"--export-test-package={m}"
-                    for m in sorted(
-                        {
-                            m
-                            for t in tests.selected
-                            if t.build.test.label in bazel_targets
-                            for m in (t.build.test.package_manifests or [])
-                            if m in on_demand_set
-                        }
+                if build_log_path and build_output:
+                    _write_build_log(
+                        build_log_path, build_output, append=wrote_build_log
                     )
-                ]
+                    wrote_build_log = True
 
-            build_output = await run_build(
-                exec_env,
-                [build_flag, "--quiet"] + export_args + bazel_targets,
-                recorder=self._recorder,
-                parent=build_id,
-                abort_signal=self._end_execution_request_event,
-            )
+                if build_output is None or build_output.return_code != 0:
+                    error = _emit_build_failure(recorder, build_output)
+                    self._summary.build = summary.BuildResult(
+                        status="FAILED",
+                        exit_code=build_output.return_code
+                        if build_output
+                        else -1,
+                        log_path=build_log_path if wrote_build_log else None,
+                        error=error,
+                    )
+                    return False
+                else:
+                    self._summary.build = summary.BuildResult(
+                        status="PASSED",
+                        exit_code=build_output.return_code,
+                        log_path=build_log_path if wrote_build_log else None,
+                    )
 
-            if build_output is None or build_output.return_code != 0:
-                error = _emit_build_failure(recorder, build_output)
+            # Second, launch more command lines to build and export Bazel tests.
+            # Host and device tests must be built in different Bazel
+            # configurations, so they cannot share an invocation.
+            for build_flag, bazel_targets in (
+                ("--host", build_bazel_host_targets),
+                ("--fuchsia_platform", build_bazel_device_targets),
+            ):
+                if not bazel_targets:
+                    continue
+
+                # `fx build --fuchsia_platform` only exports the packages listed in
+                # bazel_test_packages.list, so ask it to also export the packages
+                # of selected tests that aren't in tests.json, which publishing and
+                # test_list_tool read.
+                export_args: list[str] = []
+                if build_flag == "--fuchsia_platform":
+                    on_demand_set = set(self._on_demand_package_manifests)
+                    export_args = [
+                        f"--export-test-package={m}"
+                        for m in sorted(
+                            {
+                                m
+                                for t in tests.selected
+                                if t.build.test.label in bazel_targets
+                                for m in (t.build.test.package_manifests or [])
+                                if m in on_demand_set
+                            }
+                        )
+                    ]
+
+                build_output = await run_build(
+                    exec_env,
+                    [build_flag, "--quiet"] + export_args + bazel_targets,
+                    recorder=self._recorder,
+                    parent=build_id,
+                    abort_signal=self._end_execution_request_event,
+                )
+
+                if build_log_path and build_output:
+                    _write_build_log(
+                        build_log_path, build_output, append=wrote_build_log
+                    )
+                    wrote_build_log = True
+
+                if build_output is None or build_output.return_code != 0:
+                    error = _emit_build_failure(recorder, build_output)
+                    self._summary.build = summary.BuildResult(
+                        status="FAILED",
+                        exit_code=build_output.return_code
+                        if build_output
+                        else -1,
+                        log_path=build_log_path if wrote_build_log else None,
+                        error=error,
+                    )
+                    return False
+                else:
+                    self._summary.build = summary.BuildResult(
+                        status="PASSED",
+                        exit_code=build_output.return_code,
+                        log_path=build_log_path if wrote_build_log else None,
+                    )
+
+            if tests.has_device_test():
+                # Note: We're intentionally not checking `tests.needs_package_server()` here, because
+                # tests that manage their own repository server, like the OTA tests, may still need up
+                # to date packages.
+
+                try:
+                    await self._publish_packages(build_id)
+                except self._PublishException as e:
+                    error = e.reason
+
+            package_repository.PackageRepository.from_env_cached.cache_clear()
+
+            if not error and not await self._post_build_checklist(
+                tests, build_id
+            ):
+                error = "Post build checklist failed"
+
+            if error is not None:
                 self._summary.build = summary.BuildResult(
                     status="FAILED",
-                    exit_code=build_output.return_code if build_output else -1,
-                    log_path=build_log_path,
+                    exit_code=1,
+                    log_path=build_log_path if wrote_build_log else None,
                     error=error,
                 )
-                recorder.emit_end(error, id=build_id)
-                return False
-            else:
-                self._summary.build = summary.BuildResult(
-                    status="PASSED",
-                    exit_code=build_output.return_code,
-                    log_path=build_log_path,
-                )
 
-        if tests.has_device_test():
-            # Note: We're intentionally not checking `tests.needs_package_server()` here, because
-            # tests that manage their own repository server, like the OTA tests, may still need up
-            # to date packages.
-
-            try:
-                await self._publish_packages(build_id)
-            except self._PublishException as e:
-                error = e.reason
-
-        package_repository.PackageRepository.from_env_cached.cache_clear()
-
-        if not error and not await self._post_build_checklist(tests, build_id):
-            error = "Post build checklist failed"
-
-        recorder.emit_end(error, id=build_id)
-
-        return error is None
+            return error is None
+        except BaseException as e:
+            if error is None:
+                error = str(e) or type(e).__name__
+            raise
+        finally:
+            recorder.emit_end(error, id=build_id)
 
     @dataclass
     class _PublishException(Exception):
@@ -2025,7 +2290,35 @@ class AsyncMain:
         assert exec_env is not None
 
         amber_directory = os.path.join(exec_env.out_dir, "amber-files")
-        delivery_blob_type = self._read_delivery_blob_type()
+        try:
+            delivery_blob_type = self._read_delivery_blob_type()
+        except (OSError, ValueError, TypeError) as e:
+            raise self._PublishException(
+                f"Failed to read delivery_blob_config.json: {e}"
+            ) from e
+
+        def _parse_manifest_list_json(
+            data: object,
+        ) -> tuple[Sequence[str], str | None]:
+            if not isinstance(data, dict):
+                raise ValueError("Expected JSON object")
+            content = data.get("content", {})
+            if not isinstance(content, dict):
+                raise ValueError("Expected 'content' to be a JSON object")
+            raw_manifests = content.get("manifests", [])
+            if not isinstance(raw_manifests, list):
+                raise ValueError("Expected 'content.manifests' to be a list")
+            manifests: list[str] = []
+            for item in raw_manifests:
+                if not isinstance(item, str):
+                    raise ValueError(
+                        "Expected 'content.manifests' entries to be strings"
+                    )
+                manifests.append(item)
+            raw_version = data.get("version")
+            if raw_version is not None and not isinstance(raw_version, str):
+                raise ValueError("Expected 'version' to be a string")
+            return tuple(manifests), raw_version
 
         # This manifest file is updated only following the build
         # process, which poses a problem when we want to use `fx add-test`
@@ -2041,19 +2334,20 @@ class AsyncMain:
         )
 
         version = "1"
-        manifest_list: list[str] = []
+        manifest_list: Sequence[str] = ()
         if os.path.isfile(all_package_manifests):
             try:
                 with open(all_package_manifests) as f:
                     package_manifest = json.load(f)
-                manifest_list = package_manifest.get("content", {}).get(
-                    "manifests", []
+                manifest_list, parsed_version = _parse_manifest_list_json(
+                    package_manifest
                 )
-                version = package_manifest.get("version", "1")
-            except Exception:
+                if parsed_version is not None:
+                    version = parsed_version
+            except (OSError, ValueError, TypeError, AttributeError) as e:
                 raise self._PublishException(
                     "BUG: Failed to load manifest list from all_package_manifests.list\nPlease file a bug."
-                )
+                ) from e
 
         # Load the generated list file (package_manifests_from_metadata.list).
         manifests_metadata_path = os.path.abspath(
@@ -2065,22 +2359,30 @@ class AsyncMain:
 
         # Read all entries from the generated file, merging them back into the package manifest.
         if os.path.isfile(manifests_metadata_path):
-            with open(manifests_metadata_path) as f:
-                try:
-                    data = json.load(f)
-                    meta_manifests = data.get("content", {}).get(
-                        "manifests", []
-                    )
-                    if "version" in data:
-                        version = data["version"]
-                except json.JSONDecodeError:
-                    f.seek(0)
-                    meta_manifests = [
-                        stripped_line
-                        for line in f.readlines()
-                        if (stripped_line := line.strip()) != ""
-                    ]
-            manifest_list = list(set(manifest_list).union(meta_manifests))
+            try:
+                with open(manifests_metadata_path) as f:
+                    meta_manifests: Sequence[str]
+                    try:
+                        data = json.load(f)
+                    except json.JSONDecodeError:
+                        f.seek(0)
+                        meta_manifests = tuple(
+                            stripped_line
+                            for line in f.readlines()
+                            if (stripped_line := line.strip()) != ""
+                        )
+                    else:
+                        (
+                            meta_manifests,
+                            meta_version,
+                        ) = _parse_manifest_list_json(data)
+                        if meta_version is not None:
+                            version = meta_version
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                raise self._PublishException(
+                    "BUG: Failed to load manifest list from package_manifests_from_metadata.list\nPlease file a bug."
+                ) from e
+            manifest_list = tuple(set(manifest_list).union(meta_manifests))
 
         # Bazel test packages are not part of the GN metadata graph, so their
         # manifests are enumerated in a separate list written at regen time.
@@ -2093,15 +2395,14 @@ class AsyncMain:
             *self._BAZEL_TEST_PACKAGE_MANIFESTS_PATH,
         )
         if os.path.isfile(bazel_manifests_path):
-            with open(bazel_manifests_path) as f:
-                try:
-                    bazel_manifests = (
-                        json.load(f).get("content", {}).get("manifests", [])
-                    )
-                except json.JSONDecodeError:
-                    raise self._PublishException(
-                        "BUG: Failed to load manifest list from bazel_test_packages.list\nPlease file a bug."
-                    )
+            try:
+                with open(bazel_manifests_path) as f:
+                    bazel_data = json.load(f)
+                bazel_manifests, _ = _parse_manifest_list_json(bazel_data)
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                raise self._PublishException(
+                    "BUG: Failed to load manifest list from bazel_test_packages.list\nPlease file a bug."
+                ) from e
             # `bazel_test_packages.list` is written at `fx gen` time and lists
             # every `fx_test` in the graph. When `fx test` builds a
             # single Bazel test on demand (`fx build --fuchsia_platform <label>`),
@@ -2116,9 +2417,11 @@ class AsyncMain:
                 set(manifest_list).union(existing_bazel_manifests)
             )
 
-        if replaced := getattr(self, "_replaced_package_manifests", None):
+        if self._replaced_package_manifests:
             manifest_list = [
-                m for m in manifest_list if os.path.normpath(m) not in replaced
+                m
+                for m in manifest_list
+                if os.path.normpath(m) not in self._replaced_package_manifests
             ]
 
         manifest_list = list(
@@ -2200,20 +2503,30 @@ class AsyncMain:
         expected_path = os.path.join(
             exec_env.out_dir, "delivery_blob_config.json"
         )
-        id = recorder.emit_start_file_parsing(
+        parse_id = recorder.emit_start_file_parsing(
             "delivery_blob_config.json", expected_path
         )
         if not os.path.isfile(expected_path):
             recorder.emit_end(
                 error="Could not find delivery_blob_config.json in output",
-                id=id,
+                id=parse_id,
             )
             return None
 
-        with open(expected_path) as f:
-            val: dict[str, typing.Any] = json.load(f)
-            recorder.emit_end(id=id)
-            return int(val["type"]) if "type" in val else None
+        try:
+            with open(expected_path) as f:
+                val: object = json.load(f)
+            if not isinstance(val, dict):
+                raise ValueError("Expected JSON object")
+            blob_type = int(val["type"]) if "type" in val else None
+        except BaseException as e:
+            recorder.emit_end(
+                error=f"Parsing file failed: {str(e) or type(e).__name__}",
+                id=parse_id,
+            )
+            raise
+        recorder.emit_end(id=parse_id)
+        return blob_type
 
     def _has_tests_in_base(
         self,
@@ -2228,39 +2541,42 @@ class AsyncMain:
             "base_packages.list", base_file
         )
 
-        base_package_names: list[str]
+        base_package_names: set[str]
         try:
             with open(base_file) as f:
                 contents = json.load(f)
-            base_package_names = contents["content"]["names"]
-        except (json.JSONDecodeError, KeyError) as e:
-            recorder.emit_end(f"Parsing file failed: {e}", id=parse_id)
-            raise e
+            base_package_names = set(contents["content"]["names"])
         except FileNotFoundError:
             # No base packages found
             recorder.emit_end(id=parse_id)
             return False
+        except BaseException as e:
+            recorder.emit_end(
+                f"Parsing file failed: {str(e) or type(e).__name__}",
+                id=parse_id,
+            )
+            raise
 
-        test_packagess_in_base = [
+        test_packages_in_base = [
             name
             for t in tests.selected
             if (name := t.package_name()) in base_package_names
         ]
 
-        if test_packagess_in_base:
-            names = ", ".join(test_packagess_in_base[:3])
+        if test_packages_in_base:
+            names = ", ".join(test_packages_in_base[:3])
             tests_are_in_base_including = (
                 "tests are in base, including"
-                if len(test_packagess_in_base) > 1
+                if len(test_packages_in_base) > 1
                 else "test is in base:"
             )
             recorder.emit_info_message(
-                f"\n{len(test_packagess_in_base)} {tests_are_in_base_including} {names}"
+                f"\n{len(test_packages_in_base)} {tests_are_in_base_including} {names}"
             )
 
         recorder.emit_end(id=parse_id)
 
-        return bool(test_packagess_in_base)
+        return bool(test_packages_in_base)
 
     async def _post_build_checklist(
         self,
@@ -2280,9 +2596,7 @@ class AsyncMain:
         exec_env = self._exec_env
         assert exec_env is not None
 
-        if tests.has_device_test() and not getattr(
-            self, "_need_temporary_target", False
-        ):
+        if tests.has_device_test() and not self._need_temporary_target:
             try:
                 if self._has_tests_in_base(tests):
                     recorder.emit_info_message(
@@ -2296,7 +2610,7 @@ class AsyncMain:
                     if not output or output.return_code != 0:
                         recorder.emit_warning_message("OTA failed")
                         return False
-            except (IOError, json.JSONDecodeError, KeyError):
+            except (OSError, ValueError, KeyError, TypeError):
                 return False
 
         return True
@@ -2327,7 +2641,6 @@ class AsyncMain:
                 recorder.emit_instruction_message(
                     "\nYou do not seem to have a package server running, but you have selected at least one device test.\nEnsure that you have `fx serve` running and that you have selected your desired device using `fx set-device`.\n"
                 )
-                recorder.emit_end("Could not find a running package server.")
                 return self._PackageServerBehavior.FAIL
             else:
                 recorder.emit_instruction_message(
@@ -2371,7 +2684,12 @@ class AsyncMain:
             return False
 
         device_environment: environment.DeviceEnvironment | None = None
-        if tests.has_device_test():
+        has_runnable_e2e = flags.e2e and tests.has_e2e_test()
+        needs_device_probe = any(
+            t.is_pure_device_test() or (t.is_e2e_test() and flags.e2e)
+            for t in tests.selected
+        )
+        if needs_device_probe:
             try:
                 device_environment = (
                     await execution.get_device_environment_from_exec_env(
@@ -2385,7 +2703,7 @@ class AsyncMain:
                 # TODO(https://fxbug.dev/417777659): Remove this allowance once
                 # we have a good strategy for how to forward non-ssh-connected
                 # devices.
-                if tests.has_e2e_test():
+                if has_runnable_e2e:
                     raise e
 
         test_group = recorder.emit_test_group(len(tests.selected) * flags.count)
@@ -2436,7 +2754,7 @@ class AsyncMain:
             # Shared event group for all repetitions of a test.
             abort_group = asyncio.Event()
 
-            for exec in execs:
+            for test_exec in execs:
                 if not flags.fail_by_group:
                     # The --fail-by-group flag ensures that all execution of a test will
                     # fail if a single execution fails.
@@ -2452,16 +2770,16 @@ class AsyncMain:
                 # locally without nsjail or filesystem isolation, so they are not
                 # strictly hermetic on the host even though they do not contend
                 # for shared target device state.
-                if exec.is_hermetic() or exec.is_host_test():
+                if test_exec.is_hermetic() or test_exec.is_host_test():
                     run_state.parallel_test_queue.put_nowait(
-                        ExecEntry(exec, abort_group)
+                        ExecEntry(test_exec, abort_group)
                     )
                 else:
                     run_state.serial_test_queue.put_nowait(
-                        ExecEntry(exec, abort_group)
+                        ExecEntry(test_exec, abort_group)
                     )
 
-        tasks = []
+        tasks: list[asyncio.Task[None]] = []
 
         abort_all_tests_event = asyncio.Event()
         test_failure_observed: bool = False
@@ -2474,282 +2792,353 @@ class AsyncMain:
             recorder.emit_warning_message("Received request to terminate...")
             abort_all_tests_event.set()
 
-        test_cancellation_handler_task = asyncio.Task(
+        test_cancellation_handler_task = asyncio.create_task(
             test_cancellation_handler()
         )
+        saved_stdout = sys.stdout
 
-        maybe_debugger: subprocess.Popen[bytes] | None = None
-        debugger_ready: asyncio.Condition = asyncio.Condition()
+        try:
+            maybe_debugger: subprocess.Popen[bytes] | None = None
+            debugger_ready: asyncio.Condition = asyncio.Condition()
 
-        if flags.debugger_should_spawn():
-            import debugger
+            if flags.debugger_should_spawn():
+                import debugger
 
-            async def on_debugger_ready() -> None:
-                # TODO(b/329317913): Emit a debugger event here.
-                async with debugger_ready:
-                    debugger_ready.notify_all()
+                async def on_debugger_ready() -> None:
+                    # TODO(b/329317913): Emit a debugger event here.
+                    async with debugger_ready:
+                        debugger_ready.notify_all()
 
-            maybe_debugger = debugger.spawn(
-                tests.selected,
-                on_debugger_ready,
-                recorder=recorder,
-                break_on_failure=flags.break_on_failure,
-                enable_debug_adapter=flags.enable_debug_adapter,
-                debug_adapter_port=flags.debug_adapter_port,
-                breakpoints=flags.breakpoints,
-            )
-
-        # If we're in any debugging context, disable timeouts.
-        if flags.debugger_will_attach():
-            if (flags.timeout is None) or (
-                flags.timeout and flags.timeout != 0
-            ):
-                recorder.emit_warning_message(
-                    "Disabling timeouts during debugging session."
+                maybe_debugger = debugger.spawn(
+                    tests.selected,
+                    on_debugger_ready,
+                    recorder=recorder,
+                    break_on_failure=flags.break_on_failure,
+                    enable_debug_adapter=flags.enable_debug_adapter,
+                    debug_adapter_port=flags.debug_adapter_port,
+                    breakpoints=flags.breakpoints,
+                    exec_env=exec_env,
                 )
-                flags.timeout = 0
 
-        async def test_executor() -> None:
-            nonlocal test_failure_observed, unsupported_filter_count, skipped_count
-            to_run: ExecEntry
-            # Whether the current test was dequeued from serial_test_queue to
-            # run serially (one at a time, not referring to a serial connection).
-            was_serial: bool = False
+            # If we're in any debugging context, disable timeouts.
+            if flags.debugger_will_attach():
+                if (flags.timeout is None) or (
+                    flags.timeout and flags.timeout != 0
+                ):
+                    recorder.emit_warning_message(
+                        "Disabling timeouts during debugging session."
+                    )
+                    flags.timeout = 0
 
-            while True:
-                async with run_condition:
-                    # Wait until we are allowed to try to run a test.
-                    while run_state.total_running == max_parallel:
-                        await run_condition.wait()
+            async def test_executor() -> None:
+                nonlocal test_failure_observed, unsupported_filter_count, skipped_count
+                to_run: ExecEntry
+                # Whether the current test was dequeued from serial_test_queue to
+                # run serially (one at a time, not referring to a serial connection).
+                was_serial: bool = False
 
-                    # If we should not execute any more tests, quit.
-                    if abort_all_tests_event.is_set():
-                        return
+                while True:
+                    async with run_condition:
+                        # Wait until we are allowed to try to run a test.
+                        while run_state.total_running == max_parallel:
+                            await run_condition.wait()
 
-                    if (
-                        run_state.serial_running == 0
-                        and not run_state.serial_test_queue.empty()
-                    ):
-                        to_run = run_state.serial_test_queue.get_nowait()
-                        run_state.serial_running += 1
-                        was_serial = True
-                    elif not run_state.parallel_test_queue.empty():
-                        to_run = run_state.parallel_test_queue.get_nowait()
-                        was_serial = False
-                    elif (
-                        run_state.parallel_test_queue.empty()
-                        and run_state.serial_test_queue.empty()
-                    ):
-                        run_condition.notify_all()
-                        return
-                    else:
-                        await run_condition.wait()
-                        continue
-                    run_state.total_running += 1
+                        # If we should not execute any more tests, quit.
+                        if abort_all_tests_event.is_set():
+                            return
 
-                test_suite_id = recorder.emit_test_suite_started(
-                    to_run.exec.name(),
-                    not was_serial and not to_run.exec.is_host_test(),
-                    parent=test_group,
-                    is_host=to_run.exec.is_host_test(),
-                )
-                status: event.TestSuiteStatus = (
-                    event.TestSuiteStatus.FAILED_TO_START
-                )
-                message: str | None = None
-                command_output: command.CommandOutput | None = None
-                start_time = time.monotonic()
-                try:
-                    if not to_run.abort_group.is_set():
-                        # Only run if this group was not already aborted.
-                        command_line = " ".join(to_run.exec.command_line())
-                        recorder.emit_instruction_message(
-                            f"Command: {command_line}"
+                        if (
+                            run_state.serial_running == 0
+                            and not run_state.serial_test_queue.empty()
+                        ):
+                            to_run = run_state.serial_test_queue.get_nowait()
+                            run_state.serial_running += 1
+                            was_serial = True
+                        elif not run_state.parallel_test_queue.empty():
+                            to_run = run_state.parallel_test_queue.get_nowait()
+                            was_serial = False
+                        elif (
+                            run_state.parallel_test_queue.empty()
+                            and run_state.serial_test_queue.empty()
+                        ):
+                            run_condition.notify_all()
+                            return
+                        else:
+                            await run_condition.wait()
+                            continue
+                        run_state.total_running += 1
+
+                    test_suite_id = recorder.emit_test_suite_started(
+                        to_run.exec.name(),
+                        not was_serial and not to_run.exec.is_host_test(),
+                        parent=test_group,
+                        is_host=to_run.exec.is_host_test(),
+                    )
+                    status: event.TestSuiteStatus = (
+                        event.TestSuiteStatus.FAILED_TO_START
+                    )
+                    message: str | None = None
+                    command_output: command.CommandOutput | None = None
+                    start_time = time.monotonic()
+                    try:
+                        if not to_run.abort_group.is_set():
+                            # Only run if this group was not already aborted.
+                            command_line = " ".join(to_run.exec.command_line())
+                            recorder.emit_instruction_message(
+                                f"Command: {command_line}"
+                            )
+
+                            # Wait for the command completion and any other signal that
+                            # means we should stop running the test.
+                            run_task = asyncio.create_task(
+                                to_run.exec.run(
+                                    recorder,
+                                    flags,
+                                    test_suite_id,
+                                    timeout=flags.timeout,
+                                    abort_signal=abort_all_tests_event,
+                                )
+                            )
+                            abort_task = asyncio.create_task(
+                                to_run.abort_group.wait()
+                            )
+                            try:
+                                done, pending = await asyncio.wait(
+                                    [run_task, abort_task],
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                            except BaseException:
+                                for t in (run_task, abort_task):
+                                    if not t.done():
+                                        t.cancel()
+                                await asyncio.gather(
+                                    run_task,
+                                    abort_task,
+                                    return_exceptions=True,
+                                )
+                                raise
+                            for r in pending:
+                                # Cancel pending tasks.
+                                # This must happen before we throw exceptions to ensure
+                                # tasks are properly cleaned up.
+                                r.cancel()
+                            if pending:
+                                # Propagate cancellations
+                                await asyncio.wait(pending)
+
+                            for r in done:
+                                # Re-throw exceptions.
+                                exc = r.exception()
+                                if exc:
+                                    if hasattr(exc, "command_output"):
+                                        command_output = getattr(
+                                            exc, "command_output", None
+                                        )
+                                    raise exc
+                            if run_task in done:
+                                command_output = run_task.result()
+
+                        if abort_all_tests_event.is_set():
+                            status = event.TestSuiteStatus.ABORTED
+                            message = (
+                                "Test suite aborted due to another failure"
+                            )
+                        elif to_run.abort_group.is_set():
+                            status = event.TestSuiteStatus.ABORTED
+                            message = "Aborted re-runs due to another failure"
+                        else:
+                            status = event.TestSuiteStatus.PASSED
+                    except execution.TestCouldNotRun as e:
+                        status = event.TestSuiteStatus.FAILED_TO_START
+                        message = str(e)
+                        test_failure_observed = True
+                        to_run.abort_group.set()
+                        if flags.fail:
+                            abort_all_tests_event.set()
+                    except execution.TestFilterUnsupported as e:
+                        status = event.TestSuiteStatus.SKIPPED
+                        message = str(e)
+                        unsupported_filter_count += 1
+                        recorder.emit_warning_message(
+                            f"\n{to_run.exec.name()}: {e}"
+                        )
+                    except execution.TestSkipped as e:
+                        status = event.TestSuiteStatus.SKIPPED
+                        message = str(e)
+                        skipped_count += 1
+                    except execution.TestAborted as e:
+                        status = event.TestSuiteStatus.ABORTED
+                        if self._end_execution_request_event.is_set():
+                            message = (
+                                "Test suite aborted due to user interrupt."
+                            )
+                        elif abort_all_tests_event.is_set():
+                            message = (
+                                "Test suite aborted due to another failure"
+                            )
+                        elif to_run.abort_group.is_set():
+                            message = "Aborted re-runs due to another failure"
+                        else:
+                            message = str(e)
+                    except (execution.TestTimeout, execution.TestFailed) as e:
+                        if isinstance(e, execution.TestTimeout):
+                            status = event.TestSuiteStatus.TIMEOUT
+                            test_failure_observed = True
+                        elif self._end_execution_request_event.is_set():
+                            # Terminating the tests will end up here, since they will have a
+                            # non-zero exit code following SIGTERM.
+                            status = event.TestSuiteStatus.ABORTED
+                            message = (
+                                "Test suite aborted due to user interrupt."
+                            )
+                        else:
+                            status = event.TestSuiteStatus.FAILED
+                            if isinstance(
+                                e,
+                                (
+                                    execution.TestPackageResolutionFailed,
+                                    execution.TestProfilerStopFailed,
+                                ),
+                            ):
+                                message = str(e)
+                            test_failure_observed = True
+
+                        # Abort other tests in this group.
+                        to_run.abort_group.set()
+
+                        if flags.fail:
+                            # Abort all other running tests, dropping through to the
+                            # following run state code to trigger any waiting executors.
+                            abort_all_tests_event.set()
+                    finally:
+                        duration_seconds = time.monotonic() - start_time
+                        recorder.emit_test_suite_ended(
+                            test_suite_id, status, message
+                        )
+                        test_type = (
+                            "host"
+                            if not to_run.exec._test.needs_device()
+                            else "device"
+                        )
+                        # CommandOutput might not exist if test failed to start or was skipped
+                        exit_code = (
+                            command_output.return_code
+                            if command_output
+                            else None
                         )
 
-                        # Wait for the command completion and any other signal that
-                        # means we should stop running the test.
-                        run_task = asyncio.create_task(
-                            to_run.exec.run(
-                                recorder,
-                                flags,
-                                test_suite_id,
-                                timeout=flags.timeout,
-                                abort_signal=abort_all_tests_event,
+                        stdout_log_path = None
+                        stderr_log_path = None
+                        if (
+                            flags.agent_output
+                            or self._agent_log_dir is not None
+                        ) and command_output:
+                            try:
+                                agent_log_dir = self._ensure_agent_log_dir()
+                                self._agent_log_counter += 1
+                                safe_name = (
+                                    _SAFE_AGENT_LOG_NAME_RE.sub(
+                                        "_", to_run.exec.name()
+                                    )[:_MAX_AGENT_LOG_NAME_LENGTH]
+                                    or "test"
+                                )
+                                log_prefix = (
+                                    f"{self._agent_log_counter:04d}_{safe_name}"
+                                )
+                                candidate_stdout = os.path.join(
+                                    agent_log_dir, f"{log_prefix}.stdout.log"
+                                )
+                                candidate_stderr = os.path.join(
+                                    agent_log_dir, f"{log_prefix}.stderr.log"
+                                )
+                                with open(
+                                    candidate_stdout, "w", encoding="utf-8"
+                                ) as f:
+                                    f.write(
+                                        getattr(command_output, "stdout", "")
+                                    )
+                                stdout_log_path = candidate_stdout
+                                with open(
+                                    candidate_stderr, "w", encoding="utf-8"
+                                ) as f:
+                                    f.write(
+                                        getattr(command_output, "stderr", "")
+                                    )
+                                stderr_log_path = candidate_stderr
+                            except OSError as e:
+                                recorder.emit_warning_message(
+                                    "Failed to write test output logs for "
+                                    f"{to_run.exec.name()}: {e}"
+                                )
+
+                        self._summary.add_test(
+                            summary.TestResult(
+                                name=to_run.exec.name(),
+                                type=test_type,
+                                outcome=status.value,
+                                exit_code=exit_code,
+                                log_path=None,
+                                stdout_log_path=stdout_log_path,
+                                stderr_log_path=stderr_log_path,
+                                duration_seconds=duration_seconds,
+                                message=message,
                             )
                         )
-                        abort_task = asyncio.create_task(
-                            to_run.abort_group.wait()
-                        )
-                        done, pending = await asyncio.wait(
-                            [run_task, abort_task],
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for r in pending:
-                            # Cancel pending tasks.
-                            # This must happen before we throw exceptions to ensure
-                            # tasks are properly cleaned up.
-                            r.cancel()
-                        if pending:
-                            # Propagate cancellations
-                            await asyncio.wait(pending)
 
-                        for r in done:
-                            # Re-throw exceptions.
-                            exc = r.exception()
-                            if exc:
-                                if hasattr(exc, "command_output"):
-                                    command_output = getattr(
-                                        exc, "command_output", None
-                                    )
-                                raise exc
-                            res = r.result()
-                            if r is run_task:
-                                command_output = res
+                    async with run_condition:
+                        run_state.total_running -= 1
+                        if was_serial:
+                            run_state.serial_running -= 1
+                        run_condition.notify_all()
 
-                    if abort_all_tests_event.is_set():
-                        status = event.TestSuiteStatus.ABORTED
-                        message = "Test suite aborted due to another failure"
-                    elif to_run.abort_group.is_set():
-                        status = event.TestSuiteStatus.ABORTED
-                        message = "Aborted re-runs due to another failure"
-                    else:
-                        status = event.TestSuiteStatus.PASSED
-                except execution.TestCouldNotRun as e:
-                    status = event.TestSuiteStatus.FAILED_TO_START
-                    message = str(e)
-                    test_failure_observed = True
-                    to_run.abort_group.set()
-                    if flags.fail:
-                        abort_all_tests_event.set()
-                except execution.TestFilterUnsupported as e:
-                    status = event.TestSuiteStatus.SKIPPED
-                    message = str(e)
-                    unsupported_filter_count += 1
-                    recorder.emit_warning_message(
-                        f"\n{to_run.exec.name()}: {e}"
-                    )
-                except execution.TestSkipped as e:
-                    status = event.TestSuiteStatus.SKIPPED
-                    message = str(e)
-                    skipped_count += 1
-                except execution.TestAborted as e:
-                    status = event.TestSuiteStatus.ABORTED
-                    if self._end_execution_request_event.is_set():
-                        message = "Test suite aborted due to user interrupt."
-                    elif abort_all_tests_event.is_set():
-                        message = "Test suite aborted due to another failure"
-                    elif to_run.abort_group.is_set():
-                        message = "Aborted re-runs due to another failure"
-                    else:
-                        message = str(e)
-                except (execution.TestTimeout, execution.TestFailed) as e:
-                    if isinstance(e, execution.TestTimeout):
-                        status = event.TestSuiteStatus.TIMEOUT
-                        test_failure_observed = True
-                    elif self._end_execution_request_event.is_set():
-                        # Terminating the tests will end up here, since they will have a
-                        # non-zero exit code following SIGTERM.
-                        status = event.TestSuiteStatus.ABORTED
-                        message = "Test suite aborted due to user interrupt."
-                    else:
-                        status = event.TestSuiteStatus.FAILED
-                        if isinstance(
-                            e,
-                            (
-                                execution.TestPackageResolutionFailed,
-                                execution.TestProfilerStopFailed,
-                            ),
-                        ):
-                            message = str(e)
-                        test_failure_observed = True
+            # Wait for the debugger to signal that it is ready.
+            if maybe_debugger is not None:
+                async with debugger_ready:
+                    await debugger_ready.wait()
 
-                    # Abort other tests in this group.
-                    to_run.abort_group.set()
+            for _ in range(max_parallel):
+                tasks.append(asyncio.create_task(test_executor()))
 
-                    if flags.fail:
-                        # Abort all other running tests, dropping through to the
-                        # following run state code to trigger any waiting executors.
-                        abort_all_tests_event.set()
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+            if maybe_debugger is not None:
+                devnull_stdout: typing.TextIO | None = None
+                try:
+                    # Close the fifo to signal zxdb to exit and redirect stdout to
+                    # /dev/null while waiting so termout cleanup does not fail.
+                    if sys.stdout is not saved_stdout:
+                        with contextlib.suppress(OSError):
+                            sys.stdout.close()
+                        devnull_stdout = open(os.devnull, "w", encoding="utf-8")
+                        sys.stdout = devnull_stdout
+
+                    # This is a synchronous wait and we don't want to block the event loop, so run it in the
+                    # default thread executor.
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, maybe_debugger.wait)
                 finally:
-                    duration_seconds = time.monotonic() - start_time
-                    recorder.emit_test_suite_ended(
-                        test_suite_id, status, message
-                    )
-                    test_type = (
-                        "host"
-                        if not to_run.exec._test.needs_device()
-                        else "device"
-                    )
-                    # CommandOutput might not exist if test failed to start or was skipped
-                    exit_code = (
-                        command_output.return_code if command_output else None
-                    )
-
-                    stdout_log_path = None
-                    stderr_log_path = None
-                    if self._agent_log_dir and command_output:
-                        import re
-
-                        safe_name = re.sub(
-                            r"[^A-Za-z0-9_\.]", "_", to_run.exec.name()
-                        )
-                        stdout_log_path = (
-                            f"{self._agent_log_dir}/{safe_name}.stdout.log"
-                        )
-                        stderr_log_path = (
-                            f"{self._agent_log_dir}/{safe_name}.stderr.log"
-                        )
-                        if self._agent_log_dir:
-                            os.makedirs(self._agent_log_dir, exist_ok=True)
-                        with open(stdout_log_path, "w") as f:
-                            f.write(getattr(command_output, "stdout", ""))
-                        with open(stderr_log_path, "w") as f:
-                            f.write(getattr(command_output, "stderr", ""))
-
-                    self._summary.add_test(
-                        summary.TestResult(
-                            name=to_run.exec.name(),
-                            type=test_type,
-                            outcome=status.value,
-                            exit_code=exit_code,
-                            log_path=None,
-                            stdout_log_path=stdout_log_path,
-                            stderr_log_path=stderr_log_path,
-                            duration_seconds=duration_seconds,
-                            message=message,
-                        )
-                    )
-
-                async with run_condition:
-                    run_state.total_running -= 1
-                    if was_serial:
-                        run_state.serial_running -= 1
-                    run_condition.notify_all()
-
-        # Wait for the debugger to signal that it is ready.
-        if maybe_debugger is not None:
-            async with debugger_ready:
-                await debugger_ready.wait()
-
-        for _ in range(max_parallel):
-            tasks.append(asyncio.create_task(test_executor()))
-
-        await asyncio.wait(tasks)
-
-        if maybe_debugger is not None:
-            # Close the fifo to signal zxdb to close and reset stdout to /dev/null so termout doesn't fail its cleanup.
-            sys.stdout.close()
-            sys.stdout = open(os.devnull, "w")
-
-            # This is a synchronous wait and we don't want to block the event loop, so run it in the
-            # default thread executor.
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, maybe_debugger.wait)
-
-        recorder.emit_end(id=test_group)
-
-        test_cancellation_handler_task.cancel()
+                    if devnull_stdout is not None:
+                        sys.stdout = saved_stdout
+                        with contextlib.suppress(OSError):
+                            devnull_stdout.close()
+        finally:
+            if sys.stdout is not saved_stdout:
+                with contextlib.suppress(OSError):
+                    sys.stdout.close()
+                sys.stdout = saved_stdout
+            recorder.emit_end(id=test_group)
+            if not test_cancellation_handler_task.done():
+                test_cancellation_handler_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await test_cancellation_handler_task
 
         if (
             total_expected_executions > 0
@@ -2790,16 +3179,27 @@ class AsyncMain:
             runtime_deps = t.build.test.runtime_deps
             if runtime_deps is not None:
                 runtime_deps_path = os.path.join(exec_env.out_dir, runtime_deps)
-                with open(runtime_deps_path, "r") as deps_file:
-                    deps: list[str] = json.load(deps_file)
-                    recorder.emit_instruction_message(
-                        f"  Runtime deps file at: {runtime_deps_path}"
+                try:
+                    with open(runtime_deps_path, "r") as deps_file:
+                        deps: object = json.load(deps_file)
+                except (OSError, json.JSONDecodeError, ValueError) as e:
+                    raise ValueError(
+                        f"Failed to read runtime_deps file {runtime_deps_path}: {e}"
+                    ) from e
+                if not isinstance(deps, list) or not all(
+                    isinstance(dep, str) for dep in deps
+                ):
+                    raise ValueError(
+                        f"Invalid runtime_deps file {runtime_deps_path}: expected a JSON list of strings"
                     )
-                    if len(deps) > 0:
-                        for dep in deps:
-                            recorder.emit_verbatim_message(f"  {dep}")
-                    else:
-                        recorder.emit_instruction_message("  File is empty")
+                recorder.emit_instruction_message(
+                    f"  Runtime deps file at: {runtime_deps_path}"
+                )
+                if len(deps) > 0:
+                    for dep in deps:
+                        recorder.emit_verbatim_message(f"  {dep}")
+                else:
+                    recorder.emit_instruction_message("  File is empty")
             else:
                 recorder.emit_verbatim_message(
                     "  No runtime deps found for this test"
@@ -2826,10 +3226,11 @@ class AsyncMain:
         executions = [
             e
             for t in tests.selected
-            if (
-                e := execution.TestExecution(t, exec_env, flags)
-            ).enumerate_cases_command_line()
-            is not None
+            if bool(
+                (
+                    e := execution.TestExecution(t, exec_env, flags)
+                ).enumerate_cases_command_line()
+            )
         ]
 
         wont_enumerate_count = len(tests.selected) - len(executions)
@@ -2844,19 +3245,26 @@ class AsyncMain:
         async def run_one_enumeration(
             e: execution.TestExecution,
         ) -> command.CommandOutput | None:
-            if not e.enumerate_cases_command_line():
-                return None
-
             async with sem:
                 return await e.enumerate_test_cases(
                     recorder=recorder, parent=group_id
                 )
 
-        tasks = [run_one_enumeration(e) for e in executions]
-        if tasks:
-            outputs = list(await asyncio.gather(*tasks))
-
-        recorder.emit_end(id=group_id)
+        tasks = tuple(
+            asyncio.create_task(run_one_enumeration(e)) for e in executions
+        )
+        try:
+            if tasks:
+                outputs = list(await asyncio.gather(*tasks))
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            recorder.emit_end(id=group_id)
 
         assert len(outputs) == len(executions)
 
@@ -2866,18 +3274,18 @@ class AsyncMain:
             )
 
         failed_enumeration_names = []
-        for output, exec in zip(outputs, executions):
+        for output, test_exec in zip(outputs, executions):
             if output is None or output.return_code != 0:
-                failed_enumeration_names.append(exec.name())
+                failed_enumeration_names.append(test_exec.name())
                 continue
 
             # We use a template to format the output because different test types (e.g. host vs device)
             # require different commands to run per test case.
             # - Host tests (like Mobly) are executed directly.
             # - Device tests are typically run via `ffx test run`.
-            command_template = exec.enumerate_cases_output_template()
+            command_template = test_exec.enumerate_cases_output_template()
             recorder.emit_enumerate_test_cases(
-                exec.name(),
+                test_exec.name(),
                 list(output.stdout.splitlines()),
                 command_template=command_template,
             )
@@ -2905,19 +3313,12 @@ class AsyncMain:
         # Bind to IPv4 loopback for GCE/tunneled targets so `ffx repository
         # server start` selects Overnet/RCS tunneling instead of direct host
         # networking on `[::]:0`.
-        gce_manager = getattr(self, "_gce_manager", None)
         bind_address = await gce.resolve_package_server_bind_address(
             exec_env,
             recorder,
-            getattr(self, "_flags", None),
-            started_gce_target=(
-                gce_manager.started_gce_target
-                if gce_manager is not None
-                else False
-            ),
-            started_emu_target=(
-                getattr(self, "_emu_instance_dir", None) is not None
-            ),
+            self._flags,
+            started_gce_target=self._gce_manager.started_gce_target,
+            started_emu_target=self._emu_instance_dir is not None,
             get_active_devices=self._get_active_devices,
         )
         task, cancel_event = await package_server.serve(
@@ -3076,9 +3477,18 @@ class AsyncMain:
 
         try:
             targets = json.loads(target_list_output.stdout)
+            if not isinstance(targets, list):
+                return None
             for t in targets:
+                if not isinstance(t, dict):
+                    continue
                 if t.get("nodename") == nodename:
-                    for addr in t.get("addresses", []):
+                    addresses = t.get("addresses")
+                    if not isinstance(addresses, list):
+                        continue
+                    for addr in addresses:
+                        if not isinstance(addr, dict):
+                            continue
                         ip = addr.get("ip")
                         port = addr.get("ssh_port")
                         if not isinstance(ip, str) or not ip or port is None:
@@ -3140,10 +3550,8 @@ class AsyncMain:
         exec_env = self._exec_env
         assert exec_env is not None
 
-        flags = getattr(self, "_flags", None)
         if (
-            flags is not None
-            and flags.temporary_target_lifetime
+            self._flags.temporary_target_lifetime
             is args.TemporaryTargetLifetime.SESSION
         ):
             recorder.emit_warning_message(
@@ -3365,6 +3773,29 @@ async def has_package_server_connected_to_device(
     )
 
 
+def _write_build_log(
+    path: str,
+    output: command.CommandOutput,
+    *,
+    append: bool,
+) -> None:
+    parent_dir = os.path.dirname(path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    mode = "a" if append else "w"
+    with open(path, mode, encoding="utf-8") as f:
+        if append:
+            f.write("\n")
+        stdout = getattr(output, "stdout", "")
+        stderr = getattr(output, "stderr", "")
+        if stdout:
+            f.write(stdout)
+        if stderr:
+            if stdout:
+                f.write("\n")
+            f.write(stderr)
+
+
 def _emit_build_failure(
     recorder: event.EventRecorder,
     output: command.CommandOutput | None,
@@ -3403,37 +3834,38 @@ async def run_commands_in_parallel(
     maximum_parallel: int | None = None,
 ) -> list[command.CommandOutput | None]:
     assert recorder
+    if maximum_parallel is not None and maximum_parallel <= 0:
+        raise ValueError("maximum_parallel must be positive")
 
     parent = recorder.emit_event_group(group_name, queued_events=len(commands))
-    output: list[command.CommandOutput | None] = [None] * len(commands)
-    in_progress: typing.Set[asyncio.Task[None]] = set()
+    sem = (
+        asyncio.Semaphore(maximum_parallel)
+        if maximum_parallel is not None
+        else None
+    )
 
-    index = 0
-
-    def can_add() -> bool:
-        nonlocal index
-        return index < len(commands) and (
-            maximum_parallel is None or len(in_progress) < maximum_parallel
-        )
-
-    while index < len(commands) or in_progress:
-        while can_add():
-
-            async def set_index(i: int) -> None:
-                output[i] = await execution.run_command(
-                    *commands[i], recorder=recorder, parent=parent
+    async def run_one(cmd: Sequence[str]) -> command.CommandOutput | None:
+        if sem is not None:
+            async with sem:
+                return await execution.run_command(
+                    *cmd, recorder=recorder, parent=parent
                 )
-
-            in_progress.add(asyncio.create_task(set_index(index)))
-            index += 1
-
-        _, in_progress = await asyncio.wait(
-            in_progress, return_when="FIRST_COMPLETED"
+        return await execution.run_command(
+            *cmd, recorder=recorder, parent=parent
         )
 
-    recorder.emit_end(id=parent)
-
-    return output
+    tasks = tuple(asyncio.create_task(run_one(cmd)) for cmd in commands)
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    finally:
+        recorder.emit_end(id=parent)
 
 
 if __name__ == "__main__":
