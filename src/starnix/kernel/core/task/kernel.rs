@@ -22,7 +22,6 @@ use crate::task::{
 };
 use crate::time::{HrTimerManager, HrTimerManagerHandle};
 use crate::vdso::vdso_loader::Vdso;
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::socket::{
     GenericMessage, GenericNetlink, NetlinkAccessControl, NetlinkContextImpl,
     NetlinkProtocolRegistry, NetlinkToClientSender, SocketAddress, SocketTokensStore,
@@ -38,6 +37,7 @@ use fidl_fuchsia_memory_attribution as fattribution;
 use fidl_fuchsia_net_power as fnet_power;
 use fidl_fuchsia_net_resources as fnet_resources;
 use fidl_fuchsia_time_external::AdjustSynchronousProxy;
+use fs_args::MountParams;
 use fuchsia_async as fasync;
 use fuchsia_inspect::ArrayProperty;
 use fuchsia_rcu::RcuReadScope;

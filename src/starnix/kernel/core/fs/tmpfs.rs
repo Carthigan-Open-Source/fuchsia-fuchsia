@@ -9,7 +9,7 @@ use crate::vfs::pipe::Pipe;
 use crate::vfs::{
     CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode,
     FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, MemoryRegularNode, MemoryXattrStorage,
-    RenameContext, SymlinkNode, XattrStorage as _, fs_args, fs_node_impl_not_dir,
+    RenameContext, SymlinkNode, XattrStorage as _, fs_node_impl_not_dir,
     fs_node_impl_xattr_delegate,
 };
 use starnix_logging::{log_warn, track_stub};
@@ -503,8 +503,8 @@ mod test {
     use crate::mm::{MlockShadowProcess, ProtectionFlags};
     use crate::testing::spawn_kernel_and_run;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
-    use crate::vfs::fs_args::MountParams;
     use crate::vfs::{DirectoryMode, FdNumber, LookupContext, Namespace, UnlinkKind};
+    use fs_args::MountParams;
     use starnix_uapi::errno;
     use starnix_uapi::mount_flags::FileSystemFlags;
     use starnix_uapi::vfs::ResolveFlags;

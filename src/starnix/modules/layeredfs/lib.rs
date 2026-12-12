@@ -4,8 +4,8 @@
 
 #![recursion_limit = "512"]
 
+use fs_args::MountParams;
 use starnix_core::task::{CurrentTask, Kernel};
-use starnix_core::vfs::fs_args::MountParams;
 use starnix_core::vfs::{
     CacheMode, DirEntry, DirectoryEntryType, DirentSink, FileHandle, FileObject, FileOps,
     FileSystem, FileSystemHandle, FileSystemOps, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps,

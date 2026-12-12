@@ -26,13 +26,13 @@ use erofs::{
 use fidl_fuchsia_erofs::{ErofsMarker, ErofsServeRequest};
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_storage_mapping::{FileMapperMarker, FileSessionMarker};
+use fs_args::MountParams;
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_runtime::UtcInstant;
 use starnix_core::fs::fuchsia::RemoteFs;
 use starnix_core::mm::ProtectionFlags;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::task::CurrentTask;
-use starnix_core::vfs::fs_args::MountParams;
 use starnix_core::vfs::{
     CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType, DirentSink, FileObject,
     FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode, FsNodeFlags,

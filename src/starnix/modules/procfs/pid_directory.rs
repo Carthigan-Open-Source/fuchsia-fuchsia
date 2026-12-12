@@ -2373,6 +2373,7 @@ mod tests {
         spawn_kernel_with_procfs, spawn_kernel_with_procfs_and_options,
     };
     use assert_matches::assert_matches;
+    use fs_args::MountParams;
     use starnix_core::device::terminal::{TerminalSide, TtyState};
     use starnix_core::mm::{DesiredAddress, DumpPolicy, MappingOptions, ProtectionFlags};
     use starnix_core::signals::syscalls::{RUsagePtr, sys_wait4};
@@ -2383,7 +2384,6 @@ mod tests {
         spawn_kernel_with_features_and_run,
     };
     use starnix_core::vfs::aio::AioContext;
-    use starnix_core::vfs::fs_args::MountParams;
     use starnix_core::vfs::{
         AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecInputBuffer,
         VecOutputBuffer, new_memfd,

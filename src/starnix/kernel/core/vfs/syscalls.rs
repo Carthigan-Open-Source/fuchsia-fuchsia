@@ -13,7 +13,6 @@ use crate::time::{Timeline, TimerWakeup};
 use crate::vfs::aio::AioContext;
 use crate::vfs::buffers::{UserBuffersInputBuffer, UserBuffersOutputBuffer};
 use crate::vfs::eventfd::{EventFdType, new_eventfd};
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::pidfd::new_pidfd;
 use crate::vfs::pipe::{PipeFileObject, new_pipe};
 use crate::vfs::timer::TimerFile;
@@ -24,6 +23,7 @@ use crate::vfs::{
     SeekTarget, StatxFlags, SymlinkMode, SymlinkTarget, TargetFdNumber, TimeUpdateType, UnlinkKind,
     ValueOrSize, WhatToMount, XattrOp, checked_add_offset_and_length, new_memfd, splice,
 };
+use fs_args::MountParams;
 use fuchsia_rcu::RcuReadScope;
 use starnix_logging::{log_trace, track_stub};
 use starnix_sync::{EventHandlerReadyQueueLock, LockDepMutex};

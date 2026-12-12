@@ -13,6 +13,7 @@ use fidl_fuchsia_component_runner::{
 };
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_process as fprocess;
+use fs_args::MountParams;
 use fuchsia_async as fasync;
 use fuchsia_runtime::{HandleInfo, HandleType};
 use futures::channel::oneshot;
@@ -24,7 +25,6 @@ use serde::de::Error as _;
 use starnix_core::execution::{create_init_child_process, execute_task_with_prerun_result};
 use starnix_core::fs::fuchsia::{RemoteFs, SyslogFile, create_file_from_handle};
 use starnix_core::task::{CurrentTask, ExitStatus, Task};
-use starnix_core::vfs::fs_args::MountParams;
 use starnix_core::vfs::{
     FdNumber, FdTable, FileSystemOptions, FsString, LookupContext, NamespaceNode, WhatToMount,
 };

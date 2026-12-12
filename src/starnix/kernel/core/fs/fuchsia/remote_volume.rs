@@ -7,7 +7,6 @@ use crate::fs::fuchsia::RemoteFs;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, Kernel};
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::{
     CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr, RenameContext,
 };
@@ -18,6 +17,7 @@ use fidl_fuchsia_fshost::{
 use fidl_fuchsia_fxfs::{CryptMarker, DebugMarker, RemoteVolumeMarker};
 use fidl_fuchsia_hardware_inlineencryption::DeviceMarker as InlineEncryptionDeviceMarker;
 use fidl_fuchsia_io as fio;
+use fs_args::MountParams;
 use starnix_crypt::CryptService;
 use starnix_logging::{Level, log, log_error, track_stub};
 use starnix_sync::{FuchsiaRemoteVolumeLock, LockDepMutex};

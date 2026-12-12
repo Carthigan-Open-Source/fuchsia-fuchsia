@@ -45,6 +45,7 @@ rustc_library("overlayfs") {
   deps = [
     "//src/lib/fuchsia-rcu",
     "//src/starnix/kernel/core",
+    "//src/starnix/lib/fs_args",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_sync",
     "//src/starnix/lib/starnix_uapi",
@@ -60,6 +61,7 @@ rustc_test("starnix_modules_overlayfs_lib_test") {
   deps = [
            "//src/lib/fuchsia-rcu",
            "//src/starnix/kernel/core",
+           "//src/starnix/lib/fs_args",
            "//src/starnix/lib/starnix_logging",
            "//src/starnix/lib/starnix_sync",
            "//src/starnix/lib/starnix_uapi",

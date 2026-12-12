@@ -27,8 +27,7 @@ use starnix_core::vfs::{
     FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, NamespaceNode,
     PeekBufferSegmentsCallback, RenameContext, RevalidateResult, SeekTarget, StatxFlags,
     SymlinkTarget, ValueOrSize, WeakFileHandle, XattrOp, default_eof_offset, default_fcntl,
-    default_seek, fileops_impl_nonseekable, fileops_impl_noop_sync, fs_args,
-    fs_node_impl_dir_readonly,
+    default_seek, fileops_impl_nonseekable, fileops_impl_noop_sync, fs_node_impl_dir_readonly,
 };
 use starnix_lifecycle::AtomicCounter;
 use starnix_logging::{log_error, log_trace, log_warn, track_stub};

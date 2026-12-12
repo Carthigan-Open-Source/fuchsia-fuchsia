@@ -4,6 +4,7 @@
 
 #![recursion_limit = "512"]
 
+use fs_args::MountParams;
 use fuchsia_rcu::{RcuArc, RcuReadScope};
 use once_cell::sync::OnceCell;
 use rand::RngExt as _;
@@ -11,7 +12,6 @@ use starnix_core::fs::tmpfs::TmpFs;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::security::{self, PermissionFlags};
 use starnix_core::task::{CurrentTask, Kernel};
-use starnix_core::vfs::fs_args::MountParams;
 use starnix_core::vfs::pipe::Pipe;
 use starnix_core::vfs::rw_queue::{RwQueueReadGuard, RwQueueWriteGuard};
 use starnix_core::vfs::{

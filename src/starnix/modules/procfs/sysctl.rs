@@ -17,7 +17,7 @@ use starnix_core::vfs::pseudo::simple_file::{
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
     FileObject, FileOps, FileSystemHandle, FsNodeHandle, FsNodeOps, FsString, InputBuffer,
-    OutputBuffer, SeekTarget, default_seek, fileops_impl_noop_sync, fs_args,
+    OutputBuffer, SeekTarget, default_seek, fileops_impl_noop_sync,
 };
 use starnix_logging::{bug_ref, track_stub};
 use starnix_uapi::auth::{CAP_LAST_CAP, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, Capabilities};

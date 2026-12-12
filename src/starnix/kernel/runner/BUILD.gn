@@ -60,6 +60,7 @@ rustc_library("starnix_kernel_runner") {
     "//src/starnix/lib/bootreason",
     "//src/starnix/lib/devicetree",
     "//src/starnix/lib/features:starnix_features",
+    "//src/starnix/lib/fs_args",
     "//src/starnix/lib/starnix_logging",
     "//src/starnix/lib/starnix_sync",
     "//src/starnix/lib/starnix_task_command",

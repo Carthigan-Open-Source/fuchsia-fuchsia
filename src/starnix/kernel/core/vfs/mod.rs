@@ -28,7 +28,6 @@ pub mod aio;
 pub mod buffers;
 pub mod eventfd;
 pub mod file_server;
-pub mod fs_args;
 pub mod fs_node_cache;
 pub mod fs_registry;
 pub mod fsverity;

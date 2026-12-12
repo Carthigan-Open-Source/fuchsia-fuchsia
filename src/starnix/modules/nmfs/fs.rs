@@ -7,11 +7,11 @@
 //! Each file within `/sys/fs/fuchsia_network_monitor_fs` represents a network and its properties.
 
 use crate::NetworkManager;
+use fs_args::parse;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use starnix_core::security::check_task_capable;
 use starnix_core::task::{CurrentTask, Kernel};
-use starnix_core::vfs::fs_args::parse;
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps};
 use starnix_core::vfs::{
     CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsNode,
@@ -562,9 +562,9 @@ tolerant_repr_serde_impl!(capability_list, crate::NetworkCapability);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs_args::MountParams;
     use net_declare::{std_ip_v4, std_ip_v6};
     use starnix_core::testing::spawn_kernel_and_run;
-    use starnix_core::vfs::fs_args::MountParams;
     use test_case::test_case;
 
     #[::fuchsia::test]

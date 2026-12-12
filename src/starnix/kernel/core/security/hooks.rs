@@ -46,7 +46,6 @@ use crate::security::selinux_hooks::current_task_state;
 use crate::task::container_namespace::NamespaceNodePurpose;
 use crate::task::loader::ResolvedProgram;
 use crate::task::{CurrentTask, Kernel, Task};
-use crate::vfs::fs_args::MountParams;
 use crate::vfs::socket::{
     Socket, SocketAddress, SocketDomain, SocketFile, SocketPeer, SocketProtocol,
     SocketShutdownFlags, SocketType,
@@ -56,6 +55,7 @@ use crate::vfs::{
     FileSystemOps, FsNode, FsNodeAttrFlags, FsStr, FsString, Mount, NamespaceNode, ValueOrSize,
     XattrOp,
 };
+use fs_args::MountParams;
 use linux_uapi::{
     perf_type_id, perf_type_id_PERF_TYPE_BREAKPOINT, perf_type_id_PERF_TYPE_HARDWARE,
     perf_type_id_PERF_TYPE_HW_CACHE, perf_type_id_PERF_TYPE_RAW, perf_type_id_PERF_TYPE_SOFTWARE,

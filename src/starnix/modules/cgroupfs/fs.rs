@@ -303,9 +303,9 @@ impl DirectoryNodes {
 #[cfg(test)]
 mod test {
     use super::*;
+    use fs_args::MountParams;
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::FsNodeOps;
-    use starnix_core::vfs::fs_args::MountParams;
     use starnix_core::vfs::fs_registry::FsRegistry;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::fs_type::FileSystemTypeFlags;

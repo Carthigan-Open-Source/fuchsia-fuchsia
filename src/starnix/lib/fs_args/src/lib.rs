@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::vfs::{FsStr, FsString};
 use flyweights::FlyByteStr;
+use starnix_types::string::{FsStr, FsString};
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::mount_flags::MountFlags;
@@ -139,7 +139,6 @@ pub fn parse_with<F, E: std::fmt::Debug>(
 }
 
 mod parse_mount_options {
-    use crate::vfs::FsStr;
     use flyweights::FlyByteStr;
     use nom::branch::alt;
     use nom::bytes::complete::{is_not, tag};
@@ -147,6 +146,7 @@ mod parse_mount_options {
     use nom::multi::separated_list0;
     use nom::sequence::{delimited, separated_pair, terminated};
     use nom::{IResult, Parser};
+    use starnix_types::string::FsStr;
     use starnix_uapi::errors::{Errno, errno, error};
     use std::collections::HashMap;
 
@@ -201,9 +201,9 @@ mod parse_mount_options {
 #[cfg(test)]
 mod tests {
     use super::{MountParams, parse};
-    use crate::vfs::FsStr;
     use flyweights::FlyByteStr;
     use maplit::hashmap;
+    use starnix_types::string::FsStr;
     use starnix_uapi::mount_flags::MountFlags;
     use std::collections::HashSet;
 

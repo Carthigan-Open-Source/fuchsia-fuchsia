@@ -29,6 +29,7 @@ rustc_library(
     deps = [
         "//src/lib/fuchsia-rcu",
         "//src/starnix/kernel/core",
+        "//src/starnix/lib/fs_args",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_uapi",
