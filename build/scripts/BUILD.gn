@@ -40,6 +40,18 @@ if (is_host) {
   }
 }
 if (is_host) {
+  python_library("luci") {
+    sources = [ "luci.py" ]
+    visibility = [
+      ":*",
+      "//build/auth:*",
+      "//build/bazel/scripts:*",
+      "//build/resultstore:*",
+    ]
+    enable_mypy = true
+  }
+}
+if (is_host) {
   python_library("python_subprocess") {
     sources = [ "python_subprocess.py" ]
     visibility = [

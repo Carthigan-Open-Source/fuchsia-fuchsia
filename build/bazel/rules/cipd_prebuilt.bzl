@@ -37,6 +37,7 @@ def _cipd_prebuilt_file_impl(ctx):
     ctx.actions.run(
         executable = ctx.file._python_bin,
         arguments = [
+            "-S",
             ctx.file._fetch_script.path,
             "--jiri-bin=%s" % ctx.file._jiri_bin.path,
             "--path=%s" % ctx.attr.path,
@@ -45,7 +46,7 @@ def _cipd_prebuilt_file_impl(ctx):
         inputs = [
             ctx.file._fetch_script,
             ctx.file._jiri_snapshot,
-        ],
+        ] + ctx.files._python_modules,
         tools = [ctx.file._jiri_bin],
         outputs = [out],
         mnemonic = "CipdPrebuiltFetch",
@@ -69,6 +70,7 @@ def _cipd_prebuilt_directory_impl(ctx):
     ctx.actions.run(
         executable = ctx.file._python_bin,
         arguments = [
+            "-S",
             ctx.file._fetch_script.path,
             "--jiri-bin=%s" % ctx.file._jiri_bin.path,
             "--path=%s" % ctx.attr.path,
@@ -77,7 +79,7 @@ def _cipd_prebuilt_directory_impl(ctx):
         inputs = [
             ctx.file._fetch_script,
             ctx.file._jiri_snapshot,
-        ],
+        ] + ctx.files._python_modules,
         tools = [ctx.file._jiri_bin],
         outputs = [out],
         mnemonic = "CipdPrebuiltFetch",
@@ -125,6 +127,13 @@ cipd_prebuilt_file = rule(
             default = "//build/bazel/scripts:fetch_cipd_prebuilt.py",
             allow_single_file = True,
         ),
+        # Listed alongside `_fetch_script` because `py_binary`/`py_library`
+        # targets cannot be analyzed under Bazel's no-config `license()` mode.
+        "_python_modules": attr.label_list(
+            doc = "Additional Python source modules imported by the fetch script.",
+            default = ["//build/scripts:luci.py"],
+            allow_files = True,
+        ),
         "_python_bin": attr.label(
             doc = "The vendored Python interpreter used to run the fetch script.",
             default = "//:prebuilt/third_party/python3/%s/bin/python3" % build_config.host_tag,
@@ -159,6 +168,13 @@ cipd_prebuilt_directory = rule(
             doc = "Internal script used to fetch and materialize the CIPD prebuilt.",
             default = "//build/bazel/scripts:fetch_cipd_prebuilt.py",
             allow_single_file = True,
+        ),
+        # Listed alongside `_fetch_script` because `py_binary`/`py_library`
+        # targets cannot be analyzed under Bazel's no-config `license()` mode.
+        "_python_modules": attr.label_list(
+            doc = "Additional Python source modules imported by the fetch script.",
+            default = ["//build/scripts:luci.py"],
+            allow_files = True,
         ),
         "_python_bin": attr.label(
             doc = "The vendored Python interpreter used to run the fetch script.",

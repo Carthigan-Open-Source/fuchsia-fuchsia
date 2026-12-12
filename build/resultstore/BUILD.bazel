@@ -26,6 +26,7 @@ py_library(
     srcs = ["related_invocations.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/bazel/scripts:__pkg__"],
+    deps = ["//build/scripts:luci"],
 )
 
 # Bazel-only: no GN consumers.

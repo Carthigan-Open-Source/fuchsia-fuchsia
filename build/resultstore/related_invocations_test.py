@@ -78,8 +78,8 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
 
     def test_resolve_top_level_infra_build(self) -> None:
         env = {
-            rel.ENV_BUILDBUCKET_ID: "fake-bbid-999",
-            rel._ENV_BUILDBUCKET_BUILDER: "fake-builder-name",
+            "BUILDBUCKET_ID": "fake-bbid-999",
+            "BUILDBUCKET_BUILDER": "fake-builder-name",
             rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
         }
         linkage = rel.resolve(env, invocation_id="fake-invocation-id-3")
@@ -100,8 +100,8 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
         """Verifies that when both BUILDBUCKET_ID and FX_BUILD_UUID are present, BUILDBUCKET_ID is parent_id."""
         env = {
             rel.ENV_FX_BUILD_UUID: "fake-uuid-1",
-            rel.ENV_BUILDBUCKET_ID: "fake-bbid-999",
-            rel._ENV_BUILDBUCKET_BUILDER: "fake-builder-name",
+            "BUILDBUCKET_ID": "fake-bbid-999",
+            "BUILDBUCKET_BUILDER": "fake-builder-name",
             rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
         }
         linkage = rel.resolve(env, invocation_id="fake-inv-1")
@@ -122,7 +122,7 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
 
     def test_resolve_led_infra_build(self) -> None:
         env = {
-            rel.ENV_BUILDBUCKET_ID: "user/led/12345/+/build.proto",
+            "BUILDBUCKET_ID": "user/led/12345/+/build.proto",
             rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
         }
         linkage = rel.resolve(env, invocation_id="fake-invocation-id-4")
@@ -133,7 +133,7 @@ class ResolveRelatedInvocationsTest(unittest.TestCase):
 
         # Also test LED ID without the suffix:
         env_no_suffix = {
-            rel.ENV_BUILDBUCKET_ID: "user/led/12345",
+            "BUILDBUCKET_ID": "user/led/12345",
             rel.ENV_RESULTS_URL: _FAKE_RESULTS_URL,
         }
         linkage_no_suffix = rel.resolve(

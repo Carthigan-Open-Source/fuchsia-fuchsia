@@ -95,7 +95,7 @@ class MetadataBazelrcTest(unittest.TestCase):
     def test_bbid_top_build(self) -> None:
         bbid = "fake-bbid-9988"
         env = {
-            rel_inv.ENV_BUILDBUCKET_ID: bbid,
+            "BUILDBUCKET_ID": bbid,
             rel_inv.ENV_RESULTS_URL: _TEST_RESULTS_URL,
         }
         config = gen.generate_invocation(env)
@@ -110,7 +110,7 @@ class MetadataBazelrcTest(unittest.TestCase):
         bbid = "fake-bbid-8877"
         parent_id = "fake-parent-id"
         parent_env = {
-            rel_inv.ENV_BUILDBUCKET_ID: bbid,
+            "BUILDBUCKET_ID": bbid,
             rel_inv.ENV_RESULTS_URL: _TEST_RESULTS_URL,
         }
         parent_linkage = rel_inv.resolve(parent_env, invocation_id=parent_id)

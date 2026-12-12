@@ -47,6 +47,7 @@ BT_FILE_DEPS=(
     "build/resultstore/rs_profile.py"
     "build/scripts/build_timeout.py"
     "build/scripts/lock_utils.py"
+    "build/scripts/luci.py"
     "build/scripts/properties.py"
     "build/scripts/pstree.py"
     "build/scripts/python_forkserver/setting.py"

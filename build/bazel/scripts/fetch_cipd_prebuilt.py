@@ -17,9 +17,14 @@ import tempfile
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
-_SCRIPT_DIR = Path(__file__).resolve().parent
-_DEFAULT_FUCHSIA_DIR = _SCRIPT_DIR.parent.parent.parent
+# Add the checkout/execroot root to sys.path because Bazel invokes Python
+# directly without the project-standard PYTHONPATH that includes FUCHSIA_DIR.
+_IMPORT_ROOT = Path(os.path.abspath(__file__)).parent.parent.parent.parent
+_DEFAULT_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent.parent
+if str(_IMPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_IMPORT_ROOT))
 
+from build.scripts import luci  # noqa: E402
 
 _TERMINATE_GRACE_SECONDS = 5.0
 
@@ -43,15 +48,9 @@ def _build_jiri_env(env: Mapping[str, str]) -> dict[str, str]:
         if pw_dir:
             jiri_env["HOME"] = pw_dir
 
-    if "LUCI_AUTH_CREDENTIAL_HELPER" not in jiri_env and not jiri_env.get(
-        "LUCI_CONTEXT"
-    ):
-        sso_cred_helper = shutil.which(
-            "sso-cred-helper",
-            path=jiri_env.get("PATH") or os.defpath,
-        )
-        if sso_cred_helper:
-            jiri_env["LUCI_AUTH_CREDENTIAL_HELPER"] = sso_cred_helper
+    sso_cred_helper = luci.detect_credential_helper(jiri_env)
+    if sso_cred_helper:
+        jiri_env[luci.ENV_LUCI_AUTH_CREDENTIAL_HELPER] = sso_cred_helper
 
     return jiri_env
 

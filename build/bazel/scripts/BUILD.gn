@@ -284,6 +284,7 @@ if (is_host) {
 if (is_host) {
   python_library("fetch_cipd_prebuilt") {
     sources = [ "fetch_cipd_prebuilt.py" ]
+    deps = [ "//build/scripts:luci" ]
     enable_mypy = false
   }
 }

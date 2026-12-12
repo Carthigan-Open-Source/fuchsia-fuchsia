@@ -46,6 +46,7 @@ if (is_host) {
       ":*",
       "//build/bazel/scripts:*",
     ]
+    deps = [ "//build/scripts:luci" ]
     enable_mypy = true
   }
 }

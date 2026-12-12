@@ -8,6 +8,11 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["luci.py"],
+    visibility = ["//build/bazel/rules:__pkg__"],
+)
+
 # @bazel2gn:raw_attribute:enable_mypy = true
 py_library(
     name = "lock_utils",
@@ -18,6 +23,18 @@ py_library(
         "//tools/devshell:__subpackages__",
     ],
     deps = ["//build/profile:procfs"],
+)
+
+# @bazel2gn:raw_attribute:enable_mypy = true
+py_library(
+    name = "luci",
+    srcs = ["luci.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = [
+        "//build/auth:__pkg__",
+        "//build/bazel/scripts:__pkg__",
+        "//build/resultstore:__pkg__",
+    ],
 )
 
 # @bazel2gn:raw_attribute:enable_mypy = true
@@ -140,6 +157,7 @@ py_library(
     deps = [
         ":build_timeout",
         ":lock_utils",
+        ":luci",
         ":properties",
         ":pstree",
         ":python_subprocess",
@@ -166,6 +184,13 @@ host_py_test(
         ":lock_utils",
         "//build/profile:procfs_test_utils",
     ],
+)
+
+host_py_test(
+    name = "luci_test",
+    srcs = ["luci_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":luci"],
 )
 
 host_py_test(
