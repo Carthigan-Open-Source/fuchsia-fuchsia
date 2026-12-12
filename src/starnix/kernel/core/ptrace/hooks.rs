@@ -208,15 +208,14 @@ impl<'a> CurrentTaskPtrace<'a> {
         let thread_group = self.current_task.thread_group();
         // This checks to see if the target is a zombie ptracee.
         let waitable_entry =
-            thread_group.write().zombie_ptracees.get_waitable_entry(selector, options);
-        match waitable_entry {
-            None => (),
-            Some((zombie, None)) => return Some(zombie.to_wait_result()),
-            Some((zombie, Some((tg, z)))) => {
-                if let Some(tg) = tg.upgrade() {
+            thread_group.write().zombie_ptracees.get_waitable_entry(pids, selector, options);
+        if let Some((wait_result, notification)) = waitable_entry {
+            if let Some(notification) = notification {
+                if let Some(tg) = notification.recipient.upgrade() {
                     if !Arc::ptr_eq(&tg, thread_group) {
-                        tg.do_zombie_notifications(z, pids);
+                        tg.do_zombie_notifications(notification.zombie, pids);
                     } else {
+                        let z = notification.zombie;
                         {
                             let mut state = tg.write();
                             state.children.remove(&z.task.pid);
@@ -226,12 +225,12 @@ impl<'a> CurrentTaskPtrace<'a> {
                         }
 
                         z.release(pids);
-                    };
+                    }
                 } else {
-                    z.release(pids);
+                    notification.discard(pids);
                 }
-                return Some(zombie.to_wait_result());
             }
+            return Some(wait_result);
         }
 
         let mut tasks = vec![];
