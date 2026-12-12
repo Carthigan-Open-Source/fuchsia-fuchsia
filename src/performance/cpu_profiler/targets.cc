@@ -252,6 +252,15 @@ zx::result<profiler::ProcessTarget> profiler::MakeProcessTarget(zx::process proc
     return process_target.take_error();
   }
 
+  // Read ZX_PROP_PROCESS_DEBUG_ADDR before scanning: if ld.so.1 has already set it, the scan sees
+  // every module that ld.so.1 mapped during startup.
+  zx::result<bool> has_debug_addr = HasProcessDebugAddr(process_target->handle);
+  if (has_debug_addr.is_error()) {
+    FX_PLOGS(DEBUG, has_debug_addr.status_value())
+        << "Failed to read ZX_PROP_PROCESS_DEBUG_ADDR for process: " << process_target->pid;
+  } else {
+    process_target->debug_addr_set = *has_debug_addr;
+  }
   zx::result<std::map<std::vector<std::byte>, profiler::Module>> modules =
       GetProcessModules(*zx::unowned_process{process_target->handle}, searcher);
   if (modules.is_error()) {

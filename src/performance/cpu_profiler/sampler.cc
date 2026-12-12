@@ -14,6 +14,7 @@
 #include <lib/zx/thread.h>
 #include <lib/zx/time.h>
 #include <zircon/errors.h>
+#include <zircon/rights.h>
 #include <zircon/status.h>
 #include <zircon/types.h>
 
@@ -102,6 +103,19 @@ std::pair<zx::ticks, std::vector<uint64_t>> SampleThread(const zx::unowned_proce
 
   zx::ticks duration = zx::ticks::now() - before;
   return {duration, pcs};
+}
+
+// Reads ZX_PROP_PROCESS_DEBUG_ADDR before scanning the modules of `process`: if ld.so.1 has already
+// set it, the scan sees every module that ld.so.1 mapped during startup.
+std::pair<zx::result<bool>, zx::result<std::map<std::vector<std::byte>, profiler::Module>>>
+ReadDebugAddrAndModules(const zx::process& process, zx_koid_t pid, elf_search::Searcher& searcher) {
+  zx::result<bool> has_debug_addr = profiler::HasProcessDebugAddr(process);
+  zx::result<std::map<std::vector<std::byte>, profiler::Module>> modules =
+      profiler::GetProcessModules(process, searcher);
+  if (modules.is_error()) {
+    FX_PLOGS(ERROR, modules.status_value()) << "Failed to get modules for process: " << pid;
+  }
+  return {has_debug_addr, std::move(modules)};
 }
 }  // namespace
 
@@ -203,17 +217,13 @@ void profiler::Sampler::WatchTarget(const JobTarget& target) {
 
 void profiler::Sampler::WatchProcess(std::span<const zx_koid_t> job_path, const ProcessTarget& p) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  std::vector<zx_koid_t> saved_path{job_path.begin(), job_path.end()};
-
-  if (!p.modules.empty()) {
-    contexts_.try_emplace(p.pid, p.modules);
-  } else {
-    ScheduleCacheModules(saved_path, p.pid);
-  }
+  ScheduleCacheModules(job_path, p.pid);
 
   if (!p.full_process || process_watchers_.contains(p.pid)) {
     return;
   }
+
+  std::vector<zx_koid_t> saved_path{job_path.begin(), job_path.end()};
 
   auto process_watcher = std::make_unique<ProcessWatcher>(
       p.handle.borrow(),
@@ -382,12 +392,17 @@ void profiler::Sampler::GetContexts(
   }
 }
 
+void profiler::Sampler::MergeModules(zx_koid_t pid, ModuleMap modules) {
+  if (modules.empty()) {
+    return;
+  }
+  contexts_[pid].merge(std::move(modules));
+}
+
 void profiler::Sampler::FinishGetContexts(ModuleScanResults modules) {
   for (auto& [pid, process_modules] : modules) {
     if (process_modules.is_ok()) {
-      for (auto& [build_id, mod] : *process_modules) {
-        contexts_[pid].try_emplace(build_id, std::move(mod));
-      }
+      MergeModules(pid, std::move(*process_modules));
     }
   }
   if (get_contexts_callback_) {
@@ -400,9 +415,7 @@ void profiler::Sampler::AddThread(std::vector<zx_koid_t> job_path, zx_koid_t pid
                                   zx::thread t) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
   // Before we start sampling the thread, make sure we've recorded information about its process
-  if (!contexts_.contains(pid)) {
-    ScheduleCacheModules(job_path, pid);
-  }
+  ScheduleCacheModules(job_path, pid);
   std::string thread_name = profiler::GetThreadName(t);
   zx::result res = targets_.AddThread(
       job_path, pid,
@@ -421,33 +434,50 @@ void profiler::Sampler::RemoveThread(std::vector<zx_koid_t> job_path, zx_koid_t 
   }
 }
 
-void profiler::Sampler::CacheModules(const ProcessTarget& p) {
-  TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  if (contexts_.contains(p.pid)) {
+void profiler::Sampler::OnModulesCached(zx_koid_t pid, zx::result<ModuleMap> modules,
+                                        zx::result<bool> has_debug_addr) {
+  auto it = module_cache_states_.find(pid);
+  if (it == module_cache_states_.end() || it->second != ModuleCacheState::kScanning) {
     return;
   }
-  if (!p.modules.empty()) {
-    contexts_.try_emplace(p.pid, p.modules);
-    return;
-  }
-  zx::result modules = profiler::GetProcessModules(p.handle, searcher_);
   if (modules.is_error()) {
-    // Eat the error and log -- We _probably_ shouldn't see this in normal operation, but there
-    // may be some cases where we race with an exiting processes and it's not a huge deal if we're
-    // not able to get the modules.
-    FX_PLOGS(ERROR, modules.status_value()) << "Failed to get modules for process: " << p.pid;
+    // Process may have exited before or during the scan. Preserve any modules already cached.
+    it->second = ModuleCacheState::kIncomplete;
     return;
   }
-  if (!modules->empty()) {
-    contexts_[p.pid] = std::move(*modules);
-  }
-}
 
-void profiler::Sampler::OnModulesCached(zx_koid_t pid, zx::result<ModuleMap> modules) {
-  pending_module_caches_.erase(pid);
-  if (!contexts_.contains(pid) && modules.is_ok() && !modules->empty()) {
-    contexts_[pid] = std::move(*modules);
+  const bool got_modules = !modules->empty();
+  if (got_modules) {
+    MergeModules(pid, std::move(*modules));
   }
+
+  if (has_debug_addr.is_error()) {
+    FX_PLOGS(DEBUG, has_debug_addr.status_value())
+        << "Failed to read ZX_PROP_PROCESS_DEBUG_ADDR for process: " << pid;
+    it->second = ModuleCacheState::kIncomplete;
+    return;
+  }
+
+  if (*has_debug_addr) {
+    if (got_modules) {
+      // For a process started by ld.so.1, this scan saw every module mapped during startup. Modules
+      // mapped after this scan are only found by GetContexts(), so they are lost if the process
+      // exits first. That applies to dlopen(), and to a process created with
+      // zx_process_create_shared() (as Starnix does): it inherits a non-zero address, which says
+      // nothing about its own modules.
+      it->second = ModuleCacheState::kComplete;
+    } else {
+      // ZX_PROP_PROCESS_DEBUG_ADDR is already non-zero, yet no modules were readable (for example,
+      // a handle without ZX_RIGHT_READ or an empty address space). Leave unscanned so a later
+      // thread event can retry.
+      module_cache_states_.erase(it);
+    }
+    return;
+  }
+
+  // ZX_PROP_PROCESS_DEBUG_ADDR was still 0 when the scan began, so ld.so.1 may not have mapped the
+  // executable and its shared libraries yet. Keep the modules found so far; scanning ends here.
+  it->second = ModuleCacheState::kIncomplete;
 }
 
 void profiler::Sampler::RunUntilModuleCachesDoneForTesting(async::Loop& loop) {
@@ -470,51 +500,59 @@ void profiler::Sampler::RunUntilModuleCachesDoneForTesting(async::Loop& loop) {
   }
 }
 
-void profiler::Sampler::ScheduleCacheModules(std::vector<zx_koid_t> job_path, zx_koid_t pid) {
-  if (contexts_.contains(pid) || !pending_module_caches_.insert(pid).second) {
+void profiler::Sampler::ScheduleCacheModules(std::span<const zx_koid_t> job_path, zx_koid_t pid) {
+  if (module_cache_states_.contains(pid)) {
     return;
   }
+  module_cache_states_[pid] = ModuleCacheState::kScanning;
+
   zx::result<ProcessTarget*> target = targets_.GetProcess(job_path, pid);
   if (target.is_error()) {
     // The process may have exited before we got to it.
     FX_PLOGS(DEBUG, target.status_value()) << "Failed to search up process: " << pid;
-    pending_module_caches_.erase(pid);
+    module_cache_states_.erase(pid);
     return;
   }
   if (!(*target)->modules.empty()) {
-    contexts_.try_emplace(pid, (*target)->modules);
-    pending_module_caches_.erase(pid);
-    return;
+    MergeModules(pid, (*target)->modules);
+    if ((*target)->debug_addr_set) {
+      module_cache_states_[pid] = ModuleCacheState::kComplete;
+      return;
+    }
   }
   zx::process process_dup;
   if (zx_status_t status = (*target)->handle.duplicate(ZX_RIGHT_SAME_RIGHTS, &process_dup);
       status != ZX_OK) {
     FX_PLOGS(DEBUG, status) << "Failed to duplicate process handle: " << pid;
-    pending_module_caches_.erase(pid);
+    module_cache_states_[pid] = ModuleCacheState::kIncomplete;
     return;
   }
   if (!module_cache_thread_started_) {
-    pending_module_caches_.erase(pid);
-    CacheModules(**target);
+    auto [has_debug_addr, modules] = ReadDebugAddrAndModules(process_dup, pid, searcher_);
+    OnModulesCached(pid, std::move(modules), has_debug_addr);
     return;
   }
   zx_status_t status = async::PostTask(
       module_cache_loop_.dispatcher(),
       [this, weak = GetWeakPtr(), pid, process = std::move(process_dup)]() mutable {
         TRACE_DURATION("cpu_profiler", "Sampler::ScheduleCacheModules/GetProcessModules");
-        zx::result modules = profiler::GetProcessModules(process, module_cache_searcher_);
-        if (modules.is_error()) {
-          FX_PLOGS(ERROR, modules.status_value()) << "Failed to get modules for process: " << pid;
+        auto [has_debug_addr, modules] =
+            ReadDebugAddrAndModules(process, pid, module_cache_searcher_);
+        zx_status_t post_status = async::PostTask(
+            dispatcher_,
+            [weak = std::move(weak), pid, modules = std::move(modules), has_debug_addr]() mutable {
+              if (weak) {
+                weak->OnModulesCached(pid, std::move(modules), has_debug_addr);
+              }
+            });
+        if (post_status != ZX_OK) {
+          FX_PLOGS(WARNING, post_status)
+              << "Failed to post module cache result for process: " << pid;
         }
-        async::PostTask(dispatcher_,
-                        [weak = std::move(weak), pid, modules = std::move(modules)]() mutable {
-                          if (weak) {
-                            weak->OnModulesCached(pid, std::move(modules));
-                          }
-                        });
       });
   if (status != ZX_OK) {
-    pending_module_caches_.erase(pid);
+    FX_PLOGS(WARNING, status) << "Failed to post module scan for process: " << pid;
+    module_cache_states_[pid] = ModuleCacheState::kIncomplete;
   }
 }
 

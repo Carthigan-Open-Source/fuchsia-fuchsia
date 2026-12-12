@@ -100,6 +100,17 @@ class Sampler : public fxl::RefCountedThreadSafe<Sampler> {
   virtual ~Sampler();
 
  protected:
+  enum class ModuleCacheState {
+    // A module scan is currently queued or running for this process.
+    kScanning,
+    // Non-empty modules were cached after ZX_PROP_PROCESS_DEBUG_ADDR became non-zero.
+    kComplete,
+    // Scanning ended before a scan succeeded with ZX_PROP_PROCESS_DEBUG_ADDR non-zero (the process
+    // exited, could not be read, or still had the property unset). The modules cached so far are
+    // kept and may be incomplete. Nothing further is scheduled for this process.
+    kIncomplete,
+  };
+
   void WatchTargets();
   void WatchTarget(const JobTarget& target);
   virtual void WatchProcess(std::span<const zx_koid_t> job_path, const ProcessTarget& p);
@@ -109,12 +120,11 @@ class Sampler : public fxl::RefCountedThreadSafe<Sampler> {
   virtual void RemoveThread(std::vector<zx_koid_t> job_path, zx_koid_t pid, zx_koid_t tid);
 
   void CollectSamples(async_dispatcher_t* dispatcher, async::TaskBase* task, zx_status_t status);
-  void CacheModules(const ProcessTarget& p);
 
   // Cache the modules of process `pid` on a dedicated background worker loop so that reading a
   // process's modules (e.g. for Starnix processes with large address spaces) never blocks
   // `dispatcher_`, which services process/thread exception channels.
-  void ScheduleCacheModules(std::vector<zx_koid_t> job_path, zx_koid_t pid);
+  void ScheduleCacheModules(std::span<const zx_koid_t> job_path, zx_koid_t pid);
 
   // Runs `loop`, which must own `dispatcher_`, until every task already posted to the module cache
   // loop has run and the results it posted back to `dispatcher_` have been delivered.
@@ -148,8 +158,9 @@ class Sampler : public fxl::RefCountedThreadSafe<Sampler> {
   std::unordered_map<zx_koid_t, std::unique_ptr<ProcessWatcher>> process_watchers_;
   std::unordered_map<zx_koid_t, std::unique_ptr<JobWatcher>> job_watchers_;
   std::map<zx_koid_t, std::map<std::vector<std::byte>, profiler::Module>> contexts_;
-  // Processes with a ScheduleCacheModules task in flight.
-  std::unordered_set<zx_koid_t> pending_module_caches_;
+  // Per-process state for module caching.
+  // Absent entries have not been scanned yet (or are eligible to retry after an empty scan).
+  std::unordered_map<zx_koid_t, ModuleCacheState> module_cache_states_;
 
  private:
   using ModuleMap = std::map<std::vector<std::byte>, profiler::Module>;
@@ -159,8 +170,10 @@ class Sampler : public fxl::RefCountedThreadSafe<Sampler> {
       std::vector<std::pair<std::vector<zx_koid_t>, zx::unowned_job>> jobs,
       std::unordered_set<zx_koid_t> known_jobs);
 
-  // Runs on `dispatcher_` once a ScheduleCacheModules scan of process `pid` completes.
-  void OnModulesCached(zx_koid_t pid, zx::result<ModuleMap> modules);
+  void MergeModules(zx_koid_t pid, ModuleMap modules);
+  // Runs on `dispatcher_` once a module scan of process `pid` completes.
+  void OnModulesCached(zx_koid_t pid, zx::result<ModuleMap> modules,
+                       zx::result<bool> has_debug_addr);
   // Runs on `dispatcher_` once the module scans started by GetContexts complete.
   void FinishGetContexts(ModuleScanResults modules);
 

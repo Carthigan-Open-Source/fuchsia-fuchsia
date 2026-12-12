@@ -21,7 +21,9 @@
 
 #include <atomic>
 #include <barrier>
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <thread>
@@ -39,6 +41,12 @@
 
 namespace {
 
+constexpr zx_rights_t kUnreadableInspectRights =
+    ZX_RIGHT_DUPLICATE | ZX_RIGHT_INSPECT | ZX_RIGHT_GET_PROPERTY;
+// zx_process_read_memory requires both ZX_RIGHT_READ and ZX_RIGHT_WRITE; omit
+// ZX_RIGHT_GET_PROPERTY so HasProcessDebugAddr fails while elf_search succeeds.
+constexpr zx_rights_t kReadableWithoutGetPropertyRights =
+    ZX_RIGHT_DUPLICATE | ZX_RIGHT_INSPECT | ZX_RIGHT_READ | ZX_RIGHT_WRITE;
 constexpr zx_signals_t kReleaseThreadSignal = ZX_USER_SIGNAL_0;
 
 constexpr uint64_t kLongSamplePeriodNs = static_cast<uint64_t>(zx::sec(60).to_nsecs());
@@ -55,7 +63,7 @@ class TestSampler : public profiler::Sampler {
   using Sampler::AddProcessesStartedSinceConfigure;
   using Sampler::AddThread;
   using Sampler::AddThreadsStartedSinceConfigure;
-  using Sampler::CacheModules;
+  using Sampler::ModuleCacheState;
   using Sampler::RunUntilModuleCachesDoneForTesting;
   using Sampler::Sampler;
   using Sampler::ScheduleCacheModules;
@@ -63,7 +71,13 @@ class TestSampler : public profiler::Sampler {
   const auto& contexts() const { return contexts_; }
   const auto& job_watchers() const { return job_watchers_; }
   const auto& process_watchers() const { return process_watchers_; }
+  std::optional<ModuleCacheState> module_cache_state(zx_koid_t pid) const {
+    auto it = module_cache_states_.find(pid);
+    return it == module_cache_states_.end() ? std::nullopt : std::optional{it->second};
+  }
 };
+
+using ModuleCacheState = TestSampler::ModuleCacheState;
 
 class TestStackSampler : public profiler::StackSampler {
  public:
@@ -72,6 +86,26 @@ class TestStackSampler : public profiler::StackSampler {
   const auto& job_watchers() const { return job_watchers_; }
   const auto& process_watchers() const { return process_watchers_; }
 };
+
+// Builds a TestSampler targeting the current process with `full_process = false` so Start()
+// schedules module caching without watching or sampling the test process.
+zx::result<fxl::RefPtr<TestSampler>> MakeSelfSampler(
+    async::Loop& loop, zx_rights_t rights,
+    std::map<std::vector<std::byte>, profiler::Module> preloaded_modules = {}) {
+  zx::process self;
+  if (zx_status_t status = zx::process::self()->duplicate(rights, &self); status != ZX_OK) {
+    return zx::error(status);
+  }
+  profiler::ProcessTarget target{
+      std::move(self), GetKoid(*zx::process::self()), "self", {}, /*full_process=*/false};
+  target.modules = std::move(preloaded_modules);
+  profiler::TargetTree tree;
+  if (zx::result res = tree.AddProcess(std::move(target)); res.is_error()) {
+    return res.take_error();
+  }
+  return zx::ok(fxl::MakeRefCounted<TestSampler>(
+      loop.dispatcher(), std::move(tree), std::vector<fuchsia_cpu_profiler::SamplingConfig>{}));
+}
 
 // Jobs and processes started in a target job after the target tree was populated must be added to
 // it.
@@ -219,24 +253,25 @@ TEST(SamplerTest, StartPicksUpTasksStartedSinceConfigure) {
   late_thread.join();
 }
 
-// CacheModules must reuse modules collected at configuration time and must not insert an empty
-// module map into `contexts_` if a process's modules cannot be read yet, so a later thread start
-// can retry.
+// ScheduleCacheModules must reuse modules collected at configuration time and must not insert an
+// empty module map into `contexts_` if a process's modules cannot be read yet, so a later thread
+// start can retry.
 TEST(SamplerTest, CacheModulesReusesPreloadedAndRetriesWhenEmpty) {
   async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
 
-  // 1. A ProcessTarget with preloaded `modules` populates `contexts_` without reading the process.
+  // 1. A ProcessTarget with preloaded `modules` and `debug_addr_set == true` populates `contexts_`
+  // without reading the process.
   constexpr zx_koid_t kPreloadedPid = 12345;
   profiler::ProcessTarget preloaded{zx::process{ZX_HANDLE_INVALID}, kPreloadedPid, "preloaded", {}};
   preloaded.modules[{std::byte{0xAB}}] =
       profiler::Module{.module_name = "preloaded.so", .vaddr = 0};
+  preloaded.debug_addr_set = true;
 
-  // 2. A process handle with ZX_RIGHT_INSPECT but without ZX_RIGHT_READ makes GetProcessModules
-  // return zx::ok with an empty map (modeling a newly created process before ELF modules are
-  // mapped).
+  // 2. A process handle with ZX_RIGHT_DUPLICATE | ZX_RIGHT_INSPECT | ZX_RIGHT_GET_PROPERTY but
+  // without ZX_RIGHT_READ makes GetProcessModules return zx::ok with an empty map (modeling a
+  // newly created process before ELF modules are mapped).
   zx::process unreadable_self;
-  ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(ZX_RIGHT_INSPECT | ZX_RIGHT_GET_PROPERTY,
-                                                  &unreadable_self));
+  ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(kUnreadableInspectRights, &unreadable_self));
   const zx_koid_t self_pid = GetKoid(*zx::process::self());
   profiler::ProcessTarget empty_modules_target{std::move(unreadable_self), self_pid, "self", {}};
 
@@ -248,12 +283,10 @@ TEST(SamplerTest, CacheModulesReusesPreloadedAndRetriesWhenEmpty) {
       loop.dispatcher(), std::move(tree), std::vector<fuchsia_cpu_profiler::SamplingConfig>{});
 
   const std::vector<zx_koid_t> job_path;
-  zx::result<profiler::ProcessTarget*> preloaded_ptr =
-      sampler->targets().GetProcess(job_path, kPreloadedPid);
-  ASSERT_TRUE(preloaded_ptr.is_ok());
-  sampler->CacheModules(**preloaded_ptr);
+  sampler->ScheduleCacheModules(job_path, kPreloadedPid);
   ASSERT_TRUE(sampler->contexts().contains(kPreloadedPid));
   EXPECT_EQ(sampler->contexts().at(kPreloadedPid).size(), 1u);
+  EXPECT_EQ(sampler->module_cache_state(kPreloadedPid), TestSampler::ModuleCacheState::kComplete);
 
   // ScheduleCacheModules on the unreadable handle returns an empty map and must not insert into
   // `contexts_`.
@@ -555,6 +588,45 @@ TEST(SamplerTest, StackSamplerAddTargetAfterStartRefreshesMappingsAndStopDropsWa
   zx::result<> second_stop = sampler->Stop();
   ASSERT_TRUE(second_stop.is_error());
   EXPECT_EQ(second_stop.status_value(), ZX_ERR_NOT_FOUND);
+}
+
+// Verify preloaded modules captured with debug_addr_set == false are merged without mutating
+// ProcessTarget::modules and that Sampler rescans the live process and reaches kComplete.
+TEST(SamplerTest, CacheModulesRescansPreloadedWhenDebugAddrUnset) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  const zx_koid_t self_pid = GetKoid(*zx::process::self());
+  const std::vector<std::byte> kBootstrapBuildId{std::byte{0x01}};
+  zx::result sampler = MakeSelfSampler(
+      loop, ZX_RIGHT_SAME_RIGHTS,
+      {{kBootstrapBuildId, profiler::Module{.module_name = "ld.so.1", .vaddr = 0x1000}}});
+  ASSERT_TRUE(sampler.is_ok());
+
+  ASSERT_TRUE((*sampler)->Start(0).is_ok());
+  (*sampler)->RunUntilModuleCachesDoneForTesting(loop);
+
+  EXPECT_EQ((*sampler)->module_cache_state(self_pid), ModuleCacheState::kComplete);
+  ASSERT_TRUE((*sampler)->contexts().contains(self_pid));
+  EXPECT_TRUE((*sampler)->contexts().at(self_pid).contains(kBootstrapBuildId));
+  EXPECT_GT((*sampler)->contexts().at(self_pid).size(), size_t{1});
+  zx::result<profiler::ProcessTarget*> self_ptr = (*sampler)->targets().GetProcess({}, self_pid);
+  ASSERT_TRUE(self_ptr.is_ok());
+  EXPECT_TRUE((*self_ptr)->modules.contains(kBootstrapBuildId));
+}
+
+// Verify that when reading ZX_PROP_PROCESS_DEBUG_ADDR fails (missing ZX_RIGHT_GET_PROPERTY),
+// Sampler keeps the modules it read and enters kIncomplete immediately.
+TEST(SamplerTest, CacheModulesMarksIncompleteWhenHandleLacksGetProperty) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  const zx_koid_t self_pid = GetKoid(*zx::process::self());
+  zx::result sampler = MakeSelfSampler(loop, kReadableWithoutGetPropertyRights);
+  ASSERT_TRUE(sampler.is_ok());
+
+  ASSERT_TRUE((*sampler)->Start(0).is_ok());
+  (*sampler)->RunUntilModuleCachesDoneForTesting(loop);
+
+  EXPECT_EQ((*sampler)->module_cache_state(self_pid), ModuleCacheState::kIncomplete);
+  ASSERT_TRUE((*sampler)->contexts().contains(self_pid));
+  EXPECT_FALSE((*sampler)->contexts().at(self_pid).empty());
 }
 
 }  // namespace

@@ -12,8 +12,10 @@
 #include <lib/zx/process.h>
 #include <lib/zx/result.h>
 #include <lib/zx/thread.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -36,6 +38,19 @@ inline std::string GetThreadName(const zx::thread& thread) {
     name_buf[0] = '\0';
   }
   return std::string(name_buf);
+}
+
+// Returns whether `process` has a non-zero `ZX_PROP_PROCESS_DEBUG_ADDR`, which musl's ld.so.1 sets
+// after mapping the main executable and DT_NEEDED shared libraries. Returns an error if
+// `get_property` fails (for example, when the handle lacks `ZX_RIGHT_GET_PROPERTY` or is invalid).
+inline zx::result<bool> HasProcessDebugAddr(const zx::process& process) {
+  uintptr_t debug_addr = 0;
+  if (zx_status_t status =
+          process.get_property(ZX_PROP_PROCESS_DEBUG_ADDR, &debug_addr, sizeof(debug_addr));
+      status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(debug_addr != 0);
 }
 
 struct ThreadTarget {
@@ -90,6 +105,8 @@ struct ProcessTarget {
   mutable std::vector<zx_info_maps_t> cached_mappings;
   // The modules found in the process when the target was created, if they were looked up.
   std::map<std::vector<std::byte>, profiler::Module> modules;
+  // Whether `ZX_PROP_PROCESS_DEBUG_ADDR` was non-zero when `modules` was populated.
+  bool debug_addr_set = false;
 };
 
 zx::result<std::map<std::vector<std::byte>, profiler::Module>> GetProcessModules(

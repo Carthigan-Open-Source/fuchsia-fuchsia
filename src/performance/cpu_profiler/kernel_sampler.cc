@@ -244,9 +244,7 @@ void profiler::KernelSampler::AddThread(std::vector<zx_koid_t> job_path, zx_koid
                                         zx_koid_t tid, zx::thread t) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__, "pid", pid, "tid", tid);
   // Before we start sampling the thread, make sure we've recorded information about its process
-  if (!contexts_.contains(pid)) {
-    ScheduleCacheModules(job_path, pid);
-  }
+  ScheduleCacheModules(job_path, pid);
 
   // Add the thread so we can later grab its address space and module information for
   // symbolization purposes.
