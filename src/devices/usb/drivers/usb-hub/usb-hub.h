@@ -161,11 +161,19 @@ class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtoco
   // Starts the enumeration process for a specified port number
   void BeginEnumeration(PortNumber port);
 
-  // Invoked when a device is attached to the hub
-  void HandleDeviceConnected(PortNumber port) __TA_REQUIRES(async_execution_context_);
+  // Invoked when a device is attached to the hub. Returns true if a new
+  // connection was queued, or false if an in-flight reset was kept in place.
+  bool HandleDeviceConnected(PortNumber port) __TA_REQUIRES(async_execution_context_);
+
+  enum class DisconnectMode : uint8_t {
+    kAdvanceEnumeration,
+    kTeardown,
+  };
 
   // Invoked when a device is disconnected from the hub
-  void HandleDeviceDisconnected(PortNumber port) __TA_REQUIRES(async_execution_context_);
+  void HandleDeviceDisconnected(PortNumber port,
+                                DisconnectMode mode = DisconnectMode::kAdvanceEnumeration)
+      __TA_REQUIRES(async_execution_context_);
 
   // Invoked when a device finishes resetting. Not called when invoked from usb-fwloader.
   void HandleResetComplete(PortNumber port) __TA_REQUIRES(async_execution_context_);

@@ -871,68 +871,113 @@ TEST_F(SmaysHarness, ReconnectedPortTeardownBeforeEnumerationDoesNotRemoveAgain)
   EXPECT_EQ(unexpected_port_calls.load(), 0u);
 }
 
-// Tracks port 4, the last port InterruptCallback() tears down, and owns the
-// state-change dispatcher so the hub is unbound while DispatchThread is still
-// alive and DispatchThread is joined before any captured state is destroyed.
-class Port4Tracker {
+// Tracks DeviceAdded/DeviceRemoved callbacks across a bitmask of 1-based hub
+// ports and owns the state-change dispatcher so the hub is unbound while
+// DispatchThread is still alive and DispatchThread is joined before any
+// captured state is destroyed.
+class HubPortTracker {
  public:
-  explicit Port4Tracker(SmaysHarness* harness, fit::closure on_added = nullptr)
-      : harness_(harness), on_added_(std::move(on_added)) {
+  HubPortTracker(SmaysHarness* harness, uint8_t allowed_ports_mask,
+                 fit::function<void(uint32_t)> on_added = nullptr)
+      : harness_(harness), allowed_ports_mask_(allowed_ports_mask), on_added_(std::move(on_added)) {
     harness_->SetConnectCallback([this](uint32_t port, usb_speed_t speed) {
-      if (port != 4) {
+      if (port == 0 || port > 4 || (allowed_ports_mask_ & (1u << (port - 1))) == 0) {
         unexpected_port_calls_++;
         return ZX_ERR_INVALID_ARGS;
       }
+      const size_t idx = port - 1;
       if (speed == kDisconnectedSpeed) {
-        removed_count_++;
-        sync_completion_signal(&removed_);
+        removed_count_[idx]++;
+        sync_completion_signal(&removed_[idx]);
         return ZX_OK;
       }
-      added_count_++;
+      added_count_[idx]++;
       if (on_added_) {
-        on_added_();
+        on_added_(port);
       }
-      sync_completion_signal(&added_);
+      sync_completion_signal(&added_[idx]);
       return ZX_OK;
     });
     dispatcher_ = harness_->StartDispatching();
   }
 
-  Port4Tracker(const Port4Tracker&) = delete;
-  Port4Tracker& operator=(const Port4Tracker&) = delete;
+  HubPortTracker(const HubPortTracker&) = delete;
+  HubPortTracker& operator=(const HubPortTracker&) = delete;
 
-  ~Port4Tracker() { harness_->UnbindDevice(); }
+  ~HubPortTracker() { harness_->UnbindDevice(); }
 
-  // Connects a device, waits for enumeration, and waits until the next
+  // Connects 1-based `port`, waits for enumeration, and waits until the next
   // interrupt request is parked, returning the observed park count.
-  uint32_t ConnectAndWaitUntilParked() {
+  uint32_t ConnectAndWaitUntilParked(uint32_t port) {
+    ZX_ASSERT(port >= 1 && port <= 4);
     FakeDevice* fake = harness_->fake_device();
     // Wait for SetUp()'s request to park; Interrupt() completes it and the
     // next pass parks again once enumeration finishes.
     const uint32_t parked_before = fake->WaitForInterruptParked();
-    harness_->ConnectDevice(3, USB_SPEED_HIGH);
+    harness_->ConnectDevice(static_cast<uint8_t>(port - 1), USB_SPEED_HIGH);
     harness_->Interrupt();
-    WaitAdded();
+    WaitAdded(port);
     return fake->WaitForInterruptParked(parked_before + 1);
   }
 
-  void WaitAdded() { sync_completion_wait(&added_, ZX_TIME_INFINITE); }
-  void WaitRemoved() { sync_completion_wait(&removed_, ZX_TIME_INFINITE); }
-  uint32_t added_count() const { return added_count_.load(); }
-  uint32_t removed_count() const { return removed_count_.load(); }
+  void WaitAdded(uint32_t port) {
+    ZX_ASSERT(port >= 1 && port <= 4);
+    sync_completion_wait(&added_[port - 1], ZX_TIME_INFINITE);
+  }
+  void WaitRemoved(uint32_t port) {
+    ZX_ASSERT(port >= 1 && port <= 4);
+    sync_completion_wait(&removed_[port - 1], ZX_TIME_INFINITE);
+  }
+  bool IsAdded(uint32_t port) const {
+    ZX_ASSERT(port >= 1 && port <= 4);
+    return sync_completion_signaled(&added_[port - 1]);
+  }
+  uint32_t added_count(uint32_t port) const {
+    ZX_ASSERT(port >= 1 && port <= 4);
+    return added_count_[port - 1].load();
+  }
+  uint32_t removed_count(uint32_t port) const {
+    ZX_ASSERT(port >= 1 && port <= 4);
+    return removed_count_[port - 1].load();
+  }
   uint32_t unexpected_port_calls() const { return unexpected_port_calls_.load(); }
 
  private:
   SmaysHarness* const harness_;
-  const fit::closure on_added_;
-  std::atomic<uint32_t> added_count_ = 0;
-  std::atomic<uint32_t> removed_count_ = 0;
+  const uint8_t allowed_ports_mask_;
+  const fit::function<void(uint32_t)> on_added_;
   std::atomic<uint32_t> unexpected_port_calls_ = 0;
-  sync_completion_t added_;
-  sync_completion_t removed_;
-  // Declared last so ~Port4Tracker() runs while DispatchThread is alive, then
+  std::array<std::atomic<uint32_t>, 4> added_count_{};
+  std::array<std::atomic<uint32_t>, 4> removed_count_{};
+  std::array<sync_completion_t, 4> added_;
+  std::array<sync_completion_t, 4> removed_;
+  // Declared last so ~HubPortTracker() runs while DispatchThread is alive, then
   // StopDispatching() joins DispatchThread before earlier members are freed.
   fit::deferred_callback dispatcher_;
+};
+
+// Single-port wrapper around HubPortTracker for port 4, the last port
+// DisconnectAllPorts() tears down.
+class Port4Tracker {
+ public:
+  explicit Port4Tracker(SmaysHarness* harness, fit::closure on_added = nullptr)
+      : ports_(harness, /*allowed_ports_mask=*/0b1000,
+               on_added
+                   ? fit::function<void(uint32_t)>([cb = std::move(on_added)](uint32_t) { cb(); })
+                   : nullptr) {}
+
+  Port4Tracker(const Port4Tracker&) = delete;
+  Port4Tracker& operator=(const Port4Tracker&) = delete;
+
+  uint32_t ConnectAndWaitUntilParked() { return ports_.ConnectAndWaitUntilParked(4); }
+  void WaitAdded() { ports_.WaitAdded(4); }
+  void WaitRemoved() { ports_.WaitRemoved(4); }
+  uint32_t added_count() const { return ports_.added_count(4); }
+  uint32_t removed_count() const { return ports_.removed_count(4); }
+  uint32_t unexpected_port_calls() const { return ports_.unexpected_port_calls(); }
+
+ private:
+  HubPortTracker ports_;
 };
 
 // InterruptCallback() handles a port change with its interrupt request in
@@ -1371,6 +1416,263 @@ TEST_F(SmaysHarness, ReplugWaitsForNewPortResetBeforeAddingDevice) {
   EXPECT_EQ(port4.added_count(), 2u);
   EXPECT_EQ(port4.removed_count(), 2u);
   EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+}
+
+// Disconnecting the resetting head port advances pending_enumeration_list_ so
+// a port already queued behind it still enumerates.
+TEST_F(SmaysHarness, DisconnectResettingHeadPortAdvancesQueuedPort) {
+  HubPortTracker ports(this, /*allowed_ports_mask=*/0b1001, [&](uint32_t port) {
+    if (port == 1) {
+      // Disconnect port 2 before HandleResetComplete(1) starts resetting it.
+      // FakeDevice leaves an unconnected reset pending, so the next pass
+      // disconnects port 2 while it is the head ahead of port 4.
+      DisconnectDevice(1);
+    }
+  });
+
+  const uint32_t parked = fake_device()->WaitForInterruptParked();
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  InterruptAndWaitUntilParked(parked);
+
+  ASSERT_TRUE(ports.IsAdded(4));
+  EXPECT_OK(device()->Shutdown());
+  ports.WaitRemoved(1);
+  ports.WaitRemoved(4);
+  UnbindDevice();
+  EXPECT_EQ(fake_device()->port_reset_count(), 3u);
+  EXPECT_EQ(ports.unexpected_port_calls(), 0u);
+}
+
+// Re-plugging the resetting head while PORT_ENABLE is already set keeps it at
+// the head so it enumerates first instead of resetting a queued port while the
+// head is enabled at Default Address 0.
+TEST_F(SmaysHarness, ReplugResettingHeadWithEnableSetKeepsHead) {
+  std::atomic<bool> port2_added_before_port4 = false;
+  std::atomic<bool> port4_seen = false;
+  HubPortTracker ports(this, /*allowed_ports_mask=*/0b1011, [&](uint32_t port) {
+    if (port == 1) {
+      // Latch C_PORT_CONNECTION on port 2 before HandleResetComplete(1) calls
+      // ResetPort(2) (which sets PORT_ENABLE on port 2).
+      ConnectDevice(1, USB_SPEED_HIGH);
+    } else if (port == 2) {
+      port2_added_before_port4 = !port4_seen.load();
+    } else if (port == 4) {
+      port4_seen = true;
+    }
+  });
+
+  const uint32_t parked = fake_device()->WaitForInterruptParked();
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  InterruptAndWaitUntilParked(parked);
+
+  ASSERT_TRUE(ports.IsAdded(2));
+  ASSERT_TRUE(ports.IsAdded(4));
+  EXPECT_TRUE(port2_added_before_port4.load());
+  EXPECT_OK(device()->Shutdown());
+  ports.WaitRemoved(1);
+  ports.WaitRemoved(2);
+  ports.WaitRemoved(4);
+  UnbindDevice();
+  EXPECT_EQ(fake_device()->port_reset_count(), 3u);
+  EXPECT_EQ(ports.unexpected_port_calls(), 0u);
+}
+
+// Re-plugging the resetting head while PORT_RESET is still active keeps it at
+// the head until its reset finishes, rather than starting a concurrent reset on
+// a queued port.
+TEST_F(SmaysHarness, ReplugResettingHeadWithResetInProgressKeepsHead) {
+  std::atomic<bool> port2_added_before_port4 = false;
+  std::atomic<bool> port4_seen = false;
+  HubPortTracker ports(this, /*allowed_ports_mask=*/0b1011, [&](uint32_t port) {
+    if (port == 1) {
+      // Hold port 2 in PORT_RESET and latch C_PORT_CONNECTION so the next pass
+      // handles port 2 while PORT_RESET is still set.
+      fake_device()->SetNextPortResetMode(FakeDevice::PortResetMode::kStayResetting);
+      ConnectDevice(1, USB_SPEED_HIGH);
+    } else if (port == 2) {
+      port2_added_before_port4 = !port4_seen.load();
+    } else if (port == 4) {
+      port4_seen = true;
+    }
+  });
+
+  uint32_t parked = fake_device()->WaitForInterruptParked();
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  parked = InterruptAndWaitUntilParked(parked);
+  ASSERT_TRUE(ports.IsAdded(1));
+  EXPECT_FALSE(ports.IsAdded(2));
+  EXPECT_FALSE(ports.IsAdded(4));
+  EXPECT_EQ(fake_device()->port_reset_count(), 2u);
+  EXPECT_TRUE(ResetPending(1));
+
+  // Complete port 2's reset; port 2 must finish before port 4 is enumerated.
+  fake_device()->CompletePortReset(1);
+  InterruptAndWaitUntilParked(parked);
+  ASSERT_TRUE(ports.IsAdded(2));
+  ASSERT_TRUE(ports.IsAdded(4));
+  EXPECT_TRUE(port2_added_before_port4.load());
+  EXPECT_OK(device()->Shutdown());
+  ports.WaitRemoved(1);
+  ports.WaitRemoved(2);
+  ports.WaitRemoved(4);
+  UnbindDevice();
+  EXPECT_EQ(fake_device()->port_reset_count(), 3u);
+  EXPECT_EQ(ports.unexpected_port_calls(), 0u);
+}
+
+// Re-plugging the resetting head after a mid-reset bounce leaves it Disabled
+// (both PORT_ENABLE and PORT_RESET clear) advances the queued port and
+// re-queues the bounced port behind it.
+TEST_F(SmaysHarness, ReplugResettingHeadAbortedToDisabledAdvancesQueuedPort) {
+  std::atomic<bool> port4_added_before_port2 = false;
+  std::atomic<bool> port4_seen = false;
+  HubPortTracker ports(this, /*allowed_ports_mask=*/0b1011, [&](uint32_t port) {
+    if (port == 1) {
+      // Simulate port 2 bouncing mid-reset into Disabled with
+      // C_PORT_CONNECTION | PORT_CONNECTION set.
+      fake_device()->SetNextPortResetMode(FakeDevice::PortResetMode::kAbortToDisabled);
+    } else if (port == 2) {
+      port4_added_before_port2 = port4_seen.load();
+    } else if (port == 4) {
+      port4_seen = true;
+    }
+  });
+
+  const uint32_t parked = fake_device()->WaitForInterruptParked();
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  InterruptAndWaitUntilParked(parked);
+
+  ASSERT_TRUE(ports.IsAdded(4));
+  ASSERT_TRUE(ports.IsAdded(2));
+  EXPECT_TRUE(port4_added_before_port2.load());
+  EXPECT_OK(device()->Shutdown());
+  ports.WaitRemoved(1);
+  ports.WaitRemoved(2);
+  ports.WaitRemoved(4);
+  UnbindDevice();
+  EXPECT_EQ(fake_device()->port_reset_count(), 4u);
+  EXPECT_EQ(ports.unexpected_port_calls(), 0u);
+}
+
+// Disconnecting a queued non-head port removes it without resetting the
+// currently resetting head port a second time.
+TEST_F(SmaysHarness, DisconnectQueuedNonHeadPortDoesNotResetHeadAgain) {
+  HubPortTracker ports(this, /*allowed_ports_mask=*/0b1101, [&](uint32_t port) {
+    if (port == 1) {
+      // Queue port 2 behind port 4 on the pass where port 3 completes reset.
+      ConnectDevice(1, USB_SPEED_HIGH);
+    } else if (port == 3) {
+      // Disconnect port 2 so the next pass processes port 2's disconnect (lower
+      // port number) before port 4's reset completion while port 4 is the head.
+      DisconnectDevice(1);
+    }
+  });
+
+  fake_device()->WaitForInterruptParked();
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(2, USB_SPEED_HIGH);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  Interrupt();
+
+  ports.WaitAdded(4);
+  EXPECT_OK(device()->Shutdown());
+  ports.WaitRemoved(1);
+  ports.WaitRemoved(3);
+  ports.WaitRemoved(4);
+  UnbindDevice();
+  EXPECT_EQ(fake_device()->port_reset_count(), 3u);
+  EXPECT_EQ(ports.unexpected_port_calls(), 0u);
+}
+
+// Hub teardown erases pending_enumeration_list_ entries without starting port
+// resets for ports queued behind the head.
+TEST_F(SmaysHarness, HubTeardownDoesNotStartNewPortReset) {
+  std::atomic<zx_status_t> shutdown_status = ZX_ERR_INTERNAL;
+  HubPortTracker ports(this, /*allowed_ports_mask=*/0b0001, [&](uint32_t port) {
+    if (port == 1) {
+      // Shut down while ports 2 and 4 are queued; HandleResetComplete(1) starts
+      // ResetPort(2) and then DisconnectAllPorts() tears down [port 2, port 4].
+      shutdown_status = device()->Shutdown();
+    }
+  });
+
+  fake_device()->WaitForInterruptParked();
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  Interrupt();
+
+  ports.WaitRemoved(1);
+  // Stop the driver dispatcher so teardown of ports 2 and 4 has completed
+  // before checking port_reset_count().
+  UnbindDevice();
+  EXPECT_OK(shutdown_status.load());
+  EXPECT_EQ(fake_device()->port_reset_count(), 2u);
+  EXPECT_EQ(ports.unexpected_port_calls(), 0u);
+}
+
+// Disconnecting an already-enumerated port (not in pending_enumeration_list_)
+// while another port is resetting must not reset the head port again.
+TEST_F(SmaysHarness, DisconnectEnumeratedPortWhileOtherPortResetsDoesNotResetAgain) {
+  HubPortTracker ports(this, /*allowed_ports_mask=*/0b1101, [&](uint32_t port) {
+    if (port == 3) {
+      // Disconnect already-enumerated port 1 so the next pass processes port
+      // 1's disconnect before port 4's reset completion while port 4 is head.
+      DisconnectDevice(0);
+    }
+  });
+
+  // Enumerate port 1 first so it is not in pending_enumeration_list_.
+  ports.ConnectAndWaitUntilParked(1);
+
+  ConnectDevice(2, USB_SPEED_HIGH);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  Interrupt();
+
+  ports.WaitRemoved(1);
+  ports.WaitAdded(4);
+  EXPECT_OK(device()->Shutdown());
+  ports.WaitRemoved(3);
+  ports.WaitRemoved(4);
+  UnbindDevice();
+  EXPECT_EQ(fake_device()->port_reset_count(), 3u);
+  EXPECT_EQ(ports.unexpected_port_calls(), 0u);
+}
+
+// Fatal GetPortStatus() error teardown (where shutting_down_ is false) also
+// skips EnumerateNext() when erasing queued ports.
+TEST_F(SmaysHarness, GetPortStatusErrorTeardownDoesNotStartNewPortReset) {
+  HubPortTracker ports(this, /*allowed_ports_mask=*/0b1001, [&](uint32_t port) {
+    if (port == 1) {
+      // Fail port 2's post-reset GetPortStatus() while [port 2, port 3] are in
+      // pending_enumeration_list_ and shutting_down_ is still false.
+      fake_device()->SetGetPortStatusStatus(ZX_ERR_IO);
+    }
+  });
+
+  // Enumerate port 4 first so port 4's DeviceRemoved() runs after ports 2 and 3
+  // have been torn down while shutting_down_ is still false.
+  ports.ConnectAndWaitUntilParked(4);
+
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  ConnectDevice(2, USB_SPEED_HIGH);
+  Interrupt();
+
+  ports.WaitRemoved(4);
+  EXPECT_FALSE(device()->HasPendingEnumerationsForTesting());
+  EXPECT_EQ(fake_device()->port_reset_count(), 3u);
+  UnbindDevice();
+  EXPECT_EQ(ports.removed_count(1), 1u);
+  EXPECT_EQ(ports.unexpected_port_calls(), 0u);
 }
 
 }  // namespace

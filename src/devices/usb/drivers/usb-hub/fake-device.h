@@ -216,6 +216,14 @@ class PortStatus {
     change_mask_ |= BitMask(PortStatusBit::kReset);
   }
 
+  void AbortResetToDisabled() {
+    fbl::AutoLock l(&mutex_);
+    status_mask_ &= static_cast<uint16_t>(~BitMask(PortStatusBit::kEnabled));
+    status_mask_ &= static_cast<uint16_t>(~BitMask(PortStatusBit::kReset));
+    status_mask_ |= BitMask(PortStatusBit::kConnected);
+    change_mask_ |= BitMask(PortStatusBit::kConnected);
+  }
+
  private:
   static constexpr uint16_t BitMask(PortStatusBit bit) {
     return static_cast<uint16_t>(1u << std::to_underlying(bit));
@@ -510,6 +518,9 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
                 case PortResetMode::kStayResetting:
                   port_status_[index - 1].StartReset();
                   return ZX_OK;
+                case PortResetMode::kAbortToDisabled:
+                  port_status_[index - 1].AbortResetToDisabled();
+                  break;
               }
             } else {
               port_status_[index - 1].SetBit(PortStatusBit::kReset);
@@ -957,6 +968,7 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   enum class PortResetMode : uint8_t {
     kImmediateEnable,
     kStayResetting,
+    kAbortToDisabled,
   };
 
   // Controls how the next PORT_RESET on a connected port transitions status.
