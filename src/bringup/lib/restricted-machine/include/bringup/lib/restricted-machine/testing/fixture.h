@@ -7,9 +7,8 @@
 // parameterized to run the tests against all supported architectures for the
 // device under test.  Using the fixture below and testing::Machine, included
 // code will be run in normal mode (via MachineType::kNone) and under each
-// supported restricted mode machine target. For x86-64 and riscv64, this is
-// simply 'kNative' -- the only supported machine target. For aarch64, this will
-// include kNative, for 64-bit code, and kArm for 32-bit code.
+// supported restricted mode machine target. Currently this is simply
+// MachineType::kNative on all architectures.
 //
 // The fixture enables the same test definition to be used for each supported
 // machine type, as defined in this file.
@@ -32,20 +31,11 @@ namespace restricted_machine {
 
 namespace testing {
 
-// Expand ::restricted_machine::kSupportedMachines to include kNone as a analog
-// for use_normal_mode().
+// Machine types exercised by the test fixture: normal mode (kNone) and native
+// restricted mode (kNative).
 constexpr static auto kSupportedMachines = std::to_array<MachineType>({
     ::restricted_machine::MachineType::kNone,
     ::restricted_machine::MachineType::kNative,
-#if defined(__aarch64__) && \
-    !(__has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer))
-    // Testing infrastructure expects to be able to map a shared VMO somewhere in the
-    // root vmar. If the test fixture is for an Arm32 machine, then the VMO will be
-    // mapped into the bottom 4GB of the root vmar. However, we can't do this for
-    // sanitized builds using shadow because shadow occupies the bottom eighth of the
-    // root vmar.
-    ::restricted_machine::MachineType::kArm,
-#endif
 });
 
 // SupportedMachinesTest provides a fixture base class for use with zxtest or
