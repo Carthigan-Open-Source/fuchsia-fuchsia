@@ -18,6 +18,7 @@ group("common") {
     "//src/firmware/lib/android_bootloader_message/cpp",
     "//src/storage/lib/block_client/cpp",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
   ]
 }
 
