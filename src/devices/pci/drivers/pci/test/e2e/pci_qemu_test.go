@@ -56,6 +56,7 @@ func TestPciQemu(t *testing.T) {
 		{bdf: "00:10.0", name: "pci-testdev"},
 		{bdf: "00:11.0", name: "virtio-balloon"},
 		{bdf: "00:12.0", name: "edu"},
+		{bdf: "00:13.0", name: "e1000e"},
 	}
 
 	emu := distro.NewInstance(
@@ -65,6 +66,7 @@ func TestPciQemu(t *testing.T) {
 			"-device", "pci-testdev,addr=10.0,membar=1M,membar-backed=on",
 			"-device", "virtio-balloon-pci,addr=11.0,disable-legacy=on,vectors=4",
 			"-device", "edu,addr=12.0,dma_mask=0xffffffffffffffff",
+			"-device", "e1000e,addr=13.0",
 		),
 	)
 	emu.Start()

@@ -13,6 +13,7 @@
         VIRTIO_BALLOON_DID: 0x1045,
         EDU_VID: 0x1234,
         EDU_DID: 0x11e8,
+        E1000E_DID: 0x10d3,
     },
     use: [
         {
@@ -25,11 +26,13 @@
                         "PCI_TESTDEV_VID",
                         "pci.VID.VIRTIO",
                         "EDU_VID",
+                        "pci.VID.INTEL",
                     ],
                     did: [
                         "PCI_TESTDEV_DID",
                         "VIRTIO_BALLOON_DID",
                         "EDU_DID",
+                        "E1000E_DID",
                     ],
                 },
             },

@@ -30,6 +30,7 @@ rust_driver(
     name = "pci-qemu-test-driver-driver",
     srcs = [
         "src/checks.rs",
+        "src/e1000e.rs",
         "src/edu.rs",
         "src/lib.rs",
         "src/pci_testdev.rs",

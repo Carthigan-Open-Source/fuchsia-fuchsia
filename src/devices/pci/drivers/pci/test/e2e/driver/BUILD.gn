@@ -55,6 +55,7 @@ driver_bind_rules("pci-qemu-test-driver-bind") {
 fuchsia_rust_driver("pci-qemu-test-driver-driver") {
   sources = [
     "src/checks.rs",
+    "src/e1000e.rs",
     "src/edu.rs",
     "src/lib.rs",
     "src/pci_testdev.rs",
