@@ -5175,7 +5175,9 @@ impl<R: Buffer, S: Buffer> AccessBufferSize<R, S> for ReceiveBufferSize {
         }
     }
 
-    fn disable_drs(_socket_options: &mut SocketOptions) {}
+    fn disable_drs(socket_options: &mut SocketOptions) {
+        socket_options.receive_drs_enabled = false;
+    }
 
     fn allowed_range(settings: &TcpSettings) -> (usize, usize) {
         (settings.receive_buffer.min().get(), settings.receive_buffer.max().get())
@@ -11901,6 +11903,7 @@ mod tests {
             let server = api.create(Default::default());
             api.with_socket_options_mut(&server, |so| {
                 so.send_drs_enabled = true;
+                so.receive_drs_enabled = true;
             });
             if let Some(size) = listener_recv_buf {
                 api.set_receive_buffer_size(&server, size);
@@ -11921,6 +11924,7 @@ mod tests {
             let socket = api.create(ProvidedBuffers::Buffers(client_ends.clone()));
             api.with_socket_options_mut(&socket, |so| {
                 so.send_drs_enabled = true;
+                so.receive_drs_enabled = true;
             });
             if let Some(size) = client_send_buf {
                 api.set_send_buffer_size(&socket, size);
@@ -12008,7 +12012,7 @@ mod tests {
     }
 
     #[ip_test(I)]
-    fn drs_grows_send_buffer<I: TcpTestIpExt>()
+    fn drs_grows_send_and_receive_buffers<I: TcpTestIpExt>()
     where
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
                 I,
@@ -12020,28 +12024,33 @@ mod tests {
         set_logger_for_test();
         const ONE_WAY_LATENCY: Duration = Duration::from_millis(50);
         const TOTAL_BYTES: usize = 3 * 1024 * 1024;
-        // Give the peer a large receive buffer so `snd_wnd` does not cap send
-        // DRS growth before receive-side DRS is implemented.
-        const PEER_RCV_BUF: usize = 2 * 1024 * 1024;
 
         let (mut net, client, client_snd_end, accepted) =
-            establish_drs_connection::<I>(ONE_WAY_LATENCY, None, Some(PEER_RCV_BUF));
+            establish_drs_connection::<I>(ONE_WAY_LATENCY, None, None);
 
         let initial_snd_cap =
             net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+        let initial_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
 
         pump_drs_transfer::<I>(&mut net, &client, &client_snd_end, &accepted, TOTAL_BYTES, true);
 
         let grown_snd_cap =
             net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+        let grown_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
 
+        assert!(
+            grown_rcv_cap >= initial_rcv_cap * 4,
+            "expected receive buffer DRS growth: initial={initial_rcv_cap}, grown={grown_rcv_cap}"
+        );
         assert!(
             grown_snd_cap >= initial_snd_cap * 4,
             "expected send buffer DRS growth: initial={initial_snd_cap}, grown={grown_snd_cap}"
         );
 
         // Verify grow-only behavior: after the burst, sending a small trickle
-        // must not shrink the send buffer.
+        // must not shrink either buffer.
         client_snd_end.lock().extend(core::iter::repeat(0x42).take(1024));
         net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().do_send(&client));
         net.run_until_idle();
@@ -12049,18 +12058,96 @@ mod tests {
             net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap()),
             grown_snd_cap
         );
-    }
-
-    #[derive(Clone, Copy)]
-    enum SendDrsDisableMode {
-        BeforeConnect,
-        AfterEstablished,
+        assert_eq!(
+            net.with_context(REMOTE, |ctx| ctx
+                .tcp_api::<I>()
+                .receive_buffer_size(&accepted)
+                .unwrap()),
+            grown_rcv_cap
+        );
     }
 
     #[ip_test(I)]
-    #[test_case(SendDrsDisableMode::BeforeConnect; "before_connect")]
-    #[test_case(SendDrsDisableMode::AfterEstablished; "after_established")]
-    fn drs_send_disabled_by_explicit_buffer_size<I: TcpTestIpExt>(mode: SendDrsDisableMode)
+    fn drs_receive_backpressure_slow_reader<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            >,
+    {
+        set_logger_for_test();
+        const ONE_WAY_LATENCY: Duration = Duration::from_millis(50);
+        const TOTAL_BYTES: usize = 256 * 1024;
+        // Read only 4 KiB per RTT (< initial_rcv_cap / 4), so 4 * read_window
+        // stays well below the initial receive buffer size.
+        const READ_PER_RTT: usize = 4096;
+
+        let (mut net, client, client_snd_end, accepted) =
+            establish_drs_connection::<I>(ONE_WAY_LATENCY, None, None);
+
+        let initial_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
+
+        client_snd_end.lock().extend(core::iter::repeat(0xCD).take(TOTAL_BYTES));
+        net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().do_send(&client));
+
+        let mut last_read_at = net.with_context(REMOTE, |ctx| ctx.bindings_ctx.now());
+        let mut total_read = 0usize;
+        // Run for 10 RTTs with a slow reader.
+        let end_time = last_read_at + ONE_WAY_LATENCY * 20;
+        while net.with_context(REMOTE, |ctx| ctx.bindings_ctx.now()) < end_time
+            && total_read < TOTAL_BYTES
+        {
+            if net.step().is_idle() {
+                break;
+            }
+            let now = net.with_context(REMOTE, |ctx| ctx.bindings_ctx.now());
+            if now.saturating_duration_since(last_read_at) >= ONE_WAY_LATENCY * 2 {
+                last_read_at = now;
+                let nread = net.with_context(REMOTE, |ctx| {
+                    ctx.tcp_api::<I>()
+                        .with_receive_buffer(&accepted, |buf| {
+                            buf.lock().read_with(|slices| {
+                                let avail: usize = slices.iter().map(|s| s.len()).sum();
+                                avail.min(READ_PER_RTT)
+                            })
+                        })
+                        .unwrap()
+                });
+                if nread > 0 {
+                    total_read += nread;
+                    net.with_context(REMOTE, |ctx| {
+                        ctx.tcp_api::<I>().on_receive_buffer_read(&accepted)
+                    });
+                }
+            }
+        }
+
+        assert!(total_read > 0);
+        assert_eq!(
+            net.with_context(REMOTE, |ctx| ctx
+                .tcp_api::<I>()
+                .receive_buffer_size(&accepted)
+                .unwrap()),
+            initial_rcv_cap,
+            "slow reader must not trigger receive buffer growth"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum DrsDisableMode {
+        ClientSendBeforeConnect,
+        ListenerRecvBeforeAccept,
+        BothAfterEstablished,
+    }
+
+    #[ip_test(I)]
+    #[test_case(DrsDisableMode::ClientSendBeforeConnect; "disable_send_before_connect")]
+    #[test_case(DrsDisableMode::ListenerRecvBeforeAccept; "disable_recv_on_listener")]
+    #[test_case(DrsDisableMode::BothAfterEstablished; "disable_both_after_established")]
+    fn drs_disabled_by_explicit_buffer_size<I: TcpTestIpExt>(mode: DrsDisableMode)
     where
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
                 I,
@@ -12072,27 +12159,62 @@ mod tests {
         set_logger_for_test();
         const ONE_WAY_LATENCY: Duration = Duration::from_millis(50);
         const EXPLICIT_BUF_SIZE: usize = 65536;
-        const PEER_RCV_BUF: usize = 2 * 1024 * 1024;
+        // Large enough for cwnd & read_window to exceed EXPLICIT_BUF_SIZE.
         const TOTAL_BYTES: usize = 2 * 1024 * 1024;
 
-        let client_snd_opt = match mode {
-            SendDrsDisableMode::BeforeConnect => Some(EXPLICIT_BUF_SIZE),
-            SendDrsDisableMode::AfterEstablished => None,
+        let (client_snd_opt, listener_rcv_opt) = match mode {
+            DrsDisableMode::ClientSendBeforeConnect => (Some(EXPLICIT_BUF_SIZE), None),
+            DrsDisableMode::ListenerRecvBeforeAccept => (None, Some(EXPLICIT_BUF_SIZE * 2)),
+            DrsDisableMode::BothAfterEstablished => (None, None),
         };
 
         let (mut net, client, client_snd_end, accepted) =
-            establish_drs_connection::<I>(ONE_WAY_LATENCY, client_snd_opt, Some(PEER_RCV_BUF));
+            establish_drs_connection::<I>(ONE_WAY_LATENCY, client_snd_opt, listener_rcv_opt);
 
-        if let SendDrsDisableMode::AfterEstablished = mode {
+        if let DrsDisableMode::BothAfterEstablished = mode {
             net.with_context(LOCAL, |ctx| {
                 ctx.tcp_api::<I>().set_send_buffer_size(&client, EXPLICIT_BUF_SIZE);
             });
+            net.with_context(REMOTE, |ctx| {
+                ctx.tcp_api::<I>().set_receive_buffer_size(&accepted, EXPLICIT_BUF_SIZE);
+            });
         }
+
+        let initial_snd_cap =
+            net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+        let initial_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
 
         pump_drs_transfer::<I>(&mut net, &client, &client_snd_end, &accepted, TOTAL_BYTES, false);
 
         let final_snd_cap =
             net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
-        assert_eq!(final_snd_cap, EXPLICIT_BUF_SIZE, "send DRS must remain disabled");
+        let final_rcv_cap = net
+            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
+
+        match mode {
+            DrsDisableMode::ClientSendBeforeConnect => {
+                assert_eq!(final_snd_cap, EXPLICIT_BUF_SIZE, "send DRS must remain disabled");
+                assert!(
+                    final_rcv_cap > initial_rcv_cap,
+                    "receive DRS must still grow: initial={initial_rcv_cap}, final={final_rcv_cap}"
+                );
+            }
+            DrsDisableMode::ListenerRecvBeforeAccept => {
+                assert_eq!(
+                    final_rcv_cap,
+                    EXPLICIT_BUF_SIZE * 2,
+                    "receive DRS opt-out must propagate from listener to accepted socket"
+                );
+                assert!(
+                    final_snd_cap > initial_snd_cap,
+                    "send DRS must still grow: initial={initial_snd_cap}, final={final_snd_cap}"
+                );
+            }
+            DrsDisableMode::BothAfterEstablished => {
+                assert_eq!(final_snd_cap, EXPLICIT_BUF_SIZE, "send DRS must be disabled");
+                assert_eq!(final_rcv_cap, EXPLICIT_BUF_SIZE, "receive DRS must be disabled");
+            }
+        }
     }
 }

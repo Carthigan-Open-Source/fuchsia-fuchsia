@@ -3,13 +3,14 @@
 // found in the LICENSE file.
 
 //! TCP RTT estimation per
-//!   * [RFC 6298](https://tools.ietf.org/html/rfc6298), and
-//!   * [RFC 7323, Section 4](https://tools.ietf.org/html/rfc7323#section-4).
+//!   * [RFC 6298](https://tools.ietf.org/html/rfc6298),
+//!   * [RFC 7323, Section 4](https://tools.ietf.org/html/rfc7323#section-4), and
+//!   * receive-side RTT estimation for TCP Dynamic Right Sizing.
 use core::num::NonZeroU32;
 use core::ops::Range;
 use core::time::Duration;
 
-use netstack3_base::{EffectiveMss, Instant, RxTimestampOption, SeqNum};
+use netstack3_base::{EffectiveMss, Instant, RxTimestampOption, SeqNum, WindowSize};
 
 use crate::internal::timestamp::{TimestampOptionState, TimestampValueState};
 
@@ -22,6 +23,15 @@ const SRTT_FRESHNESS_RTTS: u32 = 8;
 /// Minimum freshness window for sender-side SRTT when SRTT is sub-millisecond
 /// (for example on loopback with millisecond-granularity TCP timestamps).
 const MIN_SRTT_FRESHNESS: Duration = Duration::from_millis(SRTT_FRESHNESS_RTTS as u64);
+
+/// Maximum age of a receive-side `min_rtt` sample before a larger RTT sample is
+/// allowed to replace it.
+///
+/// Prevents a stale all-time minimum (for example from a prior lower-latency
+/// path or same-millisecond timestamp truncation) from permanently throttling
+/// receive DRS if the path RTT later increases, while still filtering out
+/// transient app-limited or idle-gap samples within the lifetime.
+const MIN_RTT_LIFETIME: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
@@ -121,8 +131,6 @@ impl<I> Estimator<I> {
 impl<I: Instant> Estimator<I> {
     /// Returns the smoothed RTT if a sample has been recorded recently enough
     /// (within [`SRTT_FRESHNESS_RTTS`] RTTs).
-    // TODO(https://fxbug.dev/450616196): Use this in receive-side DRS.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn fresh_srtt(&self, now: I) -> Option<Duration> {
         match self {
             Self::NoSample => None,
@@ -398,6 +406,148 @@ impl<I: Instant> SamplingStrategy<I> {
 impl<I> From<MeasuredSampler<I>> for SamplingStrategy<I> {
     fn from(sampler: MeasuredSampler<I>) -> Self {
         Self::Measured(sampler)
+    }
+}
+
+/// Active receive-side RTT measurement tracking the time for `RCV.NXT` to
+/// advance across one full receive window.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+struct RecvWindowMeasurement<I> {
+    start_time: I,
+    target_seq: SeqNum,
+}
+
+/// Minimum observed receive-side RTT together with when it was last refreshed.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+struct MinRttSample<I> {
+    rtt: Duration,
+    updated_at: I,
+}
+
+/// Receive-side RTT estimator used by receive-side Dynamic Right Sizing.
+///
+/// Estimates the path RTT from incoming data segments when no fresh sender-side
+/// SRTT is available (for example, on unidirectional download connections).
+/// Combines two independent sample sources:
+///
+/// 1. Echoed TCP timestamps ([RFC 7323, Section 4]), when present on incoming
+///    segments.
+/// 2. Receive-window progression, timing how long `RCV.NXT` takes to advance
+///    across one full receive window.
+///
+/// Both forms of receive-side RTT estimation are upper bounds that are prone
+/// to overestimating the true RTT: timestamp samples can be inflated by
+/// delayed ACKs, sender processing delays, or 1ms clock quantization, while
+/// window-progression samples are inflated whenever the sender is
+/// application-limited, paced, or experiences idle gaps. Tracking the minimum
+/// across both sources over [`MIN_RTT_LIFETIME`] filters out inflated samples
+/// so the estimate converges on the real path RTT, while allowing the minimum
+/// to expire after [`MIN_RTT_LIFETIME`] if the path RTT genuinely increases.
+///
+/// [RFC 7323, Section 4]: https://tools.ietf.org/html/rfc7323#section-4
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub(super) struct RecvRttEstimator<I> {
+    /// Active receive-window progression measurement, if any.
+    measurement: Option<RecvWindowMeasurement<I>>,
+    /// Minimum observed receive-side RTT over [`MIN_RTT_LIFETIME`].
+    ///
+    /// Keeping the minimum is important because both timestamp and window
+    /// estimates are upper bounds prone to overestimating; taking the minimum
+    /// converges on the real RTT.
+    min_rtt: Option<MinRttSample<I>>,
+}
+
+impl<I> Default for RecvRttEstimator<I> {
+    fn default() -> Self {
+        Self { measurement: None, min_rtt: None }
+    }
+}
+
+impl<I> RecvRttEstimator<I> {
+    /// Creates a new [`RecvRttEstimator`], optionally seeded with an initial
+    /// RTT measurement from the TCP handshake.
+    ///
+    /// `initial_rtt` is `None` when no valid handshake RTT sample was obtained
+    /// (for example, after a SYN/SYN-ACK retransmission without timestamps per
+    /// Karn's algorithm).
+    pub(super) fn new(now: I, initial_rtt: Option<Duration>) -> Self {
+        Self {
+            measurement: None,
+            min_rtt: initial_rtt.map(|rtt| MinRttSample { rtt, updated_at: now }),
+        }
+    }
+
+    /// Returns the minimum receive-side RTT observed so far, if any.
+    pub(super) fn min_rtt(&self) -> Option<Duration> {
+        self.min_rtt.as_ref().map(|s| s.rtt)
+    }
+}
+
+impl<I: Instant> RecvRttEstimator<I> {
+    fn update_min_rtt(&mut self, now: I, sample: Duration) {
+        if let Some(prev) = self.min_rtt
+            && sample > prev.rtt
+            && now.saturating_duration_since(prev.updated_at) < MIN_RTT_LIFETIME
+        {
+            return;
+        }
+        self.min_rtt = Some(MinRttSample { rtt: sample, updated_at: now });
+    }
+
+    /// Records any receive-side RTT samples completed by an incoming segment.
+    ///
+    /// Both echoed TCP timestamp samples and completed receive-window
+    /// measurements update `min_rtt`. Because both are upper bounds on the true
+    /// RTT, taking the minimum of the two improves accuracy when timestamp RTTs
+    /// artificially inflate or when the true RTT is shorter than the 1ms
+    /// timestamp granularity.
+    pub(super) fn record_samples(
+        &mut self,
+        now: I,
+        rcv_nxt: SeqNum,
+        ts_rtt_sample: Option<Duration>,
+    ) {
+        // Process the timestamp sample before checking window completion: if a
+        // fresh timestamp arrives on the same segment that completes an old
+        // window measurement at or past `MIN_RTT_LIFETIME`, refreshing
+        // `updated_at` first ensures `min_rtt` keeps the smaller of the two
+        // samples rather than letting a stale window sample overwrite it.
+        if let Some(sample) = ts_rtt_sample {
+            self.update_min_rtt(now, sample);
+        }
+
+        if let Some(RecvWindowMeasurement { start_time, target_seq }) = self.measurement {
+            if rcv_nxt.after_or_eq(target_seq) {
+                let sample = now.saturating_duration_since(start_time);
+                self.update_min_rtt(now, sample);
+                self.measurement = None;
+            }
+        }
+    }
+
+    /// Starts a new receive-window RTT measurement if one is not already active
+    /// and `window()` is non-zero.
+    ///
+    /// Setting `target_seq = rcv_nxt + window` places the completion target
+    /// strictly past the right edge previously advertised to the peer, so bytes
+    /// already in flight cannot complete the sample in zero elapsed time.
+    pub(super) fn maybe_start_window_measurement(
+        &mut self,
+        now: I,
+        rcv_nxt: SeqNum,
+        window: impl FnOnce() -> WindowSize,
+    ) {
+        if self.measurement.is_some() {
+            return;
+        }
+        let window = window();
+        if window != WindowSize::ZERO {
+            self.measurement =
+                Some(RecvWindowMeasurement { start_time: now, target_seq: rcv_nxt + window });
+        }
     }
 }
 
@@ -690,5 +840,78 @@ mod test {
 
         // The number of expected samples should always be at least one.
         assert_eq!(TimestampSampler::<FakeInstant>::samples_per_round_trip(&mss, 0).get(), 1);
+    }
+
+    #[test]
+    fn recv_rtt_estimator_window_measurement_and_lifetime() {
+        let t0 = FakeInstant::from(Duration::from_secs(1));
+        let mut estimator = RecvRttEstimator::default();
+        let window = WindowSize::new(65536).unwrap();
+        let mut rcv_nxt = SeqNum::new(1000);
+
+        // Start a window measurement after receiving the first 16 KiB.
+        rcv_nxt = rcv_nxt + 16384;
+        estimator.record_samples(t0, rcv_nxt, None);
+        estimator.maybe_start_window_measurement(t0, rcv_nxt, || window);
+        assert_eq!(estimator.min_rtt(), None);
+
+        // Remainder of the initial flight arrives at t0: still below target_seq
+        // so it must not complete with a 0ms sample.
+        rcv_nxt = rcv_nxt + 49152;
+        estimator.record_samples(t0, rcv_nxt, None);
+        assert_eq!(estimator.min_rtt(), None);
+
+        // First segment of the next flight crosses target_seq at t0 + 50ms.
+        let t1 = t0 + Duration::from_millis(50);
+        rcv_nxt = rcv_nxt + 16384;
+        estimator.record_samples(t1, rcv_nxt, None);
+        assert_eq!(estimator.min_rtt(), Some(Duration::from_millis(50)));
+        estimator.maybe_start_window_measurement(t1, rcv_nxt, || window);
+
+        // An inflated sample after a 5s idle gap (within MIN_RTT_LIFETIME)
+        // must not overwrite the 50ms minimum.
+        let t2 = t1 + Duration::from_secs(5);
+        rcv_nxt = rcv_nxt + 65536;
+        estimator.record_samples(t2, rcv_nxt, None);
+        assert_eq!(estimator.min_rtt(), Some(Duration::from_millis(50)));
+        estimator.maybe_start_window_measurement(t2, rcv_nxt, || window);
+
+        // Once MIN_RTT_LIFETIME has elapsed since the 50ms sample (t1), a
+        // larger path RTT (120ms) is allowed to replace it.
+        let t3 = t1 + MIN_RTT_LIFETIME;
+        estimator.record_samples(t3, rcv_nxt, Some(Duration::from_millis(120)));
+        assert_eq!(estimator.min_rtt(), Some(Duration::from_millis(120)));
+    }
+
+    #[test]
+    fn recv_rtt_estimator_combines_timestamp_and_window_samples() {
+        let t0 = FakeInstant::from(Duration::from_secs(1));
+        let mut estimator = RecvRttEstimator::default();
+        let window = WindowSize::new(65536).unwrap();
+        let mut rcv_nxt = SeqNum::new(1000);
+
+        // First segment arrives with a 1ms quantized timestamp sample while a
+        // window measurement also starts concurrently.
+        rcv_nxt = rcv_nxt + 16384;
+        estimator.record_samples(t0, rcv_nxt, Some(Duration::from_millis(1)));
+        estimator.maybe_start_window_measurement(t0, rcv_nxt, || window);
+        assert_eq!(estimator.min_rtt(), Some(Duration::from_millis(1)));
+
+        // Completing one window in 200us beats the 1ms timestamp sample even
+        // though the segment also carries a 1ms timestamp sample.
+        let t1 = t0 + Duration::from_micros(200);
+        rcv_nxt = rcv_nxt + 65536;
+        estimator.record_samples(t1, rcv_nxt, Some(Duration::from_millis(1)));
+        assert_eq!(estimator.min_rtt(), Some(Duration::from_micros(200)));
+        estimator.maybe_start_window_measurement(t1, rcv_nxt, || window);
+
+        // Conversely, after MIN_RTT_LIFETIME expires, if a fresh 10ms
+        // timestamp sample arrives on the same segment that completes an old
+        // multi-second window measurement, min_rtt converges to the smaller
+        // 10ms timestamp sample rather than the stale window measurement.
+        let t2 = t1 + MIN_RTT_LIFETIME;
+        rcv_nxt = rcv_nxt + 65536;
+        estimator.record_samples(t2, rcv_nxt, Some(Duration::from_millis(10)));
+        assert_eq!(estimator.min_rtt(), Some(Duration::from_millis(10)));
     }
 }

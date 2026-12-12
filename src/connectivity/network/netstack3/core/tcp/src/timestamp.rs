@@ -239,8 +239,6 @@ impl<I: Instant> TimestampOptionState<I> {
     ///
     /// Callers must ensure `received_option` came from a segment with the `ACK`
     /// bit set (RFC 7323 Section 3.2).
-    // TODO(https://fxbug.dev/450616196): Use this in receive-side DRS.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn rtt_sample(
         &self,
         now: I,
