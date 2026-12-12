@@ -8,12 +8,14 @@ use starnix_types as _;
 mod component_runner;
 mod container;
 mod features;
+mod memory_attribution;
 mod mounts;
 mod serve_protocols;
 
 pub use component_runner::*;
 pub use container::*;
 pub use features::*;
+pub use memory_attribution::*;
 pub use mounts::*;
 pub use serve_protocols::*;
 

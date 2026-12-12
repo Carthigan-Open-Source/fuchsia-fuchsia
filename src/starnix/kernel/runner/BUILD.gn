@@ -23,6 +23,7 @@ rustc_library("starnix_kernel_runner") {
     "src/container.rs",
     "src/features.rs",
     "src/lib.rs",
+    "src/memory_attribution.rs",
     "src/mounts.rs",
     "src/serve_protocols.rs",
   ]

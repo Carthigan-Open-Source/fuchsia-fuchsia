@@ -44,6 +44,7 @@ pub use kernel::*;
 pub use kernel_stats::*;
 pub use kernel_threads::*;
 pub use limits::*;
+pub use memory_attribution::*;
 pub use pid_table::*;
 pub use run_state::*;
 pub use scheduler::*;
