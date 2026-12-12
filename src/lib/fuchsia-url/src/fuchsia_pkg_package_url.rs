@@ -130,7 +130,7 @@ mod tests {
             assert_matches!(url.parse::<FuchsiaPkgPackageUrl>(), Err(_), "the url {:?}", url);
             assert_matches!(FuchsiaPkgPackageUrl::try_from(url), Err(_), "the url {:?}", url);
             assert_matches!(
-                serde_json::from_str::<FuchsiaPkgPackageUrl>(url),
+                serde_json::from_str::<FuchsiaPkgPackageUrl>(&serde_json::to_string(url).unwrap()),
                 Err(_),
                 "the url {:?}",
                 url

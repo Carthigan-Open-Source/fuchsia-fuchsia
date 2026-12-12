@@ -101,53 +101,34 @@ impl<'de> serde::Deserialize<'de> for RepositoryUrl {
 mod tests {
     use super::*;
     use crate::errors::PackagePathSegmentError;
-    use std::assert_matches;
+    use crate::test::assert_parse_err;
     use std::convert::TryFrom as _;
 
     #[test]
     fn parse_err() {
-        for (url, err) in [
-            ("example.org", ParseError::MissingScheme),
-            ("fuchsia-boot://example.org", ParseError::InvalidScheme),
-            ("fuchsia-pkg://", ParseError::MissingHost),
-            ("fuchsia-pkg://exaMple.org", ParseError::InvalidHost),
-            ("fuchsia-pkg://-example.org", ParseError::InvalidHost),
-            ("fuchsia-pkg://example-.org", ParseError::InvalidHost),
-            ("fuchsia-pkg://xn--", ParseError::InvalidHost),
-            ("fuchsia-pkg://example.org/path", ParseError::ExtraPathSegments),
-            (
-                "fuchsia-pkg://example.org//",
-                ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
-            ),
-            (
-                "fuchsia-pkg://example.org?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::CannotContainHash,
-            ),
-            ("fuchsia-pkg://example.org#resource", ParseError::CannotContainResource),
-            ("fuchsia-pkg://example.org/#resource", ParseError::CannotContainResource),
-        ] {
-            assert_matches!(
-                RepositoryUrl::parse(url),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                url.parse::<RepositoryUrl>(),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                RepositoryUrl::try_from(url),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                serde_json::from_str::<RepositoryUrl>(url),
-                Err(_),
-                "the url {:?}",
-                url
-            );
-        }
+        assert_parse_err!(
+            RepositoryUrl,
+            [
+                ("example.org", ParseError::MissingScheme),
+                ("fuchsia-boot://example.org", ParseError::InvalidScheme),
+                ("fuchsia-pkg://", ParseError::MissingHost),
+                ("fuchsia-pkg://exaMple.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://-example.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://example-.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://xn--", ParseError::InvalidHost),
+                ("fuchsia-pkg://example.org/path", ParseError::ExtraPathSegments),
+                (
+                    "fuchsia-pkg://example.org//",
+                    ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
+                ),
+                (
+                    "fuchsia-pkg://example.org?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::CannotContainHash,
+                ),
+                ("fuchsia-pkg://example.org#resource", ParseError::CannotContainResource),
+                ("fuchsia-pkg://example.org/#resource", ParseError::CannotContainResource),
+            ]
+        );
     }
 
     #[test]

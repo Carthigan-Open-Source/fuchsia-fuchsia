@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::parse::{PackageName, PackageVariant};
 use crate::RelativePackageUrl;
+use crate::parse::{PackageName, PackageVariant};
 use proptest::prelude::*;
 
 /// Valid characters for a Fuchsia package path.  These characters are any unicode character,
@@ -93,3 +93,39 @@ prop_compose! {
         s
     }
 }
+
+/// Asserts that each URL fails to parse as `$ty` via `parse`, `FromStr`, `TryFrom`, and
+/// `serde_json::from_str`, matching the expected `ParseError` pattern.
+#[cfg(test)]
+macro_rules! assert_parse_err {
+    ($ty:ty, [$(($url:expr, $err:pat $(,)?)),* $(,)?]) => {
+        $(
+            std::assert_matches!(
+                <$ty>::parse($url),
+                Err($err),
+                "the url {:?}",
+                $url
+            );
+            std::assert_matches!(
+                $url.parse::<$ty>(),
+                Err($err),
+                "the url {:?}",
+                $url
+            );
+            std::assert_matches!(
+                <$ty>::try_from($url),
+                Err($err),
+                "the url {:?}",
+                $url
+            );
+            std::assert_matches!(
+                serde_json::from_str::<$ty>(&serde_json::to_string($url).unwrap()),
+                Err(_),
+                "the url {:?}",
+                $url
+            );
+        )*
+    };
+}
+#[cfg(test)]
+pub(crate) use assert_parse_err;

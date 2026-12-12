@@ -213,54 +213,35 @@ mod tests {
     use super::*;
     use crate::ResourcePathError;
     use crate::errors::PackagePathSegmentError;
-    use std::assert_matches;
+    use crate::test::assert_parse_err;
     use std::convert::TryFrom as _;
 
     #[test]
     fn parse_err() {
-        for (url, err) in [
-            ("example.org/name", ParseError::MissingScheme),
-            ("//example.org/name", ParseError::MissingScheme),
-            ("///name", ParseError::MissingScheme),
-            ("/name", ParseError::MissingScheme),
-            ("name", ParseError::MissingScheme),
-            ("fuchsia-boot://example.org/name", ParseError::InvalidScheme),
-            ("fuchsia-pkg://", ParseError::MissingHost),
-            ("fuchsia-pkg://exaMple.org", ParseError::InvalidHost),
-            ("fuchsia-pkg://example.org/", ParseError::MissingName),
-            (
-                "fuchsia-pkg://example.org//",
-                ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
-            ),
-            ("fuchsia-pkg://example.org/name/variant/extra", ParseError::ExtraPathSegments),
-            ("fuchsia-pkg://example.org/name#resource", ParseError::CannotContainResource),
-            (
-                "fuchsia-pkg://example.org/name#",
-                ParseError::InvalidResourcePath(ResourcePathError::PathIsEmpty),
-            ),
-        ] {
-            assert_matches!(
-                FuchsiaPkgAbsolutePackageUrl::parse(url),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                url.parse::<FuchsiaPkgAbsolutePackageUrl>(),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                FuchsiaPkgAbsolutePackageUrl::try_from(url),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                serde_json::from_str::<FuchsiaPkgAbsolutePackageUrl>(url),
-                Err(_),
-                "the url {:?}",
-                url
-            );
-        }
+        assert_parse_err!(
+            FuchsiaPkgAbsolutePackageUrl,
+            [
+                ("example.org/name", ParseError::MissingScheme),
+                ("//example.org/name", ParseError::MissingScheme),
+                ("///name", ParseError::MissingScheme),
+                ("/name", ParseError::MissingScheme),
+                ("name", ParseError::MissingScheme),
+                ("fuchsia-boot://example.org/name", ParseError::InvalidScheme),
+                ("fuchsia-pkg://", ParseError::MissingHost),
+                ("fuchsia-pkg://exaMple.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://example.org/", ParseError::MissingName),
+                (
+                    "fuchsia-pkg://example.org//",
+                    ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
+                ),
+                ("fuchsia-pkg://example.org/name/variant/extra", ParseError::ExtraPathSegments),
+                ("fuchsia-pkg://example.org/name#resource", ParseError::CannotContainResource),
+                (
+                    "fuchsia-pkg://example.org/name#",
+                    ParseError::InvalidResourcePath(ResourcePathError::PathIsEmpty),
+                ),
+            ]
+        );
     }
 
     #[test]

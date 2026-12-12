@@ -170,25 +170,25 @@ impl<'de> serde::Deserialize<'de> for FuchsiaPkgUnpinnedAbsolutePackageUrl {
 mod tests {
     use super::*;
     use crate::errors::PackagePathSegmentError;
+    use crate::test::assert_parse_err;
     use std::assert_matches;
     use std::convert::TryFrom as _;
 
     #[test]
     fn new_with_path_err() {
-        for (path, err) in [
-            ("", ParseError::MissingName),
-            ("/", ParseError::InvalidName(PackagePathSegmentError::Empty)),
-            ("name/variant/other", ParseError::ExtraPathSegments),
-        ] {
-            assert_matches!(
-                FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(
-                    "fuchsia-pkg://example.org".parse().unwrap(),
-                    path.into(),
-                ),
-                Err(e) if e == err,
-                "the path {:?}", path
-            );
-        }
+        let repo = "fuchsia-pkg://example.org".parse::<RepositoryUrl>().unwrap();
+        assert_matches!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(repo.clone(), "".into()),
+            Err(ParseError::MissingName)
+        );
+        assert_matches!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(repo.clone(), "/".into()),
+            Err(ParseError::InvalidName(PackagePathSegmentError::Empty))
+        );
+        assert_matches!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::new_with_path(repo, "name/variant/other".into()),
+            Err(ParseError::ExtraPathSegments)
+        );
     }
 
     #[test]
@@ -210,44 +210,25 @@ mod tests {
 
     #[test]
     fn parse_err() {
-        for (url, err) in [
-            ("fuchsia-boot://example.org/name", ParseError::InvalidScheme),
-            ("fuchsia-pkg://", ParseError::MissingHost),
-            ("fuchsia-pkg://exaMple.org", ParseError::InvalidHost),
-            ("fuchsia-pkg://example.org/", ParseError::MissingName),
-            (
-                "fuchsia-pkg://example.org//",
-                ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
-            ),
-            ("fuchsia-pkg://example.org/name/variant/extra", ParseError::ExtraPathSegments),
-            ("fuchsia-pkg://example.org/name#resource", ParseError::CannotContainResource),
-            (
-                "fuchsia-pkg://example.org/name?hash=0000000000000000000000000000000000000000000000000000000000000000",
-                ParseError::CannotContainHash,
-            ),
-        ] {
-            assert_matches!(
-                FuchsiaPkgUnpinnedAbsolutePackageUrl::parse(url),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                url.parse::<FuchsiaPkgUnpinnedAbsolutePackageUrl>(),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                FuchsiaPkgUnpinnedAbsolutePackageUrl::try_from(url),
-                Err(e) if e == err,
-                "the url {:?}", url
-            );
-            assert_matches!(
-                serde_json::from_str::<FuchsiaPkgUnpinnedAbsolutePackageUrl>(url),
-                Err(_),
-                "the url {:?}",
-                url
-            );
-        }
+        assert_parse_err!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl,
+            [
+                ("fuchsia-boot://example.org/name", ParseError::InvalidScheme),
+                ("fuchsia-pkg://", ParseError::MissingHost),
+                ("fuchsia-pkg://exaMple.org", ParseError::InvalidHost),
+                ("fuchsia-pkg://example.org/", ParseError::MissingName),
+                (
+                    "fuchsia-pkg://example.org//",
+                    ParseError::InvalidPathSegment(PackagePathSegmentError::Empty),
+                ),
+                ("fuchsia-pkg://example.org/name/variant/extra", ParseError::ExtraPathSegments),
+                ("fuchsia-pkg://example.org/name#resource", ParseError::CannotContainResource),
+                (
+                    "fuchsia-pkg://example.org/name?hash=0000000000000000000000000000000000000000000000000000000000000000",
+                    ParseError::CannotContainHash,
+                ),
+            ]
+        );
     }
 
     #[test]
