@@ -2,26 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_host_test.gni")
 import("//build/python/python_library.gni")
-
-if (is_host) {
-  # Stays in GN: this test relies on the default `main_callable`
-  # (unittest.main) to run its test cases, which Bazel's host_py_test() can't
-  # express, because it only runs the main file and tests/test_build_dir.py
-  # has no `__main__` block.
-  python_host_test("build_dir_test") {
-    main_source = "tests/test_build_dir.py"
-    sources = [ "tests/test_build_dir.py" ]
-
-    libraries = [ ":build_dir" ]
-  }
-}
-
-group("tests") {
-  testonly = true
-  deps = [ ":build_dir_test($host_toolchain)" ]
-}
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
