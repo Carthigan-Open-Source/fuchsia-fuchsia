@@ -17,11 +17,6 @@ py_data_package(
     ],
 )
 
-# GN python_library packages agents.txt via data_package_name and data_sources;
-# Bazel stages `agents.data` via py_data_package (ignored by bazel2gn), while
-# raw_attribute preserves GN attributes for GN consumers.
-# @bazel2gn:raw_attribute:data_package_name = "data"
-# @bazel2gn:raw_attribute:data_sources = [ "//tools/devshell/lib/agent_session_ids.txt", "//tools/devshell/lib/agents.txt" ]
 py_library(
     name = "agents",
     srcs = [
@@ -30,17 +25,15 @@ py_library(
     ],
     imports = [".."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = [
-        "//scripts/debug/zxdb_cli/cli:__pkg__",
-        "//scripts/debug/zxdb_cli/tests:__pkg__",
-        "//scripts/fxtest/python:__pkg__",
-    ],
-    deps = [":data"],  # @bazel2gn:skip
+    visibility = ["//scripts/fxtest/python:__pkg__"],
+    deps = [":data"],
 )
 
 host_py_test(
     name = "agents_tests",
     srcs = ["tests/agents_test.py"],
+    # Keep source-tree runfiles paths for `test_source_agents_txt_relative_path`
+    # on Swarming, where only runfiles are materialized.
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
