@@ -11,8 +11,7 @@ use crate::task::{
 use crate::vfs::OutputBuffer;
 use diagnostics_data::Severity;
 use diagnostics_log_encoding::{
-    Argument, FXT_HEADER_SIZE, Header, LOG_CONTROL_BIT, MONIKER, TRACING_FORMAT_LOG_RECORD_TYPE,
-    Value,
+    Argument, Header, LOG_CONTROL_BIT, MONIKER, TRACING_FORMAT_LOG_RECORD_TYPE, Value,
 };
 use estimate_timeline::{DefaultFetcher, TimeFetcher, TimelineEstimator};
 use fidl_fuchsia_diagnostics as fdiagnostics;
@@ -28,11 +27,18 @@ use starnix_uapi::vfs::FdEvents;
 use std::cmp;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, mpsc};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 const BUFFER_SIZE: i32 = 1_049_000;
+const MAX_CONSECUTIVE_READER_ERRORS: usize = 16;
+const MAX_RETAINED_VMO_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Bounded timeout for synchronous Archivist FIDL operations on Linux syscall threads
+/// (`lseek` and `syslog(SYSLOG_ACTION_READ_ALL)`).
+const ARCHIVIST_SYNC_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(10);
 
 const NANOS_PER_MICROSECOND: u64 = 1_000;
 const MICROS_PER_SECOND: u64 = 1_000_000;
@@ -287,7 +293,11 @@ impl LogSubscription {
     }
 
     fn snapshot(kernel: &Kernel) -> Result<LogIterator, Errno> {
-        LogIterator::new(&kernel.syslog, fdiagnostics::StreamMode::Snapshot)
+        LogIterator::new(
+            &kernel.syslog,
+            fdiagnostics::StreamMode::Snapshot,
+            Some(zx::MonotonicInstant::after(ARCHIVIST_SYNC_TIMEOUT)),
+        )
     }
 
     fn subscribe(kernel: &Kernel) -> Result<Self, Errno> {
@@ -299,7 +309,7 @@ impl LogSubscription {
     }
 
     fn new_listening(kernel: &Kernel, mode: fdiagnostics::StreamMode) -> Result<Self, Errno> {
-        let iterator = LogIterator::new(&kernel.syslog, mode)?;
+        let iterator = LogIterator::new(&kernel.syslog, mode, None)?;
         let (snd, receiver) = mpsc::sync_channel(1);
         let waiters = Arc::new(WaitQueue::default());
         let waiters_clone = waiters.clone();
@@ -344,66 +354,174 @@ impl LogSubscription {
     }
 }
 
-struct LogIterator {
-    iterator: fdiagnostics::BatchIteratorSynchronousProxy,
+fn open_batch_iterator_on(
+    accessor: &fdiagnostics::ArchiveAccessorSynchronousProxy,
+    stream_mode: fdiagnostics::StreamMode,
+) -> Result<zx::Channel, Errno> {
+    let stream_parameters = fdiagnostics::StreamParameters {
+        stream_mode: Some(stream_mode),
+        data_type: Some(fdiagnostics::DataType::Logs),
+        format: Some(fdiagnostics::Format::Fxt),
+        client_selector_configuration: Some(fdiagnostics::ClientSelectorConfiguration::SelectAll(
+            true,
+        )),
+        ..fdiagnostics::StreamParameters::default()
+    };
+    let (client_end, server_end) =
+        fidl::endpoints::create_endpoints::<fdiagnostics::BatchIteratorMarker>();
+    accessor
+        .stream_diagnostics(&stream_parameters, server_end)
+        .map_err(|err| errno!(EIO, format!("ArchiveAccessor/StreamDiagnostics failed: {err}")))?;
+    Ok(client_end.into_channel())
+}
+
+fn open_subscribe_iterator_on(
+    accessor: &fdiagnostics::ArchiveAccessorSynchronousProxy,
+    deadline: zx::MonotonicInstant,
+) -> Result<zx::Channel, Errno> {
+    let channel = open_batch_iterator_on(accessor, fdiagnostics::StreamMode::Subscribe)?;
+    let iterator = fdiagnostics::BatchIteratorSynchronousProxy::new(channel);
+    // Runs on the caller's synchronous Linux syscall thread (`lseek`), so enforce a finite
+    // deadline rather than `INFINITE`.
+    iterator.wait_for_ready(deadline).map_err(|err| {
+        errno!(EIO, format!("Failed to wait for BatchIterator being ready: {err}"))
+    })?;
+    Ok(iterator.into_channel())
+}
+
+#[derive(Clone, Copy)]
+enum BatchErrorPolicy {
+    Snapshot,
+    Subscription,
+}
+
+struct LogBatchDecoder {
     pending_formatted_contents: VecDeque<fdiagnostics::FormattedContent>,
     vmo_buf: Vec<u8>,
     vmo_offset: usize,
     vmo_len: usize,
     state: Arc<LockDepMutex<TimelineEstimator<DefaultFetcher>, SyslogStateLock>>,
     tags: std::collections::HashMap<u64, String>,
+    policy: BatchErrorPolicy,
+    closed: bool,
+    consecutive_reader_errors: usize,
 }
 
-impl LogIterator {
-    fn new(syslog: &Syslog, mode: fdiagnostics::StreamMode) -> Result<Self, Errno> {
-        let accessor = syslog.connect_archive_accessor()?;
-        let is_subscribe = matches!(mode, fdiagnostics::StreamMode::Subscribe);
-        let stream_parameters = fdiagnostics::StreamParameters {
-            stream_mode: Some(mode),
-            data_type: Some(fdiagnostics::DataType::Logs),
-            format: Some(fdiagnostics::Format::Fxt),
-            client_selector_configuration: Some(
-                fdiagnostics::ClientSelectorConfiguration::SelectAll(true),
-            ),
-            ..fdiagnostics::StreamParameters::default()
-        };
-        let (client_end, server_end) =
-            fidl::endpoints::create_endpoints::<fdiagnostics::BatchIteratorMarker>();
-        accessor.stream_diagnostics(&stream_parameters, server_end).map_err(|err| {
-            errno!(EIO, format!("ArchiveAccessor/StreamDiagnostics failed: {err}"))
-        })?;
-        let iterator = fdiagnostics::BatchIteratorSynchronousProxy::new(client_end.into_channel());
-        if is_subscribe {
-            let () = iterator.wait_for_ready(zx::MonotonicInstant::INFINITE).map_err(|err| {
-                errno!(EIO, format!("Failed to wait for BatchIterator being ready: {err}"))
-            })?;
-        }
-        Ok(Self {
-            iterator,
+impl LogBatchDecoder {
+    fn new(
+        state: Arc<LockDepMutex<TimelineEstimator<DefaultFetcher>, SyslogStateLock>>,
+        policy: BatchErrorPolicy,
+    ) -> Self {
+        Self {
             pending_formatted_contents: VecDeque::new(),
             vmo_buf: Vec::new(),
             vmo_offset: 0,
             vmo_len: 0,
-            state: syslog.state.clone(),
+            state,
             tags: std::collections::HashMap::new(),
-        })
+            policy,
+            closed: false,
+            consecutive_reader_errors: 0,
+        }
     }
 
-    fn get_next(&mut self) -> Result<Option<SyslogRecord>, Errno> {
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.pending_formatted_contents.clear();
+        self.vmo_buf = Vec::new();
+        self.vmo_offset = 0;
+        self.vmo_len = 0;
+    }
+
+    fn push_batch(&mut self, batch: Vec<fdiagnostics::FormattedContent>) {
+        if !self.closed {
+            self.pending_formatted_contents.extend(batch);
+        }
+    }
+
+    /// Releases oversized scratch buffers once no unread bytes or pending VMOs remain so
+    /// long-lived listeners do not retain peak-sized allocations while parked on backpressure.
+    fn release_oversized_vmo_buf(&mut self) {
+        if self.vmo_offset >= self.vmo_len
+            && self.pending_formatted_contents.is_empty()
+            && self.vmo_buf.capacity() > MAX_RETAINED_VMO_BUF_CAPACITY
+        {
+            self.vmo_buf = Vec::new();
+            self.vmo_offset = 0;
+            self.vmo_len = 0;
+        }
+    }
+
+    fn handle_batch_result(
+        &mut self,
+        result: Result<
+            Result<Vec<fdiagnostics::FormattedContent>, fdiagnostics::ReaderError>,
+            fidl::Error,
+        >,
+    ) -> ControlFlow<Option<Errno>> {
+        if self.closed {
+            return ControlFlow::Break(None);
+        }
+        match result {
+            Ok(Ok(batch)) if batch.is_empty() => {
+                self.close();
+                ControlFlow::Break(None)
+            }
+            Ok(Ok(batch)) => {
+                self.consecutive_reader_errors = 0;
+                self.push_batch(batch);
+                ControlFlow::Continue(())
+            }
+            // Per `fuchsia.diagnostics/BatchIterator.GetNext`, `ReaderError` drops only the failed
+            // batch while subsequent calls continue yielding remaining batches. Bound consecutive
+            // retries so a misbehaving server cannot spin indefinitely.
+            Ok(Err(err)) => {
+                self.consecutive_reader_errors += 1;
+                if self.consecutive_reader_errors >= MAX_CONSECUTIVE_READER_ERRORS {
+                    self.close();
+                    ControlFlow::Break(Some(errno!(
+                        EIO,
+                        format!("BatchIterator GetNext failed with ReaderError: {err:?}")
+                    )))
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
+            // Subscription streams end cleanly when Archivist closes the channel without an error
+            // epitaph; snapshot streams require an empty batch for clean EOF.
+            Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::PeerClosed | fidl::Epitaph::Explicit(Ok(())),
+                ..
+            }) if matches!(self.policy, BatchErrorPolicy::Subscription) => {
+                self.close();
+                ControlFlow::Break(None)
+            }
+            Err(err) => {
+                self.close();
+                ControlFlow::Break(Some(errno!(
+                    EIO,
+                    format!("BatchIterator GetNext failed: {err}")
+                )))
+            }
+        }
+    }
+
+    fn next_record(&mut self) -> Option<SyslogRecord> {
+        if self.closed {
+            return None;
+        }
         loop {
             // Process remaining FXT records in the current VMO buffer.
             while self.vmo_offset < self.vmo_len {
                 let current_slice = &self.vmo_buf[self.vmo_offset..self.vmo_len];
-                if current_slice.len() < FXT_HEADER_SIZE {
+                let Ok((header, after_header)) = Header::read_from_prefix(current_slice) else {
                     self.vmo_offset = self.vmo_len;
                     break;
-                }
-
-                let (header, after_header) =
-                    Header::read_from_prefix(current_slice).map_err(|_| {
-                        self.vmo_offset = self.vmo_len;
-                        errno!(EIO, "Invalid FXT header")
-                    })?;
+                };
 
                 let record_size_words = header.size_words() as usize;
                 let record_len = record_size_words * 8;
@@ -424,28 +542,30 @@ impl LogIterator {
                 let actual_tag = (tag & !LOG_CONTROL_BIT) as u64;
 
                 let (timestamp_raw, _) = i64::read_from_prefix(after_header)
-                    .map_err(|_| errno!(EIO, "Invalid FXT timestamp"))?;
+                    .expect("record_len >= 16 guarantees 8-byte timestamp");
                 let timestamp = zx::BootInstant::from_nanos(timestamp_raw);
 
                 let arguments_buffer = &record_bytes[16..];
 
                 if is_manifest {
-                    let mut moniker_str = None;
+                    let mut moniker = None;
                     let mut args_slice = arguments_buffer;
                     while !args_slice.is_empty() {
-                        let (arg, rem) =
+                        let Ok((arg, rem)) =
                             diagnostics_log_encoding::parse::parse_argument(args_slice)
-                                .map_err(|_| errno!(EIO, "Error parsing FXT argument"))?;
+                        else {
+                            moniker = None;
+                            break;
+                        };
                         args_slice = rem;
-                        if arg.name() == MONIKER {
-                            if let Value::Text(t) = arg.value() {
-                                moniker_str = Some(t.into_owned());
-                            }
+                        if let Argument::Other { name, value: Value::Text(t) } = arg
+                            && name == MONIKER
+                        {
+                            moniker = Some(t);
                         }
                     }
-                    if let Some(m) = moniker_str {
-                        let comp_name = moniker_to_component_name(&m);
-                        self.tags.insert(actual_tag, comp_name);
+                    if let Some(m) = moniker {
+                        self.tags.insert(actual_tag, moniker_to_component_name(&m));
                     }
                     continue;
                 }
@@ -460,55 +580,91 @@ impl LogIterator {
                     arguments_buffer,
                     &self.state,
                 ) {
-                    return Ok(Some(record));
+                    self.release_oversized_vmo_buf();
+                    return Some(record);
                 }
             }
 
             // Need more data from pending VMO batch contents.
-            if let Some(formatted_content) = self.pending_formatted_contents.pop_front() {
-                match formatted_content {
-                    fdiagnostics::FormattedContent::Fxt(data) => {
-                        let content_size = data
-                            .get_content_size()
-                            .map_err(|a| errno!(EIO, format!("Error {a} getting VMO size")))?
-                            as usize;
-                        if self.vmo_buf.len() < content_size {
-                            self.vmo_buf.resize(content_size, 0);
-                        }
-                        data.read(&mut self.vmo_buf[..content_size], 0).map_err(|err| {
-                            errno!(EIO, format!("failed to read logs vmo: {err}"))
-                        })?;
-                        self.vmo_offset = 0;
-                        self.vmo_len = content_size;
-                        continue;
-                    }
-                    format => {
-                        unreachable!("we only request and expect FXT format. Got: {format:?}")
-                    }
-                }
-            }
-
-            // Fetch next batch from BatchIterator.
-            let next_batch = {
-                let _waiting_guard = ThreadLockupDetector::pause_tracking();
-                self.iterator
-                    .get_next(zx::MonotonicInstant::INFINITE)
-                    .map_err(|_| errno!(ENOENT))?
-                    .map_err(|_| errno!(ENOENT))?
+            let Some(formatted_content) = self.pending_formatted_contents.pop_front() else {
+                self.release_oversized_vmo_buf();
+                return None;
             };
-            if next_batch.is_empty() {
-                return Ok(None);
+            if let fdiagnostics::FormattedContent::Fxt(data) = formatted_content {
+                let Ok(content_size) = data.get_content_size().map(|size| size as usize) else {
+                    continue;
+                };
+                if self.vmo_buf.len() < content_size {
+                    self.vmo_buf.resize(content_size, 0);
+                }
+                if data.read(&mut self.vmo_buf[..content_size], 0).is_err() {
+                    continue;
+                }
+                self.vmo_offset = 0;
+                self.vmo_len = content_size;
             }
-            self.pending_formatted_contents = VecDeque::from(next_batch);
         }
+    }
+}
+
+struct LogIterator {
+    iterator: fdiagnostics::BatchIteratorSynchronousProxy,
+    decoder: LogBatchDecoder,
+    deadline: Option<zx::MonotonicInstant>,
+}
+
+impl LogIterator {
+    fn new(
+        syslog: &Syslog,
+        mode: fdiagnostics::StreamMode,
+        deadline: Option<zx::MonotonicInstant>,
+    ) -> Result<Self, Errno> {
+        let accessor = syslog.connect_archive_accessor()?;
+        let channel = match mode {
+            fdiagnostics::StreamMode::Subscribe => open_subscribe_iterator_on(
+                &accessor,
+                zx::MonotonicInstant::after(ARCHIVIST_SYNC_TIMEOUT),
+            )?,
+            _ => open_batch_iterator_on(&accessor, mode)?,
+        };
+        let policy = match mode {
+            fdiagnostics::StreamMode::Snapshot => BatchErrorPolicy::Snapshot,
+            fdiagnostics::StreamMode::Subscribe
+            | fdiagnostics::StreamMode::SnapshotThenSubscribe => BatchErrorPolicy::Subscription,
+        };
+        Ok(Self {
+            iterator: fdiagnostics::BatchIteratorSynchronousProxy::new(channel),
+            decoder: LogBatchDecoder::new(syslog.state.clone(), policy),
+            deadline,
+        })
     }
 }
 
 impl Iterator for LogIterator {
     type Item = Result<SyslogRecord, Errno>;
 
-    fn next(&mut self) -> Option<Result<SyslogRecord, Errno>> {
-        self.get_next().transpose()
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.decoder.is_closed() {
+            return None;
+        }
+        loop {
+            if let Some(record) = self.decoder.next_record() {
+                return Some(Ok(record));
+            }
+            if let Some(deadline) = self.deadline
+                && zx::MonotonicInstant::get() >= deadline
+            {
+                self.decoder.close();
+                return Some(error!(EIO, "BatchIterator GetNext timed out"));
+            }
+            let result = {
+                let _waiting_guard = ThreadLockupDetector::pause_tracking();
+                self.iterator.get_next(self.deadline.unwrap_or(zx::MonotonicInstant::INFINITE))
+            };
+            if let ControlFlow::Break(err) = self.decoder.handle_batch_result(result) {
+                return err.map(Err);
+            }
+        }
     }
 }
 
@@ -1001,6 +1157,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{
         MockArchiveAccessor, MockFxtRecord, MockSnapshotBatch, encode_fxt_record,
+        fxt_bytes_to_content,
     };
     use super::*;
     use crate::testing::spawn_kernel_and_run;
@@ -1243,22 +1400,238 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_mock_archive_accessor_serves_snapshot_and_intercepts() {
-        spawn_kernel_and_run(async |current_task| {
-            let mock = MockArchiveAccessor::install(
-                &current_task.kernel().syslog,
-                vec![MockFxtRecord::plain("snap_1")],
+    fn test_log_batch_decoder_handle_batch_result_policies() {
+        let new_decoder = |policy| {
+            LogBatchDecoder::new(Arc::new(LockDepMutex::new(TimelineEstimator::default())), policy)
+        };
+        let both_policies = [BatchErrorPolicy::Snapshot, BatchErrorPolicy::Subscription];
+
+        // Empty batch marks closed, clears queued contents, and yields clean EOF under both
+        // policies. Subsequent batches or errors are ignored once closed.
+        for policy in both_policies {
+            let mut dec = new_decoder(policy);
+            dec.push_batch(vec![MockFxtRecord::plain("queued").encode_fxt_vmo()]);
+            assert_eq!(dec.handle_batch_result(Ok(Ok(Vec::new()))), ControlFlow::Break(None));
+            assert!(dec.is_closed());
+            assert_eq!(dec.next_record(), None);
+            assert_eq!(
+                dec.handle_batch_result(Ok(Ok(vec![
+                    MockFxtRecord::plain("late").encode_fxt_vmo()
+                ]))),
+                ControlFlow::Break(None)
             );
+            assert_eq!(dec.next_record(), None);
+        }
+
+        // Consecutive `ReaderError`s retry up to `MAX_CONSECUTIVE_READER_ERRORS` then fail `EIO`.
+        // A non-empty batch resets the consecutive error counter.
+        for policy in both_policies {
+            let mut dec = new_decoder(policy);
+            for _ in 0..MAX_CONSECUTIVE_READER_ERRORS - 1 {
+                assert_eq!(
+                    dec.handle_batch_result(Ok(Err(fdiagnostics::ReaderError::Io))),
+                    ControlFlow::Continue(())
+                );
+                assert!(!dec.is_closed());
+            }
+            assert_eq!(
+                dec.handle_batch_result(Ok(Ok(vec![MockFxtRecord::plain("ok").encode_fxt_vmo()]))),
+                ControlFlow::Continue(())
+            );
+            assert!(!dec.is_closed());
+            assert!(dec.next_record().is_some());
+            for _ in 0..MAX_CONSECUTIVE_READER_ERRORS - 1 {
+                assert_eq!(
+                    dec.handle_batch_result(Ok(Err(fdiagnostics::ReaderError::Io))),
+                    ControlFlow::Continue(())
+                );
+                assert!(!dec.is_closed());
+            }
+            assert_eq!(
+                dec.handle_batch_result(Ok(Err(fdiagnostics::ReaderError::Io))),
+                ControlFlow::Break(Some(errno!(EIO)))
+            );
+            assert!(dec.is_closed());
+        }
+
+        // Clean channel close (`PeerClosed` and `Explicit(Ok(()))`) is EOF on Subscription, `EIO`
+        // on Snapshot.
+        for epitaph in [fidl::Epitaph::PeerClosed, fidl::Epitaph::Explicit(Ok(()))] {
+            let err =
+                || fidl::Error::ClientChannelClosed { protocol_name: "BatchIterator", epitaph };
+            let mut sub_dec = new_decoder(BatchErrorPolicy::Subscription);
+            assert_eq!(sub_dec.handle_batch_result(Err(err())), ControlFlow::Break(None));
+            assert!(sub_dec.is_closed());
+
+            let mut snap_dec = new_decoder(BatchErrorPolicy::Snapshot);
+            assert_eq!(
+                snap_dec.handle_batch_result(Err(err())),
+                ControlFlow::Break(Some(errno!(EIO)))
+            );
+            assert!(snap_dec.is_closed());
+        }
+
+        // Explicit error epitaphs and non-closed FIDL transport errors report `EIO` under both.
+        for policy in both_policies {
+            let epitaph_err = fidl::Error::ClientChannelClosed {
+                protocol_name: "BatchIterator",
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INVALID_ARGS)),
+            };
+            let mut dec = new_decoder(policy);
+            assert_eq!(
+                dec.handle_batch_result(Err(epitaph_err)),
+                ControlFlow::Break(Some(errno!(EIO)))
+            );
+            assert!(dec.is_closed());
+
+            let mut dec = new_decoder(policy);
+            assert_eq!(
+                dec.handle_batch_result(Err(fidl::Error::InvalidHeader)),
+                ControlFlow::Break(Some(errno!(EIO)))
+            );
+            assert!(dec.is_closed());
+        }
+    }
+
+    #[::fuchsia::test]
+    fn test_log_batch_decoder_skips_bad_contents() {
+        let state = Arc::new(LockDepMutex::new(TimelineEstimator::default()));
+        let mut decoder = LogBatchDecoder::new(state, BatchErrorPolicy::Subscription);
+
+        // Non-FXT content, VMO handles without READ/GET_PROPERTY rights, truncated/non-log FXT
+        // framing, and malformed manifest/log arguments are skipped without losing valid records.
+        let non_fxt = fdiagnostics::FormattedContent::Cbor(zx::Vmo::create(0).expect("cbor vmo"));
+        let raw_vmo = zx::Vmo::create(16).expect("raw vmo");
+        raw_vmo.set_content_size(&16).expect("content size");
+        let no_prop_vmo = raw_vmo.duplicate_handle(zx::Rights::NONE).expect("no prop vmo");
+        let no_read_vmo = raw_vmo.duplicate_handle(zx::Rights::GET_PROPERTY).expect("no read vmo");
+        let valid_fxt = encode_fxt_record(Record {
+            timestamp: zx::BootInstant::from_nanos(0),
+            severity: Severity::Info as u8,
+            arguments: vec![Argument::message("valid")],
+        });
+        let mut malformed_fxt = valid_fxt.clone();
+        malformed_fxt[16..].fill(0xff);
+
+        let mut short_len_header = Header(0);
+        short_len_header.set_type(TRACING_FORMAT_LOG_RECORD_TYPE);
+        short_len_header.set_size_words(1);
+        let truncated_fxt = &valid_fxt[..valid_fxt.len() - 8];
+
+        let mut non_log_header = Header(0);
+        non_log_header.set_type(0);
+        non_log_header.set_size_words(2);
+        let non_log_then_valid = [non_log_header.as_bytes(), &[0u8; 8], &valid_fxt].concat();
+
+        // Include a valid `MONIKER` argument before malformed trailing bytes so manifest parsing
+        // discards the partial moniker instead of caching it for tag 7.
+        let moniker_record = encode_fxt_record(Record {
+            timestamp: zx::BootInstant::from_nanos(0),
+            severity: Severity::Info as u8,
+            arguments: vec![Argument::other(MONIKER, "bad_comp")],
+        });
+        let bad_manifest_args = [&moniker_record[16..], &[0xffu8; 8]].concat();
+        let mut bad_manifest_header = Header(0);
+        bad_manifest_header.set_type(TRACING_FORMAT_LOG_RECORD_TYPE);
+        bad_manifest_header.set_size_words(((16 + bad_manifest_args.len()) / 8) as u16);
+        bad_manifest_header.set_tag(LOG_CONTROL_BIT | 7);
+        let mut tagged_valid_fxt = valid_fxt.clone();
+        let mut tagged_header = Header::read_from_prefix(&tagged_valid_fxt).unwrap().0;
+        tagged_header.set_tag(7);
+        tagged_valid_fxt[..8].copy_from_slice(tagged_header.as_bytes());
+        let bad_manifest_then_valid =
+            [bad_manifest_header.as_bytes(), &[0u8; 8], &bad_manifest_args, &tagged_valid_fxt]
+                .concat();
+
+        decoder.push_batch(vec![
+            non_fxt,
+            fdiagnostics::FormattedContent::Fxt(no_prop_vmo),
+            fdiagnostics::FormattedContent::Fxt(no_read_vmo),
+            fxt_bytes_to_content(&[0u8; 4]),
+            fxt_bytes_to_content(&malformed_fxt),
+            fxt_bytes_to_content(short_len_header.as_bytes()),
+            fxt_bytes_to_content(truncated_fxt),
+            fxt_bytes_to_content(&non_log_then_valid),
+            fxt_bytes_to_content(&bad_manifest_then_valid),
+        ]);
+        assert!(decoder.next_record().expect("record after non-log").message.ends_with(b"valid"));
+        let after_bad_manifest = decoder.next_record().expect("record after bad manifest");
+        assert!(after_bad_manifest.message.ends_with(b"valid"));
+        assert!(
+            after_bad_manifest.message.starts_with(b"unknown"),
+            "expected unknown component name, got {:?}",
+            String::from_utf8_lossy(&after_bad_manifest.message)
+        );
+        assert_eq!(decoder.next_record(), None);
+    }
+
+    #[::fuchsia::test]
+    fn test_log_batch_decoder_releases_oversized_vmo_buf() {
+        let state = Arc::new(LockDepMutex::new(TimelineEstimator::default()));
+        let mut decoder = LogBatchDecoder::new(state, BatchErrorPolicy::Subscription);
+
+        // Buffers at or below `MAX_RETAINED_VMO_BUF_CAPACITY` are retained for reuse.
+        decoder.push_batch(vec![MockFxtRecord::plain("small").encode_fxt_vmo()]);
+        assert!(decoder.next_record().expect("small record").message.ends_with(b"small"));
+        assert!(decoder.vmo_buf.capacity() > 0);
+        assert!(decoder.vmo_buf.capacity() <= MAX_RETAINED_VMO_BUF_CAPACITY);
+
+        // Oversized (> 64 KiB) VMO scratch buffers are released immediately when the final record
+        // in the batch is returned rather than staying pinned while blocked on backpressure.
+        let chunk = encode_fxt_record(Record {
+            timestamp: zx::BootInstant::from_nanos(0),
+            severity: Severity::Info as u8,
+            arguments: vec![Argument::message(&"x".repeat(4000))],
+        });
+        let count = (MAX_RETAINED_VMO_BUF_CAPACITY / chunk.len()) + 1;
+        let oversized_vmo = chunk.repeat(count);
+        assert!(oversized_vmo.len() > MAX_RETAINED_VMO_BUF_CAPACITY);
+
+        decoder.push_batch(vec![fxt_bytes_to_content(&oversized_vmo)]);
+        for _ in 0..count - 1 {
+            assert!(decoder.next_record().is_some());
+            assert!(decoder.vmo_buf.capacity() > MAX_RETAINED_VMO_BUF_CAPACITY);
+        }
+        assert!(decoder.next_record().is_some());
+        assert_eq!(decoder.vmo_buf.capacity(), 0);
+        assert_eq!(decoder.next_record(), None);
+    }
+
+    #[::fuchsia::test]
+    async fn test_log_iterator_skips_reader_error_and_fails_on_premature_close() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install_batches(
+                &current_task.kernel().syslog,
+                vec![
+                    MockSnapshotBatch::Records(vec![MockFxtRecord::plain("snap_1")]),
+                    MockSnapshotBatch::ReaderError(fdiagnostics::ReaderError::Io),
+                    MockSnapshotBatch::Records(vec![MockFxtRecord::plain("snap_2")]),
+                ],
+            );
+
             current_task.kernel().syslog.init(current_task.kernel()).expect("Syslog::init");
             let granted = current_task
                 .kernel()
                 .syslog
                 .access(&current_task, SyslogAccess::Syscall(SyslogAction::ReadAll))
                 .expect("ReadAll access");
-
             let mut out = VecOutputBuffer::new(4096);
             assert!(granted.read_all(current_task.kernel(), &mut out).expect("read_all") > 0);
-            assert!(String::from_utf8_lossy(out.data()).contains("snap_1\n"));
+            let output = String::from_utf8_lossy(out.data());
+            assert!(output.contains("snap_1\n"), "missing snap_1 in {output:?}");
+            assert!(output.contains("snap_2\n"), "missing snap_2 in {output:?}");
+
+            // Premature channel closure (both immediate and mid-stream without the terminating
+            // empty batch) fails `SYSLOG_ACTION_READ_ALL` with `EIO` and leaves `out` empty.
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Snapshot, |server_end| {
+                async move {
+                    drop(server_end);
+                }
+                .boxed()
+            });
+            let mut closed_out = VecOutputBuffer::new(4096);
+            assert_eq!(granted.read_all(current_task.kernel(), &mut closed_out), error!(EIO));
+            assert!(closed_out.data().is_empty());
 
             mock.intercept_next_stream(fdiagnostics::StreamMode::Snapshot, |server_end| {
                 async move {
@@ -1267,30 +1640,74 @@ mod tests {
                         stream.next().await
                     {
                         let _ = responder
-                            .send(Ok(vec![MockFxtRecord::plain("intercepted").encode_fxt_vmo()]));
+                            .send(Ok(vec![MockFxtRecord::plain("snap_1").encode_fxt_vmo()]));
                     }
-                    if let Some(Ok(fdiagnostics::BatchIteratorRequest::GetNext { responder })) =
-                        stream.next().await
-                    {
-                        let _ = responder.send(Ok(Vec::new()));
-                    }
+                    // Wait for the client's next `GetNext` (or close) before dropping so the first
+                    // batch has been consumed when the channel closes without an empty batch.
+                    let _ = stream.next().await;
                 }
                 .boxed()
             });
-            let mut intercepted_out = VecOutputBuffer::new(4096);
-            assert!(
-                granted.read_all(current_task.kernel(), &mut intercepted_out).expect("intercepted")
-                    > 0
-            );
-            assert!(String::from_utf8_lossy(intercepted_out.data()).contains("intercepted\n"));
+            let mut truncated_out = VecOutputBuffer::new(4096);
+            assert_eq!(granted.read_all(current_task.kernel(), &mut truncated_out), error!(EIO));
+            assert!(truncated_out.data().is_empty());
+        })
+        .await;
+    }
 
-            let _err_mock = MockArchiveAccessor::install_batches(
-                &current_task.kernel().syslog,
-                vec![MockSnapshotBatch::ReaderError(fdiagnostics::ReaderError::Io)],
+    #[::fuchsia::test]
+    async fn test_archivist_sync_operations_enforce_deadlines() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(&current_task.kernel().syslog, Vec::new());
+            let stall_stream = |server_end: fidl::endpoints::ServerEnd<
+                fdiagnostics::BatchIteratorMarker,
+            >| {
+                async move {
+                    let chan = server_end.into_channel();
+                    let _ = fuchsia_async::OnSignals::new(&chan, zx::Signals::CHANNEL_PEER_CLOSED)
+                        .await;
+                }
+                .boxed()
+            };
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Subscribe, stall_stream);
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Snapshot, stall_stream);
+
+            let short_timeout = zx::MonotonicDuration::from_millis(20);
+            let accessor = current_task
+                .kernel()
+                .syslog
+                .connect_archive_accessor()
+                .expect("connect mock accessor");
+            assert_eq!(
+                open_subscribe_iterator_on(&accessor, zx::MonotonicInstant::after(short_timeout))
+                    .err(),
+                Some(errno!(EIO))
             );
             assert!(
-                granted.read_all(current_task.kernel(), &mut VecOutputBuffer::new(4096)).is_err()
+                open_subscribe_iterator_on(
+                    &accessor,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                )
+                .is_ok()
             );
+
+            let mut snap_timeout_iter = LogIterator::new(
+                &current_task.kernel().syslog,
+                fdiagnostics::StreamMode::Snapshot,
+                Some(zx::MonotonicInstant::after(short_timeout)),
+            )
+            .expect("create stalled snapshot iterator");
+            assert_eq!(snap_timeout_iter.next(), Some(Err(errno!(EIO))));
+            assert_eq!(snap_timeout_iter.next(), None);
+
+            let mut expired_iter = LogIterator::new(
+                &current_task.kernel().syslog,
+                fdiagnostics::StreamMode::Snapshot,
+                Some(zx::MonotonicInstant::INFINITE_PAST),
+            )
+            .expect("create expired snapshot iterator");
+            assert_eq!(expired_iter.next(), Some(Err(errno!(EIO))));
+            assert_eq!(expired_iter.next(), None);
         })
         .await;
     }
