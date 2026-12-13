@@ -12,8 +12,8 @@
 [package]
 edition = "2024"
 rust-version = "1.85"
-name = "toml_edit"
-version = "0.25.20+spec-1.1.0"
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
 build = false
 include = [
     "/build.rs",
@@ -34,6 +34,7 @@ readme = "README.md"
 keywords = [
     "encoding",
     "toml",
+    "no_std",
 ]
 categories = [
     "encoding",
@@ -47,9 +48,6 @@ repository = "https://github.com/toml-rs/toml"
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--generate-link-to-definition"]
-
-[package.metadata.release]
-tag-name = "v{{version}}"
 
 [[package.metadata.release.pre-release-replacements]]
 file = "CHANGELOG.md"
@@ -87,40 +85,20 @@ replace = """
 exactly = 1
 
 [features]
+alloc = []
 debug = [
-    "toml_parser?/debug",
+    "std",
     "dep:anstream",
     "dep:anstyle",
-    "display",
 ]
-default = [
-    "parse",
-    "display",
-]
-display = ["dep:toml_writer"]
-parse = [
-    "dep:toml_parser",
-    "dep:winnow",
-]
-serde = [
-    "dep:serde_core",
-    "toml_datetime/serde",
-    "dep:serde_spanned",
-]
-unbounded = []
+default = ["std"]
+simd = ["winnow/simd"]
+std = ["alloc"]
+unsafe = []
 
 [lib]
-name = "toml_edit"
+name = "toml_parser"
 path = "src/lib.rs"
-
-[[example]]
-name = "visit"
-path = "examples/visit.rs"
-test = true
-required-features = [
-    "parse",
-    "display",
-]
 
 [dependencies.anstream]
 version = "1.0.0"
@@ -130,59 +108,16 @@ optional = true
 version = "1.0.14"
 optional = true
 
-[dependencies.indexmap]
-version = "2.13.0"
-features = ["std"]
-
-[dependencies.serde_core]
-version = "1.0.228"
-optional = true
-
-[dependencies.serde_spanned]
-version = "1.1.3"
-features = ["serde"]
-optional = true
-
-[dependencies.toml_datetime]
-version = "1.1.3"
-
-[dependencies.toml_parser]
-version = "1.1.6"
-optional = true
-
-[dependencies.toml_writer]
-version = "1.2.0"
-optional = true
-
 [dependencies.winnow]
 version = "1.0.0"
-optional = true
+default-features = false
 
-[dev-dependencies.proptest]
-version = "1.10.0"
-
-[dev-dependencies.serde]
-version = "1.0.228"
-features = ["derive"]
-
-[dev-dependencies.serde-untagged]
-version = "0.1.9"
-
-[dev-dependencies.serde_json]
-version = "1.0.149"
+[dev-dependencies.anstream]
+version = "1.0.0"
+features = ["test"]
 
 [dev-dependencies.snapbox]
 version = "1.1.0"
-
-[dev-dependencies.toml-test-data]
-version = "2.14.1"
-
-[dev-dependencies.toml-test-harness]
-version = "1.14.1"
-features = ["snapshot"]
-
-[dev-dependencies.walkdir]
-version = "2.5.0"
 
 [lints.clippy]
 bool_assert_comparison = "allow"

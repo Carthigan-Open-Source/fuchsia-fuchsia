@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "toml_parser",
     package_url = "https://github.com/toml-rs/toml",
-    package_version = "1.1.6+spec-1.1.0",
+    package_version = "1.1.7+spec-1.1.0",
 )
 
 license(
@@ -77,7 +77,7 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "1.1.6+spec-1.1.0",
+    version = "1.1.7+spec-1.1.0",
     deps = [
         "//third_party/rust_crates/vendor/winnow-1.0.5:winnow",
     ],

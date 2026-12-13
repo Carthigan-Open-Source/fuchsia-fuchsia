@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "toml_edit",
     package_url = "https://github.com/toml-rs/toml",
-    package_version = "0.25.20+spec-1.1.0",
+    package_version = "0.25.21+spec-1.1.0",
 )
 
 license(
@@ -77,11 +77,11 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.25.20+spec-1.1.0",
+    version = "0.25.21+spec-1.1.0",
     deps = [
         "//third_party/rust_crates/vendor/indexmap-2.14.2:indexmap",
         "//third_party/rust_crates/vendor/toml_datetime-1.1.3-spec-1.1.0:toml_datetime",
-        "//third_party/rust_crates/vendor/toml_parser-1.1.6-spec-1.1.0:toml_parser",
+        "//third_party/rust_crates/vendor/toml_parser-1.1.7-spec-1.1.0:toml_parser",
         "//third_party/rust_crates/vendor/toml_writer-1.2.0-spec-1.1.0:toml_writer",
         "//third_party/rust_crates/vendor/winnow-1.0.5:winnow",
     ],

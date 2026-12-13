@@ -12,8 +12,8 @@
 [package]
 edition = "2024"
 rust-version = "1.85"
-name = "toml"
-version = "1.2.2+spec-1.1.0"
+name = "toml_edit"
+version = "0.25.21+spec-1.1.0"
 build = false
 include = [
     "/build.rs",
@@ -29,16 +29,11 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = """
-A native Rust encoder and decoder of TOML-formatted files and streams. Provides
-implementations of the standard Serialize/Deserialize traits for TOML data to
-facilitate deserializing and serializing Rust structures.
-"""
+description = "Yet another format-preserving TOML parser."
 readme = "README.md"
 keywords = [
     "encoding",
     "toml",
-    "no_std",
 ]
 categories = [
     "encoding",
@@ -52,6 +47,9 @@ repository = "https://github.com/toml-rs/toml"
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--generate-link-to-definition"]
+
+[package.metadata.release]
+tag-name = "v{{version}}"
 
 [[package.metadata.release.pre-release-replacements]]
 file = "CHANGELOG.md"
@@ -90,74 +88,38 @@ exactly = 1
 
 [features]
 debug = [
-    "std",
     "toml_parser?/debug",
     "dep:anstream",
     "dep:anstyle",
+    "display",
 ]
 default = [
-    "std",
-    "serde",
     "parse",
     "display",
 ]
 display = ["dep:toml_writer"]
-fast_hash = [
-    "preserve_order",
-    "dep:foldhash",
-]
 parse = [
     "dep:toml_parser",
     "dep:winnow",
 ]
-preserve_order = [
-    "dep:indexmap",
-    "std",
-]
 serde = [
     "dep:serde_core",
     "toml_datetime/serde",
-    "serde_spanned/serde",
-]
-std = [
-    "indexmap?/std",
-    "serde_core?/std",
-    "toml_parser?/std",
-    "toml_writer?/std",
-    "toml_datetime/std",
-    "serde_spanned/std",
+    "dep:serde_spanned",
 ]
 unbounded = []
 
 [lib]
-name = "toml"
+name = "toml_edit"
 path = "src/lib.rs"
 
 [[example]]
-name = "decode"
-path = "examples/decode.rs"
+name = "visit"
+path = "examples/visit.rs"
+test = true
 required-features = [
     "parse",
     "display",
-    "serde",
-]
-
-[[example]]
-name = "enum_external"
-path = "examples/enum_external.rs"
-required-features = [
-    "parse",
-    "display",
-    "serde",
-]
-
-[[example]]
-name = "toml2json"
-path = "examples/toml2json.rs"
-required-features = [
-    "parse",
-    "display",
-    "serde",
 ]
 
 [dependencies.anstream]
@@ -168,51 +130,36 @@ optional = true
 version = "1.0.14"
 optional = true
 
-[dependencies.foldhash]
-version = "0.2.0"
-optional = true
-default-features = false
-
 [dependencies.indexmap]
 version = "2.13.0"
-optional = true
-default-features = false
+features = ["std"]
 
 [dependencies.serde_core]
 version = "1.0.228"
-features = ["alloc"]
 optional = true
-default-features = false
 
 [dependencies.serde_spanned]
 version = "1.1.3"
-features = ["alloc"]
-default-features = false
+features = ["serde"]
+optional = true
 
 [dependencies.toml_datetime]
 version = "1.1.3"
-features = ["alloc"]
-default-features = false
 
 [dependencies.toml_parser]
-version = "1.1.6"
-features = ["alloc"]
+version = "1.1.7"
 optional = true
-default-features = false
 
 [dependencies.toml_writer]
 version = "1.2.0"
-features = ["alloc"]
 optional = true
-default-features = false
 
 [dependencies.winnow]
 version = "1.0.0"
 optional = true
-default-features = false
 
-[dev-dependencies.itertools]
-version = "0.15.0"
+[dev-dependencies.proptest]
+version = "1.10.0"
 
 [dev-dependencies.serde]
 version = "1.0.228"
