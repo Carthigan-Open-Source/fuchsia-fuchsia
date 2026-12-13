@@ -88,7 +88,7 @@
             // Whether to enable TCP Generic Segmentation Offload (GSO), allowing
             // TCP to emit segments larger than the MSS which are split in
             // software by the IP layer on egress.
-            // TODO(https://fxbug.dev/565891068): Remove this flag when enabled by
+            // TODO(https://fxbug.dev/596163487): Remove this flag when enabled by
             // default.
             config: "fuchsia.netstack3.TcpGsoEnabled",
             from: "parent/netstack3-config",
