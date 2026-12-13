@@ -563,7 +563,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/asix-88179:package",
+            "package_target": "//src/connectivity/ethernet/drivers/asix-88179:package",
             "driver_components": ["meta/asix-88179.cm"],
         },
         {

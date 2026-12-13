@@ -26,6 +26,7 @@ idk_cc_source_library(
         "//sdk/ctf/tests/pkg/svc:__pkg__",
         "//sdk/lib/async-loop-testing/cpp/tests:__pkg__",
         "//sdk/lib/async_patterns/cpp/tests:__pkg__",
+        "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
         "//src/developer/adb/bin/adb-shell:__pkg__",
         "//src/graphics/display/drivers/aml-canvas:__pkg__",
         "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",
