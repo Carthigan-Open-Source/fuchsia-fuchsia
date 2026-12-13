@@ -750,16 +750,14 @@
              platforms="linux-amd64"
              attributes="formal_verification"/>
 
-    <!-- Lean 4 toolchain for formal verification, fetched on demand by
-         //build/prebuilt/third_party/lean. Add with
-         `jiri init -fetch-optional=formal_verification`.
+    <!-- Lean 4 toolchain for formal verification, consumed by
+         //build/prebuilt/third_party/lean.
          Recipe: https://fuchsia.googlesource.com/infra/recipes/+/refs/heads/main/recipes/contrib/lean.py
          Builders: https://ci.chromium.org/p/fuchsia/g/lean/console
     -->
     <package name="fuchsia/third_party/lean/${platform}"
              version="git_revision:0fb927cce7d41305b6ee96b51f076cbda9681d17"
              path="prebuilt/third_party/lean/{{.OS}}-{{.Arch}}"
-             platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"
-             attributes="formal_verification"/>
+             platforms="linux-amd64,linux-arm64,mac-amd64,mac-arm64"/>
   </packages>
 </manifest>
