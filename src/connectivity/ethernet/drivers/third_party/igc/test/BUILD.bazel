@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "igc_interface_tests",
+    srcs = ["igc_interface_tests.cc"],
+    local_defines = ["IGC_TEST"],
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/connectivity/ethernet/drivers/third_party/igc:igc_core",
+        "//src/devices/pci/testing:pci-protocol-fake",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_component(
+    name = "igc_interface_tests_component",
+    binary = ":igc_interface_tests",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "igc_tests.package",
+    package_name = "igc_tests",
+    tags = ["manual"],
+    test_components = [":igc_interface_tests_component"],
+)
+
+fx_test(
+    name = "igc_tests",
+    package = ":igc_tests.package",
+)
