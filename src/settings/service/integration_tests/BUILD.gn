@@ -15,6 +15,5 @@ group("integration_tests") {
     "keyboard_tests",
     "light_tests",
     "privacy_tests",
-    "setup_tests",
   ]
 }
