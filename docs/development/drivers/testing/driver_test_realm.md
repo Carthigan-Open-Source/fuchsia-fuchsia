@@ -179,7 +179,7 @@ SimpleDriverTestRealm starts automatically.
 * {C++}
 
   ```
-  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/driver_test_realm/non_hermetic/simple/cpp/BUILD.gn" region_tag="example" %}
+  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/drivers/driver_test_realm/non_hermetic/simple/cpp/BUILD.bazel" region_tag="example" %}
   ```
 
 * {Rust}
