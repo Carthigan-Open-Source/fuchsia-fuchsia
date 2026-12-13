@@ -2698,6 +2698,67 @@ TEST(LinkTest, FileLinkCount) {
   ASSERT_EQ(rmdir(test_folder.c_str()), 0);
 }
 
+// Hard links to a file that the caller does not own, and cannot both read and write, are only
+// rejected when fs.protected_hardlinks is enabled.
+TEST(LinkTest, ProtectedHardlinksSysctl) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping.";
+  }
+
+  constexpr char kProtectedHardlinks[] = "/proc/sys/fs/protected_hardlinks";
+  auto restore = test_helper::ScopedSysctl::Create(kProtectedHardlinks);
+  ASSERT_THAT(restore, SyscallResultIsOk());
+
+  test_helper::ScopedTempDir dir;
+  ASSERT_THAT(chmod(dir.path().c_str(), 0777), SyscallSucceeds());
+  const std::string source = dir.path() + "/source";
+  ASSERT_TRUE(fbl::unique_fd(open(source.c_str(), O_CREAT | O_WRONLY, 0600)).is_valid());
+  const std::string source_symlink = dir.path() + "/source_symlink";
+  ASSERT_THAT(symlink(source.c_str(), source_symlink.c_str()), SyscallSucceeds());
+
+  auto link_as_non_owner = [&](const std::string &oldpath, const std::string &name,
+                               int expected_errno) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(change_ids(kUser1Uid, kUser1Gid));
+      const std::string target = dir.path() + "/" + name;
+      if (expected_errno == 0) {
+        EXPECT_THAT(link(oldpath.c_str(), target.c_str()), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(link(oldpath.c_str(), target.c_str()), SyscallFailsWithErrno(expected_errno));
+      }
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  };
+
+  auto expect_sysctl_value = [&](const char *expected) {
+    std::string value;
+    ASSERT_TRUE(files::ReadFileToString(kProtectedHardlinks, &value));
+    while (!value.empty() && value.back() == '\n') {
+      value.pop_back();
+    }
+    EXPECT_EQ(value, expected);
+  };
+
+  // Like Linux, only 0 and 1 are accepted.
+  for (const std::string &invalid : {"-1", "2"}) {
+    fbl::unique_fd fd(open(kProtectedHardlinks, O_WRONLY));
+    ASSERT_TRUE(fd.is_valid());
+    EXPECT_THAT(write(fd.get(), invalid.data(), invalid.size()), SyscallFailsWithErrno(EINVAL))
+        << invalid;
+  }
+
+  ASSERT_TRUE(files::WriteFile(kProtectedHardlinks, "0"));
+  expect_sysctl_value("0");
+  link_as_non_owner(source, "unprotected", 0);
+  link_as_non_owner(source_symlink, "unprotected_symlink", 0);
+
+  ASSERT_TRUE(files::WriteFile(kProtectedHardlinks, "1"));
+  expect_sysctl_value("1");
+  link_as_non_owner(source, "protected", EPERM);
+  link_as_non_owner(source_symlink, "protected_symlink", EPERM);
+}
+
 TEST(FsTest, DeepPathLookup) {
   char *dir = getenv("MUTABLE_STORAGE");
   test_helper::ScopedTempDir test_folder(dir == nullptr ? "/tmp" : dir);

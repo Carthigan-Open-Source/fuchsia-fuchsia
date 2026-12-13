@@ -6,7 +6,7 @@ use crate::mm::{DumpPolicy, PAGE_SIZE};
 use crossbeam::atomic::AtomicCell;
 use starnix_sync::{IcmpPingGidsLock, LockDepMutex};
 use std::ops::Range;
-use std::sync::atomic::{AtomicI32, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize};
 
 /// Corresponds to files in /proc/sys/fs/inotify/, but cannot be negative.
 #[derive(Debug)]
@@ -61,6 +61,10 @@ pub struct SystemLimits {
     /// user/group IDs change, or when executing a set-user-ID, set-group-ID, or capability-endowed
     /// binary. Exposed via `/proc/sys/fs/suid_dumpable`.
     pub suid_dumpable: AtomicCell<DumpPolicy>,
+
+    /// Whether hard links to files not owned by the caller are restricted. Exposed via
+    /// `/proc/sys/fs/protected_hardlinks`. Disabled by default, as on Linux.
+    pub protected_hardlinks: AtomicBool,
 }
 
 impl Default for SystemLimits {
@@ -79,6 +83,7 @@ impl Default for SystemLimits {
             io_uring_disabled: AtomicI32::new(0),
             io_uring_group: AtomicI32::new(-1),
             suid_dumpable: AtomicCell::new(DumpPolicy::Disable),
+            protected_hardlinks: AtomicBool::new(false),
         }
     }
 }

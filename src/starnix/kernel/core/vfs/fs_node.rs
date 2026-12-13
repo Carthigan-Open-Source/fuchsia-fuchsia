@@ -2102,48 +2102,47 @@ impl FsNode {
             }
         }
 
-        // Check that `current_task` has permission to create the hard link.
+        // Check that `current_task` has permission to create the hard link. As on Linux, these
+        // checks only apply when /proc/sys/fs/protected_hardlinks is enabled.
         //
         // See description of /proc/sys/fs/protected_hardlinks in
         // https://man7.org/linux/man-pages/man5/proc.5.html for details of the security
         // vulnerabilities.
-        //
-        let (child_uid, mode) = {
-            let info = child.info();
-            (info.uid, info.mode)
-        };
-        // Check that the the filesystem UID of the calling process (`current_task`) is the same as
-        // the UID of the existing file. The check can be bypassed if the calling process has
-        // `CAP_FOWNER` capability.
-        if child_uid != current_task.current_creds().fsuid
-            && !security::is_task_capable_noaudit(current_task, CAP_FOWNER)
-        {
-            // If current_task is not the user of the existing file, it needs to have read and write
-            // access to the existing file.
-            child
-                .check_access(
-                    current_task,
-                    mount,
-                    Access::READ | Access::WRITE,
-                    CheckAccessReason::InternalPermissionChecks,
-                    security::Auditable::Name(name),
-                )
-                .map_err(|e| {
-                    // `check_access(..)` returns EACCES when the access rights doesn't match - change
-                    // it to EPERM to match Linux standards.
-                    if e == EACCES { errno!(EPERM) } else { e }
-                })?;
-            // There are also security issues that may arise when users link to setuid, setgid, or
-            // special files.
-            if mode.contains(FileMode::ISGID | FileMode::IXGRP) {
-                return error!(EPERM);
+        if current_task.kernel().system_limits.protected_hardlinks.load(Ordering::Relaxed) {
+            let (child_uid, mode) = {
+                let info = child.info();
+                (info.uid, info.mode)
             };
-            if mode.contains(FileMode::ISUID) {
-                return error!(EPERM);
-            };
-            if !mode.contains(FileMode::IFREG) {
-                return error!(EPERM);
-            };
+            // Check that the filesystem UID of the calling process (`current_task`) is the same as
+            // the UID of the existing file. The check can be bypassed if the calling process has
+            // `CAP_FOWNER` capability.
+            if child_uid != current_task.current_creds().fsuid
+                && !security::is_task_capable_noaudit(current_task, CAP_FOWNER)
+            {
+                // Reject links to non-regular, setuid, or group-executable setgid files before
+                // checking read/write access.
+                if !mode.is_reg()
+                    || mode.contains(FileMode::ISUID)
+                    || mode.contains(FileMode::ISGID | FileMode::IXGRP)
+                {
+                    return error!(EPERM);
+                }
+                // If current_task is not the user of the existing file, it needs to have read and
+                // write access to the existing file.
+                child
+                    .check_access(
+                        current_task,
+                        mount,
+                        Access::READ | Access::WRITE,
+                        CheckAccessReason::InternalPermissionChecks,
+                        security::Auditable::Name(name),
+                    )
+                    .map_err(|e| {
+                        // `check_access(..)` returns EACCES when the access rights doesn't match -
+                        // change it to EPERM to match Linux standards.
+                        if e == EACCES { errno!(EPERM) } else { e }
+                    })?;
+            }
         }
 
         security::check_fs_node_link_access(current_task, self, child)?;

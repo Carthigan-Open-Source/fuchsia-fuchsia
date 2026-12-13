@@ -341,11 +341,7 @@ pub fn sysctl_directory(fs: &FileSystemHandle) -> FsNodeHandle {
             );
         });
         dir.entry("pipe-max-size", SystemLimitFile::<PipeMaxSize>::new_node(), mode);
-        dir.entry(
-            "protected_hardlinks",
-            StubBytesFile::new_node(bug_ref!("https://fxbug.dev/322874347")),
-            mode,
-        );
+        dir.entry("protected_hardlinks", SystemLimitFile::<ProtectedHardlinks>::new_node(), mode);
         dir.entry(
             "protected_symlinks",
             StubBytesFile::new_node(bug_ref!("https://fxbug.dev/322874764")),
@@ -719,6 +715,25 @@ impl AtomicLimit for SuidDumpable {
     fn store(current_task: &CurrentTask, value: i32) -> Result<(), Errno> {
         let policy = DumpPolicy::try_from(value)?;
         current_task.kernel().system_limits.suid_dumpable.store(policy);
+        Ok(())
+    }
+}
+
+struct ProtectedHardlinks;
+impl AtomicLimit for ProtectedHardlinks {
+    type ValueType = i32;
+    const WRITE_CAP: Capabilities = CAP_SYS_ADMIN;
+
+    fn load(current_task: &CurrentTask) -> i32 {
+        current_task.kernel().system_limits.protected_hardlinks.load(Ordering::Relaxed).into()
+    }
+    fn store(current_task: &CurrentTask, value: i32) -> Result<(), Errno> {
+        let enabled = match value {
+            0 => false,
+            1 => true,
+            _ => return error!(EINVAL),
+        };
+        current_task.kernel().system_limits.protected_hardlinks.store(enabled, Ordering::Relaxed);
         Ok(())
     }
 }
