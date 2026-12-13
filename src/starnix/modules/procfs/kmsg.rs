@@ -101,11 +101,7 @@ impl FileOps for KmsgFile {
             .kernel()
             .syslog
             .access(current_task, SyslogAccess::ProcKmsg(SyslogAction::SizeUnread))?;
-        let mut events = FdEvents::empty();
-        if syslog.size_unread()? > 0 {
-            events |= FdEvents::POLLIN;
-        }
-        Ok(events)
+        Ok(syslog.peek_events())
     }
 
     fn read(
