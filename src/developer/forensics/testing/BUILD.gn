@@ -2,32 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-###############################################################################
-# SOURCES
-###############################################################################
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback:stop_signals migrate
-source_set("gpretty_printers") {
-  testonly = true
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [ "gpretty_printers.h" ]
-
-  public_deps = [
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/crash_reports:filing_result",
-    "//src/developer/forensics/crash_reports:item_location",
-    "//src/developer/forensics/crash_reports:product",
-    "//src/developer/forensics/feedback:stop_signals",
-    "//src/developer/forensics/feedback/attachments",
-    "//src/developer/forensics/utils:errors",
-    "//src/developer/forensics/utils/cobalt",
-    "//src/lib/fostr",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -140,4 +114,27 @@ source_set("log_message") {
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//zircon/system/ulib/zx",
   ]
+}
+if (is_fuchsia) {
+  source_set("gpretty_printers") {
+    testonly = true
+    public = [ "gpretty_printers.h" ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      "//sdk/lib/fit-promise",
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/crash_reports:filing_result",
+      "//src/developer/forensics/crash_reports:item_location",
+      "//src/developer/forensics/crash_reports:product",
+      "//src/developer/forensics/feedback:stop_signals",
+      "//src/developer/forensics/feedback/attachments",
+      "//src/developer/forensics/utils:errors",
+      "//src/developer/forensics/utils/cobalt",
+      "//src/lib/fostr",
+      "//zircon/system/ulib/zx",
+    ]
+  }
 }

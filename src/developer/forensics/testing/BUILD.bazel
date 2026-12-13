@@ -99,3 +99,26 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "gpretty_printers",
+    testonly = True,
+    hdrs = ["gpretty_printers.h"],
+    # gpretty_printers.h unguardedly includes <lib/zx/time.h> and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/crash_reports:filing_result",
+        "//src/developer/forensics/crash_reports:item_location",
+        "//src/developer/forensics/crash_reports:product",
+        "//src/developer/forensics/feedback:stop_signals",
+        "//src/developer/forensics/feedback/attachments",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/lib/fostr",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
