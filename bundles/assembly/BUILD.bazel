@@ -553,7 +553,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/ui/input/drivers/usb-hid:package",
+            "package_target": "//src/ui/input/drivers/usb-hid:package",
             "driver_components": ["meta/usb-hid.cm"],
         },
         {
