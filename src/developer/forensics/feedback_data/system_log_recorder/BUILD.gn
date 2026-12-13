@@ -2,114 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-###############################################################################
-# SOURCES
-###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback:redactor_factory, //src/developer/forensics/feedback_data/system_log_recorder/encoding:decoder, //src/developer/forensics/feedback_data/system_log_recorder/encoding:encoder, //src/developer/forensics/feedback_data/system_log_recorder/encoding:production migrate
-source_set("main") {
-  sources = [
-    "main.cc",
-    "main.h",
-  ]
-
-  deps = [
-    ":src",
-    "encoding:production",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/sys/cpp",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback:config",
-    "//src/developer/forensics/feedback:redactor_factory",
-    "//src/developer/forensics/feedback_data:constants",
-    "//src/developer/forensics/utils/redact",
-    "//src/lib/timekeeper:system",
-    "//zircon/system/ulib/trace-provider",
-  ]
-
-  visibility = [ "//src/developer/forensics/*" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data/system_log_recorder/encoding:decoder, //src/developer/forensics/feedback_data/system_log_recorder/encoding:encoder, //src/developer/forensics/feedback_data/system_log_recorder/encoding:production, //src/developer/forensics/feedback_data:constants migrate
-source_set("src") {
-  sources = [
-    "controller.cc",
-    "controller.h",
-    "log_collector.cc",
-    "log_collector.h",
-    "log_message_store.cc",
-    "log_message_store.h",
-    "shutdown_message.cc",
-    "shutdown_message.h",
-    "system_log_recorder.cc",
-    "system_log_recorder.h",
-    "writer.cc",
-    "writer.h",
-  ]
-
-  public_deps = [
-    "encoding:encoder",
-    "fidl:fuchsia.feedback.internal_cpp",
-    "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
-    "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
-    "//sdk/lib/async_patterns/cpp",
-    "//sdk/lib/fit",
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/sys/cpp",
-    "//src/developer/forensics/feedback_data:log_buffer",
-    "//src/developer/forensics/feedback_data:log_source",
-    "//src/developer/forensics/utils:logs",
-    "//src/developer/forensics/utils:storage_size",
-    "//src/developer/forensics/utils/redact",
-    "//src/lib/diagnostics/fidl_log_message_parser",
-  ]
-
-  deps = [
-    ":log_files",
-    ":reader",
-    "encoding:production",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback_data:constants",
-    "//src/developer/forensics/utils:purge_memory",
-    "//src/developer/forensics/utils:vmo",
-    "//src/lib/files",
-    "//src/lib/fxl",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/trace",
-  ]
-
-  visibility = [ "//src/developer/forensics/*" ]
-}
-
-# This file is not needed in system_log_recorder per se, but should be kept in
-# sync with the writer.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data/system_log_recorder/encoding:decoder, //src/developer/forensics/feedback_data:constants migrate
-source_set("reader") {
-  sources = [
-    "reader.cc",
-    "reader.h",
-  ]
-
-  public_deps = [
-    "encoding:decoder",
-    "//sdk/lib/fit",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    ":log_files",
-    "//sdk/lib/syslog/cpp",
-    "//src/developer/forensics/feedback_data:constants",
-    "//src/developer/forensics/utils:logs",
-    "//src/lib/files",
-    "//src/lib/fsl",
-    "//third_party/re2",
-    "//zircon/system/ulib/trace",
-  ]
-
-  visibility = [ "//src/developer/forensics/*" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -146,4 +38,108 @@ source_set("log_files") {
     ":*",
     "//src/developer/forensics/*",
   ]
+}
+if (is_fuchsia) {
+  source_set("main") {
+    sources = [ "main.cc" ]
+    public = [ "main.h" ]
+    deps = [
+      ":src",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/async-loop:async-loop-default",
+      "//sdk/lib/sys/cpp",
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/feedback:config",
+      "//src/developer/forensics/feedback:redactor_factory",
+      "//src/developer/forensics/feedback_data:constants",
+      "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+      "//src/developer/forensics/utils/redact",
+      "//src/lib/timekeeper:system",
+      "//zircon/system/ulib/trace-provider",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("reader") {
+    sources = [ "reader.cc" ]
+    public = [ "reader.h" ]
+    deps = [
+      ":log_files",
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/feedback_data:constants",
+      "//src/developer/forensics/utils:logs",
+      "//src/lib/files",
+      "//src/lib/fsl",
+      "//third_party/re2",
+      "//zircon/system/ulib/trace",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      "//sdk/lib/fit",
+      "//src/developer/forensics/feedback_data/system_log_recorder/encoding:decoder",
+      "//src/developer/forensics/utils:storage_size",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("src") {
+    sources = [
+      "controller.cc",
+      "log_collector.cc",
+      "log_message_store.cc",
+      "shutdown_message.cc",
+      "system_log_recorder.cc",
+      "writer.cc",
+    ]
+    public = [
+      "controller.h",
+      "log_collector.h",
+      "log_message_store.h",
+      "shutdown_message.h",
+      "system_log_recorder.h",
+      "writer.h",
+    ]
+    deps = [
+      ":log_files",
+      ":reader",
+      "//sdk/lib/syslog/cpp",
+      "//src/developer/forensics/feedback_data:constants",
+      "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+      "//src/developer/forensics/utils:purge_memory",
+      "//src/developer/forensics/utils:vmo",
+      "//src/lib/files",
+      "//zircon/system/ulib/trace",
+    ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
+      "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+      "//sdk/lib/async_patterns/cpp",
+      "//sdk/lib/fit",
+      "//sdk/lib/fit-promise",
+      "//sdk/lib/sys/cpp",
+      "//src/developer/forensics/feedback_data:log_buffer",
+      "//src/developer/forensics/feedback_data:log_source",
+      "//src/developer/forensics/feedback_data/system_log_recorder/encoding:decoder",
+      "//src/developer/forensics/feedback_data/system_log_recorder/encoding:encoder",
+      "//src/developer/forensics/feedback_data/system_log_recorder/fidl:fuchsia.feedback.internal_cpp",
+      "//src/developer/forensics/utils:logs",
+      "//src/developer/forensics/utils:storage_size",
+      "//src/developer/forensics/utils/redact",
+      "//src/lib/diagnostics/fidl_log_message_parser",
+      "//src/lib/fxl",
+      "//zircon/system/ulib/fbl",
+    ]
+  }
 }

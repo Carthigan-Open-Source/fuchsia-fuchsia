@@ -1,0 +1,203 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+fx_cc_test_binary(
+    name = "log_files_unittest_exe",
+    srcs = ["log_files_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/lib/files",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "log_message_store_unittest_exe",
+    srcs = ["log_message_store_unittest.cc"],
+    deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data/system_log_recorder:src",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_encoder",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:log_message",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "lz4_encoding_unittest_exe",
+    srcs = ["lz4_encoding_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_decoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_encoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:lz4_decoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:lz4_encoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:lz4_utils",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils:regexp",
+        "//third_party/re2",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "reader_unittest_exe",
+    srcs = ["reader_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/developer/forensics/feedback_data/system_log_recorder:reader",
+        "//src/developer/forensics/feedback_data/system_log_recorder:src",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:decoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_decoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_encoder",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:log_message",
+        "//src/lib/files",
+        "//src/lib/fxl",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "shutdown_message_unittest_exe",
+    srcs = ["shutdown_message_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/feedback_data/system_log_recorder:src",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "system_log_recorder_unittest_exe",
+    srcs = ["system_log_recorder_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//src/developer/forensics/feedback_data:constants",
+        "//src/developer/forensics/feedback_data/system_log_recorder:reader",
+        "//src/developer/forensics/feedback_data/system_log_recorder:src",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:decoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_decoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_encoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:log_message",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/testing/stubs:diagnostics",
+        "//src/developer/forensics/utils:vmo",
+        "//src/lib/files",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "writer_unittest_exe",
+    srcs = ["writer_unittest.cc"],
+    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
+    deps = [
+        "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
+        "//src/developer/forensics/feedback_data/system_log_recorder:reader",
+        "//src/developer/forensics/feedback_data/system_log_recorder:src",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:decoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_decoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:identity_encoder",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
+        "//src/developer/forensics/feedback_data/system_log_recorder/encoding:version",
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:log_message",
+        "//src/developer/forensics/testing:scoped_memfs_manager",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils:vmo",
+        "//src/lib/files",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+fx_unittest_component(
+    name = "log_files_unittest",
+    binary = ":log_files_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "log_message_store_unittest",
+    binary = ":log_message_store_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "lz4_encoding_unittest",
+    binary = ":lz4_encoding_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "reader_unittest",
+    binary = ":reader_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "shutdown_message_unittest",
+    binary = ":shutdown_message_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "system_log_recorder_unittest",
+    binary = ":system_log_recorder_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "writer_unittest",
+    binary = ":writer_unittest_exe",
+    tags = ["manual"],
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+fx_package(
+    name = "system-log-recorder-tests.package",
+    package_name = "system-log-recorder-tests",
+    testonly = True,
+    tags = ["manual"],
+    test_components = [
+        ":log_files_unittest",
+        ":log_message_store_unittest",
+        ":lz4_encoding_unittest",
+        ":reader_unittest",
+        ":shutdown_message_unittest",
+        ":system_log_recorder_unittest",
+        ":writer_unittest",
+    ],
+)
+
+fx_test(
+    name = "system-log-recorder-tests",
+    max_log_severity = "ERROR",
+    package = ":system-log-recorder-tests.package",
+)
