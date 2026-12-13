@@ -143,6 +143,7 @@ fx_package(
         "//bundles/assembly:__subpackages__",
         "//src/settings/service/integration_tests/earcons_tests:__pkg__",
         "//src/settings/service/integration_tests/factory_reset_tests:__pkg__",
+        "//src/settings/service/integration_tests/night_mode_tests:__pkg__",
     ],
 )
 
