@@ -50,14 +50,6 @@ fuchsia_unittest_component("gpt-component-test") {
   deps = [ ":lib_test" ]
 }
 
-# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
-# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
-# Astro's zircon_a partition (https://fxbug.dev/583936559).
-fuchsia_package("package") {
-  package_name = "gpt2"
-  deps = [ ":component" ]
-}
-
 rustc_test("gpt_integration_test") {
   edition = "2024"
   deps = [

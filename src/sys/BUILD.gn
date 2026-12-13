@@ -22,7 +22,6 @@ group("tests") {
     "fuzzing:tests",
     "lib:tests",
     "pkg:tests",
-    "process-resolver:tests",
     "run_test_suite:tests",
     "runners:tests",
     "service-broker:tests",

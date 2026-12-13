@@ -184,14 +184,6 @@ rustc_test("fvm_rust_test") {
          ]
 }
 
-# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
-# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
-# Astro's zircon_a partition (b/583936559).
-fuchsia_package("package") {
-  package_name = "fvm2"
-  deps = [ ":fvm-component" ]
-}
-
 resource("golden") {
   sources = [ "golden-fvm.blk" ]
   outputs = [ "data/{{source_file_part}}" ]

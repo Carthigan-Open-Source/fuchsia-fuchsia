@@ -2,16 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
 import("//build/toolchain/concurrent_jobs.gni")
-
-# Kept in GN until all Astro bootfs libvfs users switch to Bazel together:
-# Bazel- and GN-built libvfs dylibs don't dedupe, and two copies overflow
-# Astro's zircon_a partition (https://fxbug.dev/583936559).
-fuchsia_package("pkg") {
-  package_name = "fshost"
-  deps = [ ":fshost" ]
-}
 
 group("tests") {
   testonly = true
