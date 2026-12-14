@@ -745,7 +745,10 @@ pub fn sys_openat2(
     let flags: u32 = how.flags.try_into().map_err(|_| errno!(EINVAL))?;
 
     // `mode` can be specified only with `O_CREAT` or `O_TMPFILE`.
-    let allowed_mode_flags = if (flags & (O_CREAT | O_TMPFILE)) > 0 { 0o7777 } else { 0 };
+    // `O_TMPFILE` is a compound flag (`__O_TMPFILE | O_DIRECTORY`), so require all of its bits;
+    // plain `O_DIRECTORY` or bare `__O_TMPFILE` must not permit a non-zero `mode`.
+    let allowed_mode_flags =
+        if (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE { 0o7777 } else { 0 };
     if (how.mode & !allowed_mode_flags) != 0 {
         return error!(EINVAL);
     }

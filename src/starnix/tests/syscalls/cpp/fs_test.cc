@@ -2352,6 +2352,13 @@ TEST(MknodTest, MknodChrZeroDoesNotRequireCapMknod) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// In Linux UAPI, O_TMPFILE is a compound mask (__O_TMPFILE | O_DIRECTORY).
+// Derive the raw tmpfile bit portably because glibc defines __O_TMPFILE with
+// O_DIRECTORY already included, unlike Bionic and Linux UAPI headers.
+constexpr unsigned int kRawTmpfileBit =
+    static_cast<unsigned int>(O_TMPFILE) & ~static_cast<unsigned int>(O_DIRECTORY);
+static_assert(kRawTmpfileBit != 0);
+
 class OtmpfileTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -2471,6 +2478,67 @@ TEST_F(OtmpfileTest, TmpFileWithOCreatShouldFail) {
   std::string nonexistent = test_folder_ + "/nonexistent";
   fbl::unique_fd nonexistent_fd(open(nonexistent.c_str(), O_RDWR | O_CREAT | O_TMPFILE, 0600));
   EXPECT_THAT(nonexistent_fd.get(), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(OtmpfileTest, BareTmpfileBitWithoutDirectoryFailsWithEinval) {
+  ASSERT_TRUE(files::WriteFile(test_file1_, "data"));
+
+  {
+    fbl::unique_fd fd(open(test_file1_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_RDONLY))));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(open(test_file1_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_RDWR))));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(
+        open(test_file2_.c_str(),
+             static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_CREAT | O_RDWR)), 0600));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  EXPECT_THAT(access(test_file2_.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  {
+    fbl::unique_fd fd(open(test_folder_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_RDONLY))));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(open(test_folder_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_RDWR))));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+}
+
+TEST_F(OtmpfileTest, TmpfileWithOPathIgnoresTmpfileBit) {
+  ASSERT_TRUE(files::WriteFile(test_file1_, "data"));
+
+  {
+    fbl::unique_fd fd(open(test_file1_.c_str(),
+                           static_cast<int>(kRawTmpfileBit | static_cast<unsigned int>(O_PATH))));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    int raw_flags = fcntl(fd.get(), F_GETFL);
+    ASSERT_THAT(raw_flags, SyscallSucceeds());
+    unsigned int flags = static_cast<unsigned int>(raw_flags);
+    EXPECT_EQ(flags & static_cast<unsigned int>(O_PATH), static_cast<unsigned int>(O_PATH));
+    EXPECT_EQ(flags & kRawTmpfileBit, 0u);
+  }
+  {
+    fbl::unique_fd fd(open(test_folder_.c_str(), O_TMPFILE | O_PATH, 0));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    int raw_flags = fcntl(fd.get(), F_GETFL);
+    ASSERT_THAT(raw_flags, SyscallSucceeds());
+    unsigned int flags = static_cast<unsigned int>(raw_flags);
+    EXPECT_EQ(flags & static_cast<unsigned int>(O_PATH | O_DIRECTORY),
+              static_cast<unsigned int>(O_PATH | O_DIRECTORY));
+    EXPECT_EQ(flags & kRawTmpfileBit, 0u);
+  }
+  {
+    fbl::unique_fd fd(open(test_file1_.c_str(), O_TMPFILE | O_PATH, 0));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(ENOTDIR));
+  }
 }
 
 class OtmpfileAccessTest : public ::testing::Test {
@@ -3928,6 +3996,43 @@ TEST(FsTest, Openat2ResolveBeneathAndInRootFailsWithEinval) {
   EXPECT_THAT(Openat2Call(dir_fd.get(), "/", how), SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(Openat2Call(dir_fd.get(), "file", how), SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(Openat2Call(-1, "", how), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(FsTest, Openat2ModeValidationWithTmpfileFlags) {
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
+
+  {
+    fbl::unique_fd fd(static_cast<int>(
+        Openat2Call(AT_FDCWD, temp_dir.path().c_str(),
+                    open_how{.flags = static_cast<uint64_t>(O_DIRECTORY), .mode = 0600})));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(static_cast<int>(
+        Openat2Call(AT_FDCWD, temp_dir.path().c_str(),
+                    open_how{.flags = static_cast<uint64_t>(O_DIRECTORY), .mode = 0})));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }
+  {
+    fbl::unique_fd fd(static_cast<int>(
+        Openat2Call(AT_FDCWD, temp_dir.path().c_str(),
+                    open_how{.flags = static_cast<uint64_t>(O_TMPFILE | O_RDWR), .mode = 0600})));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }
+  constexpr uint64_t kBareTmpfileRdwr =
+      static_cast<uint64_t>(kRawTmpfileBit) | static_cast<uint64_t>(O_RDWR);
+  {
+    // Pass an invalid dirfd and empty path to isolate openat2's upfront validation before lookup.
+    fbl::unique_fd fd(
+        static_cast<int>(Openat2Call(-1, "", open_how{.flags = kBareTmpfileRdwr, .mode = 0600})));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
+  {
+    fbl::unique_fd fd(static_cast<int>(Openat2Call(
+        AT_FDCWD, temp_dir.path().c_str(), open_how{.flags = kBareTmpfileRdwr, .mode = 0})));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EINVAL));
+  }
 }
 
 TEST(FsTest, OpenatUnterminatedPathAtUnreadableBoundary) {

@@ -53,12 +53,12 @@ use starnix_uapi::signals::{
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::ResolveFlags;
 use starnix_uapi::{
-    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_CLEAR_SIGHAND, CLONE_FILES, CLONE_FS,
-    CLONE_INTO_CGROUP, CLONE_NEWUTS, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PTRACE, CLONE_SETTLS,
-    CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VFORK, CLONE_VM, FUTEX_OWNER_DIED,
-    FUTEX_TID_MASK, ROBUST_LIST_LIMIT, SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_NEW_LISTENER,
-    SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_TSYNC_ESRCH, errno, error,
-    from_status_like_fdio, pid_t, sock_filter, ucred,
+    __O_TMPFILE, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_CLEAR_SIGHAND, CLONE_FILES,
+    CLONE_FS, CLONE_INTO_CGROUP, CLONE_NEWUTS, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PTRACE,
+    CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_VFORK, CLONE_VM,
+    FUTEX_OWNER_DIED, FUTEX_TID_MASK, ROBUST_LIST_LIMIT, SECCOMP_FILTER_FLAG_LOG,
+    SECCOMP_FILTER_FLAG_NEW_LISTENER, SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_FILTER_FLAG_TSYNC_ESRCH,
+    errno, error, from_status_like_fdio, pid_t, sock_filter, ucred,
 };
 use std::cell::{Ref, RefCell};
 use std::collections::VecDeque;
@@ -1192,6 +1192,12 @@ impl CurrentTask {
                     | OpenFlags::NOFOLLOW.bits(),
             );
             flags &= ALLOWED_FLAGS;
+        }
+
+        // In Linux UAPI, `O_TMPFILE` is a compound flag (`__O_TMPFILE | O_DIRECTORY`); reject bare
+        // `__O_TMPFILE` without `O_DIRECTORY`.
+        if (flags.bits() & __O_TMPFILE) != 0 && !flags.contains(OpenFlags::TMPFILE) {
+            return error!(EINVAL);
         }
 
         if flags.contains(OpenFlags::TMPFILE)
