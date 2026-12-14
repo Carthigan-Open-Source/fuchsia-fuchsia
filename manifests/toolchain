@@ -147,7 +147,7 @@
 
     <!-- GN from https://gn.googlesource.com/gn/ -->
     <package name="gn/gn/${platform}"
-             version="git_revision:b81108519d9a556ae5a36f055214470d8cc7af11"
+             version="git_revision:0bedf0d49f7c9028d083b3095b8a464067021dec"
              platforms="linux-amd64,linux-arm64"
              path="prebuilt/third_party/gn/{{.OS}}-{{.Arch}}"/>
 
