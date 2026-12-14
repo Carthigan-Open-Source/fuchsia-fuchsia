@@ -841,6 +841,10 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
 
     /// Releases any lock held by `self`, then moves any active acquisition from `src` into `self`.
     ///
+    /// When both `self` and `src` hold active acquisitions, invokes
+    /// [`AdoptableLockPolicy::handoff_state`] from `self`'s state to `src`'s state before releasing
+    /// `self`.
+    ///
     /// # Safety
     ///
     /// If `src` holds a lock, its underlying `KMutex` must remain valid for this acquisition as
@@ -849,11 +853,24 @@ impl<'a, Class: LockClass, M: RawLock, P: AdoptableLockPolicy<M>> KMutexGuard<'a
     #[inline]
     unsafe fn move_into_slot(
         mut self: Pin<&mut Self>,
-        src: Pin<&mut KMutexGuard<'_, Class, M, P>>,
+        mut src: Pin<&mut KMutexGuard<'_, Class, M, P>>,
         empty_panic_msg: Option<&'static str>,
     ) {
         if let Some(msg) = empty_panic_msg {
             assert!(src.is_some(), "{msg}");
+        }
+        if self.is_some() && src.is_some() {
+            // SAFETY: `self` and `src` are distinct, valid, exclusive, pinned slots (`Pin<&mut _>`)
+            // holding active, currently tracked acquisitions on the calling thread. Both remain
+            // pinned in place across this call, `handoff_state` runs immediately before
+            // `self.as_mut().release()` while `src` remains held, and `src`'s state is then
+            // relocated into `self` via `P::move_state`.
+            unsafe {
+                P::handoff_state(
+                    &mut self.as_mut().get_unchecked_mut().state,
+                    &mut src.as_mut().get_unchecked_mut().state,
+                );
+            }
         }
         self.as_mut().release();
         // SAFETY: Both `self` and `src` are pinned in place and non-aliasing (`Pin<&mut _>`),
@@ -3735,6 +3752,252 @@ mod tests {
         assert_eq!(guard.cell().v, 4);
         assert_eq!(guard.fields().cell.v, 4);
         assert_eq!(*guard.plain(), 11);
+    }
+
+    #[test]
+    fn test_adoptable_handoff_state() {
+        extern crate std;
+        use core::cell::Cell;
+
+        std::thread_local! {
+            static EXTENSION_ACTIVE: Cell<bool> = const { Cell::new(false) };
+            static HELD_COUNT: Cell<u32> = const { Cell::new(0) };
+            static HANDOFF_COUNT: Cell<u32> = const { Cell::new(0) };
+            static CLEARED_WHILE_HELD: Cell<u32> = const { Cell::new(0) };
+        }
+
+        let extension_active = || EXTENSION_ACTIVE.with(Cell::get);
+        let handoff_count = || HANDOFF_COUNT.with(Cell::get);
+        let cleared_while_held = || CLEARED_WHILE_HELD.with(Cell::get);
+
+        #[pin_init::pin_data]
+        struct HandoffLock {
+            held: AtomicBool,
+        }
+
+        struct HandoffPolicy;
+
+        // SAFETY: Single-threaded test mock asserting strict acquire/release pairing.
+        unsafe impl LockPolicy<HandoffLock> for HandoffPolicy {
+            type AcquireArgs = ();
+            type GuardState = bool;
+
+            unsafe fn acquire(lock: &HandoffLock, state: &mut bool, _args: ()) {
+                assert!(!lock.held.swap(true, Ordering::Acquire));
+                HELD_COUNT.with(|c| c.set(c.get() + 1));
+                *state = !EXTENSION_ACTIVE.with(|ext| ext.replace(true));
+            }
+
+            unsafe fn reacquire(lock: &HandoffLock, state: &mut bool) {
+                // SAFETY: Forwarded from the caller.
+                unsafe { Self::acquire(lock, state, ()) };
+            }
+
+            unsafe fn release(lock: &HandoffLock, state: &mut bool) {
+                assert!(lock.held.swap(false, Ordering::Release));
+                let remaining = HELD_COUNT.with(|c| {
+                    let next = c.get() - 1;
+                    c.set(next);
+                    next
+                });
+                if *state {
+                    assert!(EXTENSION_ACTIVE.with(|ext| ext.replace(false)));
+                    if remaining > 0 {
+                        CLEARED_WHILE_HELD.with(|c| c.set(c.get() + 1));
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Single-threaded test mock enforcing exclusive ownership.
+        unsafe impl ExclusiveLockPolicy<HandoffLock> for HandoffPolicy {}
+
+        // SAFETY: Single-threaded test mock modeling `CriticalMutex`-style ownership transfer.
+        unsafe impl AdoptableLockPolicy<HandoffLock> for HandoffPolicy {
+            unsafe fn handoff_state(from: &mut bool, to: &mut bool) {
+                HANDOFF_COUNT.with(|c| c.set(c.get() + 1));
+                *to |= *from;
+                *from = false;
+            }
+        }
+
+        // SAFETY: Non-zero size and unique address per instance.
+        unsafe impl RawLock for HandoffLock {
+            type DefaultPolicy = HandoffPolicy;
+
+            unsafe fn init(
+                _class_id: *const core::ffi::c_void,
+            ) -> impl PinInit<Self, core::convert::Infallible> {
+                pin_init!(Self { held: AtomicBool::new(false) })
+            }
+
+            fn as_mut_ptr(&self) -> *mut core::ffi::c_void {
+                core::ptr::from_ref(self).cast_mut().cast()
+            }
+        }
+
+        struct NestableHandoffClass;
+        impl LockClass for NestableHandoffClass {
+            const ID: *mut core::ffi::c_void = core::ptr::null_mut();
+            const FLAGS: lockdep::LockFlags = lockdep::LOCK_FLAGS_NESTABLE;
+        }
+
+        stack_pin_init!(let m1 = KMutex::<MyClass, HandoffLock>::init());
+        stack_pin_init!(let m2 = KMutex::<MyClass, HandoffLock>::init());
+
+        // `KMutexGuard::move_from`: active -> active hands off state before releasing `m1`.
+        {
+            lock!(let mut g1 = m1.lock());
+            lock!(let mut g2 = m2.lock());
+            assert!(extension_active());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 1);
+            assert!(extension_active());
+            assert!(g1.is_locked_by(&m2));
+            assert!(g2.is_none());
+        }
+        assert!(!extension_active());
+
+        // `KMutexGuard::move_from`: active -> empty, empty -> active, and empty -> empty skip
+        // `handoff_state`.
+        {
+            lock!(let mut dst = KMutexGuard::<MyClass, HandoffLock>::empty());
+            lock!(let mut empty = KMutexGuard::<MyClass, HandoffLock>::empty());
+            dst.as_mut().move_from(empty.as_mut());
+            assert_eq!(handoff_count(), 1);
+
+            lock!(let mut src = m1.lock());
+            dst.as_mut().move_from(src.as_mut());
+            assert_eq!(handoff_count(), 1);
+            assert!(extension_active());
+
+            dst.as_mut().move_from(empty.as_mut());
+            assert_eq!(handoff_count(), 1);
+            assert!(!extension_active());
+        }
+
+        // `KMutexGuard::move_from`: active -> active with an outer extension keeps both guards'
+        // flags false so the outer extension survives final drop.
+        EXTENSION_ACTIVE.with(|ext| ext.set(true));
+        {
+            lock!(let mut g1 = m1.lock());
+            lock!(let mut g2 = m2.lock());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 2);
+            assert!(extension_active());
+        }
+        assert!(EXTENSION_ACTIVE.with(|ext| ext.replace(false)));
+
+        // `KMutexGuard::move_from`: active -> active `(from = false, to = true)` retains `g2`'s
+        // extension ownership so dropping `g1` still clears it (catches `*to = *from`).
+        EXTENSION_ACTIVE.with(|ext| ext.set(true));
+        {
+            lock!(let mut g1 = m1.lock());
+            assert!(EXTENSION_ACTIVE.with(|ext| ext.replace(false)));
+            lock!(let mut g2 = m2.lock());
+            assert!(extension_active());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 3);
+            assert!(extension_active());
+            assert!(g1.is_locked_by(&m2));
+            assert!(g2.is_none());
+        }
+        assert!(!extension_active());
+
+        // `KMutexGuard::move_from`: active -> active `(from = true, to = true)` preserves `g2`'s
+        // fresh extension across releasing `m1` and clears it on final drop.
+        {
+            lock!(let mut g1 = m1.lock());
+            assert!(EXTENSION_ACTIVE.with(|ext| ext.replace(false)));
+            lock!(let mut g2 = m2.lock());
+            assert!(extension_active());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 4);
+            assert!(extension_active());
+            assert!(g1.is_locked_by(&m2));
+            assert!(g2.is_none());
+        }
+        assert!(!extension_active());
+
+        // `KMutexGuard::adopt_from`: active -> active hands off; empty -> active skips handoff.
+        {
+            lock!(let mut g_empty = KMutexGuard::<MyClass, HandoffLock>::empty());
+            lock!(let mut a1 = m1.lock_adoptable());
+            g_empty.as_mut().adopt_from(a1.as_mut());
+            assert_eq!(handoff_count(), 4);
+            assert!(extension_active());
+
+            lock!(let mut a2 = m2.lock_adoptable());
+            g_empty.as_mut().adopt_from(a2.as_mut());
+            assert_eq!(handoff_count(), 5);
+            assert!(extension_active());
+        }
+        assert!(!extension_active());
+
+        // `Adoptable::move_from`: active -> active hands off; active -> empty and empty -> active
+        // skip handoff.
+        {
+            lock!(let mut a_dst = Adoptable::<MyClass, HandoffLock>::empty());
+            lock!(let mut a_empty = Adoptable::<MyClass, HandoffLock>::empty());
+            lock!(let mut a1 = m1.lock_adoptable());
+            a_dst.as_mut().move_from(a1.as_mut());
+            assert_eq!(handoff_count(), 5);
+            assert!(extension_active());
+
+            lock!(let mut a2 = m2.lock_adoptable());
+            a_dst.as_mut().move_from(a2.as_mut());
+            assert_eq!(handoff_count(), 6);
+            assert!(extension_active());
+
+            a_dst.as_mut().move_from(a_empty.as_mut());
+            assert_eq!(handoff_count(), 6);
+            assert!(!extension_active());
+        }
+
+        // `Adoptable::take_from`: active -> active hands off; empty -> active skips handoff.
+        {
+            lock!(let mut a_dst = Adoptable::<MyClass, HandoffLock>::empty());
+            lock!(let mut g1 = m1.lock());
+            a_dst.as_mut().take_from(g1.as_mut());
+            assert_eq!(handoff_count(), 6);
+            assert!(extension_active());
+
+            lock!(let mut g2 = m2.lock());
+            a_dst.as_mut().take_from(g2.as_mut());
+            assert_eq!(handoff_count(), 7);
+            assert!(extension_active());
+        }
+        assert!(!extension_active());
+
+        // `LockdepTracked` forwards `handoff_state`.
+        stack_pin_init!(let t1 = KMutex::<MyClass, crate::LockdepTracked<HandoffLock>>::init());
+        stack_pin_init!(let t2 = KMutex::<MyClass, crate::LockdepTracked<HandoffLock>>::init());
+        {
+            lock!(let mut g1 = t1.lock());
+            lock!(let mut g2 = t2.lock());
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 8);
+            assert!(extension_active());
+        }
+        assert!(!extension_active());
+
+        // `OrderedLockPolicy` forwards `handoff_state`.
+        type OrderedHandoff = crate::OrderedLockPolicy<HandoffPolicy>;
+        stack_pin_init!(
+            let o1 = KMutex::<NestableHandoffClass, crate::LockdepTracked<HandoffLock>>::init()
+        );
+        stack_pin_init!(
+            let o2 = KMutex::<NestableHandoffClass, crate::LockdepTracked<HandoffLock>>::init()
+        );
+        {
+            lock!(let mut g1 = o1.lock_policy_with::<OrderedHandoff>(0));
+            lock!(let mut g2 = o2.lock_policy_with::<OrderedHandoff>(1));
+            g1.as_mut().move_from(g2.as_mut());
+            assert_eq!(handoff_count(), 9);
+            assert!(extension_active());
+        }
+        assert!(!extension_active());
+        assert_eq!(cleared_while_held(), 0);
     }
 
     #[test]
