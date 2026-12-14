@@ -10,6 +10,8 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -17,6 +19,10 @@ namespace test_helper {
 
 // Drops all capabilities from the effective, permitted, and inheritable sets.
 void DropAllCapabilities();
+
+// Replaces the thread's capability sets in a single `capset(2)` call so that only `keep_cap` is
+// present in `effective` and `permitted`, and `inheritable` is cleared.
+void KeepOnlyCapability(int keep_cap);
 
 // Checks if a capability is in the effective set.
 bool HasCapability(int cap);
@@ -87,10 +93,19 @@ fit::result<int> TrySetCapabilityAmbient(int cap);
 // `fit::error(EINVAL)` if the file cannot be parsed.
 fit::result<int, int> GetLastCap();
 
-// Switches real, effective, and saved-set UIDs and GIDs to `uid` and `gid`, clearing any attached
-// supplementary groups and updating `PR_SET_KEEPCAPS` to match `keep_caps`.
-[[nodiscard]] ::testing::AssertionResult SwitchToUnprivilegedUser(uid_t uid, gid_t gid,
-                                                                  bool keep_caps = false);
+// Returns true if the parsed contents of a Linux `/proc/<pid>/{uid,gid}_map` file contiguously
+// cover the entire range `[0, max_needed_id]`.
+bool UidMapCoversRange(std::string_view map_contents, uint32_t max_needed_id);
+
+// Returns true if the current process holds `CAP_SETUID` and `CAP_SETGID` and its user namespace
+// maps UIDs and GIDs across `[0, max_needed_id]` (or `/proc/self/{uid,gid}_map` is absent).
+bool CanSwitchUids(uint32_t max_needed_id = 65535);
+
+// Switches real, effective, and saved-set UIDs and GIDs to `uid` and `gid`, updating
+// `PR_SET_KEEPCAPS` to match `keep_caps` and setting supplementary groups to `groups` (or clearing
+// them when `groups` is empty and any are attached).
+[[nodiscard]] ::testing::AssertionResult SwitchToUnprivilegedUser(
+    uid_t uid, gid_t gid, bool keep_caps = false, const std::vector<gid_t>& groups = {});
 
 // Checks that the current real, effective, and saved-set UIDs match the expected values.
 [[nodiscard]] ::testing::AssertionResult CheckResUid(uid_t expected_ruid, uid_t expected_euid,

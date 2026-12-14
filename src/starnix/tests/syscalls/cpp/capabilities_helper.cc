@@ -4,6 +4,7 @@
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 
 #include <endian.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <string.h>
@@ -12,9 +13,13 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <charconv>
 #include <filesystem>
+#include <limits>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -81,12 +86,35 @@ fit::result<int> TryModifyCapabilityInSet(int cap, __u32 __user_cap_data_struct:
   return ResultFromSyscall(CapSet(caps));
 }
 
+bool UidMapFileCoversRange(const char *map_path, uint32_t max_needed_id) {
+  fbl::unique_fd fd(HANDLE_EINTR(open(map_path, O_RDONLY)));
+  if (!fd.is_valid()) {
+    // Kernel without user namespaces exposes no uid_map/gid_map; assume full range only on ENOENT.
+    return errno == ENOENT;
+  }
+  std::string content;
+  if (!files::ReadFileDescriptorToString(fd.get(), &content)) {
+    return false;
+  }
+  return UidMapCoversRange(content, max_needed_id);
+}
+
 }  // namespace
 
 // Drops all capabilities from the effective, permitted, and inheritable sets.
 void DropAllCapabilities() {
   __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {{0, 0, 0}};
   SAFE_SYSCALL(CapSet(caps));
+}
+
+// Replaces the thread's capability sets in a single `capset(2)` call so that only `keep_cap` is
+// present in `effective` and `permitted`, and `inheritable` is cleared.
+void KeepOnlyCapability(int keep_cap) {
+  ASSERT_TRUE(IsValidCap(keep_cap)) << "Invalid capability: " << keep_cap;
+  __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
+  caps[CAP_TO_INDEX(keep_cap)].effective = CAP_TO_MASK(keep_cap);
+  caps[CAP_TO_INDEX(keep_cap)].permitted = CAP_TO_MASK(keep_cap);
+  ASSERT_THAT(CapSet(caps), SyscallSucceeds());
 }
 
 // Checks if a capability is in the effective set.
@@ -223,17 +251,98 @@ fit::result<int, int> GetLastCap() {
   return fit::ok(cap_last_cap);
 }
 
-::testing::AssertionResult SwitchToUnprivilegedUser(uid_t uid, gid_t gid, bool keep_caps) {
-  int ngroups = getgroups(0, nullptr);
-  if (ngroups < 0) {
-    int err = errno;
-    return ::testing::AssertionFailure()
-           << "getgroups(0, nullptr) failed: " << strerror(err) << " (" << err << ")";
+bool UidMapCoversRange(std::string_view map_contents, uint32_t max_needed_id) {
+  auto skip_ws = [](std::string_view &sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
+      sv.remove_prefix(1);
+    }
+  };
+  auto parse_u64 = [&](std::string_view &sv, uint64_t &out) {
+    skip_ws(sv);
+    if (sv.empty()) {
+      return false;
+    }
+    const char *begin = sv.data();
+    const char *end = begin + sv.size();
+    auto [ptr, ec] = std::from_chars(begin, end, out);
+    if (ec != std::errc() || ptr == begin) {
+      return false;
+    }
+    if (ptr != end && *ptr != ' ' && *ptr != '\t' && *ptr != '\r') {
+      return false;
+    }
+    sv.remove_prefix(static_cast<size_t>(ptr - begin));
+    return true;
+  };
+
+  std::vector<std::pair<uint64_t, uint64_t>> extents;
+  while (!map_contents.empty()) {
+    size_t nl = map_contents.find('\n');
+    std::string_view line =
+        nl == std::string_view::npos ? map_contents : map_contents.substr(0, nl);
+    map_contents = nl == std::string_view::npos ? std::string_view{} : map_contents.substr(nl + 1);
+
+    skip_ws(line);
+    if (line.empty()) {
+      continue;
+    }
+    uint64_t inside_start = 0;
+    uint64_t outside_start = 0;
+    uint64_t length = 0;
+    if (!parse_u64(line, inside_start) || !parse_u64(line, outside_start) ||
+        !parse_u64(line, length) || length == 0) {
+      return false;
+    }
+    skip_ws(line);
+    if (!line.empty()) {
+      return false;
+    }
+    uint64_t inside_end = inside_start > std::numeric_limits<uint64_t>::max() - length
+                              ? std::numeric_limits<uint64_t>::max()
+                              : inside_start + length;
+    extents.emplace_back(inside_start, inside_end);
   }
-  if (ngroups > 0 && setgroups(0, nullptr) != 0) {
+  std::ranges::sort(extents);
+  uint64_t covered_end = 0;
+  const uint64_t target_end = static_cast<uint64_t>(max_needed_id) + 1;
+  for (const auto &[start, end] : extents) {
+    if (start > covered_end) {
+      break;
+    }
+    covered_end = std::max(covered_end, end);
+    if (covered_end >= target_end) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CanSwitchUids(uint32_t max_needed_id) {
+  if (!HasCapabilityEffective(CAP_SETUID) || !HasCapabilityEffective(CAP_SETGID)) {
+    return false;
+  }
+  return UidMapFileCoversRange("/proc/self/uid_map", max_needed_id) &&
+         UidMapFileCoversRange("/proc/self/gid_map", max_needed_id);
+}
+
+::testing::AssertionResult SwitchToUnprivilegedUser(uid_t uid, gid_t gid, bool keep_caps,
+                                                    const std::vector<gid_t> &groups) {
+  if (groups.empty()) {
+    int ngroups = getgroups(0, nullptr);
+    if (ngroups < 0) {
+      int err = errno;
+      return ::testing::AssertionFailure()
+             << "getgroups(0, nullptr) failed: " << strerror(err) << " (" << err << ")";
+    }
+    if (ngroups > 0 && setgroups(0, nullptr) != 0) {
+      int err = errno;
+      return ::testing::AssertionFailure()
+             << "setgroups(0, nullptr) failed: " << strerror(err) << " (" << err << ")";
+    }
+  } else if (setgroups(groups.size(), groups.data()) != 0) {
     int err = errno;
     return ::testing::AssertionFailure()
-           << "setgroups(0, nullptr) failed: " << strerror(err) << " (" << err << ")";
+           << "setgroups(" << groups.size() << ") failed: " << strerror(err) << " (" << err << ")";
   }
   if (setresgid(gid, gid, gid) != 0) {
     int err = errno;

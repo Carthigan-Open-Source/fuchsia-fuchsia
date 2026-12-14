@@ -886,4 +886,142 @@ TEST(TestHelperTest, WaitForCtimeTickRetriesOnEintr) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUserWithGroups) {
+  if (!test_helper::CanSwitchUids()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+    GTEST_SKIP() << "Requires CAP_SETUID, CAP_SETGID, and multi-UID mapping.";
+  }
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([] {
+    ASSERT_TRUE(
+        test_helper::SwitchToUnprivilegedUser(2000, 2001, /*keep_caps=*/false, {3000, 3001}));
+    EXPECT_TRUE(test_helper::CheckResUid(2000u, 2000u, 2000u));
+    EXPECT_TRUE(test_helper::CheckResGid(2001u, 2001u, 2001u));
+    int ngroups = getgroups(0, nullptr);
+    ASSERT_EQ(ngroups, 2);
+    std::vector<gid_t> groups(static_cast<size_t>(ngroups));
+    ASSERT_EQ(getgroups(ngroups, groups.data()), 2);
+    EXPECT_THAT(groups, ::testing::UnorderedElementsAre(3000u, 3001u));
+    EXPECT_FALSE(test_helper::HasCapabilityPermitted(CAP_SETUID));
+  });
+
+  fork_helper.RunInForkedProcess([] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(2000, 2001, /*keep_caps=*/true, {4000}));
+    EXPECT_TRUE(test_helper::CheckResUid(2000u, 2000u, 2000u));
+    EXPECT_TRUE(test_helper::CheckResGid(2001u, 2001u, 2001u));
+    int ngroups = getgroups(0, nullptr);
+    ASSERT_EQ(ngroups, 1);
+    gid_t group = 0;
+    ASSERT_EQ(getgroups(1, &group), 1);
+    EXPECT_EQ(group, 4000u);
+    EXPECT_TRUE(test_helper::HasCapabilityPermitted(CAP_SETUID));
+  });
+  fork_helper.RunInForkedProcess([] {
+    test_helper::UnsetCapabilityEffective(CAP_SETGID);
+    EXPECT_FALSE(
+        test_helper::SwitchToUnprivilegedUser(getuid(), getgid(), /*keep_caps=*/false, {3000}));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST(CapabilitiesHelperTest, KeepOnlyCapability) {
+  if (!test_helper::HasCapabilityEffective(CAP_DAC_READ_SEARCH) ||
+      !test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE)) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must have CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE.";
+    GTEST_SKIP() << "Requires CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE.";
+  }
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([] {
+    test_helper::SetCapabilityInheritable(CAP_DAC_OVERRIDE);
+    test_helper::SetCapabilityInheritable(CAP_DAC_READ_SEARCH);
+    test_helper::UnsetCapabilityEffective(CAP_DAC_READ_SEARCH);
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_READ_SEARCH));
+    ASSERT_TRUE(test_helper::HasCapabilityInheritable(CAP_DAC_READ_SEARCH));
+
+    ASSERT_NO_FATAL_FAILURE(test_helper::KeepOnlyCapability(CAP_DAC_READ_SEARCH));
+
+    EXPECT_TRUE(test_helper::HasCapabilityEffective(CAP_DAC_READ_SEARCH));
+    EXPECT_TRUE(test_helper::HasCapabilityPermitted(CAP_DAC_READ_SEARCH));
+    EXPECT_FALSE(test_helper::HasCapabilityInheritable(CAP_DAC_READ_SEARCH));
+
+    EXPECT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+    EXPECT_FALSE(test_helper::HasCapabilityPermitted(CAP_DAC_OVERRIDE));
+    EXPECT_FALSE(test_helper::HasCapabilityInheritable(CAP_DAC_OVERRIDE));
+  });
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST(CapabilitiesHelperTest, UidMapCoversRangeAndCanSwitchUids) {
+  // Single-UID `unshare -Ur` map covers only [0, 0].
+  EXPECT_TRUE(test_helper::UidMapCoversRange("         0       1000          1\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("         0       1000          1\n", 1));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("         0       1000          1\n", 65535));
+
+  // Standard 65536-ID rootless container split across two lines covers [0, 65535], not 65536+.
+  constexpr char kRootless64k[] =
+      "         0       1000          1\n"
+      "         1     100000      65535\n";
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kRootless64k, 0));
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kRootless64k, 1));
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kRootless64k, 65535));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kRootless64k, 65536));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kRootless64k, 1010200));
+
+  // Unsorted and overlapping extents still merge contiguously from 0.
+  constexpr char kUnsortedOverlapping[] =
+      "       500     200500        600\n"
+      "         0       1000        510\n";
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kUnsortedOverlapping, 1099));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kUnsortedOverlapping, 1100));
+
+  // Disjoint map with a gap covers only [0, 0], NOT [0, 1010200].
+  constexpr char kDisjoint[] =
+      "         0       1000          1\n"
+      "   1010000     200000       1000\n";
+  EXPECT_TRUE(test_helper::UidMapCoversRange(kDisjoint, 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kDisjoint, 1));
+  EXPECT_FALSE(test_helper::UidMapCoversRange(kDisjoint, 1010200));
+
+  // Empty, malformed, negative, zero-length, trailing-token, non-zero-start, or partially
+  // corrupted maps are rejected.
+  EXPECT_FALSE(test_helper::UidMapCoversRange("", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("invalid line\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("0 1000 -1\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("-1 1000 10\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("0 1000 0\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("1 1000 65535\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("1 1000 65535\n", 1));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("0 1000 65536 extra\n", 0));
+  EXPECT_FALSE(test_helper::UidMapCoversRange("0 1000 65536\ninvalid\n", 0));
+
+  // Dropping capabilities makes CanSwitchUids() return false even when uid_map allows switching;
+  // dropping CAP_SETUID or CAP_SETGID individually also disables CanSwitchUids(), whereas dropping
+  // CAP_CHOWN alone does not.
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+    EXPECT_FALSE(test_helper::CanSwitchUids(0));
+    EXPECT_FALSE(test_helper::CanSwitchUids(65535));
+  });
+  if (test_helper::CanSwitchUids(0)) {
+    fork_helper.RunInForkedProcess([] {
+      test_helper::UnsetCapabilityEffective(CAP_CHOWN);
+      EXPECT_TRUE(test_helper::CanSwitchUids(0));
+    });
+    fork_helper.RunInForkedProcess([] {
+      test_helper::UnsetCapabilityEffective(CAP_SETUID);
+      EXPECT_FALSE(test_helper::CanSwitchUids(0));
+    });
+    fork_helper.RunInForkedProcess([] {
+      test_helper::UnsetCapabilityEffective(CAP_SETGID);
+      EXPECT_FALSE(test_helper::CanSwitchUids(0));
+    });
+  }
+  EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
 }  // namespace
