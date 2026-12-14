@@ -47,6 +47,25 @@ fx_cc_library(
 )
 
 fx_cc_library(
+    name = "crash_reporter",
+    testonly = True,
+    srcs = ["crash_reporter.cc"],
+    hdrs = ["crash_reporter.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+    ],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/fit",
+        "//src/developer/forensics/crash_reports:crash_reporter_internal",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
     name = "device_id_provider",
     testonly = True,
     srcs = ["device_id_provider.cc"],

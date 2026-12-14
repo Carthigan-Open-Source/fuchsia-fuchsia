@@ -6,30 +6,7 @@
 # SOURCES
 ###############################################################################
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/crash_reports:crash_reporter_internal migrate
-source_set("crash_reporter") {
-  testonly = true
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [
-    "crash_reporter.cc",
-    "crash_reporter.h",
-  ]
-
-  public_deps = [
-    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
-    "//sdk/lib/fit",
-    "//src/developer/forensics/crash_reports:crash_reporter_internal",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fsl",
-  ]
-}
-
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/feedback_data:data_provider migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback_data:data_provider migrate
 source_set("data_provider") {
   testonly = true
   visibility = [ "//src/developer/forensics/*" ]
@@ -55,7 +32,7 @@ source_set("data_provider") {
   ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/exceptions/handler:lib migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/exceptions/handler:lib migrate
 source_set("wake_lease") {
   testonly = true
   visibility = [ "//src/developer/forensics/*" ]
@@ -128,6 +105,26 @@ source_set("cobalt") {
     ":fidl_server",
     "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp_testing",
     "//src/developer/forensics/utils/cobalt",
+  ]
+}
+
+source_set("crash_reporter") {
+  testonly = true
+  sources = [ "crash_reporter.cc" ]
+  public = [ "crash_reporter.h" ]
+  deps = [
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fsl",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+    "//sdk/lib/fit",
+    "//src/developer/forensics/crash_reports:crash_reporter_internal",
+    "//zircon/system/ulib/zx",
   ]
 }
 
