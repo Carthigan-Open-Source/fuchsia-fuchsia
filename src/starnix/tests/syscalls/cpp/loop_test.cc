@@ -69,9 +69,13 @@ class LoopTest : public ::testing::Test {
   }
 
   int RemoveLoopDevice(int loop_device_num) {
-    int removed_loop_device_num(ioctl(loop_control_.get(), LOOP_CTL_REMOVE, loop_device_num));
+    int removed_loop_device_num(TryRemoveLoopDevice(loop_device_num));
     EXPECT_TRUE(removed_loop_device_num >= 0);
     return removed_loop_device_num;
+  }
+
+  int TryRemoveLoopDevice(int loop_device_num) {
+    return ioctl(loop_control_.get(), LOOP_CTL_REMOVE, loop_device_num);
   }
 
   int AddLoopDevice(int loop_device_num) {
@@ -238,6 +242,30 @@ TEST_F(LoopTest, RemoveAfterClearFd) {
   device_registered = false;
   ASSERT_SUCCESS(AddLoopDevice(test_minor));
   device_registered = true;
+  ASSERT_SUCCESS(RemoveLoopDeviceRetryingOnBusy(test_minor));
+  device_registered = false;
+}
+
+TEST_F(LoopTest, RemoveWhileOpenFailsWithEbusy) {
+  int test_minor = AddUnusedLoopDevice();
+  ASSERT_GE(test_minor, 0);
+
+  std::string device_path = "/dev/loop" + std::to_string(test_minor);
+  fbl::unique_fd loop_fd;
+  bool device_registered = true;
+  auto cleanup = fit::defer([&] {
+    loop_fd.reset();
+    if (device_registered && RemoveLoopDeviceRetryingOnBusy(test_minor) < 0) {
+      unlink(device_path.c_str());
+    }
+  });
+
+  loop_fd.reset(open(device_path.c_str(), O_RDWR));
+  ASSERT_TRUE(loop_fd.is_valid()) << strerror(errno);
+
+  EXPECT_THAT(TryRemoveLoopDevice(test_minor), SyscallFailsWithErrno(EBUSY));
+
+  loop_fd.reset();
   ASSERT_SUCCESS(RemoveLoopDeviceRetryingOnBusy(test_minor));
   device_registered = false;
 }
