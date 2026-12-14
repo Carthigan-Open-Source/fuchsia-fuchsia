@@ -52,6 +52,7 @@ if (is_host) {
       "common.go",
       "phase.go",
       "pkg.go",
+      "session.go",
     ]
     visibility = [ "//*" ]
     deps = [
@@ -131,6 +132,7 @@ if (is_host) {
       "common_test.go",
       "phase_test.go",
       "pkg_test.go",
+      "session_test.go",
     ]
     embed = [ ":botanist_lib" ]
   }

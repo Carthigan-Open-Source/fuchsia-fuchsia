@@ -25,6 +25,10 @@ documented here.
   `botanist.GetLoggerCtx(ctx)` (not `context.Background()`) to preserve
   logging. Cancel `ctx` *before* `targets.StopTargets(...)` so `t.Wait(ctx)`
   and `CaptureSerialLog` treat shutdown as intentional (`ctx.Err() != nil`).
+  In `RunCommand` stage methods (`setupEnvironment`, `bootTargets`,
+  `connectTargets`, `setupTestbedConfig`), register cross-stage resource
+  teardowns via `s.session.Cleanup(...)` rather than `defer` (which would run
+  when the stage returns, before `executeTests`).
 * **Target recovery**: Never re-run `targets.StartTargets` or tear down the
   serial server mid-run (closing the serial socket causes `CaptureSerialLog`
   to hit `io.EOF` and abort the `errgroup`, and `StartSerialServer` is a no-op

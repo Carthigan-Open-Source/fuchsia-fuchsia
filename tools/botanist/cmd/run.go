@@ -110,6 +110,10 @@ type RunCommand struct {
 	// defaultUSBTargetDiscoverTimeout are used.
 	usbTargetDiscoverBackoff time.Duration
 	usbTargetDiscoverTimeout time.Duration
+
+	// fromJSON parses a target configuration entry. If nil, defaults to
+	// targets.FromJSON. Tests may override this to inject fake targets.
+	fromJSON func(context.Context, json.RawMessage, targets.Options) (targets.Base, error)
 }
 
 func (*RunCommand) Name() string {
@@ -434,243 +438,393 @@ func (r *RunCommand) configureAndRegisterTarget(ctx context.Context, t targets.F
 	return true, cleanupUSBDriver, nil
 }
 
-func (r *RunCommand) dispatchTests(ctx context.Context, cancel context.CancelFunc, eg *errgroup.Group, baseTargets []targets.Base, fuchsiaTargets []targets.FuchsiaTarget, primaryTarget targets.FuchsiaTarget, pkgSrv *botanist.PackageServer, testsPath string, experiments botanist.Experiments) {
-	// Log any failures after running tests.
+// runSession holds per-run state shared across RunCommand lifecycle stages.
+type runSession struct {
+	session         *botanist.Session
+	baseTargets     []targets.Base
+	fuchsiaTargets  []targets.FuchsiaTarget
+	primaryTarget   targets.FuchsiaTarget
+	primaryNodename string // pre-boot static nodename captured before runtime discovery
+	pkgSrv          *botanist.PackageServer
+	egErr           error              // latched background error from target watchers; checked after Teardown
+	cancel          context.CancelFunc // cancels the outer command context on watcher failure
+	targetCtx       context.Context    // target-operations context; stays alive through StopTargets in teardown
+	cancelTargets   context.CancelFunc // cancels targetCtx during teardown after watchers and targets stop
+	experiments     botanist.Experiments
+	testbedConfig   []any
+	testbedPath     string
+}
+
+func (r *RunCommand) setupEnvironment(ctx context.Context, s *runSession) error {
+	if s == nil || s.targetCtx == nil {
+		return errors.New("runSession.targetCtx cannot be nil")
+	}
+	experiments := botanist.GetExperiments(r.experiments)
+	s.experiments = experiments
+	invokeMode := ffxutil.UseFFXStrict
+	ffx, cleanup, err := r.setupFFX(ctx, invokeMode, experiments)
+	s.session.Cleanup(cleanup)
+	if err != nil {
+		return err
+	}
+	sshKey := ffx.GetSshPrivateKey()
+	authorizedKey := ffx.GetSshAuthorizedKeys()
+
+	// Register s.cancelTargets so targetCtx stays alive past pre-teardown
+	// stageCancel() and is canceled during Teardown after StopFFXMonitor,
+	// StopSyslog, and StopTargets run.
+	s.session.Cleanup(s.cancelTargets)
+	// Parse targets out from the target configuration file.
+	baseTargets, fuchsiaTargets, err := r.deriveTargetsFromFile(s.targetCtx, targets.Options{
+		Netboot:       r.netboot,
+		ExpectsSSH:    r.expectsSSH,
+		SSHKey:        sshKey,
+		AuthorizedKey: authorizedKey,
+		SerialLogDir:  r.serialLogDir,
+	})
+	if err != nil {
+		return err
+	}
+	s.baseTargets = baseTargets
+	s.fuchsiaTargets = fuchsiaTargets
+	// Determine the target that a command will be run against and logs will be
+	// streamed from, and capture its statically known nodename before boot or
+	// connectivity setup can record a runtime-discovered one.
+	s.primaryTarget = fuchsiaTargets[0]
+	s.primaryNodename = s.primaryTarget.Nodename()
+
 	for _, t := range fuchsiaTargets {
-		t := t
+		if err := setupTargetSerialAndFFX(ctx, t, ffx, experiments); err != nil {
+			return err
+		}
+	}
+
+	if err := r.startTargetWatchers(ctx, s); err != nil {
+		return err
+	}
+
+	// Run any preflights to prepare the testbed.
+	if err := r.runPreflights(ctx); err != nil {
+		return err
+	}
+
+	if !experiments.Contains(botanist.UseFFXRepository) {
+		pkgSrv, err := r.setupPackageServer(ctx)
+		if pkgSrv != nil {
+			s.session.Cleanup(func() { _ = pkgSrv.Close() })
+		}
+		if err != nil {
+			return err
+		}
+		s.pkgSrv = pkgSrv
+	}
+	return nil
+}
+
+func setupTargetSerialAndFFX(ctx context.Context, t targets.FuchsiaTarget, ffx *ffxutil.FFXInstance, experiments botanist.Experiments) error {
+	// Start serial servers for all targets. Will no-op for targets that
+	// already have serial servers.
+	if err := t.StartSerialServer(); err != nil {
+		return err
+	}
+	// Attach an ffx instance for all targets. All ffx instances will use the same
+	// config, but run commands against its own specified target. The target
+	// will be set after starting the target, so that we can resolve the IP address.
+	ffxForTarget := ffxutil.FFXWithTarget(ffx, "")
+	t.SetFFX(&targets.FFXInstance{FFXInstance: ffxForTarget, Experiments: experiments}, ffx.Env())
+	if _, ok := t.(*targets.Device); ok && experiments.Contains(botanist.ForceFFXUSB) {
+		t.GetFFX().ConfigSet(ctx, "connectivity.enable_usb", "true")
+		t.GetFFX().ConfigSet(ctx, "connectivity.enable_network", "false")
+	} else {
+		// Make this explicit in case the tools team wants to change the default
+		// for users at their desks.
+		t.GetFFX().ConfigSet(ctx, "connectivity.enable_usb", "false")
+	}
+	return nil
+}
+
+// startTargetWatchers starts background serial log capture and per-target Wait
+// goroutines in an errgroup and registers teardown cleanup on s.session to
+// cancel and join them, storing any latched watcher error in s.egErr.
+func (r *RunCommand) startTargetWatchers(ctx context.Context, s *runSession) error {
+	watcherCtx, cancelWatchers := context.WithCancel(ctx)
+	eg, egCtx := errgroup.WithContext(watcherCtx)
+	// If a background watcher fails while the stage is still running, abort
+	// both the command/stage context and in-flight target operations immediately.
+	stopAfter := context.AfterFunc(egCtx, func() {
+		if ctx.Err() == nil {
+			if s.cancel != nil {
+				s.cancel()
+			}
+			if s.cancelTargets != nil {
+				s.cancelTargets()
+			}
+		}
+	})
+
+	if err := r.setupSerialLog(egCtx, eg, s.fuchsiaTargets); err != nil {
+		stopAfter()
+		cancelWatchers()
+		return err
+	}
+
+	for _, t := range s.fuchsiaTargets {
 		eg.Go(func() error {
-			if err := t.Wait(ctx); err != nil && err != targets.ErrUnimplemented && ctx.Err() == nil {
+			if err := t.Wait(egCtx); err != nil && err != targets.ErrUnimplemented && egCtx.Err() == nil {
 				return fmt.Errorf("target %s failed: %w", t.Nodename(), err)
 			}
 			return nil
 		})
 	}
+	s.session.Cleanup(func() {
+		stopAfter()
+		cancelWatchers()
+		// Cancel s.cancel and s.cancelTargets before eg.Wait() so CaptureSerialLog
+		// exits even if setup fails after startTargetWatchers (before StopTargets
+		// is registered) and before s.session.Cleanup(s.cancelTargets) runs in LIFO order.
+		if s.cancel != nil {
+			s.cancel()
+		}
+		if s.cancelTargets != nil {
+			s.cancelTargets()
+		}
+		s.egErr = eg.Wait()
+	})
+	return nil
+}
 
-	// Dispatch tests.
-	eg.Go(func() error {
-		// Signal other goroutines to exit when tests complete.
+func (r *RunCommand) bootTargets(ctx context.Context, s *runSession) error {
+	if r.productBundles == "" {
+		return fmt.Errorf("-product-bundles is required")
+	}
+	if r.productBundleName == "" {
+		return fmt.Errorf("-product-bundle-name is required")
+	}
+	startOpts := targets.StartOptions{
+		Netboot:           r.netboot,
+		ZirconArgs:        r.zirconArgs,
+		ProductBundles:    r.productBundles,
+		ProductBundleName: r.productBundleName,
+		IsBootTest:        r.isBootTest,
+		BootupTimeout:     r.getBootTimeout(),
+	}
+
+	if err := targets.StartTargets(ctx, startOpts, s.fuchsiaTargets); err != nil {
+		return fmt.Errorf("%s: %w", constants.FailedToStartTargetMsg, err)
+	}
+	logger.Debugf(ctx, "successfully started all targets")
+
+	s.session.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(botanist.GetLoggerCtx(ctx), time.Minute)
 		defer cancel()
+		targets.StopTargets(stopCtx, s.fuchsiaTargets)
+	})
 
-		if r.productBundles == "" {
-			return fmt.Errorf("-product-bundles is required")
-		}
-		if r.productBundleName == "" {
-			return fmt.Errorf("-product-bundle-name is required")
-		}
-		startOpts := targets.StartOptions{
-			Netboot:           r.netboot,
-			ZirconArgs:        r.zirconArgs,
-			ProductBundles:    r.productBundles,
-			ProductBundleName: r.productBundleName,
-			IsBootTest:        r.isBootTest,
-			BootupTimeout:     r.getBootTimeout(),
-		}
+	return nil
+}
 
-		if err := targets.StartTargets(ctx, startOpts, fuchsiaTargets); err != nil {
-			return fmt.Errorf("%s: %w", constants.FailedToStartTargetMsg, err)
-		}
-		logger.Debugf(ctx, "successfully started all targets")
-
-		defer func() {
-			// Cancel ctx before stopping targets so caller goroutines watching
-			// t.Wait(ctx) treat target shutdown as intentional rather than an
-			// unexpected mid-test failure.
-			cancel()
-			ctx, cancel := context.WithTimeout(botanist.GetLoggerCtx(ctx), time.Minute)
-			defer cancel()
-			targets.StopTargets(ctx, fuchsiaTargets)
-		}()
-
-		// Capture the primary target's statically known nodename before
-		// configureAndRegisterTarget can record a runtime-discovered one.
-		primaryNodename := primaryTarget.Nodename()
-		if r.expectsSSH {
-			for _, t := range fuchsiaTargets {
-				t := t
-				client, err := r.connectToSSH(ctx, t)
-				if err != nil {
-					if socketPath := t.SerialSocketPath(); socketPath != "" {
-						// Skip serial hang diagnostics on direct or post-reboot SSH
-						// authentication errors: sshd-host is listening on port 22,
-						// and continuous CaptureSerialLog already records boot output.
-						if sshutil.IsAuthError(err) {
-							logger.Infof(ctx, "skipping serial hang diagnostics for %s: SSH reached port 22 and failed authentication", t.Nodename())
-						} else if diagErr := r.dumpSyslogOverSerial(ctx, socketPath); diagErr != nil {
-							logger.Errorf(ctx, "%v", diagErr)
-						}
-					}
-					return err
-				}
-				if pkgSrv != nil {
-					if err := t.AddPackageRepository(client, pkgSrv.RepoURL, pkgSrv.BlobURL); err != nil {
-						return fmt.Errorf("%s: %w", constants.PackageRepoSetupErrorMsg, err)
-					}
-					logger.Debugf(ctx, "added package repo to target %s", t.Nodename())
-				}
-				addr, err := targets.IPAddr(t)
-				if err != nil {
-					return err
-				}
-				forceFFXUSB, cleanupTarget, err := r.configureAndRegisterTarget(ctx, t, addr, experiments)
-				if err != nil {
-					return err
-				}
-				defer cleanupTarget()
-				if experiments.Contains(botanist.UseFFXRepository) {
-					repoName := "fuchsia-package-server"
-					pkgSrvPort, cleanupPkgServer, err := r.setupFFXPackageServer(ctx, t.GetFFX(), repoName)
-					if err != nil {
-						return fmt.Errorf("%s: %w", constants.PackageRepoSetupErrorMsg, err)
-					}
-					defer cleanupPkgServer()
-					if pkgSrvPort != 0 {
-						if err := retry.Retry(ctx, retry.WithMaxDuration(retry.NewConstantBackoff(time.Second), 5*time.Second), func() error {
-							if servers, err := t.GetFFX().ListPackageServer(ctx); err != nil {
-								return err
-							} else if !slices.Contains(servers, repoName) {
-								return fmt.Errorf("package server not started yet")
-							}
-							return nil
-						}, nil); err != nil {
-							return fmt.Errorf("%s: %w", constants.PackageRepoSetupErrorMsg, err)
-						}
-						cleanupForward, err := t.AddFFXPackageRepository(ctx, repoName, pkgSrvPort, forceFFXUSB)
-						if err != nil {
-							return fmt.Errorf("%s: %w", constants.PackageRepoSetupErrorMsg, err)
-						}
-						defer cleanupForward()
-					}
-				}
-				if !forceFFXUSB {
-					cleanupControlMaster, err := t.SetupSSHControlMaster(ctx, t.SSHKey(), addr.String())
-					if err != nil {
-						return fmt.Errorf("failed to set up ssh controlmaster: %w", err)
-					}
-					defer cleanupControlMaster()
-				}
-				if r.syslogDir != "" {
-					if _, err := os.Stat(r.syslogDir); errors.Is(err, os.ErrNotExist) {
-						if err := os.Mkdir(r.syslogDir, os.ModePerm); err != nil {
-							return err
-						}
-					}
-					defer t.StopSyslog()
-					go func() {
-						syslogName := fmt.Sprintf("%s_syslog.txt", t.Nodename())
-						// TODO(https://fxbug.dev/42150891): Remove when there are no dependencies on this filename.
-						if len(fuchsiaTargets) == 1 {
-							syslogName = "syslog.txt"
-						}
-						syslogPath := filepath.Join(r.syslogDir, syslogName)
-						if err := t.CaptureSyslog(client, syslogPath, pkgSrv); err != nil && ctx.Err() == nil {
-							logger.Errorf(ctx, "%s at %s: %s", constants.FailedToCaptureSyslogMsg, syslogPath, err)
-						}
-					}()
+func (r *RunCommand) connectTargets(ctx context.Context, s *runSession) error {
+	for _, t := range s.fuchsiaTargets {
+		client, err := r.connectToSSH(ctx, t)
+		if err != nil {
+			if socketPath := t.SerialSocketPath(); socketPath != "" {
+				// Skip serial hang diagnostics on direct or post-reboot SSH
+				// authentication errors: sshd-host is listening on port 22,
+				// and continuous CaptureSerialLog already records boot output.
+				if sshutil.IsAuthError(err) {
+					logger.Infof(ctx, "skipping serial hang diagnostics for %s: SSH reached port 22 and failed authentication", t.Nodename())
+				} else if dumpErr := r.dumpSyslogOverSerial(ctx, socketPath); dumpErr != nil {
+					logger.Errorf(ctx, "%v", dumpErr)
 				}
 			}
-			ffx := primaryTarget.GetFFX()
-			port := strings.TrimSpace(os.Getenv(constants.FFXMonitorPort))
-			if len(port) == 0 {
-				logger.Warningf(ctx, "%s is empty, using default port %s", constants.FFXMonitorPort, constants.DefaultFFXMonitorPort)
-				port = constants.DefaultFFXMonitorPort
-			}
-
-			const (
-				monitorName         = "ffx_monitor"
-				logFileName         = "device.status.json"
-				aggregationFilename = "aggregation.json"
-			)
-
-			// Create a new context for the monitor so that it isn't cancelled when the
-			// errgroup context is cancelled. This ensures that we can gracefully stop
-			// the monitor and flush logs.
-			monitorCtx, cancelMonitor := context.WithCancel(botanist.GetLoggerCtx(ctx))
-			monitorDone := make(chan struct{})
-
-			// Stop the ffx monitor when done
-			defer func() {
-				// Use a separate timeout context for stopping
-				stopCtx, cancelStop := context.WithTimeout(botanist.GetLoggerCtx(ctx), time.Minute)
-				defer cancelStop()
-				stopErr := ffx.StopFFXMonitor(stopCtx)
-				if stopErr != nil {
-					logger.Errorf(ctx, "failed to stop ffx monitor: %s", stopErr)
-				} else {
-					logger.Debugf(ctx, "ffx monitor stopped")
-				}
-				cancelMonitor()
-				timer := time.NewTimer(r.getFFXMonitorExitTimeout())
-				defer timer.Stop()
-				select {
-				case <-monitorDone:
-					if stopErr == nil {
-						// TODO(https://fxbug.dev/489556654): Move the writing of the summary.json to botanist
-						// Update summary.json to include the monitor aggregation file.
-						summaryPath := filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), r.testrunnerOptions.OutDir, runtests.TestSummaryFilename)
-						if data, err := os.ReadFile(summaryPath); err == nil {
-							var summary runtests.TestSummary
-							if err := json.Unmarshal(data, &summary); err == nil {
-								summary.Tests = append(summary.Tests, runtests.TestDetails{
-									Name:      monitorName,
-									Status:    runtests.TestSuccess,
-									StartTime: time.Now(),
-									TestResult: runtests.TestResult{
-										OutputDir:   monitorName,
-										OutputFiles: []string{aggregationFilename},
-									},
-								})
-								if err := jsonutil.WriteToFile(summaryPath, summary); err != nil {
-									logger.Errorf(ctx, "failed to write updated summary.json: %s", err)
-								}
-							}
-						}
-					}
-				case <-timer.C:
-					logger.Warningf(ctx, "timed out waiting for ffx monitor to exit")
-				}
-			}()
-			go func() {
-				defer close(monitorDone)
-				logDir := filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), r.testrunnerOptions.OutDir, monitorName)
-				logFile := filepath.Join(logDir, logFileName)
-				aggregationsFile := filepath.Join(logDir, aggregationFilename)
-				if err := ffx.StartFFXMonitor(monitorCtx, port, logFile, aggregationsFile); err != nil && !errors.Is(err, context.Canceled) {
-					logger.Errorf(ctx, "failed to start ffx monitor: %s", err)
-				} else {
-					logger.Debugf(ctx, "ffx monitor process finished")
-				}
-			}()
+			return err
 		}
-
-		// Create a testbed config file after starting targets and establishing
-		// target connectivity so IP addresses, USB driver configuration, and
-		// runtime-discovered serial numbers are populated.
-		testbedConfig, testbedConfigPath, err := r.createTestbedConfig(baseTargets)
+		if s.pkgSrv != nil {
+			if err := t.AddPackageRepository(client, s.pkgSrv.RepoURL, s.pkgSrv.BlobURL); err != nil {
+				return fmt.Errorf("%s: %w", constants.PackageRepoSetupErrorMsg, err)
+			}
+			logger.Debugf(ctx, "added package repo to target %s", t.Nodename())
+		}
+		addr, err := targets.IPAddr(t)
 		if err != nil {
 			return err
 		}
-		defer os.Remove(testbedConfigPath)
-		if experiments.Contains(botanist.UseSerialTargetID) {
-			for _, t := range fuchsiaTargets {
-				if t.SerialNumber() == "" {
-					logger.Infof(ctx, "serial number of target %s is unknown; omitting device_serial from testbed.json", cmp.Or(t.Nodename(), "<unknown>"))
+		forceFFXUSB, cleanupTarget, err := r.configureAndRegisterTarget(ctx, t, addr, s.experiments)
+		s.session.Cleanup(cleanupTarget)
+		if err != nil {
+			return err
+		}
+		if s.experiments.Contains(botanist.UseFFXRepository) {
+			repoName := "fuchsia-package-server"
+			pkgSrvPort, cleanupPkgServer, err := r.setupFFXPackageServer(ctx, t.GetFFX(), repoName)
+			if err != nil {
+				return fmt.Errorf("%s: %w", constants.PackageRepoSetupErrorMsg, err)
+			}
+			s.session.Cleanup(cleanupPkgServer)
+			if pkgSrvPort != 0 {
+				if err := retry.Retry(ctx, retry.WithMaxDuration(retry.NewConstantBackoff(time.Second), 5*time.Second), func() error {
+					if servers, err := t.GetFFX().ListPackageServer(ctx); err != nil {
+						return err
+					} else if !slices.Contains(servers, repoName) {
+						return fmt.Errorf("package server not started yet")
+					}
+					return nil
+				}, nil); err != nil {
+					return fmt.Errorf("%s: %w", constants.PackageRepoSetupErrorMsg, err)
 				}
+				cleanupForward, err := t.AddFFXPackageRepository(ctx, repoName, pkgSrvPort, forceFFXUSB)
+				if err != nil {
+					return fmt.Errorf("%s: %w", constants.PackageRepoSetupErrorMsg, err)
+				}
+				s.session.Cleanup(cleanupForward)
 			}
 		}
+		if !forceFFXUSB {
+			cleanupControlMaster, err := t.SetupSSHControlMaster(ctx, t.SSHKey(), addr.String())
+			if err != nil {
+				return fmt.Errorf("failed to set up ssh controlmaster: %w", err)
+			}
+			s.session.Cleanup(cleanupControlMaster)
+		}
+		if r.syslogDir != "" {
+			if _, err := os.Stat(r.syslogDir); errors.Is(err, os.ErrNotExist) {
+				if err := os.Mkdir(r.syslogDir, os.ModePerm); err != nil {
+					return err
+				}
+			}
+			s.session.Cleanup(t.StopSyslog)
+			go func() {
+				syslogName := fmt.Sprintf("%s_syslog.txt", t.Nodename())
+				// TODO(https://fxbug.dev/42150891): Remove when there are no dependencies on this filename.
+				if len(s.fuchsiaTargets) == 1 {
+					syslogName = "syslog.txt"
+				}
+				syslogPath := filepath.Join(r.syslogDir, syslogName)
+				if err := t.CaptureSyslog(client, syslogPath, s.pkgSrv); err != nil && ctx.Err() == nil {
+					logger.Errorf(ctx, "%s at %s: %s", constants.FailedToCaptureSyslogMsg, syslogPath, err)
+				}
+			}()
+		}
+	}
 
-		// testrunner treats a FUCHSIA_NODENAME that is neither empty nor the
-		// emulator's as a physical device that DMC can power-cycle, and skips
-		// refreshing such a target's address on reconnect. A nodename
-		// discovered from the booted target says nothing about either, so
-		// pass only a statically known nodename.
-		err = r.runAgainstTarget(ctx, primaryTarget, primaryNodename, testsPath, testbedConfig, testbedConfigPath)
-		// Cancel ctx to notify other goroutines that this routine has completed.
-		// If another goroutine gets an error and the context is canceled, it
-		// should return nil so that we always prioritize the result from this
-		// goroutine.
-		cancel()
+	s.session.Cleanup(r.startFFXMonitor(ctx, s.primaryTarget.GetFFX()))
+	return nil
+}
+
+// startFFXMonitor starts monitoring of FFX. On success, the caller must invoke
+// the cleanup function to stop the monitor and flush logs.
+func (r *RunCommand) startFFXMonitor(ctx context.Context, ffx *targets.FFXInstance) func() {
+	port := strings.TrimSpace(os.Getenv(constants.FFXMonitorPort))
+	if len(port) == 0 {
+		logger.Warningf(ctx, "%s is empty, using default port %s", constants.FFXMonitorPort, constants.DefaultFFXMonitorPort)
+		port = constants.DefaultFFXMonitorPort
+	}
+
+	const (
+		monitorName         = "ffx_monitor"
+		logFileName         = "device.status.json"
+		aggregationFilename = "aggregation.json"
+	)
+
+	// Create a new context for the monitor so that it isn't cancelled when the
+	// errgroup context is cancelled. This ensures that we can gracefully stop
+	// the monitor and flush logs.
+	monitorCtx, cancelMonitor := context.WithCancel(botanist.GetLoggerCtx(ctx))
+	monitorDone := make(chan struct{})
+
+	cleanup := func() {
+		// Use a separate timeout context for stopping
+		stopCtx, cancelStop := context.WithTimeout(botanist.GetLoggerCtx(ctx), time.Minute)
+		defer cancelStop()
+		stopErr := ffx.StopFFXMonitor(stopCtx)
+		if stopErr != nil {
+			logger.Errorf(ctx, "failed to stop ffx monitor: %s", stopErr)
+		} else {
+			logger.Debugf(ctx, "ffx monitor stopped")
+		}
+		cancelMonitor()
+		timer := time.NewTimer(r.getFFXMonitorExitTimeout())
+		defer timer.Stop()
+		select {
+		case <-monitorDone:
+			if stopErr == nil {
+				// TODO(https://fxbug.dev/489556654): Move the writing of the summary.json to botanist
+				// Update summary.json to include the monitor aggregation file.
+				summaryPath := filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), r.testrunnerOptions.OutDir, runtests.TestSummaryFilename)
+				if data, err := os.ReadFile(summaryPath); err == nil {
+					var summary runtests.TestSummary
+					if err := json.Unmarshal(data, &summary); err == nil {
+						summary.Tests = append(summary.Tests, runtests.TestDetails{
+							Name:      monitorName,
+							Status:    runtests.TestSuccess,
+							StartTime: time.Now(),
+							TestResult: runtests.TestResult{
+								OutputDir:   monitorName,
+								OutputFiles: []string{aggregationFilename},
+							},
+						})
+						if err := jsonutil.WriteToFile(summaryPath, summary); err != nil {
+							logger.Errorf(ctx, "failed to write updated summary.json: %s", err)
+						}
+					}
+				}
+			}
+		case <-timer.C:
+			logger.Warningf(ctx, "timed out waiting for ffx monitor to exit")
+		}
+	}
+
+	go func() {
+		defer close(monitorDone)
+		logDir := filepath.Join(os.Getenv(testrunnerconstants.TestOutDirEnvKey), r.testrunnerOptions.OutDir, monitorName)
+		logFile := filepath.Join(logDir, logFileName)
+		aggregationsFile := filepath.Join(logDir, aggregationFilename)
+		if err := ffx.StartFFXMonitor(monitorCtx, port, logFile, aggregationsFile); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Errorf(ctx, "failed to start ffx monitor: %s", err)
+		} else {
+			logger.Debugf(ctx, "ffx monitor process finished")
+		}
+	}()
+
+	return cleanup
+}
+
+// setupTestbedConfig creates the testbed config file after starting targets and
+// establishing connectivity, registers its cleanup on s.session, and logs any
+// targets missing a serial number when UseSerialTargetID is enabled.
+func (r *RunCommand) setupTestbedConfig(ctx context.Context, s *runSession) error {
+	testbedConfig, testbedConfigPath, err := r.createTestbedConfig(s.baseTargets)
+	if err != nil {
 		return err
-	})
+	}
+	s.testbedConfig = testbedConfig
+	s.testbedPath = testbedConfigPath
+	s.session.Cleanup(func() { _ = os.Remove(testbedConfigPath) })
+	if s.experiments.Contains(botanist.UseSerialTargetID) {
+		for _, t := range s.fuchsiaTargets {
+			if t.SerialNumber() == "" {
+				logger.Infof(ctx, "serial number of target %s is unknown; omitting device_serial from testbed.json", cmp.Or(t.Nodename(), "<unknown>"))
+			}
+		}
+	}
+	return nil
+}
+
+func (r *RunCommand) executeTests(ctx context.Context, s *runSession, testsPath string) error {
+	if r.skipSetup {
+		if err := testrunner.SetupAndExecute(ctx, r.testrunnerOptions, testsPath); err != nil {
+			logger.Debugf(ctx, "testrunner with flags: %v, with timeout: %s, failed: %s", r.testrunnerOptions, r.timeout, err)
+			return err
+		}
+		return nil
+	}
+
+	// testrunner treats a FUCHSIA_NODENAME that is neither empty nor the
+	// emulator's as a physical device that DMC can power-cycle, and skips
+	// refreshing such a target's address on reconnect. A nodename
+	// discovered from the booted target says nothing about either, so
+	// pass only a statically known nodename.
+	return r.runAgainstTarget(ctx, s.primaryTarget, s.primaryNodename, testsPath, s.testbedConfig, s.testbedPath)
 }
 
 func (r *RunCommand) execute(ctx context.Context, args []string) error {
@@ -700,92 +854,48 @@ func (r *RunCommand) execute(ctx context.Context, args []string) error {
 	}
 
 	testsPath := args[0]
+	// Derive targetCtx from the outer command context so targets stay alive
+	// through StopTargets in Teardown (after pre-teardown stageCancel() stops watchers).
+	targetCtx, cancelTargets := context.WithCancel(ctx)
+	s := &runSession{
+		session:       botanist.NewSession(),
+		cancel:        cancel,
+		targetCtx:     targetCtx,
+		cancelTargets: cancelTargets,
+	}
 
-	if r.skipSetup {
-		if err := testrunner.SetupAndExecute(ctx, r.testrunnerOptions, testsPath); err != nil {
-			logger.Debugf(ctx, "testrunner with flags: %v, with timeout: %s, failed: %s", r.testrunnerOptions, r.timeout, err)
-			return err
+	err := func() error {
+		ctx, stageCancel := context.WithCancel(ctx)
+		defer func() {
+			// Cancel the stage context before Teardown so background watchers
+			// (t.Wait, CaptureSerialLog) treat target shutdown as intentional.
+			// Teardown cleanups derive their own logger-backed contexts and are
+			// unaffected.
+			stageCancel()
+			s.session.Teardown()
+		}()
+		if !r.skipSetup {
+			if err := r.setupEnvironment(ctx, s); err != nil {
+				return err
+			}
+			if err := r.bootTargets(ctx, s); err != nil {
+				return err
+			}
+			if r.expectsSSH {
+				if err := r.connectTargets(ctx, s); err != nil {
+					return err
+				}
+			}
+			if err := r.setupTestbedConfig(ctx, s); err != nil {
+				return err
+			}
 		}
-		return nil
+		return r.executeTests(ctx, s, testsPath)
+	}()
+	if s.egErr != nil {
+		return s.egErr
 	}
-
-	experiments := botanist.GetExperiments(r.experiments)
-	invokeMode := ffxutil.UseFFXStrict
-	ffx, cleanup, err := r.setupFFX(ctx, invokeMode, experiments)
-	if cleanup != nil {
-		defer cleanup()
-	}
-	if err != nil {
-		return err
-	}
-	sshKey := ffx.GetSshPrivateKey()
-	authorizedKey := ffx.GetSshAuthorizedKeys()
-
-	// Parse targets out from the target configuration file.
-	baseTargets, fuchsiaTargets, err := r.deriveTargetsFromFile(ctx, targets.Options{
-		Netboot:       r.netboot,
-		ExpectsSSH:    r.expectsSSH,
-		SSHKey:        sshKey,
-		AuthorizedKey: authorizedKey,
-		SerialLogDir:  r.serialLogDir,
-	})
-	if err != nil {
-		return err
-	}
-	// Determine the target that a command will be run against and logs will be
-	// streamed from.
-	primaryTarget := fuchsiaTargets[0]
-
-	for _, t := range fuchsiaTargets {
-		// Start serial servers for all targets. Will no-op for targets that
-		// already have serial servers.
-		if err := t.StartSerialServer(); err != nil {
-			return err
-		}
-		// Attach an ffx instance for all targets. All ffx instances will use the same
-		// config, but run commands against its own specified target. The target
-		// will be set after starting the target, so that we can resolve the IP address.
-		ffxForTarget := ffxutil.FFXWithTarget(ffx, "")
-		t.SetFFX(&targets.FFXInstance{ffxForTarget, experiments}, ffx.Env())
-		if _, ok := t.(*targets.Device); ok && experiments.Contains(botanist.ForceFFXUSB) {
-			t.GetFFX().ConfigSet(ctx, "connectivity.enable_usb", "true")
-			t.GetFFX().ConfigSet(ctx, "connectivity.enable_network", "false")
-		} else {
-			// Make this explicit in case the tools team wants to change the default
-			// for users at their desks.
-			t.GetFFX().ConfigSet(ctx, "connectivity.enable_usb", "false")
-		}
-	}
-
-	eg, ctx := errgroup.WithContext(ctx)
-
-	if err := r.setupSerialLog(ctx, eg, fuchsiaTargets); err != nil {
-		return err
-	}
-
-	// Run any preflights to prepare the testbed.
-	if err := r.runPreflights(ctx); err != nil {
-		return err
-	}
-
-	var pkgSrv *botanist.PackageServer
-	if !experiments.Contains(botanist.UseFFXRepository) {
-		pkgSrv, err = r.setupPackageServer(ctx)
-		if pkgSrv != nil {
-			defer pkgSrv.Close()
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	r.dispatchTests(ctx, cancel, eg, baseTargets, fuchsiaTargets, primaryTarget, pkgSrv, testsPath, experiments)
-
-	if err := eg.Wait(); err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 // runPreflights runs opaque preflight commands passed to botanist from
@@ -1141,8 +1251,13 @@ func (r *RunCommand) deriveTargetsFromFile(ctx context.Context, targetOpts targe
 	var baseTargets []targets.Base
 	var fuchsiaTargets []targets.FuchsiaTarget
 
+	fromJSON := r.fromJSON
+	if fromJSON == nil {
+		fromJSON = targets.FromJSON
+	}
+
 	for _, config := range configs {
-		t, err := targets.FromJSON(ctx, config, targetOpts)
+		t, err := fromJSON(ctx, config, targetOpts)
 		if err != nil {
 			return nil, nil, err
 		}
