@@ -1305,7 +1305,8 @@ mod tests {
                 | MappingOptions::GROWSDOWN
                 | MappingOptions::DONTFORK
                 | MappingOptions::WIPEONFORK
-                | MappingOptions::DONT_EXPAND,
+                | MappingOptions::DONT_EXPAND
+                | MappingOptions::DONTDUMP,
         ) | MappingFlags::LOCKED
             | MappingFlags::UFFD_MISSING;
 

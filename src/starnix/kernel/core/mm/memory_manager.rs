@@ -160,7 +160,8 @@ bitflags! {
       const DONT_SPLIT        = 1 << 7;
       const DONT_EXPAND       = 1 << 8;
       const LAZY_PRIVATE_FILE = 1 << 9;
-      const POPULATE          = 1 << 10;
+      const DONTDUMP          = 1 << 10;
+      const POPULATE          = 1 << 11;
     }
 }
 
@@ -2673,14 +2674,16 @@ impl MemoryManagerState {
                 MadviseFlagAdvice::KeepOnFork => {
                     mapping.flags() & MappingFlags::WIPEONFORK.complement()
                 }
-                MadviseFlagAdvice::DontDump => {
-                    track_stub!(TODO("https://fxbug.dev/322874202"), "MADV_DONTDUMP");
-                    mapping.flags()
+                MadviseFlagAdvice::DontDump => mapping.flags() | MappingFlags::DONTDUMP,
+                // On Linux, MADV_DODUMP is rejected with EINVAL on special non-expandable mappings
+                // (such as `[vdso]`, `[vvar]`, AIO rings, binder, and io_uring rings).
+                MadviseFlagAdvice::DoDump
+                    if mapping.flags().contains(MappingFlags::DONT_EXPAND) =>
+                {
+                    result = error!(EINVAL);
+                    break;
                 }
-                MadviseFlagAdvice::DoDump => {
-                    track_stub!(TODO("https://fxbug.dev/322874202"), "MADV_DODUMP");
-                    mapping.flags()
-                }
+                MadviseFlagAdvice::DoDump => mapping.flags() & MappingFlags::DONTDUMP.complement(),
                 MadviseFlagAdvice::Mergeable => {
                     track_stub!(TODO("https://fxbug.dev/322874202"), "MADV_MERGEABLE");
                     mapping.flags()
@@ -7747,15 +7750,17 @@ mod tests {
         assert!(str_flags.contains("mr "));
         assert!(str_flags.contains("mw "));
         assert!(str_flags.contains("ac "));
+        assert!(!str_flags.contains("dd "));
 
-        // Exhaustive test covering all 15 VM flags:
-        // rd, wr, ex, sh, mr, mw, me, ms, gd, lo, wf, dc, de, ac, and um.
+        // Exhaustive test covering all 16 VM flags:
+        // rd, wr, ex, sh, mr, mw, me, ms, gd, lo, dc, de, ac, wf, dd, and um.
         let all_access = ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC;
         let all_options = MappingOptions::SHARED
             | MappingOptions::GROWSDOWN
             | MappingOptions::DONTFORK
             | MappingOptions::WIPEONFORK
-            | MappingOptions::DONT_EXPAND;
+            | MappingOptions::DONT_EXPAND
+            | MappingOptions::DONTDUMP;
         let mut exhaustive_flags =
             MappingFlags::from_access_flags_and_options(all_access, all_options);
         exhaustive_flags |= MappingFlags::LOCKED | MappingFlags::UFFD_MISSING;
@@ -7772,7 +7777,7 @@ mod tests {
         let str_all = std::str::from_utf8(&bytes_all).unwrap();
 
         // Verify the exact full sequence
-        assert_eq!(str_all, "rd wr ex sh mr mw me ms gd lo dc de ac wf um ");
+        assert_eq!(str_all, "rd wr ex sh mr mw me ms gd lo dc de ac wf dd um ");
     }
 
     #[::fuchsia::test]

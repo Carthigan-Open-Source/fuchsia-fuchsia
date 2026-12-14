@@ -892,9 +892,6 @@
                 // TODO(https://fxbug.dev/297444691): Support optional /proc/[pid]/smaps fields.
                 "ProcPidSmapsTest.GvisorFields",
 
-                // TODO(https://fxbug.dev/588451878): Track MADV_DONTDUMP and report dd in /proc/[pid]/smaps VmFlags.
-                "ProcPidSmapsTest.DontDump",
-
                 // proc_pid_uid_gid_map_test
                 // TODO(https://fxbug.dev/528473076): Requires CLONE_NEWUSER.
                 // TODO(https://fxbug.dev/582346862): Support /proc/[pid]/{uid_map,gid_map}.

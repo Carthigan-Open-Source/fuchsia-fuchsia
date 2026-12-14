@@ -320,7 +320,7 @@ impl Mapping {
     }
 
     // Linux defines ~38 three-byte VmFlags mnemonics ("xx ", <= 114 bytes), of which Starnix
-    // currently emits at most 15 (45 bytes).
+    // currently emits at most 16 (48 bytes).
     pub(super) const MAX_VM_FLAGS_LEN: usize = 64;
 
     /// Formats this mapping's `/proc/[pid]/smaps` `VmFlags` mnemonics into `buf` and returns the
@@ -413,6 +413,9 @@ impl Mapping {
             push(b"wf ");
         }
         // dd   -   do not include area into core dump
+        if self.flags.contains(MappingFlags::DONTDUMP) {
+            push(b"dd ");
+        }
         // sd   -   soft-dirty flag (since Linux 3.13)
         // mm   -   mixed map area
         // hg   -   huge page advise flag
@@ -600,10 +603,11 @@ bitflags! {
         /// `MemoryManagerState::promote_to_private_child`). Writable ones are mapped without
         /// `WRITE` in the user VMAR, so that the first write faults.
         const LAZY_PRIVATE_FILE = 1 << 12;
-        const LOCKED            = 1 << 13;
-        const UFFD              = 1 << 14;
-        const UFFD_MISSING      = 1 << 15;
-        const MAPPED_IN_VMAR    = 1 << 16;
+        const DONTDUMP          = 1 << 13;
+        const LOCKED            = 1 << 14;
+        const UFFD              = 1 << 15;
+        const UFFD_MISSING      = 1 << 16;
+        const MAPPED_IN_VMAR    = 1 << 17;
     }
 }
 
@@ -626,6 +630,7 @@ const_assert_eq!(
     MappingFlags::LAZY_PRIVATE_FILE.bits(),
     MappingOptions::LAZY_PRIVATE_FILE.bits() << 3
 );
+const_assert_eq!(MappingFlags::DONTDUMP.bits(), MappingOptions::DONTDUMP.bits() << 3);
 
 /// `MappingOptions` that only affect how a mapping is created. They have no corresponding
 /// `MappingFlags` bit and are dropped when converting between the two.
@@ -645,6 +650,7 @@ const_assert_eq!(
         | MappingFlags::DONT_SPLIT.bits()
         | MappingFlags::DONT_EXPAND.bits()
         | MappingFlags::LAZY_PRIVATE_FILE.bits()
+        | MappingFlags::DONTDUMP.bits()
 );
 
 impl MappingFlags {

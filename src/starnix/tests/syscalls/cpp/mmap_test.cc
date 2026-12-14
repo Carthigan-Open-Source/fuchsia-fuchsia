@@ -1133,6 +1133,183 @@ TEST_F(MMapProcTest, MadviseUpdateFlagsErrorsAndPartialUpdates) {
   ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(priv0, "wf", true));
 }
 
+TEST_F(MMapProcTest, MadviseDontDumpSplitMergeAndOrdering) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  // Use outer PROT_NONE guard pages so pages 1..=3 cannot coalesce with unrelated mappings.
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(5 * page_size));
+  ASSERT_THAT(mprotect(mapping.at(0), page_size, PROT_NONE), SyscallSucceeds());
+  ASSERT_THAT(mprotect(mapping.at(4 * page_size), page_size, PROT_NONE), SyscallSucceeds());
+
+  void* page1 = mapping.at(page_size);
+  void* page2 = mapping.at(2 * page_size);
+  void* page3 = mapping.at(3 * page_size);
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page1, "dd", false, 3 * page_size));
+
+  // Non-page-aligned length rounds up to a page boundary and splits pages 1..=3 into three VMAs.
+  ASSERT_THAT(madvise(page2, 1, MADV_DONTDUMP), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page1, "dd", false, page_size));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page2, "dd", true, page_size));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page3, "dd", false, page_size));
+
+  // Verify Linux proc_pid_smaps(5) VmFlags ordering: `wf` precedes `dd`.
+  ASSERT_THAT(madvise(page2, page_size, MADV_WIPEONFORK), SyscallSucceeds());
+  auto wf_dd = FindMemoryMappingExt(page2);
+  ASSERT_NE(wf_dd, std::nullopt);
+  auto wf_it = std::ranges::find(wf_dd->vm_flags, "wf");
+  auto dd_it = std::ranges::find(wf_dd->vm_flags, "dd");
+  ASSERT_NE(wf_it, wf_dd->vm_flags.end());
+  ASSERT_NE(dd_it, wf_dd->vm_flags.end());
+  EXPECT_LT(wf_it, dd_it);
+
+  // Clearing WIPEONFORK and DONTDUMP merges pages 1..=3 back into a single VMA without `dd`.
+  ASSERT_THAT(madvise(page2, page_size, MADV_KEEPONFORK), SyscallSucceeds());
+  ASSERT_THAT(madvise(page2, page_size, MADV_DODUMP), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page1, "dd", false, 3 * page_size));
+
+  // MADV_DONTDUMP / MADV_DODUMP also work on shared anonymous and private/shared file mappings.
+  test_helper::ScopedTempFD temp_file;
+  ASSERT_TRUE(temp_file);
+  ASSERT_THAT(ftruncate(temp_file.fd(), static_cast<off_t>(2 * page_size)), SyscallSucceeds());
+
+  auto shared_anon = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_READ | PROT_WRITE, MAP_SHARED));
+  auto priv_file = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, temp_file.fd(), 0));
+  auto shared_file = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_SHARED, temp_file.fd(), 0));
+
+  for (test_helper::ScopedMMap* m : {&shared_anon, &priv_file, &shared_file}) {
+    ASSERT_THAT(madvise(m->at(0), page_size, MADV_DONTDUMP), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(m->at(0), "dd", true));
+    ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(m->at(page_size), "dd", false));
+    ASSERT_THAT(madvise(m->at(0), page_size, MADV_DODUMP), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(m->at(0), "dd", false));
+  }
+}
+
+TEST_F(MMapProcTest, MadviseDontDumpErrorsAndUnmappedHoles) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  auto region = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(3 * page_size));
+  void* page0 = region.at(0);
+  void* page1 = region.at(page_size);
+  void* page2 = region.at(2 * page_size);
+
+  ASSERT_THAT(munmap(page1, page_size), SyscallSucceeds());
+  EXPECT_THAT(madvise(page1, page_size, MADV_DONTDUMP), SyscallFailsWithErrno(ENOMEM));
+  EXPECT_THAT(madvise(page1, page_size, MADV_DODUMP), SyscallFailsWithErrno(ENOMEM));
+
+  EXPECT_THAT(madvise(page0, 3 * page_size, MADV_DONTDUMP), SyscallFailsWithErrno(ENOMEM));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page0, "dd", true));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page2, "dd", true));
+
+  EXPECT_THAT(madvise(page0, 2 * page_size, MADV_DODUMP), SyscallFailsWithErrno(ENOMEM));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page0, "dd", false));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page2, "dd", true));
+}
+
+TEST_F(MMapProcTest, MadviseDontDumpPreservedAcrossForkMprotectAndMremap) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(4 * page_size));
+  ASSERT_THAT(mprotect(mapping.at(0), page_size, PROT_NONE), SyscallSucceeds());
+  ASSERT_THAT(mprotect(mapping.at(3 * page_size), page_size, PROT_NONE), SyscallSucceeds());
+  void* page1 = mapping.at(page_size);
+  void* page2 = mapping.at(2 * page_size);
+  ASSERT_THAT(madvise(page1, page_size, MADV_DONTDUMP), SyscallSucceeds());
+
+  // `mprotect` preserves `dd` across permission transitions including PROT_NONE.
+  for (int prot : {PROT_READ, PROT_NONE, PROT_READ | PROT_WRITE}) {
+    ASSERT_THAT(mprotect(page1, page_size, prot), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page1, "dd", true));
+  }
+
+  // `fork` inherits `dd` in the child; clearing `dd` in the child does not affect the parent.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page1, "dd", true));
+    ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page2, "dd", false));
+    ASSERT_THAT(madvise(page1, page_size, MADV_DODUMP), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page1, "dd", false));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page1, "dd", true));
+
+  // `mremap` in-place grow, fixed move+grow, and MREMAP_DONTUNMAP preserve `dd`.
+  auto reserved =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(3 * page_size));
+  void* live_addr = reserved.at(0);
+  reserved.Unmap();
+  void* mapped = mmap(live_addr, page_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  ASSERT_EQ(mapped, live_addr) << strerror(errno);
+  size_t live_len = page_size;
+  auto unmap_live =
+      fit::defer([&] { EXPECT_THAT(munmap(live_addr, live_len), SyscallSucceeds()); });
+
+  ASSERT_THAT(madvise(live_addr, page_size, MADV_DONTDUMP), SyscallSucceeds());
+  void* grown = mremap(live_addr, page_size, 2 * page_size, 0);
+  ASSERT_EQ(grown, live_addr) << strerror(errno);
+  live_len = 2 * page_size;
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(grown, "dd", true, 2 * page_size));
+
+  auto fixed_dst =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(3 * page_size, PROT_NONE));
+  void* moved = mremap(live_addr, 2 * page_size, 3 * page_size, MREMAP_MAYMOVE | MREMAP_FIXED,
+                       fixed_dst.mapping());
+  ASSERT_EQ(moved, fixed_dst.mapping()) << strerror(errno);
+  unmap_live.cancel();  // Ownership moved into `fixed_dst`.
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(moved, "dd", true, 3 * page_size));
+
+  void* dontunmap_dst =
+      mremap(moved, 3 * page_size, 3 * page_size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, nullptr);
+  ASSERT_NE(dontunmap_dst, MAP_FAILED) << strerror(errno);
+  auto unmap_dontunmap =
+      fit::defer([&] { EXPECT_THAT(munmap(dontunmap_dst, 3 * page_size), SyscallSucceeds()); });
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(moved, "dd", true));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(dontunmap_dst, "dd", true));
+
+  // `mremap` shared copy (`old_length == 0`) preserves `dd`.
+  auto shared = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE, MAP_SHARED));
+  ASSERT_THAT(madvise(shared.mapping(), page_size, MADV_DONTDUMP), SyscallSucceeds());
+  void* shared_copy = mremap(shared.mapping(), 0, page_size, MREMAP_MAYMOVE);
+  ASSERT_NE(shared_copy, MAP_FAILED) << strerror(errno);
+  auto unmap_shared_copy =
+      fit::defer([&] { EXPECT_THAT(munmap(shared_copy, page_size), SyscallSucceeds()); });
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(shared_copy, "dd", true));
+}
+
+TEST_F(MMapProcTest, MadviseDontDumpGrowsDownInheritsFlag) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  // Reserve enough space below the MAP_GROWSDOWN mapping to satisfy Linux's 256-page guard gap.
+  const size_t reserve_size = 300 * page_size;
+  auto reserved =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(reserve_size, PROT_NONE));
+  const uintptr_t base_addr = reserved.address();
+  const uintptr_t stack_addr = base_addr + (299 * page_size);
+  const uintptr_t grow_addr = base_addr + (298 * page_size);
+  reserved.Unmap();
+
+  void* stack_page = reinterpret_cast<void*>(stack_addr);
+  void* grow_page = reinterpret_cast<void*>(grow_addr);
+  void* mapped = mmap(stack_page, page_size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN | MAP_FIXED, -1, 0);
+  ASSERT_EQ(mapped, stack_page) << strerror(errno);
+  auto unmap_stack =
+      fit::defer([&] { EXPECT_THAT(munmap(grow_page, 2 * page_size), SyscallSucceeds()); });
+
+  ASSERT_THAT(madvise(stack_page, page_size, MADV_DONTDUMP), SyscallSucceeds());
+  // Touch the page immediately below to trigger downward expansion.
+  *reinterpret_cast<volatile std::byte*>(grow_addr) = std::byte{0x42};
+
+  auto grown = FindMemoryMappingExt(grow_page);
+  ASSERT_NE(grown, std::nullopt);
+  EXPECT_TRUE(grown->ContainsFlag("gd"));
+  EXPECT_TRUE(grown->ContainsFlag("dd"));
+}
+
 class MMapProcStatmTest : public ProcTestBase, public testing::WithParamInterface<int> {
  protected:
   void ReadStatm(size_t* vm_size_out, size_t* rss_size_out) {
