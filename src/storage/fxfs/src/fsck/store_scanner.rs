@@ -140,6 +140,15 @@ impl ScannedObject {
             _ => None,
         }
     }
+
+    fn in_graveyard(&self) -> bool {
+        match self {
+            ScannedObject::Directory(dir) => dir.attributes.in_graveyard,
+            ScannedObject::File(file) => file.attributes.in_graveyard,
+            ScannedObject::Symlink(symlink) => symlink.attributes.in_graveyard,
+            ScannedObject::Graveyard | ScannedObject::Tombstone => false,
+        }
+    }
 }
 
 /// Live usage accumulated from objects during fsck.
@@ -1500,10 +1509,11 @@ async fn scan_extents_and_directory_children<'a>(
 
                     if previous_object_id != *object_id {
                         if previous_object_id != INVALID_OBJECT_ID {
-                            result.fragmentation.extent_count
-                                [FragmentationStats::get_histogram_bucket_for_count(
-                                    extent_count,
-                                )] += 1;
+                            let in_graveyard = scanned
+                                .objects
+                                .get(&previous_object_id)
+                                .is_some_and(ScannedObject::in_graveyard);
+                            result.fragmentation.record_object(extent_count, in_graveyard);
                         }
                         extent_count = 0;
                         previous_object_id = *object_id;
@@ -1548,8 +1558,9 @@ async fn scan_extents_and_directory_children<'a>(
         iter.advance().await?;
     }
     if extent_count != 0 && previous_object_id != INVALID_OBJECT_ID {
-        result.fragmentation.extent_count
-            [FragmentationStats::get_histogram_bucket_for_count(extent_count)] += 1;
+        let in_graveyard =
+            scanned.objects.get(&previous_object_id).is_some_and(ScannedObject::in_graveyard);
+        result.fragmentation.record_object(extent_count, in_graveyard);
     }
     scanned.fsck.verbose(format!(
         "Store {} has {} bytes allocated",

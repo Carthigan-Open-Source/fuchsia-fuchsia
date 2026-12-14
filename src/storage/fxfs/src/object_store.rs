@@ -847,6 +847,10 @@ pub struct ObjectStore {
     device_write_ops: AtomicU64,
     logical_read_ops: AtomicU64,
     logical_write_ops: AtomicU64,
+    /// Number of adjacent extent reads within `read_aligned_impl` that were physically and
+    /// logically contiguous with the preceding read (matching effective key_id) and could be
+    /// eliminated by read-side extent merging.
+    mergeable_read_extents: AtomicU64,
     graveyard_entries: AtomicU64,
 
     // Contains the last object ID and, optionally, a cipher to be used when generating new object
@@ -895,6 +899,7 @@ impl ObjectStore {
             device_write_ops: AtomicU64::new(0),
             logical_read_ops: AtomicU64::new(0),
             logical_write_ops: AtomicU64::new(0),
+            mergeable_read_extents: AtomicU64::new(0),
             graveyard_entries: AtomicU64::new(0),
             last_object_id: Mutex::new(last_object_id),
             flush_callback: Mutex::new(None),
@@ -942,6 +947,7 @@ impl ObjectStore {
             device_write_ops: AtomicU64::new(0),
             logical_read_ops: AtomicU64::new(0),
             logical_write_ops: AtomicU64::new(0),
+            mergeable_read_extents: AtomicU64::new(0),
             graveyard_entries: AtomicU64::new(0),
             last_object_id: Mutex::new(LastObjectId::Unencrypted { id: 0 }),
             flush_callback: Mutex::new(None),
@@ -1194,6 +1200,10 @@ impl ObjectStore {
         root.record_uint("device_write_ops", self.device_write_ops.load(Ordering::Relaxed));
         root.record_uint("logical_read_ops", self.logical_read_ops.load(Ordering::Relaxed));
         root.record_uint("logical_write_ops", self.logical_write_ops.load(Ordering::Relaxed));
+        root.record_uint(
+            "mergeable_read_extents",
+            self.mergeable_read_extents.load(Ordering::Relaxed),
+        );
         root.record_uint("graveyard_entries", self.graveyard_entries.load(Ordering::Relaxed));
         {
             let last_object_id = self.last_object_id.lock();

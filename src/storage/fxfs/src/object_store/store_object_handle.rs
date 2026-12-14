@@ -1379,6 +1379,12 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         self.store().logical_read_ops.fetch_add(1, Ordering::Relaxed);
 
         let mut reads = Vec::new();
+        let mut prev_read: Option<(
+            /* file_end */ u64,
+            /* device_end */ u64,
+            Option<u64>,
+        )> = None;
+        let mut mergeable_read_extents = 0u64;
         loop {
             let (mut extent_key, mut device_offset, key_id, mode) = match iter.get() {
                 Some(ItemRef {
@@ -1445,6 +1451,13 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                 }
                 _ => None,
             };
+            let effective_key_id = matches!(encryption, ReadEncryption::Store).then_some(key_id);
+            if prev_read == Some((extent_key.start, device_offset, effective_key_id)) {
+                mergeable_read_extents += 1;
+            }
+            prev_read = device_offset
+                .checked_add(extent_key.end - extent_key.start)
+                .map(|device_end| (extent_key.end, device_end, effective_key_id));
             reads.push(async move {
                 match encryption {
                     ReadEncryption::Raw => {
@@ -1488,6 +1501,11 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             }
             offset = extent_key.end;
             iter.advance().await?;
+        }
+        if mergeable_read_extents > 0 {
+            self.store()
+                .mergeable_read_extents
+                .fetch_add(mergeable_read_extents, Ordering::Relaxed);
         }
         match reads.len() {
             0 => {}
@@ -2812,6 +2830,7 @@ mod tests {
     use futures::{TryStreamExt, join};
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
     use storage_units::BlockSize;
@@ -4332,6 +4351,108 @@ mod tests {
             let slice = &bytes[blk * bs as usize..(blk + 1) * bs as usize];
             assert!(slice.iter().all(|&b| b == (blk as u8) + 1));
         }
+
+        crate::fsck::fsck(fs.clone()).await.expect("fsck");
+        fs.close().await.expect("close");
+    }
+
+    #[fuchsia::test]
+    async fn test_mergeable_read_extents_counter() {
+        let (fs, object) = test_filesystem_and_empty_object().await;
+        let store = object.store();
+        let store_id = store.store_object_id();
+        let bs = fs.block_size().get();
+        // Straddle the 1 MiB `FuzzyHash` bucket boundary so `ObjectKey::coalesce` keeps the two
+        // physically contiguous extents separate, exercising the read-side mergeability counter.
+        let bucket = 1024 * 1024u64;
+        let mut hold = fs.allocator().preallocate(store_id, 2 * bs).await.expect("hold failed");
+        assert_eq!(hold.remaining(), 2 * bs);
+        for (idx, start) in [bucket - bs, bucket].into_iter().enumerate() {
+            let mut buf = object.allocate_buffer(bs as usize).await;
+            buf.fill((idx as u8) + 1);
+            let mut txn = object.new_transaction().await.expect("new_txn");
+            let range = start..(start + bs);
+            object
+                .multi_write_with_preallocation(
+                    &mut txn,
+                    AttributeId::DATA,
+                    Some(&mut hold),
+                    std::slice::from_ref(&range),
+                    buf.as_mut(),
+                )
+                .await
+                .expect("write");
+            object.txn_update_size(&mut txn, range.end).await.expect("update_size");
+            txn.commit().await.expect("commit");
+        }
+        assert!(hold.is_empty());
+        drop(hold);
+
+        // Also write two physically discontiguous adjacent blocks at `2*bucket` (separated by a
+        // blocker) and two physically contiguous blocks separated by a logical hole at `3*bucket`.
+        let mut h1 = fs.allocator().preallocate(store_id, bs).await.expect("h1");
+        let blocker = fs.allocator().preallocate(store_id, bs).await.expect("blocker");
+        let mut h2 = fs.allocator().preallocate(store_id, bs).await.expect("h2");
+        let mut h_hole = fs.allocator().preallocate(store_id, 2 * bs).await.expect("h_hole");
+        assert_eq!(h1.remaining(), bs);
+        assert_eq!(blocker.remaining(), bs);
+        assert_eq!(h2.remaining(), bs);
+        assert_eq!(h_hole.remaining(), 2 * bs);
+        for (starts, prealloc) in [
+            (&[2 * bucket][..], &mut h1),
+            (&[2 * bucket + bs][..], &mut h2),
+            (&[3 * bucket, 3 * bucket + 2 * bs][..], &mut h_hole),
+        ] {
+            for &start in starts {
+                let mut buf = object.allocate_buffer(bs as usize).await;
+                buf.fill(0xaa);
+                let mut txn = object.new_transaction().await.expect("new_txn");
+                let range = start..(start + bs);
+                object
+                    .multi_write_with_preallocation(
+                        &mut txn,
+                        AttributeId::DATA,
+                        Some(prealloc),
+                        std::slice::from_ref(&range),
+                        buf.as_mut(),
+                    )
+                    .await
+                    .expect("write");
+                object.txn_update_size(&mut txn, range.end).await.expect("update_size");
+                txn.commit().await.expect("commit");
+            }
+        }
+        assert!(h_hole.is_empty());
+        drop((h1, blocker, h2, h_hole));
+
+        // 1. Physically and logically contiguous across 1 MiB bucket boundary -> 1 mergeable.
+        let before = (
+            store.device_read_ops.load(Ordering::Relaxed),
+            store.mergeable_read_extents.load(Ordering::Relaxed),
+        );
+        let mut buf = object.allocate_buffer((2 * bs) as usize).await;
+        object.read_aligned(bucket - bs, buf.as_mut()).await.expect("read contiguous");
+        assert_eq!(store.device_read_ops.load(Ordering::Relaxed) - before.0, 2);
+        assert_eq!(store.mergeable_read_extents.load(Ordering::Relaxed) - before.1, 1);
+
+        // 2. Logically adjacent but physically discontiguous -> 0 mergeable.
+        let before = (
+            store.device_read_ops.load(Ordering::Relaxed),
+            store.mergeable_read_extents.load(Ordering::Relaxed),
+        );
+        object.read_aligned(2 * bucket, buf.as_mut()).await.expect("read discontiguous");
+        assert_eq!(store.device_read_ops.load(Ordering::Relaxed) - before.0, 2);
+        assert_eq!(store.mergeable_read_extents.load(Ordering::Relaxed) - before.1, 0);
+
+        // 3. Physically contiguous but separated by a logical hole -> 0 mergeable.
+        let before = (
+            store.device_read_ops.load(Ordering::Relaxed),
+            store.mergeable_read_extents.load(Ordering::Relaxed),
+        );
+        let mut hole_buf = object.allocate_buffer((3 * bs) as usize).await;
+        object.read_aligned(3 * bucket, hole_buf.as_mut()).await.expect("read across hole");
+        assert_eq!(store.device_read_ops.load(Ordering::Relaxed) - before.0, 2);
+        assert_eq!(store.mergeable_read_extents.load(Ordering::Relaxed) - before.1, 0);
 
         crate::fsck::fsck(fs.clone()).await.expect("fsck");
         fs.close().await.expect("close");
