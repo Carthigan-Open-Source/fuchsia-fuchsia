@@ -11,8 +11,8 @@
 #include <fuchsia/ui/views/cpp/fidl.h>
 #include <lib/sys/cpp/component_context.h>
 
+#include <cstddef>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 namespace a11y {
@@ -30,13 +30,23 @@ class ViewCoordinateConverter {
 
   virtual ~ViewCoordinateConverter() = default;
 
-  // Converts a |coordinate| in |view_ref_koid| space into |context_view_ref_koid_| space. Returns
-  // nullptr if |view_ref_koid| is not a known child of |context_view_ref_koid_|.
+  // Converts `coordinate` from `view_ref_koid` space into `context_view_ref_koid_` space using
+  // only the newest snapshot (detached views are evicted on each valid snapshot). Returns
+  // `coordinate` unchanged when `view_ref_koid` equals `context_view_ref_koid_` and is present.
+  // Returns `std::nullopt` if `view_ref_koid` is absent, has a non-90-degree rotation, or the
+  // cache was cleared to fail closed (due to an unrecognized `Error` bit, an error with no
+  // updates, or a newest snapshot lacking `views`) until a later snapshot includes `views`.
   virtual std::optional<fuchsia::math::PointF> Convert(zx_koid_t view_ref_koid,
                                                        fuchsia::math::PointF coordinate) const;
 
-  // Registers a callback that is invoked whenever there are changes in view geometry.
+  // Registers a callback invoked once per `WatchResponse` whose newest snapshot (`updates.back()`)
+  // has non-empty `views` (even if unchanged) and once on each non-empty to empty cache transition
+  // (including fail-closed clears). Suppresses repeated empty states and error-free responses with
+  // no updates.
   virtual void RegisterCallback(OnGeometryChangeCallback callback);
+
+  // Returns the number of cached view transforms.
+  size_t cached_view_count_for_testing() const { return view_transforms_.size(); }
 
  private:
   // Space data about a particular view V in W. For this object, W is always
@@ -54,9 +64,21 @@ class ViewCoordinateConverter {
     float y_scale;
   };
 
+  struct ViewEntry {
+    zx_koid_t view_ref_koid;
+    ViewData data;
+  };
+
   // Processes a response from the geometry observer, storing relevant view data used to perform
   // conversions.
   void ProcessResponse(fuchsia::ui::observation::geometry::WatchResponse response);
+
+  // Clears `view_transforms_` and notifies registered callbacks if the cache was non-empty.
+  // Returns true if `view_transforms_` transitioned from non-empty to empty.
+  bool ClearViewTransforms();
+
+  // Invokes all registered geometry change callbacks.
+  void NotifyCallbacks();
 
   // Helper method to watch for the next geometry watcher response.
   void Watch();
@@ -64,8 +86,9 @@ class ViewCoordinateConverter {
   // The context ViewRef's koid observing geometry changes.
   zx_koid_t context_view_ref_koid_;
 
-  // Data used to convert from a  view V into the context view's space.
-  std::unordered_map<zx_koid_t, ViewData> view_transforms_;
+  // Transform data for each view in the latest snapshot, used to convert into the context view's
+  // coordinate space. Bounded by `fuchsia.ui.observation.geometry.MAX_VIEW_COUNT`.
+  std::vector<ViewEntry> view_transforms_;
 
   fuchsia::ui::observation::geometry::ViewTreeWatcherPtr watcher_;
 

@@ -8,12 +8,21 @@
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/status.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace a11y {
 
 // Used for floating point comparisons.
 constexpr float kEpsilon = 1.e-10f;
+
+// Overflow flags that still allow applying `updates.back()` when its `views` vector is present.
+// Any other `Error` bit (known or unknown) fails closed by clearing cached transforms.
+constexpr fuchsia::ui::observation::geometry::Error kRecoverableErrors =
+    fuchsia::ui::observation::geometry::Error::CHANNEL_OVERFLOW |
+    fuchsia::ui::observation::geometry::Error::BUFFER_OVERFLOW |
+    fuchsia::ui::observation::geometry::Error::VIEWS_OVERFLOW;
 
 ViewCoordinateConverter::ViewCoordinateConverter(
     fuchsia::ui::observation::scope::RegistryPtr registry, zx_koid_t context_view_ref_koid)
@@ -34,30 +43,95 @@ ViewCoordinateConverter::ViewCoordinateConverter(
 
 void ViewCoordinateConverter::ProcessResponse(
     fuchsia::ui::observation::geometry::WatchResponse response) {
-  if (response.has_error() || !response.has_updates() || response.updates().empty()) {
-    // For now, a11y does not care about the possible errors here and makes a best effort to receive
-    // updated values.
+  if (!response.has_updates() || response.updates().empty()) {
+    if (response.has_error()) {
+      // An error with no snapshots (such as `CHANNEL_OVERFLOW` dropping even the newest snapshot)
+      // means cached geometry may be stale. Fail closed instead of serving outdated coordinates.
+      if (ClearViewTransforms()) {
+        FX_LOGS(WARNING) << "Clearing cached view transforms after ViewTreeWatcher response "
+                            "with no updates and error="
+                         << static_cast<uint32_t>(response.error());
+      }
+    }
     return;
   }
 
-  // We only care about the most recent snapshot, so access the last value.
+  // Reject unknown or unallowlisted `flexible bits` errors before reading `updates.back()`.
+  // In HLCPP, `operator~()` masks by `kMask`, so `has_unknown_bits()` is also required.
+  if (response.has_error()) {
+    const auto error = response.error();
+    if (error.has_unknown_bits() || static_cast<bool>(error & ~kRecoverableErrors)) {
+      if (ClearViewTransforms()) {
+        FX_LOGS(WARNING) << "Clearing cached view transforms due to unrecognized "
+                            "ViewTreeWatcher error="
+                         << static_cast<uint32_t>(error);
+      }
+      return;
+    }
+  }
+
+  // Only the newest snapshot reflects the current view tree. Apply it even if
+  // `response.has_error()` is set (for example, `CHANNEL_OVERFLOW`, `BUFFER_OVERFLOW`, or
+  // `VIEWS_OVERFLOW` on an earlier snapshot in the batch) as long as `views` is present. If
+  // `views` is unset on the newest snapshot (due to `VIEWS_OVERFLOW`), fail closed rather than
+  // falling back to stale earlier snapshots.
   const auto& view_tree_snapshot = response.updates().back();
-  FX_DCHECK(view_tree_snapshot.has_views());
-  for (const auto& view : view_tree_snapshot.views()) {
-    ViewData& view_data = view_transforms_[view.view_ref_koid()];
-    view_data.origin_in_context = {view.extent_in_context().origin.x,
-                                   view.extent_in_context().origin.y};
-    view_data.origin = {view.layout().extent.min.x, view.layout().extent.min.y};
-    view_data.angle = view.extent_in_context().angle_degrees;
-    const float view_width = std::abs(view.layout().extent.max.x - view.layout().extent.min.x);
-    const float view_height = std::abs(view.layout().extent.max.y - view.layout().extent.min.y);
+  if (!view_tree_snapshot.has_views()) {
+    if (ClearViewTransforms()) {
+      FX_LOGS(WARNING) << "Clearing cached view transforms because newest ViewTreeSnapshot "
+                          "omits views (error="
+                       << (response.has_error() ? static_cast<uint32_t>(response.error()) : 0u)
+                       << ")";
+    }
+    return;
+  }
+
+  // Routing an empty `views` vector (for example, when the context view disconnects) through
+  // `ClearViewTransforms()` suppresses repeat callbacks when the cache is already empty.
+  const auto& views = view_tree_snapshot.views();
+  if (views.empty()) {
+    ClearViewTransforms();
+    return;
+  }
+
+  // Each snapshot contains the context view and its attached descendants (up to `MAX_VIEW_COUNT`).
+  // Rebuilding `view_transforms_` evicts detached views and bounds memory usage while reusing the
+  // vector's existing capacity.
+  view_transforms_.clear();
+  view_transforms_.reserve(views.size());
+  for (const auto& view : views) {
+    const auto& extent = view.layout().extent;
+    const auto& extent_in_context = view.extent_in_context();
+    const float view_width = std::abs(extent.max.x - extent.min.x);
+    const float view_height = std::abs(extent.max.y - extent.min.y);
 
     // We have to do this computation instead of reading the scale that the geometry watcher
     // reports, because that scale is not relative to the context view.
-    view_data.x_scale = view.extent_in_context().width / view_width;
-    view_data.y_scale = view.extent_in_context().height / view_height;
+    view_transforms_.push_back(ViewEntry{
+        .view_ref_koid = view.view_ref_koid(),
+        .data = ViewData{
+            .origin = {extent.min.x, extent.min.y},
+            .origin_in_context = {extent_in_context.origin.x, extent_in_context.origin.y},
+            .angle = extent_in_context.angle_degrees,
+            .x_scale = extent_in_context.width / view_width,
+            .y_scale = extent_in_context.height / view_height,
+        },
+    });
   }
 
+  NotifyCallbacks();
+}
+
+bool ViewCoordinateConverter::ClearViewTransforms() {
+  if (view_transforms_.empty()) {
+    return false;
+  }
+  view_transforms_.clear();
+  NotifyCallbacks();
+  return true;
+}
+
+void ViewCoordinateConverter::NotifyCallbacks() {
   for (auto& callback : callbacks_) {
     callback();
   }
@@ -65,7 +139,9 @@ void ViewCoordinateConverter::ProcessResponse(
 
 std::optional<fuchsia::math::PointF> ViewCoordinateConverter::Convert(
     zx_koid_t view_ref_koid, fuchsia::math::PointF coordinate) const {
-  const auto it = view_transforms_.find(view_ref_koid);
+  const auto it = std::find_if(
+      view_transforms_.begin(), view_transforms_.end(),
+      [view_ref_koid](const ViewEntry& entry) { return entry.view_ref_koid == view_ref_koid; });
   if (it == view_transforms_.end()) {
     return std::nullopt;
   }
@@ -74,7 +150,7 @@ std::optional<fuchsia::math::PointF> ViewCoordinateConverter::Convert(
     return coordinate;
   }
 
-  const auto& view_data = it->second;
+  const auto& view_data = it->data;
 
   // First, compute an offset of the coordinate to its origin, and convert this offset into context
   // view scale.
