@@ -77,6 +77,19 @@ class VdsoProcTest : public ::testing::Test {
     vvar_size_ = static_cast<size_t>(vvar_mappings_.front().end - vvar_mappings_.front().start);
   }
 
+  static void ExpectSmapsFlag(uintptr_t addr, const char* flag, bool expected,
+                              size_t expected_size = 0) {
+    std::string smaps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+    auto entry = test_helper::find_memory_mapping_ext(addr, smaps);
+    ASSERT_NE(entry, std::nullopt);
+    if (expected_size != 0) {
+      EXPECT_EQ(entry->end - entry->start, expected_size);
+    }
+    EXPECT_EQ(entry->ContainsFlag(flag), expected)
+        << "flag=" << flag << " addr=0x" << std::hex << addr;
+  }
+
   void* vdso_base_;
   size_t vdso_size_;
 
@@ -611,6 +624,45 @@ TEST_F(VdsoProcTest, VvarCanBeRemappedMovedAndForked) {
                 std::nullopt);
     });
     EXPECT_TRUE(unmapped_child_helper.WaitForChildren());
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(VdsoProcTest, MadvisePartialSplitRejected) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  // Run in a forked child so setting `dc` on `[vvar]` and `[vdso]` does not leak to other tests.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    auto check_split_rejected = [&](uintptr_t start_addr, size_t size, bool check_dofork) {
+      void* start = reinterpret_cast<void*>(start_addr);
+      if (size > page_size) {
+        EXPECT_THAT(madvise(start, page_size, MADV_DONTFORK), SyscallFailsWithErrno(EINVAL));
+        ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(start_addr, "dc", false, size));
+      }
+      ASSERT_THAT(madvise(start, size, MADV_DONTFORK), SyscallSucceeds());
+      if (size > page_size) {
+        EXPECT_THAT(madvise(start, page_size, MADV_DONTFORK), SyscallSucceeds());
+      }
+      ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(start_addr, "dc", true, size));
+      if (check_dofork) {
+        // MADV_DOFORK is rejected on non-expandable special mappings (`[vvar]` and, on Starnix
+        // and newer Linux kernels, `[vdso]`).
+        EXPECT_THAT(madvise(start, size, MADV_DOFORK), SyscallFailsWithErrno(EINVAL));
+        ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(start_addr, "dc", true, size));
+      }
+    };
+
+    for (const auto& vvar : vvar_mappings_) {
+      ASSERT_NO_FATAL_FAILURE(check_split_rejected(
+          vvar.start, static_cast<size_t>(vvar.end - vvar.start), /*check_dofork=*/true));
+    }
+
+    // Older Linux kernels (e.g. 6.6) allow MADV_DOFORK on `[vdso]`; Starnix rejects it on all
+    // `DONT_EXPAND` mappings.
+    ASSERT_NO_FATAL_FAILURE(check_split_rejected(reinterpret_cast<uintptr_t>(vdso_base_),
+                                                 vdso_size_,
+                                                 /*check_dofork=*/test_helper::IsStarnix()));
   });
   EXPECT_TRUE(helper.WaitForChildren());
 }

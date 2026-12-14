@@ -2622,7 +2622,6 @@ impl MemoryManagerState {
     /// `self.mappings` are handled by [`Self::madvise_read_only`].
     fn madvise_update_flags(
         &mut self,
-        context: &MappingContext,
         addr: UserAddress,
         length: usize,
         advice: MadviseFlagAdvice,
@@ -2634,27 +2633,42 @@ impl MemoryManagerState {
 
         let end_addr =
             addr.checked_add(length).ok_or_else(|| errno!(EINVAL))?.round_up(*PAGE_SIZE)?;
-        if end_addr > context.max_address() {
-            return error!(EFAULT);
-        }
 
         let mut updates = vec![];
+        let mut last_end = addr;
+        let mut result = Ok(());
         let range_for_op = addr..end_addr;
         for (range, mapping) in self.mappings.range(range_for_op.clone()) {
-            let range_to_zero = range.intersect(&range_for_op);
-            if range_to_zero.is_empty() {
+            let range_to_update = range.intersect(&range_for_op);
+            if range_to_update.is_empty() {
                 continue;
             }
-            // WIPEONFORK is only supported on private anonymous mappings per madvise(2).
-            // KEEPONFORK can be specified on ranges that cover other sorts of mappings. It should
-            // have no effect on mappings that are not private and anonymous as such mappings cannot
-            // have the WIPEONFORK option set.
-            if advice == MadviseFlagAdvice::WipeOnFork && !mapping.private_anonymous() {
-                return error!(EINVAL);
+            // Per madvise(2), unmapped gaps are skipped while continuing to apply the advice to
+            // mapped subranges, and the call returns ENOMEM after processing the range.
+            if range_to_update.start > last_end && result.is_ok() {
+                result = error!(ENOMEM);
             }
+            last_end = range_to_update.end;
+
             let new_flags = match advice {
                 MadviseFlagAdvice::DontFork => mapping.flags() | MappingFlags::DONTFORK,
+                // On Linux, MADV_DOFORK is rejected with EINVAL on special non-expandable mappings
+                // (such as `[vdso]`, `[vvar]`, AIO rings, binder, and io_uring rings).
+                MadviseFlagAdvice::DoFork
+                    if mapping.flags().contains(MappingFlags::DONT_EXPAND) =>
+                {
+                    result = error!(EINVAL);
+                    break;
+                }
                 MadviseFlagAdvice::DoFork => mapping.flags() & MappingFlags::DONTFORK.complement(),
+                // WIPEONFORK is only supported on private anonymous mappings per madvise(2).
+                // KEEPONFORK can be specified on ranges that cover other sorts of mappings. It
+                // should have no effect on mappings that are not private and anonymous as such
+                // mappings cannot have the WIPEONFORK option set.
+                MadviseFlagAdvice::WipeOnFork if !mapping.private_anonymous() => {
+                    result = error!(EINVAL);
+                    break;
+                }
                 MadviseFlagAdvice::WipeOnFork => mapping.flags() | MappingFlags::WIPEONFORK,
                 MadviseFlagAdvice::KeepOnFork => {
                     mapping.flags() & MappingFlags::WIPEONFORK.complement()
@@ -2676,15 +2690,28 @@ impl MemoryManagerState {
                     mapping.flags()
                 }
             };
+            if new_flags == mapping.flags() {
+                continue;
+            }
+            // Reject partial flag changes that would split a `DONT_SPLIT` mapping (such as
+            // `[vdso]`).
+            if range_to_update != *range && mapping.flags().contains(MappingFlags::DONT_SPLIT) {
+                result = error!(EINVAL);
+                break;
+            }
             let mut new_mapping = mapping.clone();
             new_mapping.set_flags(new_flags);
-            updates.push((range_to_zero, new_mapping));
+            updates.push((range_to_update, new_mapping));
+        }
+        if last_end < end_addr && result.is_ok() {
+            result = error!(ENOMEM);
         }
         // Use a separate loop to avoid mutating the mappings structure while iterating over it.
+        // Applying updates accumulated before an early error matches Linux's per-mapping walk.
         for (range, mapping) in updates {
             released_mappings.extend(self.mappings.insert(range, mapping));
         }
-        Ok(())
+        result
     }
 
     /// Applies `madvise(2)` advice that operates on backing VMOs or provides paging hints without
@@ -6534,13 +6561,8 @@ impl MemoryManager {
             MadviseAdvice::UpdateFlags(advice) => {
                 let mut state = self.state.write();
                 let mut released_mappings = ReleasedMappings::default();
-                let result = state.madvise_update_flags(
-                    &self.mapping_context,
-                    addr,
-                    length,
-                    advice,
-                    &mut released_mappings,
-                );
+                let result =
+                    state.madvise_update_flags(addr, length, advice, &mut released_mappings);
                 released_mappings.finalize(state);
                 result
             }
@@ -12483,6 +12505,65 @@ mod tests {
                 ),
                 Ok(dont_split_addr)
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_madvise_dont_split() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            // Reserve 3 contiguous pages: 1 normal page followed by a 2-page `DONT_SPLIT` mapping.
+            let base = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    3 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::ANONYMOUS,
+                    MappingName::None,
+                )
+                .expect("reserve 3 pages");
+            let dont_split_addr = (base + page_size).unwrap();
+            mm.map_anonymous(
+                DesiredAddress::FixedOverwrite(dont_split_addr),
+                2 * page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS | MappingOptions::DONT_SPLIT,
+                MappingName::None,
+            )
+            .expect("map 2-page DONT_SPLIT");
+
+            // Spanning the normal page and half of the `DONT_SPLIT` mapping applies the update
+            // to the normal page before failing with EINVAL on the partial `DONT_SPLIT` split.
+            assert_eq!(
+                mm.madvise(current_task, base, 2 * page_size, MADV_DONTFORK),
+                error!(EINVAL)
+            );
+            {
+                let state = mm.state.read();
+                let (_, normal_mapping) = state.mappings.get(base).expect("normal mapping");
+                assert!(normal_mapping.flags().contains(MappingFlags::DONTFORK));
+                let (ds_range, ds_mapping) =
+                    state.mappings.get(dont_split_addr).expect("DONT_SPLIT mapping");
+                assert_eq!(ds_range.end - ds_range.start, 2 * page_size);
+                assert!(!ds_mapping.flags().contains(MappingFlags::DONTFORK));
+            }
+
+            // Full update succeeds, and a subsequent partial call with the same flag is a no-op.
+            assert_eq!(
+                mm.madvise(current_task, dont_split_addr, 2 * page_size, MADV_DONTFORK),
+                Ok(())
+            );
+            assert_eq!(mm.madvise(current_task, dont_split_addr, page_size, MADV_DONTFORK), Ok(()));
+            {
+                let state = mm.state.read();
+                let (ds_range, ds_mapping) =
+                    state.mappings.get(dont_split_addr).expect("DONT_SPLIT mapping");
+                assert_eq!(ds_range.end - ds_range.start, 2 * page_size);
+                assert!(ds_mapping.flags().contains(MappingFlags::DONTFORK));
+            }
         })
         .await;
     }

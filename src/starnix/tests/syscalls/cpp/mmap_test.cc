@@ -498,6 +498,15 @@ TEST(MmapTest, ForkAfterMprotectExecOfPartialPrivateFileMapping) {
 
 class MMapProcTest : public ProcTestBase {
  protected:
+  void ExpectSmapsFlag(void* addr, const char* flag, bool expected, size_t expected_size = 0) {
+    auto entry = FindMemoryMappingExt(addr);
+    ASSERT_NE(entry, std::nullopt);
+    EXPECT_EQ(entry->ContainsFlag(flag), expected);
+    if (expected_size != 0) {
+      EXPECT_EQ(entry->end - entry->start, expected_size);
+    }
+  }
+
   void VerifyCommittedProtNoneMemoryOnFork(void* mapped, size_t page_size) {
     uintptr_t base = reinterpret_cast<uintptr_t>(mapped);
     void* page0 = reinterpret_cast<void*>(base);
@@ -1049,6 +1058,79 @@ TEST_F(MMapProcTest, CommittedProtNoneFileCowMemoryOnFork) {
   ASSERT_THAT(mapping, SyscallResultIsOk());
 
   VerifyCommittedProtNoneMemoryOnFork(mapping->mapping(), page_size);
+}
+
+TEST_F(MMapProcTest, MadviseUpdateFlagsErrorsAndPartialUpdates) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  auto region = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(5 * page_size));
+  ASSERT_THAT(mprotect(region.at(0), page_size, PROT_NONE), SyscallSucceeds());
+  ASSERT_THAT(mprotect(region.at(4 * page_size), page_size, PROT_NONE), SyscallSucceeds());
+  void* page0 = region.at(page_size);
+  void* hole = region.at(2 * page_size);
+  void* page2 = region.at(3 * page_size);
+
+  // Unaligned addresses fail with EINVAL even for zero-length calls.
+  EXPECT_THAT(madvise(region.at(page_size + 1), 0, MADV_DONTFORK), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(madvise(region.at(page_size + 1), page_size, MADV_DONTFORK),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(madvise(region.at(page_size + 1), 0, MADV_WIPEONFORK), SyscallFailsWithErrno(EINVAL));
+
+  // Zero-length calls succeed on mapped, null, unmapped, and out-of-range page-aligned addresses.
+  void* high_addr = reinterpret_cast<void*>(0xffff800000000000ULL);
+  EXPECT_THAT(madvise(page0, 0, MADV_DONTFORK), SyscallSucceeds());
+  EXPECT_THAT(madvise(nullptr, 0, MADV_DONTFORK), SyscallSucceeds());
+  EXPECT_THAT(madvise(nullptr, 0, MADV_DOFORK), SyscallSucceeds());
+  EXPECT_THAT(madvise(high_addr, 0, MADV_DONTFORK), SyscallSucceeds());
+  EXPECT_THAT(madvise(high_addr, page_size, MADV_DONTFORK), SyscallFailsWithErrno(ENOMEM));
+
+  // Punch a middle hole: spanning it updates both mapped ends while returning ENOMEM, and a
+  // trailing-hole MADV_DOFORK clears page0 while leaving page2 untouched.
+  ASSERT_THAT(munmap(hole, page_size), SyscallSucceeds());
+  EXPECT_THAT(madvise(hole, 0, MADV_DONTFORK), SyscallSucceeds());
+  EXPECT_THAT(madvise(hole, page_size, MADV_DONTFORK), SyscallFailsWithErrno(ENOMEM));
+
+  EXPECT_THAT(madvise(page0, 3 * page_size, MADV_DONTFORK), SyscallFailsWithErrno(ENOMEM));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page0, "dc", true));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page2, "dc", true));
+
+  EXPECT_THAT(madvise(page0, 2 * page_size, MADV_DOFORK), SyscallFailsWithErrno(ENOMEM));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page0, "dc", false));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(page2, "dc", true));
+
+  // On EINVAL (e.g. MADV_WIPEONFORK hitting a shared mapping), preceding mappings are updated
+  // before the walk aborts, and subsequent mappings are left untouched.
+  auto mixed =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(6 * page_size, PROT_NONE));
+  void* mixed_hole = mixed.at(page_size);
+  void* priv0 = mixed.at(2 * page_size);
+  void* shared = mixed.at(3 * page_size);
+  void* priv1 = mixed.at(4 * page_size);
+  ASSERT_EQ(mmap(priv0, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                 -1, 0),
+            priv0)
+      << strerror(errno);
+  ASSERT_EQ(mmap(shared, page_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED,
+                 -1, 0),
+            shared)
+      << strerror(errno);
+  ASSERT_EQ(mmap(priv1, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                 -1, 0),
+            priv1)
+      << strerror(errno);
+
+  EXPECT_THAT(madvise(priv0, 3 * page_size, MADV_WIPEONFORK), SyscallFailsWithErrno(EINVAL));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(priv0, "wf", true));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(shared, "wf", false));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(priv1, "wf", false));
+
+  // If a leading unmapped gap precedes an EINVAL mapping, EINVAL wins while prior mapped ranges
+  // still apply their updates.
+  ASSERT_THAT(madvise(priv0, page_size, MADV_KEEPONFORK), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(priv0, "wf", false));
+  ASSERT_THAT(munmap(mixed_hole, page_size), SyscallSucceeds());
+  EXPECT_THAT(madvise(mixed_hole, 3 * page_size, MADV_WIPEONFORK), SyscallFailsWithErrno(EINVAL));
+  ASSERT_NO_FATAL_FAILURE(ExpectSmapsFlag(priv0, "wf", true));
 }
 
 class MMapProcStatmTest : public ProcTestBase, public testing::WithParamInterface<int> {
