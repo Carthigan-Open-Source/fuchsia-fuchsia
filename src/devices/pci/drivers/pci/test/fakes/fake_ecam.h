@@ -189,10 +189,10 @@ struct FakePciType1Config {
   DEF_SUBBIT(secondary_status_, 15, secondary_detected_parity_error);
   DEF_WRAPPED_FIELD(uint16_t, memory_base);
   DEF_WRAPPED_FIELD(uint16_t, memory_limit);
-  DEF_WRAPPED_FIELD(uint16_t, prefetchable_memory_base);
-  DEF_WRAPPED_FIELD(uint16_t, prefetchable_memory_limit);
-  DEF_WRAPPED_FIELD(uint32_t, prfetchable_memory_base_upper);
-  DEF_WRAPPED_FIELD(uint32_t, prfetchable_memory_limit_upper);
+  DEF_WRAPPED_FIELD(uint16_t, memory64_base);
+  DEF_WRAPPED_FIELD(uint16_t, memory64_limit);
+  DEF_WRAPPED_FIELD(uint32_t, memory64_base_upper);
+  DEF_WRAPPED_FIELD(uint32_t, memory64_limit_upper);
   DEF_WRAPPED_FIELD(uint16_t, io_base_upper);
   DEF_WRAPPED_FIELD(uint16_t, io_limit_upper);
   DEF_WRAPPED_FIELD(uint8_t, capabilities_ptr);

@@ -501,14 +501,14 @@ TEST_F(PciDeviceTestsExtendedCam, NonKernelMsiAllocationDisableAndReenable) {
   // zx::event).
   ASSERT_NE(dev.capabilities().msi, nullptr);
   auto& msi = *dev.capabilities().msi;
-  // Write non-zero to tgt_addr_upper to simulate stale firmware state.
-  msi.tgt_addr_upper().FromValue(0xA5A5A5A5u).WriteTo(dev.config().get());
+  // Write non-zero to msg_addr_upper to simulate stale firmware state.
+  msi.msg_addr_upper().FromValue(0xA5A5A5A5u).WriteTo(dev.config().get());
   ASSERT_OK(dev.SetIrqMode(fuchsia_hardware_pci::InterruptMode::kMsi, 1));
   ExpectMsiState(dev, true);
   {
     EXPECT_EQ(FakeBus::kDefaultNonKernelMsiTargetAddr,
-              msi.tgt_addr().ReadFrom(dev.config().get()).reg_value());
-    EXPECT_EQ(0u, msi.tgt_addr_upper().ReadFrom(dev.config().get()).reg_value());
+              msi.msg_addr().ReadFrom(dev.config().get()).reg_value());
+    EXPECT_EQ(0u, msi.msg_addr_upper().ReadFrom(dev.config().get()).reg_value());
     auto irq = dev.MapInterrupt(0);
     ASSERT_OK(irq.status_value());
     EXPECT_TRUE(irq->is_valid());
@@ -691,9 +691,9 @@ TEST_F(PciDeviceTestsExtendedCam, Msi64BitAddressAbove4GiB) {
   ExpectMsiState(dev, true);
 
   const auto& msi = *dev.capabilities().msi;
-  EXPECT_EQ(msi.tgt_addr().ReadFrom(dev.config().get()).reg_value(),
+  EXPECT_EQ(msi.msg_addr().ReadFrom(dev.config().get()).reg_value(),
             static_cast<uint32_t>(kAbove4GiBAddress));
-  EXPECT_EQ(msi.tgt_addr_upper().ReadFrom(dev.config().get()).reg_value(),
+  EXPECT_EQ(msi.msg_addr_upper().ReadFrom(dev.config().get()).reg_value(),
             static_cast<uint32_t>(kAbove4GiBAddress >> 32));
   EXPECT_TRUE(config::Command.ReadFrom(dev.config().get()).bus_master());
 }
@@ -787,10 +787,10 @@ TEST_F(PciDeviceTestsExtendedCam, BridgeWindowDecode) {
       .set_io_limit_upper(0x0004)
       .set_memory_base(0x1000)
       .set_memory_limit(0xBFFF)
-      .set_prefetchable_memory_base(0x2001)
-      .set_prefetchable_memory_limit(0x3FF1)
-      .set_prfetchable_memory_base_upper(0x00000001)
-      .set_prfetchable_memory_limit_upper(0x00000002)
+      .set_memory64_base(0x2001)
+      .set_memory64_limit(0x3FF1)
+      .set_memory64_base_upper(0x00000001)
+      .set_memory64_limit_upper(0x00000002)
       .set_primary_bus_number(0)
       .set_secondary_bus_number(1)
       .set_subordinate_bus_number(1);

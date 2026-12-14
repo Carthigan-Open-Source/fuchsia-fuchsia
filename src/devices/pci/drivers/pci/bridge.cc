@@ -116,8 +116,7 @@ zx_status_t Bridge::ParseBusWindowsLocked() {
   // Parse the currently configured windows used to determine MMIO/PIO
   // forwarding policy for this bridge.
   //
-  // See The PCI-to-PCI Bridge Architecture Specification Revision 1.2,
-  // section 3.2.5 and chapter 4 for detail.
+  // PCIe Base Spec r7.0, Sections 7.5.1.3.6 and 7.5.1.3.8-7.5.1.3.11.
 
   // I/O window
   auto io_base = config::IoBase.ReadFrom(cfg_.get());
@@ -139,20 +138,18 @@ zx_status_t Bridge::ParseBusWindowsLocked() {
       (static_cast<uint32_t>(config::MemoryLimit.ReadFrom(cfg_.get()).address()) << 20u) | 0xFFFFFu;
 
   // Prefetchable memory window
-  auto pf_base = config::PrefetchableMemoryBase.ReadFrom(cfg_.get());
-  auto pf_limit = config::PrefetchableMemoryLimit.ReadFrom(cfg_.get());
+  auto pf_base = config::Memory64Base.ReadFrom(cfg_.get());
+  auto pf_limit = config::Memory64Limit.ReadFrom(cfg_.get());
 
   bool supports_64bit_pf_mem =
       (pf_base.address_type() == 0x1) && (pf_base.address_type() == pf_limit.address_type());
   pf_mem_base_ = static_cast<uint64_t>(pf_base.address()) << 20u;
   pf_mem_limit_ = (static_cast<uint64_t>(pf_limit.address()) << 20u) | 0xFFFFFu;
   if (supports_64bit_pf_mem) {
-    pf_mem_base_ |=
-        static_cast<uint64_t>(config::PrefetchableMemoryBaseUpper.ReadFrom(cfg_.get()).reg_value())
-        << 32u;
+    pf_mem_base_ |= static_cast<uint64_t>(config::Memory64BaseUpper.ReadFrom(cfg_.get()).reg_value())
+                    << 32u;
     pf_mem_limit_ |=
-        static_cast<uint64_t>(config::PrefetchableMemoryLimitUpper.ReadFrom(cfg_.get()).reg_value())
-        << 32u;
+        static_cast<uint64_t>(config::Memory64LimitUpper.ReadFrom(cfg_.get()).reg_value()) << 32u;
   }
 
   return ZX_OK;

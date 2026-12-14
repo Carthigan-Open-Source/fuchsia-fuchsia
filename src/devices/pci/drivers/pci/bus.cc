@@ -471,7 +471,7 @@ zx_status_t Bus::ConfigureLegacyIrqs() {
   for (const auto& [bdf, device] : devices_) {
     uint8_t pin = config::InterruptPin.ReadFrom(device->config().get()).reg_value();
     // If a device has no pin configured in the InterruptPin register then it
-    // has no legacy interrupt. PCI Local Bus Spec v3 Section 2.2.6.
+    // has no legacy interrupt. PCIe Base Spec r7.0, Section 7.5.1.1.13.
     if (pin == 0 && board_config_.use_intx_workaround().has_value()) {
       pin = 1;  // TODO(365837900): Re-add 'continue' here when crosvm Interrupt Pin is populated.
     }
@@ -488,8 +488,7 @@ zx_status_t Bus::ConfigureLegacyIrqs() {
     // case it is a root port so that we can check the correct irq routing table
     // entries.
     //
-    // Pci Bridge to Bridge spec r1.2 Table 9-1
-    // PCI Express Base Specification r4.0 Table 2-19
+    // PCIe Base Spec r7.0, Section 2.2.8.1, Table 2-22.
     UpstreamNode* upstream = device->upstream();
     std::optional<fuchsia_hardware_pci::wire::Bdf> port;
     while (upstream && upstream->type() == UpstreamNode::Type::BRIDGE) {
