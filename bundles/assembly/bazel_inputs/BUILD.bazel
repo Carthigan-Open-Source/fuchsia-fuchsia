@@ -20,11 +20,6 @@ prebuilt_package(
 )
 
 prebuilt_package(
-    name = "component_manager_with_tracing_and_heapdump.bootfs_files_package",
-    archive = "@gn_targets//bundles/assembly/bazel_inputs:component_manager_with_tracing_and_heapdump.bootfs_files_package",
-)
-
-prebuilt_package(
     name = "psutils.bootfs_files_package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs:psutils.bootfs_files_package",
 )

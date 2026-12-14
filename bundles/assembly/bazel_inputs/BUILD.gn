@@ -113,17 +113,7 @@ group("component_manager_with_tracing") {
 }
 
 group("component_manager_with_tracing_and_heapdump") {
-  deps = [ ":component_manager_with_tracing_and_heapdump.bootfs_files_package.bazel_input" ]
-}
-
-fuchsia_package(
-    "component_manager_with_tracing_and_heapdump.bootfs_files_package") {
-  deps = [ "//src/sys/component_manager:bootfs_with_tracing_and_heapdump" ]
-}
-
-export_fuchsia_package_to_bazel(
-    "component_manager_with_tracing_and_heapdump.bootfs_files_package.bazel_input") {
-  package = ":component_manager_with_tracing_and_heapdump.bootfs_files_package"
+  deps = []
 }
 
 group("kernel_args_forwarder") {
@@ -445,7 +435,7 @@ group("paver_legacy") {
 }
 
 group("auto_slot_committer") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/auto-slot-committer:package" ]
+  deps = []
 }
 
 group("paver_shards_bootstrap") {
@@ -811,10 +801,7 @@ group("diagnostics_triage_detect_mali") {
 }
 
 group("driver_framework_common") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/devices/bin/devfs:package",
-    "//bundles/assembly/bazel_inputs/src/devices/bin/driver_manager/devfs:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/devices/bin/devfs:package" ]
 }
 
 group("driver_framework_rust") {
@@ -1089,7 +1076,7 @@ group("wlan_softmac_support") {
 }
 
 group("wlan_virtio_hwsim_driver") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlan-virtio-hwsim:package" ]
+  deps = []
 }
 
 group("wlan_wlanix") {

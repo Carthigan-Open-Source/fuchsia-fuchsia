@@ -195,7 +195,7 @@ assembly_input_bundle(
     allowed_in = [
         "eng",
     ],
-    bootfs_files_package = "//bundles/assembly/bazel_inputs:component_manager_with_tracing_and_heapdump.bootfs_files_package",
+    bootfs_files_package = "//src/sys/component_manager:bootfs_with_tracing_and_heapdump",
 )
 
 # The most minimal AIB that is included in assembled systems that are meant to be
@@ -1138,7 +1138,7 @@ assembly_input_bundle(
         "//src/bringup/bin/auto-slot-committer:meta/auto-slot-committer.bootstrap_shard.cml",
     ],
     bootfs_packages = [
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/auto-slot-committer:package",
+        "//src/bringup/bin/auto-slot-committer:package",
     ],
 )
 
@@ -2838,8 +2838,8 @@ assembly_input_bundle(
     ],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/devices/bin/devfs:package",
-        "//bundles/assembly/bazel_inputs/src/devices/bin/driver_manager/devfs:package",
         "//src/devices/bin/driver-index:package",
+        "//src/devices/bin/driver_manager/devfs:package",
     ],
     bootstrap_shards = [
         "//src/devices/bin/driver_framework:meta/driver_framework.bootstrap_shard.cml",
@@ -4035,7 +4035,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/wlan/drivers/wlan-virtio-hwsim:package",
+            "package_target": "//src/connectivity/wlan/drivers/wlan-virtio-hwsim:package",
             "driver_components": ["meta/wlan-virtio-hwsim.cm"],
         },
     ],

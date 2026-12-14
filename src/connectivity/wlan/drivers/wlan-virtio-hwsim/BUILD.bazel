@@ -6,6 +6,7 @@ load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode"
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
     "//build/bazel/rules/testing:fx_unittest_package.bzl",
@@ -78,9 +79,16 @@ fx_unittest_package(
 driver_component(
     name = "wlan-virtio-hwsim",
     dml = ":wlan_virtio_hwsim_dml",
-    visibility = ["//src/connectivity/wlan:__pkg__"],
     deps = [
         ":wlan-virtio-hwsim-driver",
         ":wlan_virtio_hwsim_bind",
     ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "wlan-virtio-hwsim",
+    components = [":wlan-virtio-hwsim"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
