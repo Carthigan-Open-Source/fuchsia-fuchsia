@@ -930,9 +930,9 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
       | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
       | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
       | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-      | ReleaseParameter _ | AnyParameter =>
+      | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
         rw [ht_case] at ht_valid; exact False.elim ht_valid
-      | ConstPtrToMap _ _ | NullOr _ _ =>
+      | ConstPtrToMap _ _ | NullOr _ _ _ =>
         rw [ht_case] at hok
         cases ht1_case : t1 <;> rw [ht1_case] at hok <;>
           (try cases alu_type) <;>
@@ -952,9 +952,9 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
-        | ConstPtrToMap _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | ConstPtrToMap _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           cases alu_type <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -1056,10 +1056,10 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToMemory _ _ _ _ | PtrToStruct _ _ _
-        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -1147,10 +1147,10 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToStack _ | PtrToStruct _ _ _
-        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -1289,10 +1289,10 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToStack _ | PtrToMemory _ _ _ _
-        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -1438,10 +1438,10 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToStack _ | PtrToMemory _ _ _ _
-        | PtrToStruct _ _ _ | NullOr _ _ =>
+        | PtrToStruct _ _ _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -1616,10 +1616,10 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ScalarValue _ | ConstPtrToMap _ _ | PtrToStack _
-        | PtrToMemory _ _ _ _ | PtrToStruct _ _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToMemory _ _ _ _ | PtrToStruct _ _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -1773,10 +1773,10 @@ theorem apply_computation_neg_ok_valid_and_rel2
       | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
       | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
       | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-      | ReleaseParameter _ | AnyParameter =>
+      | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
         rw [ht_case] at ht_valid; exact False.elim ht_valid
       | ConstPtrToMap _ _ | PtrToStack _ | PtrToMemory _ _ _ _
-      | PtrToStruct _ _ _ | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ =>
+      | PtrToStruct _ _ _ | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _ =>
         rw [ht_case] at hok
         cases ht1_case : t1 <;> rw [ht1_case] at hok <;>
           dsimp only [verifier.AluType.is_ptr_compatible] at hok <;>
@@ -1796,10 +1796,10 @@ theorem apply_computation_neg_ok_valid_and_rel2
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToStack _ | PtrToMemory _ _ _ _
-        | PtrToStruct _ _ _ | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToStruct _ _ _ | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           simp only [Type_UNINITIALIZED_eq, bind_ok] at hok
           exact closeUninit (core.result.Result.Ok.inj (ok_inj hok)).symm
@@ -1854,9 +1854,9 @@ private theorem apply_computation_noswap_ok_valid
       | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
       | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
       | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-      | ReleaseParameter _ | AnyParameter =>
+      | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
         rw [ht_case] at ht_valid; exact False.elim ht_valid
-      | ConstPtrToMap _ _ | NullOr _ _ =>
+      | ConstPtrToMap _ _ | NullOr _ _ _ =>
         rw [ht_case] at hok
         cases ht1_case : t1 <;> rw [ht1_case] at hok <;>
           (try cases alu_type) <;>
@@ -1869,9 +1869,9 @@ private theorem apply_computation_noswap_ok_valid
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
-        | ConstPtrToMap _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | ConstPtrToMap _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           cases alu_type <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -1902,10 +1902,10 @@ private theorem apply_computation_noswap_ok_valid
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToMemory _ _ _ _ | PtrToStruct _ _ _
-        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -1961,10 +1961,10 @@ private theorem apply_computation_noswap_ok_valid
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToStack _ | PtrToStruct _ _ _
-        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -2038,10 +2038,10 @@ private theorem apply_computation_noswap_ok_valid
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToStack _ | PtrToMemory _ _ _ _
-        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -2115,10 +2115,10 @@ private theorem apply_computation_noswap_ok_valid
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ConstPtrToMap _ _ | PtrToStack _ | PtrToMemory _ _ _ _
-        | PtrToStruct _ _ _ | NullOr _ _ =>
+        | PtrToStruct _ _ _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>
@@ -2247,10 +2247,10 @@ private theorem apply_computation_noswap_ok_valid
         | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
         | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
         | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-        | ReleaseParameter _ | AnyParameter =>
+        | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
           rw [ht1_case] at ht1_valid; exact False.elim ht1_valid
         | ScalarValue _ | ConstPtrToMap _ _ | PtrToStack _
-        | PtrToMemory _ _ _ _ | PtrToStruct _ _ _ | PtrToEndArray _ | NullOr _ _ =>
+        | PtrToMemory _ _ _ _ | PtrToStruct _ _ _ | PtrToEndArray _ | NullOr _ _ _ =>
           rw [ht1_case] at hok
           (try cases alu_type) <;>
             simp only [Type_UNINITIALIZED_eq, bind_ok] at hok <;>

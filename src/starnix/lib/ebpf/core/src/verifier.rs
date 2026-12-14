@@ -1272,7 +1272,12 @@ pub enum Type {
     /// `PtrToArray` with the same `id`.
     PtrToEndArray { id: MemoryId },
     /// A pointer that might be null and must be validated before being referenced.
-    NullOr { id: MemoryId, inner: Box<Type> },
+    /// `unregister_on_null` is true only when `inner` is a `Releasable` resource acquired by
+    /// the helper call that returned this value (e.g. `bpf_sk_lookup_tcp`): a null result means
+    /// that the resource was never acquired, so taking the null branch unregisters it. It is
+    /// false in all other cases. In particular, when a nullable helper propagates a resource
+    /// from an argument (e.g. `bpf_sk_fullsock`), that resource stays active on the null branch.
+    NullOr { id: MemoryId, inner: Box<Type>, unregister_on_null: bool },
     /// An object that must be passed to a method with an associated `ReleaseParameter` before the
     /// end of the program.
     Releasable { id: MemoryId, inner: Box<Type> },
@@ -1316,6 +1321,12 @@ pub enum Type {
     /// A function parameter that accepts any initialized scalar, or any initialized non-released
     /// value when `allow_ptr_leaks` is enabled.
     AnyParameter,
+    /// A function return value with the same type (including any releasable resource ID) as the
+    /// specified 0-based helper argument, which must be a `StructParameter`. A helper declared
+    /// with this return type must return exactly the pointer that it received in that argument
+    /// (or null, when wrapped in `NullOrParameter`), never a distinct object derived from it: the
+    /// verifier treats the result as an alias of the argument that shares its lifetime.
+    ArgParameter { arg_index: u8 },
 }
 
 impl Clone for Type {
@@ -1337,9 +1348,11 @@ impl Clone for Type {
             },
             Self::PtrToArray { id, offset } => Self::PtrToArray { id: id.clone(), offset: *offset },
             Self::PtrToEndArray { id } => Self::PtrToEndArray { id: id.clone() },
-            Self::NullOr { id, inner } => {
-                Self::NullOr { id: id.clone(), inner: Box::new((**inner).clone()) }
-            }
+            Self::NullOr { id, inner, unregister_on_null } => Self::NullOr {
+                id: id.clone(),
+                inner: Box::new((**inner).clone()),
+                unregister_on_null: *unregister_on_null,
+            },
             Self::Releasable { id, inner } => {
                 Self::Releasable { id: id.clone(), inner: Box::new((**inner).clone()) }
             }
@@ -1369,6 +1382,7 @@ impl Clone for Type {
             }
             Self::ReleaseParameter { id } => Self::ReleaseParameter { id: id.clone() },
             Self::AnyParameter => Self::AnyParameter,
+            Self::ArgParameter { arg_index } => Self::ArgParameter { arg_index: *arg_index },
         }
     }
 }
@@ -1395,9 +1409,10 @@ impl PartialEq for Type {
                 Self::PtrToArray { id: id2, offset: o2 },
             ) => *id1 == *id2 && *o1 == *o2,
             (Self::PtrToEndArray { id: id1 }, Self::PtrToEndArray { id: id2 }) => *id1 == *id2,
-            (Self::NullOr { id: id1, inner: i1 }, Self::NullOr { id: id2, inner: i2 }) => {
-                *id1 == *id2 && (**i1).eq(&**i2)
-            }
+            (
+                Self::NullOr { id: id1, inner: i1, unregister_on_null: u1 },
+                Self::NullOr { id: id2, inner: i2, unregister_on_null: u2 },
+            ) => *u1 == *u2 && *id1 == *id2 && (**i1).eq(&**i2),
             (Self::Releasable { id: id1, inner: i1 }, Self::Releasable { id: id2, inner: i2 }) => {
                 *id1 == *id2 && (**i1).eq(&**i2)
             }
@@ -1432,6 +1447,9 @@ impl PartialEq for Type {
                 *id1 == *id2
             }
             (Self::AnyParameter, Self::AnyParameter) => true,
+            (Self::ArgParameter { arg_index: i1 }, Self::ArgParameter { arg_index: i2 }) => {
+                *i1 == *i2
+            }
             _ => false,
         }
     }
@@ -1518,9 +1536,10 @@ impl Type {
             (Self::PtrToEndArray { id: id1 }, Self::PtrToEndArray { id: id2 }) => {
                 id1.match_alpha(id2, map)
             }
-            (Self::NullOr { id: id1, inner: i1 }, Self::NullOr { id: id2, inner: i2 }) => {
-                id1.match_alpha(id2, map) && (**i1).eq_alpha(&**i2, map)
-            }
+            (
+                Self::NullOr { id: id1, inner: i1, unregister_on_null: u1 },
+                Self::NullOr { id: id2, inner: i2, unregister_on_null: u2 },
+            ) => *u1 == *u2 && id1.match_alpha(id2, map) && (**i1).eq_alpha(&**i2, map),
             (Self::Releasable { id: id1, inner: i1 }, Self::Releasable { id: id2, inner: i2 }) => {
                 id1.match_alpha(id2, map) && (**i1).eq_alpha(&**i2, map)
             }
@@ -1801,21 +1820,23 @@ impl Type {
                     JumpWidth::W64,
                     JumpType::Eq | JumpType::Ge,
                     Type::ScalarValue(data),
-                    Type::NullOr { id, inner },
+                    Type::NullOr { id, inner, unregister_on_null },
                 )
                 | (
                     JumpWidth::W64,
                     JumpType::Eq | JumpType::Le,
-                    Type::NullOr { id, inner },
+                    Type::NullOr { id, inner, unregister_on_null },
                     Type::ScalarValue(data),
                 ) if data.is_zero() => {
                     let id_cloned = id.clone();
-                    (**inner).unregister_resource(context);
+                    if *unregister_on_null {
+                        (**inner).unregister_resource(context);
+                    }
                     context.set_null(&id_cloned, true);
                     let zero = Type::ScalarValue(ScalarValueData::from_known(0));
                     (zero.clone(), zero)
                 }
-                (JumpWidth::W64, jt, Type::NullOr { id, inner }, Type::ScalarValue(data))
+                (JumpWidth::W64, jt, Type::NullOr { id, inner, .. }, Type::ScalarValue(data))
                     if jt.is_strict() && data.is_zero() =>
                 {
                     let id_cloned = id.clone();
@@ -1823,7 +1844,7 @@ impl Type {
                     context.set_null(&id_cloned, false);
                     (inner_cloned, type2)
                 }
-                (JumpWidth::W64, jt, Type::ScalarValue(data), Type::NullOr { id, inner })
+                (JumpWidth::W64, jt, Type::ScalarValue(data), Type::NullOr { id, inner, .. })
                     if jt.is_strict() && data.is_zero() =>
                 {
                     let id_cloned = id.clone();
@@ -2210,7 +2231,7 @@ impl Type {
     /// 0 or the subtype depending on `is_null`
     fn set_null(&mut self, null_id: &MemoryId, is_null: bool) {
         let replacement = match self {
-            Type::NullOr { id, inner } if *id == *null_id => Some(if is_null {
+            Type::NullOr { id, inner, .. } if *id == *null_id => Some(if is_null {
                 Type::ScalarValue(ScalarValueData::from_known(0))
             } else {
                 (**inner).clone()
@@ -2269,6 +2290,11 @@ impl Type {
             Type::ContextParameter { parameter_index } => {
                 assert!(*parameter_index < ARGUMENT_COUNT);
             }
+            Type::ArgParameter { arg_index } => {
+                let idx = *arg_index as usize;
+                assert!(idx < args.len());
+                assert!(matches!(args[idx], Type::StructParameter { .. }));
+            }
             Type::NullOrParameter(inner) => {
                 assert!(matches!(
                     &**inner,
@@ -2281,6 +2307,7 @@ impl Type {
                         | Type::StructParameter { .. }
                         | Type::ContextParameter { .. }
                         | Type::ReleasableParameter { .. }
+                        | Type::ArgParameter { .. }
                 ));
                 (**inner).assert_valid_signature_type(args);
             }
@@ -4152,6 +4179,7 @@ impl ComputationContext {
                                     buffer_size: *buffer_size as u64,
                                     origin: PointerOrigin::KernelReadOnly,
                                 }),
+                                unregister_on_null: false,
                             },
                             *is_32_bit,
                         )
@@ -4203,12 +4231,21 @@ impl ComputationContext {
             }
             Type::NullOrParameter(t) => {
                 let id = verification_context.next_id();
+                // Only a resource acquired by this call (e.g. `bpf_sk_lookup_tcp`) is
+                // unregistered on the null branch: a null result means that it was never
+                // acquired. A resource propagated from an argument with `ArgParameter` (e.g.
+                // `bpf_sk_fullsock`) remains live even when the helper returns null.
+                let unregister_on_null = matches!(&**t, Type::ReleasableParameter { .. });
                 let resolved_inner =
                     match self.resolve_return_value(verification_context, &**t, next) {
                         Ok(t) => t,
                         Err(err) => return Err(err),
                     };
-                Ok(Type::NullOr { id, inner: Box::new(resolved_inner) })
+                Ok(Type::NullOr { id, inner: Box::new(resolved_inner), unregister_on_null })
+            }
+            Type::ArgParameter { arg_index } => {
+                assert!(*arg_index < ARGUMENT_COUNT);
+                self.reg(*arg_index + 1)
             }
             Type::MapValueParameter { map_ptr_index } => {
                 let schema = match self.get_map_schema(*map_ptr_index) {

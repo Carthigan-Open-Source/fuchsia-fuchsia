@@ -1090,6 +1090,43 @@ RAW = { "-- raw" ~ EOL ~
                     },
                     EbpfHelperImpl::<TestEbpfProgramContext>(get_test_struct),
                 ),
+                (
+                    HelperDefinition {
+                        index: 203,
+                        name: "alloc_test_struct",
+                        signature: FunctionSignatureBuilder {
+                            args: vec![],
+                            return_value: Type::NullOrParameter(Box::new(
+                                Type::ReleasableParameter {
+                                    id: MALLOC_ID.clone(),
+                                    inner: Box::new(Type::PtrToStruct {
+                                        id: TEST_STRUCT_ID.clone(),
+                                        offset: 0.into(),
+                                        descriptor: TEST_STRUCT_DESCRIPTOR.clone(),
+                                    }),
+                                },
+                            )),
+                            invalidate_array_bounds: false,
+                        }
+                        .build(),
+                    },
+                    EbpfHelperImpl::<TestEbpfProgramContext>(alloc_test_struct),
+                ),
+                (
+                    HelperDefinition {
+                        index: 204,
+                        name: "cast_test_struct",
+                        signature: FunctionSignatureBuilder {
+                            args: vec![Type::StructParameter { id: TEST_STRUCT_ID.clone() }],
+                            return_value: Type::NullOrParameter(Box::new(Type::ArgParameter {
+                                arg_index: 0,
+                            })),
+                            invalidate_array_bounds: false,
+                        }
+                        .build(),
+                    },
+                    EbpfHelperImpl::<TestEbpfProgramContext>(cast_test_struct),
+                ),
             ]
         });
 
@@ -1330,6 +1367,30 @@ RAW = { "-- raw" ~ EOL ~
         (std::ptr::from_mut(&mut context.test_struct) as u64).into()
     }
 
+    extern "C" fn alloc_test_struct(
+        _context: &mut TestEbpfRunContext,
+        _: BpfValue,
+        _: BpfValue,
+        _: BpfValue,
+        _: BpfValue,
+        _: BpfValue,
+    ) -> BpfValue {
+        // SAFETY: `calloc` has no preconditions. It may return null, which the `NullOrParameter`
+        // return type of this helper forces programs to check before using the result.
+        unsafe { libc::calloc(1, std::mem::size_of::<TestStruct>()) }.into()
+    }
+
+    extern "C" fn cast_test_struct(
+        _context: &mut TestEbpfRunContext,
+        arg1: BpfValue,
+        _: BpfValue,
+        _: BpfValue,
+        _: BpfValue,
+        _: BpfValue,
+    ) -> BpfValue {
+        arg1
+    }
+
     pub fn parse_asm(data: &str) -> Vec<EbpfInstruction> {
         let mut pairs =
             TestGrammar::parse(Rule::ASM_INSTRUCTIONS, data).expect("Parsing must be successful");
@@ -1489,6 +1550,9 @@ RAW = { "-- raw" ~ EOL ~
     #[test_case(ubpf_test_data!("subnet.data"))]
     #[test_case(local_test_data!("access_with_check.data"))]
     #[test_case(local_test_data!("any_parameter_scalar.data"))]
+    #[test_case(local_test_data!("arg_parameter_non_releasable.data"))]
+    #[test_case(local_test_data!("arg_parameter_release_alias.data"))]
+    #[test_case(local_test_data!("arg_parameter_valid.data"))]
     #[test_case(local_test_data!("ashr_fully_unknown_u64_stays_unbounded.data"))]
     #[test_case(local_test_data!("atomic_aligned.data"))]
     #[test_case(local_test_data!("bounded_loop_counter_access.data"))]
@@ -1507,6 +1571,13 @@ RAW = { "-- raw" ~ EOL ~
     #[test_case(local_test_data!("err_any_parameter_ptr_leak.data"))]
     #[test_case(local_test_data!("err_any_parameter_uninitialized.data"))]
     #[test_case(local_test_data!("err_any_parameter_use_after_free.data"))]
+    #[test_case(local_test_data!("err_arg_parameter_alias_double_free.data"))]
+    #[test_case(local_test_data!("err_arg_parameter_alias_use_after_free.data"))]
+    #[test_case(local_test_data!("err_arg_parameter_double_free.data"))]
+    #[test_case(local_test_data!("err_arg_parameter_free_non_releasable.data"))]
+    #[test_case(local_test_data!("err_arg_parameter_leak_on_null.data"))]
+    #[test_case(local_test_data!("err_arg_parameter_use_after_free.data"))]
+    #[test_case(local_test_data!("err_arg_parameter_use_after_free_null_check.data"))]
     #[test_case(local_test_data!("err_atomic_misaligned32.data"))]
     #[test_case(local_test_data!("err_atomic_misaligned64.data"))]
     #[test_case(local_test_data!("err_atomic_misaligned_stack.data"))]

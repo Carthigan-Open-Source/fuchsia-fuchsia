@@ -794,45 +794,58 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
       rintro s₁ s₂ ⟨cap, hsc, hs1, hs2, hcap⟩
       exact ⟨cap, hsc, hs1, hs2, htr cap cap hcap⟩
     | _ => cases (Prod.mk.inj (ok_inj h)).1
-  | .NullOr id1 i1, t2, m0, m1, hinv, ht1, ht2, h => by
+  | .NullOr id1 i1 uon1, t2, m0, m1, hinv, ht1, ht2, h => by
     rw [verifier.Type.eq_alpha.eq_def] at h
     cases t2 with
-    | NullOr id2 i2 =>
+    | NullOr id2 i2 uon2 =>
       dsimp only at h
-      rcases bind_pair_eq_ok h with ⟨b_id, m_id, hid_m, h⟩
-      cases b_id with
-      | false =>
-        simp only [Bool.false_eq_true, ↓reduceIte] at h
-        cases (Prod.mk.inj (ok_inj h)).1
-      | true =>
+      by_cases huon : uon1 = uon2
+      · subst huon
         simp only [↓reduceIte] at h
-        obtain ⟨hinv_id, hext_id, hren_id, _⟩ :=
-          MemoryId_match_alpha_ok_spec hinv ht1.1 ht2.1 hid_m
-        obtain ⟨hinv1, hext1, himp1⟩ :=
-          Type_eq_alpha_ok_spec hinv_id ht1.2.2 ht2.2.2 h
-        refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1,
-          fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf => ?_⟩
-        have hren_eq : renameMemId ρ₁.mem id1 = renameMemId ρ₂.mem id2 :=
-          hren_id ρ₁.mem ρ₂.mem (RhoAgreesOn_mono hext1 hag)
-        obtain ⟨htr_i, hsk_i, hni_i⟩ :=
-          himp1 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf
-        refine ⟨?_, ?_, id⟩
-        · intro v₁ v₂ hr
-          unfold TypeRel2 at hr ⊢
-          rw [hren_eq]
-          by_cases hn : isNullId (renameMemId ρ₂.mem id2)
-          · simp only [hn, ↓reduceIte] at hr ⊢
-            exact ⟨hni_i hr.1, hr.2⟩
-          · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hr ⊢
-            exact htr_i v₁ v₂ hr
-        · intro s₁ s₂ hr
-          unfold StackSlotRel2 at hr ⊢
-          rw [hren_eq]
-          by_cases hn : isNullId (renameMemId ρ₂.mem id2)
-          · simp only [hn, ↓reduceIte] at hr ⊢
-            exact ⟨hni_i hr.1, hr.2⟩
-          · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hr ⊢
-            exact hsk_i s₁ s₂ hr
+        rcases bind_pair_eq_ok h with ⟨b_id, m_id, hid_m, h⟩
+        cases b_id with
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases (Prod.mk.inj (ok_inj h)).1
+        | true =>
+          simp only [↓reduceIte] at h
+          obtain ⟨hinv_id, hext_id, hren_id, _⟩ :=
+            MemoryId_match_alpha_ok_spec hinv ht1.1 ht2.1 hid_m
+          obtain ⟨hinv1, hext1, himp1⟩ :=
+            Type_eq_alpha_ok_spec hinv_id ht1.2.2 ht2.2.2 h
+          refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1,
+            fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf => ?_⟩
+          have hren_eq : renameMemId ρ₁.mem id1 = renameMemId ρ₂.mem id2 :=
+            hren_id ρ₁.mem ρ₂.mem (RhoAgreesOn_mono hext1 hag)
+          obtain ⟨htr_i, hsk_i, hni_i⟩ :=
+            himp1 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf
+          refine ⟨?_, ?_, id⟩
+          · intro v₁ v₂ hr
+            unfold TypeRel2 at hr ⊢
+            rw [hren_eq]
+            by_cases hn : isNullId (renameMemId ρ₂.mem id2)
+            · simp only [hn, ↓reduceIte] at hr ⊢
+              cases uon1 with
+              | false => exact ⟨trivial, hr.2⟩
+              | true =>
+                simp only [↓reduceIte] at hr ⊢
+                exact ⟨hni_i hr.1, hr.2⟩
+            · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hr ⊢
+              exact htr_i v₁ v₂ hr
+          · intro s₁ s₂ hr
+            unfold StackSlotRel2 at hr ⊢
+            rw [hren_eq]
+            by_cases hn : isNullId (renameMemId ρ₂.mem id2)
+            · simp only [hn, ↓reduceIte] at hr ⊢
+              cases uon1 with
+              | false => exact ⟨trivial, hr.2⟩
+              | true =>
+                simp only [↓reduceIte] at hr ⊢
+                exact ⟨hni_i hr.1, hr.2⟩
+            · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hr ⊢
+              exact hsk_i s₁ s₂ hr
+      · simp only [huon, ↓reduceIte] at h
+        cases (Prod.mk.inj (ok_inj h)).1
     | _ => cases (Prod.mk.inj (ok_inj h)).1
   | .Releasable relId1 i1, t2, m0, m1, hinv, ht1, ht2, h => by
     rw [verifier.Type.eq_alpha.eq_def] at h
@@ -926,6 +939,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
   | .ReleasableParameter _ _, _, _, _, _, ht1, _, _ => False.elim ht1
   | .ReleaseParameter _, _, _, _, _, ht1, _, _ => False.elim ht1
   | .AnyParameter, _, _, _, _, ht1, _, _ => False.elim ht1
+  | .ArgParameter _, _, _, _, _, ht1, _, _ => False.elim ht1
 
 private theorem Type_subsumes_alpha_ok_spec
     {env : ExecEnv} {v : Nat} {t1 t2 : verifier.Type} {m0 m1 : verifier.AlphaMap}
@@ -2155,6 +2169,12 @@ private theorem returnTypeMatches_allocBound_le_three {env : ExecEnv}
       · first
         | exact False.elim h
         | rw [typeAllocBound, typeAllocBound, ptrReturnTypeMatches_allocBound_one h.2.2]
+    | arg nullable argIdx =>
+      cases nullable
+      · exact False.elim h
+      · first
+        | exact False.elim h
+        | simp [typeAllocBound]
   | ReleasableParameter _ innerT =>
     unfold ReturnTypeMatches at h
     cases retSpec with
@@ -2165,6 +2185,7 @@ private theorem returnTypeMatches_allocBound_le_three {env : ExecEnv}
       · rw [typeAllocBound, ptrReturnTypeMatches_allocBound_one h.2.2]; omega
       · exact False.elim h
       · exact False.elim h
+    | arg _ _ => exact False.elim h
   | _ => simp [typeAllocBound]
 
 private theorem resolve_return_value_counter_le
@@ -2183,6 +2204,8 @@ private theorem resolve_return_value_counter_le
     rcases p1 with ⟨_, vc1⟩
     rw [bind_pair_ok_eq hnid] at h
     obtain ⟨_, _, hcnt1⟩ := VerificationContext_next_id_ok_spec hnid
+    rcases bind_eq_ok h with ⟨b, hb, _⟩
+    rw [bind_ok_eq hb] at h
     rcases bind_eq_ok h with ⟨p2, hrec, _⟩
     rcases p2 with ⟨r, vc2, n1⟩
     rw [bind_triple_ok_eq hrec] at h
@@ -2273,6 +2296,15 @@ private theorem resolve_return_value_counter_le
       simp only [from_known_64_eq, bind_ok] at h
       rcases Prod.mk.inj (Prod.mk.inj (ok_inj h)).2 with ⟨rfl, _⟩
       simp only [typeAllocBound]; omega
+  | ArgParameter argIdx =>
+    intro ctx next next' vctx vctx' retVal h
+    rw [verifier.ComputationContext.resolve_return_value.eq_def] at h
+    dsimp only at h
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases Prod.mk.inj (Prod.mk.inj (ok_inj h)).2 with ⟨rfl, _⟩
+    simp only [typeAllocBound]; omega
   | _ =>
     intro ctx next next' vctx vctx' retVal h
     rw [verifier.ComputationContext.resolve_return_value.eq_def] at h
@@ -3324,7 +3356,7 @@ theorem visit_any_forward
             have hcctx_vc1 : CallingContextEnvMatches vc1.calling_context env := by
               rw [he1]; exact hcctx.1
             obtain ⟨spec, _, hsig_match⟩ := CoreCallingContext_find_helper_ok_some_spec hcctx_vc1 hfind
-            rcases hsig_match with ⟨_, hforall, _, hret_match, _, _⟩
+            rcases hsig_match with ⟨_, hforall, _, hret_match, _, _, _⟩
             have hctx_vc1 : CompCtxValid env vc1.counter.bv.toNat ctx := by
               rw [he3]; exact hctx
             have hn_valid : CompCtxValid env vc1.counter.bv.toNat n := by
@@ -3358,8 +3390,6 @@ theorem visit_any_forward
               | Err _ => cases (Prod.mk.inj (ok_inj hcall')).1
               | Ok v =>
                 dsimp only at hcall'
-                obtain ⟨_, _, _, _, _, _, _, _, _, _, hnext2_valid, hv_valid⟩ :=
-                  resolve_return_value_ok_valid hret_match hnext1_valid hres_ret
                 have hcnt_ret := resolve_return_value_counter_le sig.return_value hres_ret
                 have hbound3 := returnTypeMatches_allocBound_le_three hret_match
                 rcases bind_eq_ok hcall' with ⟨p_set, hset, _⟩
@@ -3369,10 +3399,26 @@ theorem visit_any_forward
                 | Err _ => cases (Prod.mk.inj (ok_inj hcall')).1
                 | Ok _ =>
                   dsimp only at hcall'
-                  obtain ⟨_, _, _, _, _, _, hnext3_valid⟩ :=
-                    ComputationContext_set_reg_ok_spec hnext2_valid hv_valid hset
-                  obtain ⟨_, _, _, _, _, _, ht_cnt, _, _, _⟩ :=
-                    clobber_scratch_tail_spec hnext3_valid hcall'
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨_, _, hcall'⟩
+                  rcases bind_eq_ok hcall' with ⟨vc3, hpush, hcall'⟩
+                  rcases Prod.mk.inj (ok_inj hcall') with ⟨_, hpair⟩
+                  cases (Prod.mk.inj hpair).2
+                  have ht_cnt := (VerificationContext_push_successor_ok_spec hpush).2.2.1
                   rw [ht_cnt]
                   rw [he3] at hcnt_ret
                   omega
@@ -7158,6 +7204,7 @@ private theorem resolve_return_value_mem_access_eq
   | NullOrParameter t =>
     dsimp only at h
     rcases bind_eq_ok h with ⟨⟨_, vc1⟩, hnid, h⟩
+    rcases bind_eq_ok h with ⟨_, _, h⟩
     rcases bind_eq_ok h with ⟨⟨r, vc2, nx1⟩, hrec, h⟩
     cases r with
     | Err _ => cases (Prod.mk.inj (ok_inj h)).1
@@ -7183,6 +7230,14 @@ private theorem resolve_return_value_mem_access_eq
       cases (Prod.mk.inj hpair).1
       exact ⟨hsub.1.trans (VerificationContext_next_id_mem_access_eq hnid),
         hsub.2.trans (by rw [(VerificationContext_next_id_ok_spec hnid).2.1])⟩
+  | ArgParameter argIdx =>
+    dsimp only at h
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases bind_eq_ok h with ⟨_, _, h⟩
+    rcases Prod.mk.inj (ok_inj h) with ⟨_, hpair⟩
+    cases (Prod.mk.inj hpair).1
+    exact ⟨rfl, rfl⟩
   | _ =>
     all_goals
       (dsimp only at h; rcases bind_eq_ok h with ⟨_, _, h⟩

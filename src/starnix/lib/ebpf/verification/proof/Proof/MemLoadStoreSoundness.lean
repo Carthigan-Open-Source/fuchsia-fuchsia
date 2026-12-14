@@ -278,7 +278,7 @@ private theorem struct_load_field_valid
         let usvd ← U64ScalarValueData.from_known 0#u64
         let i ← lift (UScalar.cast .U64 buffer_size)
         ok (verifier.Type.NullOr mi1
-          (verifier.Type.PtrToMemory prep usvd i .KernelReadOnly), is_32_bit)
+          (verifier.Type.PtrToMemory prep usvd i .KernelReadOnly) false, is_32_bit)
       | .PtrToArray is_32_bit array_id => do
         let mi ← verifier.MemoryId.Insts.CoreCloneClone.clone id
         let mi1 ← verifier.MemoryId.prepended array_id mi
@@ -1275,7 +1275,7 @@ theorem visit_load_backward
                           refine ⟨hzero_ptr32, 0#64, concretizesScalar64Rel2_known 0#u64, ?_, ?_⟩
                           · rw [hcast_sz]; rfl
                           · rw [hcast_sz]; rfl
-                        · simp only [↓reduceIte, nullInnerInactive, and_self]
+                        · simp only [Bool.false_eq_true, ↓reduceIte, and_self]
                       · simp only [StructFieldDesc.ofCore, hft] at hbne1
                         simp only [hbne1, hbne2, Bool.false_or, Bool.true_and, Bool.false_eq_true, ↓reduceIte]
                         rfl

@@ -444,7 +444,14 @@ mod tests {
         assert_eq!(copy.get(9), &Type::from(9));
         assert_eq!(copy.get(63), &Type::from(63));
         let id = new_memory_id();
-        copy.set(5, Type::NullOr { id: id.clone(), inner: Box::new(Type::from(42)) });
+        copy.set(
+            5,
+            Type::NullOr {
+                id: id.clone(),
+                inner: Box::new(Type::from(42)),
+                unregister_on_null: false,
+            },
+        );
         copy.set_null(&id, false);
         assert_eq!(copy.get(5), &Type::from(42));
         s.retain(!(1 << 5));
@@ -792,7 +799,11 @@ mod tests {
     fn test_type_constraint_null_or() {
         let mut context = ComputationContext::default();
         let id = new_memory_id();
-        let null_or = Type::NullOr { id: id.clone(), inner: Box::new(Type::UNKNOWN_SCALAR) };
+        let null_or = Type::NullOr {
+            id: id.clone(),
+            inner: Box::new(Type::UNKNOWN_SCALAR),
+            unregister_on_null: false,
+        };
         let (new_lhs, _) =
             Type::constraint(&mut context, JumpType::Eq, JumpWidth::W64, null_or, Type::from(0))
                 .unwrap();
@@ -948,7 +959,11 @@ mod tests {
             ),
             Err(VerifierErrorKind::UseAfterRelease),
         );
-        let null_or_t1 = Type::NullOr { id: MemoryId::from_raw(100), inner: Box::new(t1.clone()) };
+        let null_or_t1 = Type::NullOr {
+            id: MemoryId::from_raw(100),
+            inner: Box::new(t1.clone()),
+            unregister_on_null: true,
+        };
         assert_eq!(
             null_or_t1.match_parameter_type(
                 &verification_context,
@@ -1035,6 +1050,94 @@ mod tests {
             ),
             Ok((other_ptr, t2)),
         );
+    }
+
+    /// Verifies that `ArgParameter` returns the type of the referenced argument without
+    /// registering a resource, and that only a nullable `ReleasableParameter` return unregisters
+    /// its resource on the null branch.
+    #[test]
+    fn test_resolve_return_value_arg_parameter() {
+        let mut verification_context = make_verification_context();
+
+        let static_id = MemoryId::from_raw(99);
+        let releasable_template = Type::ReleasableParameter {
+            id: static_id.clone(),
+            inner: Box::new(Type::PtrToMemory {
+                id: static_id,
+                offset: 0.into(),
+                buffer_size: 64,
+                origin: PointerOrigin::KernelReadOnly,
+            }),
+        };
+
+        // Acquire a resource and place it in `r1`, the first argument of the next helper call.
+        let mut comp_ctx = ComputationContext::default();
+        let resource = ComputationContext::default()
+            .resolve_return_value(&mut verification_context, &releasable_template, &mut comp_ctx)
+            .unwrap();
+        let Type::Releasable { id: resource_id, .. } = &resource else {
+            panic!("Expected Releasable");
+        };
+        comp_ctx.registers[1] = resource.clone();
+        assert_eq!(comp_ctx.resources.len(), 1);
+
+        // A non-nullable `ArgParameter` return is the argument itself.
+        let arg0 = Type::ArgParameter { arg_index: 0 };
+        let mut next = comp_ctx.clone();
+        assert_eq!(
+            comp_ctx.resolve_return_value(&mut verification_context, &arg0, &mut next),
+            Ok(resource.clone()),
+        );
+        assert!(next.resources == comp_ctx.resources);
+
+        // A nullable `ArgParameter` return keeps the argument's resource registered on the null
+        // branch.
+        let borrowed = comp_ctx
+            .resolve_return_value(
+                &mut verification_context,
+                &Type::NullOrParameter(Box::new(arg0)),
+                &mut next,
+            )
+            .unwrap();
+        let Type::NullOr { inner, unregister_on_null, .. } = &borrowed else {
+            panic!("Expected NullOr");
+        };
+        assert_eq!(**inner, resource);
+        assert!(!*unregister_on_null);
+        assert!(next.resources == comp_ctx.resources);
+        let mut null_branch = next.clone();
+        Type::constraint(&mut null_branch, JumpType::Eq, JumpWidth::W64, borrowed, Type::from(0))
+            .unwrap();
+        assert!(null_branch.resources.contains(resource_id));
+
+        // A nullable `ReleasableParameter` return unregisters the resource that it acquired on the
+        // null branch, and nothing else.
+        let acquired = comp_ctx
+            .resolve_return_value(
+                &mut verification_context,
+                &Type::NullOrParameter(Box::new(releasable_template)),
+                &mut next,
+            )
+            .unwrap();
+        let Type::NullOr { inner, unregister_on_null, .. } = &acquired else {
+            panic!("Expected NullOr");
+        };
+        let Type::Releasable { id: acquired_id, .. } = &**inner else {
+            panic!("Expected Releasable");
+        };
+        assert!(*unregister_on_null);
+        assert!(next.resources.contains(acquired_id));
+        let mut null_branch = next.clone();
+        Type::constraint(
+            &mut null_branch,
+            JumpType::Eq,
+            JumpWidth::W64,
+            acquired.clone(),
+            Type::from(0),
+        )
+        .unwrap();
+        assert!(!null_branch.resources.contains(acquired_id));
+        assert!(null_branch.resources.contains(resource_id));
     }
 
     #[test]
@@ -1930,6 +2033,28 @@ mod tests {
     }
 
     #[test]
+    #[should_panic]
+    fn test_signature_arg_parameter_index_out_of_range_panics() {
+        FunctionSignatureBuilder {
+            args: vec![Type::StructParameter { id: new_memory_id() }],
+            return_value: Type::ArgParameter { arg_index: 1 },
+            invalidate_array_bounds: false,
+        }
+        .build();
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_signature_arg_parameter_not_pointing_to_struct_panics() {
+        FunctionSignatureBuilder {
+            args: vec![Type::ScalarValueParameter],
+            return_value: Type::NullOrParameter(Box::new(Type::ArgParameter { arg_index: 0 })),
+            invalidate_array_bounds: false,
+        }
+        .build();
+    }
+
+    #[test]
     fn test_worklist_lifo_and_slot_reuse() {
         let mut worklist = Worklist::new();
         assert!(worklist.pop().is_none());
@@ -2638,8 +2763,11 @@ mod tests {
         // Mixed stack removes PtrToArray / PtrToEndArray (including wrapped forms) while preserving
         // all unrelated slots (including NullOr / Releasable wrapping non-array types) and
         // compacting `data` to match `mask`.
-        let null_or_struct =
-            Type::NullOr { id: new_memory_id(), inner: Box::new(struct_type.clone()) };
+        let null_or_struct = Type::NullOr {
+            id: new_memory_id(),
+            inner: Box::new(struct_type.clone()),
+            unregister_on_null: false,
+        };
         let releasable_struct =
             Type::Releasable { id: new_memory_id(), inner: Box::new(struct_type.clone()) };
         let mut mixed = Stack::default();
@@ -2652,6 +2780,7 @@ mod tests {
             Type::NullOr {
                 id: new_memory_id(),
                 inner: Box::new(Type::PtrToArray { id: arr_id.clone(), offset: 0.into() }),
+                unregister_on_null: false,
             },
         );
         mixed.set(20, null_or_struct.clone());
@@ -3058,15 +3187,21 @@ mod tests {
         let mut rel_broad = ComputationContext::default();
         rel_broad.registers[6] =
             Type::Releasable { id: r1.clone(), inner: Box::new(make_mem(m1.clone())) };
-        rel_broad.registers[7] =
-            Type::NullOr { id: n1.clone(), inner: Box::new(make_mem(p1.clone())) };
+        rel_broad.registers[7] = Type::NullOr {
+            id: n1.clone(),
+            inner: Box::new(make_mem(p1.clone())),
+            unregister_on_null: false,
+        };
         rel_broad.resources.insert(r1.clone());
 
         let mut rel_narrow = ComputationContext::default();
         rel_narrow.registers[6] =
             Type::Releasable { id: r2.clone(), inner: Box::new(make_mem(m2.clone())) };
-        rel_narrow.registers[7] =
-            Type::NullOr { id: n2.clone(), inner: Box::new(make_mem(p2.clone())) };
+        rel_narrow.registers[7] = Type::NullOr {
+            id: n2.clone(),
+            inner: Box::new(make_mem(p2.clone())),
+            unregister_on_null: false,
+        };
         rel_narrow.resources.insert(r2.clone());
 
         assert!(rel_broad.subsumes_alpha(&rel_narrow));
@@ -3079,6 +3214,29 @@ mod tests {
         let mut rel_empty_res = rel_narrow.clone();
         rel_empty_res.resources = IdSet::default();
         assert!(!rel_broad.subsumes_alpha(&rel_empty_res));
+
+        // `NullOr` values that differ only in `unregister_on_null` must not subsume each other:
+        // taking the null branch releases the inner resource for one and not for the other.
+        let make_null_or_rel = |vc: &mut VerificationContext, unregister_on_null: bool| {
+            let rel_id = vc.next_id();
+            let mut ctx = ComputationContext::default();
+            ctx.registers[6] = Type::NullOr {
+                id: vc.next_id(),
+                inner: Box::new(Type::Releasable {
+                    id: rel_id.clone(),
+                    inner: Box::new(make_mem(vc.next_id())),
+                }),
+                unregister_on_null,
+            };
+            ctx.resources.insert(rel_id);
+            ctx
+        };
+        let acquired = make_null_or_rel(&mut vc, true);
+        let borrowed = make_null_or_rel(&mut vc, false);
+        assert!(acquired.subsumes_alpha(&make_null_or_rel(&mut vc, true)));
+        assert!(borrowed.subsumes_alpha(&make_null_or_rel(&mut vc, false)));
+        assert!(!acquired.subsumes_alpha(&borrowed));
+        assert!(!borrowed.subsumes_alpha(&acquired));
 
         // 7. Parent-chained Verification IDs in PtrToArray / PtrToEndArray and array_bounds
         //    (including fast-reject when `broad.array_bounds.len() > narrow.array_bounds.len()`).

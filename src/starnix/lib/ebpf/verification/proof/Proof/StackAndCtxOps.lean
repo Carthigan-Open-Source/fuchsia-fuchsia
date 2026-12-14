@@ -1570,14 +1570,14 @@ theorem Stack_retain_spec {env : ExecEnv} {vCounter : Nat}
 def pureIsArrayPtr : verifier.Type → Bool
   | .PtrToArray _ _ => true
   | .PtrToEndArray _ => true
-  | .NullOr _ inner => pureIsArrayPtr inner
+  | .NullOr _ inner _ => pureIsArrayPtr inner
   | .Releasable _ inner => pureIsArrayPtr inner
   | _ => false
 
 theorem Type_is_array_ptr_spec (t : verifier.Type) :
     verifier.Type.is_array_ptr t = ok (pureIsArrayPtr t) := by
   induction t with
-  | NullOr _ inner ih =>
+  | NullOr _ inner _ ih =>
     rw [verifier.Type.is_array_ptr.eq_def]
     simpa [pureIsArrayPtr] using ih
   | Releasable _ inner ih =>
@@ -1607,7 +1607,7 @@ theorem TypeRel2_congr_array_of_not_arrayPtr {env : ExecEnv}
     simp [pureIsArrayPtr] at hnot
   | Releasable relId inner =>
     cases inner <;> exact hrel
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner _ ih =>
     simp only [pureIsArrayPtr] at hnot
     unfold TypeRel2 at hrel ⊢
     by_cases hn : isNullId (renameMemId ρ.mem nullId)
@@ -1628,7 +1628,7 @@ theorem StackSlotRel2_congr_array_of_not_arrayPtr {env : ExecEnv}
     StackSlotRel2 env ρ resActive isNullId ep₂ arr₂ t slot₁ slot₂ := by
   induction t with
   | ScalarValue _ => exact hrel
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner _ ih =>
     simp only [pureIsArrayPtr] at hnot
     unfold StackSlotRel2 at hrel ⊢
     by_cases hn : isNullId (renameMemId ρ.mem nullId)
@@ -2565,7 +2565,7 @@ private theorem TypeRel2_ptr_nonscalar_eq {env : ExecEnv} {vCounter : Nat}
     (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂)
     (hnonnull : match t with
       | .ScalarValue _ => False
-      | .NullOr nullId _ => isNullId (renameMemId ρ.mem nullId) = false
+      | .NullOr nullId _ _ => isNullId (renameMemId ρ.mem nullId) = false
       | _ => True) :
     v₁ = v₂ ∧ v₁.isScalar = false := by
   induction t with
@@ -2581,7 +2581,7 @@ private theorem TypeRel2_ptr_nonscalar_eq {env : ExecEnv} {vCounter : Nat}
     | PtrToMemory _ _ _ _ => rcases hrel with ⟨_, _, _, _, rfl, rfl⟩; exact ⟨rfl, rfl⟩
     | PtrToStruct _ _ _ => rcases hrel with ⟨_, _, _, _, _, rfl, rfl⟩; exact ⟨rfl, rfl⟩
     | _ => exact False.elim hrel
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner _ ih =>
     rcases ht with ⟨_, hshape, hinnerV⟩
     simp only [TypeRel2, hnonnull, Bool.false_eq_true, ↓reduceIte] at hrel
     cases inner <;> try exact False.elim hshape
@@ -2859,7 +2859,7 @@ theorem Stack_load_rel2 {env : ExecEnv} {vCounter : Nat}
             · simp only [TypeRel2, hd_ne, ↓reduceIte]; exact ⟨v1, v2, rfl, rfl, hconc⟩
           · simp only [hd0, decide_false, Bool.false_eq_true, ↓reduceIte] at hok
             cases ok_inj hok
-        case NullOr nullId inner =>
+        case NullOr nullId inner uon =>
           simp only [↓reduceIte] at hok
           cases ok_inj hok
           rcases htOut_valid with ⟨_, hshape, _⟩
@@ -2901,7 +2901,7 @@ private def stackStoreOldScalar : verifier.Type → Result U64ScalarValueData
   | .PtrToStruct _ _ _ => U64ScalarValueData.UNINITIALIZED
   | .PtrToArray _ _ => U64ScalarValueData.UNINITIALIZED
   | .PtrToEndArray _ => U64ScalarValueData.UNINITIALIZED
-  | .NullOr _ _ => U64ScalarValueData.UNINITIALIZED
+  | .NullOr _ _ _ => U64ScalarValueData.UNINITIALIZED
   | .Releasable _ _ => U64ScalarValueData.UNINITIALIZED
   | .ScalarValueParameter => U64ScalarValueData.UNINITIALIZED
   | .ConstPtrToMapParameter _ _ => U64ScalarValueData.UNINITIALIZED
@@ -2914,6 +2914,7 @@ private def stackStoreOldScalar : verifier.Type → Result U64ScalarValueData
   | .ReleasableParameter _ _ => U64ScalarValueData.UNINITIALIZED
   | .ReleaseParameter _ => U64ScalarValueData.UNINITIALIZED
   | .AnyParameter => U64ScalarValueData.UNINITIALIZED
+  | .ArgParameter _ => U64ScalarValueData.UNINITIALIZED
 
 private theorem stackStoreOldScalar_eq (t : verifier.Type) :
     stackStoreOldScalar t = ok (match t with | .ScalarValue d => d | _ => uninitScalar64) := by
@@ -3128,7 +3129,7 @@ theorem Stack_store_rel2 {env : ExecEnv} {vCounter : Nat}
         refine ⟨s₁, ~~~0#64, s₂, ~~~0#64, rfl, rfl, hconc, ?_, ?_⟩
         · rw [he1, he2]; exact ⟨hconc.1, hconc.1, rfl⟩
         · rw [he1, he2]; exact ⟨hconc.2.1, hconc.2.1, rfl⟩
-    | NullOr nullId inner =>
+    | NullOr nullId inner uon =>
       rcases hv with ⟨_, hshape, hinnerV⟩
       unfold TypeRel2 at hsrc_rel
       by_cases hn : isNullId (renameMemId ρ.mem nullId)

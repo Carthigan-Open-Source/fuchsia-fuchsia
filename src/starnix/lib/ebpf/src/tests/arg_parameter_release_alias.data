@@ -1,0 +1,23 @@
+# Verify the pointer returned by a helper with ArgParameter can be released in place of the
+# original resource on the non-null branch, while the original is released on the null branch.
+-- asm
+call 203
+jeq %r0, 0, +14
+mov %r6, %r0
+mov %r1, %r6
+call 204
+mov %r7, %r0
+jeq %r7, 0, +7
+mov %r9, 42
+stxw [%r7+16], %r9
+ldxw %r8, [%r7+16]
+mov %r1, %r7
+call 104
+mov %r0, %r8
+exit
+mov %r1, %r6
+call 104
+mov %r0, 0
+exit
+-- result
+42

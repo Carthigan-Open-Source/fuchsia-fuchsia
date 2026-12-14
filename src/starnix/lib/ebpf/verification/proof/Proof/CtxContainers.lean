@@ -2960,7 +2960,7 @@ theorem Type_clone_spec (t : verifier.Type) :
   induction t with
   | ScalarValue _ | ConstPtrToMap _ _ | PtrToStack _
   | MapKeyParameter _ | MapValueParameter _ | MemoryParameter _ _ _
-  | ContextParameter _ | ScalarValueParameter | AnyParameter =>
+  | ContextParameter _ | ScalarValueParameter | AnyParameter | ArgParameter _ =>
     rw [verifier.Type.Insts.CoreCloneClone.clone.eq_def]
   | PtrToMemory mid offset buffer_size origin =>
     rw [verifier.Type.Insts.CoreCloneClone.clone.eq_def]
@@ -2974,7 +2974,7 @@ theorem Type_clone_spec (t : verifier.Type) :
   | PtrToEndArray mid =>
     rw [verifier.Type.Insts.CoreCloneClone.clone.eq_def]
     simp [MemoryId_clone_spec]
-  | NullOr mid inner ih =>
+  | NullOr mid inner uon ih =>
     rw [verifier.Type.Insts.CoreCloneClone.clone.eq_def]
     simp [MemoryId_clone_spec, ih]
   | Releasable mid inner ih =>
@@ -3082,18 +3082,22 @@ theorem Type_eq_spec (a b : verifier.Type) :
     cases b <;> try exact ⟨false, rfl, by simp⟩
     rename_i id2
     exact ⟨decide (id1 = id2), MemoryId_eq_spec id1 id2, by simp⟩
-  | NullOr id1 i1 ih =>
+  | NullOr id1 i1 uon1 ih =>
     rw [verifier.Type.Insts.CoreCmpPartialEqType.eq.eq_def]
     cases b <;> try exact ⟨false, rfl, by simp⟩
-    rename_i id2 i2
+    rename_i id2 i2 uon2
     dsimp only
-    rw [bind_ok_eq (MemoryId_eq_spec id1 id2)]
-    by_cases hid : id1 = id2
-    · subst hid
-      simp only [decide_true, ↓reduceIte]
-      obtain ⟨ri, hri, hiffi⟩ := ih i2
-      exact ⟨ri, hri, by simp [hiffi]⟩
-    · exact ⟨false, by simp [hid], by simp [hid]⟩
+    by_cases huon : uon1 = uon2
+    · subst huon
+      simp only [↓reduceIte]
+      rw [bind_ok_eq (MemoryId_eq_spec id1 id2)]
+      by_cases hid : id1 = id2
+      · subst hid
+        simp only [decide_true, ↓reduceIte]
+        obtain ⟨ri, hri, hiffi⟩ := ih i2
+        exact ⟨ri, hri, by simp [hiffi]⟩
+      · exact ⟨false, by simp [hid], by simp [hid]⟩
+    · exact ⟨false, by simp [huon], by simp [huon]⟩
   | Releasable id1 i1 ih =>
     rw [verifier.Type.Insts.CoreCmpPartialEqType.eq.eq_def]
     cases b <;> try exact ⟨false, rfl, by simp⟩
@@ -3186,6 +3190,11 @@ theorem Type_eq_spec (a b : verifier.Type) :
     rw [verifier.Type.Insts.CoreCmpPartialEqType.eq.eq_def]
     cases b <;> try exact ⟨false, rfl, by simp⟩
     exact ⟨true, rfl, by simp⟩
+  | ArgParameter i1 =>
+    rw [verifier.Type.Insts.CoreCmpPartialEqType.eq.eq_def]
+    cases b <;> try exact ⟨false, rfl, by simp⟩
+    rename_i i2
+    exact ⟨decide (i1 = i2), rfl, by simp⟩
 
 theorem Type_ne_spec (a b : verifier.Type) :
     ∃ r : Bool,
@@ -3314,7 +3323,7 @@ theorem Type_is_initialized_toBits_eq
     | PtrToMemory _ _ _ _ => rcases hrel with ⟨_, _, _, _, rfl, rfl⟩; rfl
     | PtrToStruct _ _ _ => rcases hrel with ⟨_, _, _, _, _, rfl, rfl⟩; rfl
     | _ => exact False.elim hrel
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner _ ih =>
     rcases ht with ⟨_, hshape, hinnerV⟩
     unfold TypeRel2 at hrel
     by_cases hn : isNullId (renameMemId ρ.mem nullId)
@@ -3388,17 +3397,17 @@ theorem Type_is_non_zero_sound
   | PtrToStack _ | PtrToMemory _ _ _ _ | PtrToStruct _ _ _ | Releasable _ _ =>
     obtain ⟨heq, _, h1⟩ := TypeRel2_ptr_nonscalar_and_nonzero hlayout ht hrel trivial
     exact ⟨h1, heq ▸ h1⟩
-  | ConstPtrToMap _ _ | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _
+  | ConstPtrToMap _ _ | PtrToArray _ _ | PtrToEndArray _ | NullOr _ _ _
   | ScalarValueParameter | ConstPtrToMapParameter _ _ | MapKeyParameter _
   | MapValueParameter _ | MemoryParameter _ _ _ | NullOrParameter _
   | StructParameter _ | ContextParameter _ | ReleasableParameter _ _
-  | ReleaseParameter _ | AnyParameter =>
+  | ReleaseParameter _ | AnyParameter | ArgParameter _ =>
     rw [verifier.Type.is_non_zero.eq_def] at hnz
     simp at hnz
 
 def typeReleasableId? : verifier.Type → Option MemoryId
   | .Releasable mid _ => some mid
-  | .NullOr _ inner => typeReleasableId? inner
+  | .NullOr _ inner _ => typeReleasableId? inner
   | _ => none
 
 theorem Type_check_not_released_spec
@@ -3420,7 +3429,7 @@ theorem Type_check_not_released_spec
       exact ⟨.Ok (), rfl, fun u => by cases u; simp [typeReleasableId?, hm]⟩
     · simp only [hm, decide_false, Bool.false_eq_true, ↓reduceIte]
       exact ⟨.Err .UseAfterRelease, rfl, fun u => by simp [typeReleasableId?, hm]⟩
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner _ ih =>
     rw [verifier.Type.check_not_released.eq_def]
     simpa [typeReleasableId?] using ih
   | _ =>
@@ -3485,7 +3494,7 @@ theorem Type_check_not_released_checkAlive_none
         (hlive _).mpr ⟨relId, hmem, hact, rfl⟩
       simp [checkAlive, RuntimeVal.resourceId?, hin]
     | _ => exact False.elim hrel
-  | NullOr nullId inner ih =>
+  | NullOr nullId inner _ ih =>
     rcases ht with ⟨_, hshape, hinnerV⟩
     rw [verifier.Type.check_not_released.eq_def] at hchk
     unfold TypeRel2 at hrel
@@ -3601,17 +3610,17 @@ theorem Type_with_offset_spec (t : verifier.Type) (offset : U64ScalarValueData) 
 
 def pureTypeSetNull (t : verifier.Type) (null_id : MemoryId) (is_null : Bool) : verifier.Type :=
   match t with
-  | .NullOr mid inner =>
+  | .NullOr mid inner uon =>
       if mid = null_id then
         if is_null then .ScalarValue (knownScalar64 0#u64) else inner
       else
-        .NullOr mid inner
+        .NullOr mid inner uon
   | _ => t
 
 theorem Type_set_null_spec (t : verifier.Type) (null_id : MemoryId) (is_null : Bool) :
     verifier.Type.set_null t null_id is_null = ok (pureTypeSetNull t null_id is_null) := by
   cases t with
-  | NullOr mid inner =>
+  | NullOr mid inner uon =>
     unfold verifier.Type.set_null pureTypeSetNull
     dsimp only
     rw [bind_ok_eq (MemoryId_eq_spec mid null_id)]
@@ -3629,7 +3638,7 @@ theorem Type_set_null_valid {env : ExecEnv} {vCounter : Nat}
     (ht : TypeValid env vCounter t) :
     TypeValid env vCounter (pureTypeSetNull t null_id is_null) := by
   cases t <;> try exact ht
-  rename_i mid inner
+  rename_i mid inner uon
   unfold pureTypeSetNull
   by_cases heq : mid = null_id
   · simp only [heq, ↓reduceIte]
@@ -3650,7 +3659,7 @@ theorem Type_set_null_rel2
     (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂) :
     TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (pureTypeSetNull t null_id is_null) v₁ v₂ := by
   cases t <;> try exact hrel
-  rename_i mid inner
+  rename_i mid inner uon
   unfold pureTypeSetNull
   by_cases heq : mid = null_id
   · subst heq
@@ -3678,7 +3687,7 @@ theorem Type_set_null_stack_rel2
     (hrel : StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen t s₁ s₂) :
     StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen (pureTypeSetNull t null_id is_null) s₁ s₂ := by
   cases t <;> try exact hrel
-  rename_i mid inner
+  rename_i mid inner uon
   unfold pureTypeSetNull
   by_cases heq : mid = null_id
   · subst heq

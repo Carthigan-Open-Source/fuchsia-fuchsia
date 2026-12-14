@@ -3265,7 +3265,11 @@ private theorem ReturnTypeMatches_inv {env : ExecEnv}
       retTy = .NullOrParameter (.ReleasableParameter relId innerT) ∧
       retSpec = .pointer true (some relId) innerS ∧
       memoryIdNoVerif relId = true ∧
-      PtrReturnTypeMatches env innerT innerS) := by
+      PtrReturnTypeMatches env innerT innerS) ∨
+    (∃ argIdx : Std.U8,
+      retTy = .ArgParameter argIdx ∧ retSpec = .arg false argIdx.val) ∨
+    (∃ argIdx : Std.U8,
+      retTy = .NullOrParameter (.ArgParameter argIdx) ∧ retSpec = .arg true argIdx.val) := by
   cases retSpec with
   | scalar b =>
     cases b <;> cases retTy <;> try exact False.elim h
@@ -3279,6 +3283,18 @@ private theorem ReturnTypeMatches_inv {env : ExecEnv}
       exact Or.inl ⟨congrArg _ (eq_unknownWrittenScalar64 h1 h2 h3 h4 h5), rfl⟩
     · rename_i subT
       cases subT <;> exact False.elim h
+  | arg nullable argIdx' =>
+    cases nullable <;> cases retTy <;> try exact False.elim h
+    · rename_i subT
+      cases subT <;> exact False.elim h
+    · rename_i argIdx
+      cases h
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨argIdx, rfl, rfl⟩))))))
+    · rename_i subT
+      cases subT <;> try exact False.elim h
+      rename_i argIdx
+      cases h
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨argIdx, rfl, rfl⟩))))))
   | pointer nullable relSchema? innerS =>
     cases nullable <;> cases relSchema?
     · -- false, none
@@ -3306,7 +3322,7 @@ private theorem ReturnTypeMatches_inv {env : ExecEnv}
       cases subT <;> try exact False.elim h
       rename_i relId innerT
       rcases h with ⟨rfl, hnoV, hpm⟩
-      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨relId, innerT, innerS, rfl, rfl, hnoV, hpm⟩))))
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨relId, innerT, innerS, rfl, rfl, hnoV, hpm⟩)))))
 
 private theorem resolve_ptr_return_ok_valid
     {env : ExecEnv} {ctx next next' : verifier.ComputationContext}
@@ -3411,11 +3427,64 @@ private theorem resolve_ptr_return_ok_valid
       exact ⟨hvc1_eq, hvc1_cnt, rfl,
         ⟨hidB, ptrOffsetValid_knownZero⟩, trivial, Or.inl ⟨_, _, _, _, rfl⟩⟩
 
+private theorem resolve_arg_return_ok_spec
+    {ctx next next' : verifier.ComputationContext}
+    {vctx vctx' : verifier.VerificationContext}
+    {argIdx : Std.U8} {retVal : verifier.Type}
+    (hres : verifier.ComputationContext.resolve_return_value ctx vctx (.ArgParameter argIdx) next =
+      ok (.Ok retVal, vctx', next')) :
+    ∃ hlt5 : argIdx.val < 5,
+      vctx' = vctx ∧
+      next' = next ∧
+      retVal = ctx.registers.val[argIdx.val + 1]'(by rw [array10_len]; omega) := by
+  rw [verifier.ComputationContext.resolve_return_value.eq_def] at hres
+  dsimp only at hres
+  rcases bind_eq_ok hres with ⟨_, hm, hres⟩
+  have hlt_u : argIdx < api.ARGUMENT_COUNT := by
+    unfold massert at hm
+    split_ifs at hm with h
+    · exact h
+    · simp at hm
+  have hlt5 : argIdx.val < 5 := by
+    have hlt_val : argIdx.val < api.ARGUMENT_COUNT.val := hlt_u
+    rw [api_ARGUMENT_COUNT_eq] at hlt_val
+    have h5 : (5#u8).val = 5 := rfl
+    omega
+  rcases bind_eq_ok hres with ⟨i2, hi2, hres⟩
+  have hi2_val : i2.val = argIdx.val + 1 := by
+    have hmax8 : UScalar.max UScalarTy.U8 = 255 :=
+      UScalar.max_UScalarTy_U8_eq.trans U8.max_eq
+    have h1_val : (1#u8).val = 1 := rfl
+    have hadd := uscalar_add_eq_ok argIdx 1#u8 (by omega)
+    rw [hadd] at hi2
+    have heq := ok_inj hi2
+    rw [← heq]
+    change (argIdx.bv + 1#8).toNat = argIdx.val + 1
+    rw [BitVec.toNat_add]
+    have h1_bv : (1#8).toNat = 1 := rfl
+    have ha_bv : argIdx.bv.toNat = argIdx.val := rfl
+    omega
+  obtain ⟨r_reg, hreg, hreg_post⟩ := ComputationContext_reg_spec ctx i2
+  have hn11 : ¬ (i2.val ≥ 11) := by omega
+  have hlt10 : i2.val < 10 := by omega
+  simp only [hn11, ↓reduceIte, hlt10, ↓reduceDIte] at hreg_post
+  rw [hreg_post] at hreg
+  rw [bind_ok_eq hreg] at hres
+  rcases Prod.mk.inj (ok_inj hres) with ⟨hr, hpair⟩
+  rcases Prod.mk.inj hpair with ⟨rfl, rfl⟩
+  have hret_eq := (core.result.Result.Ok.inj hr).symm
+  refine ⟨hlt5, rfl, rfl, ?_⟩
+  rw [hret_eq]
+  congr 1
+
 theorem resolve_return_value_ok_valid
     {env : ExecEnv} {ctx next next' : verifier.ComputationContext}
     {vctx vctx' : verifier.VerificationContext}
     {retTy retVal : verifier.Type} {retSpec : HelperReturnSpec}
     (hret : ReturnTypeMatches env retTy retSpec)
+    (hctx : CompCtxValid env vctx.counter.bv.toNat ctx)
+    (harg_shape : ∀ nullable idx, retSpec = .arg nullable idx →
+      ∃ h5 : idx < 5, NullOrInnerValid (ctx.registers.val[idx + 1]'(by rw [array10_len]; omega)))
     (hnext : CompCtxValid env vctx.counter.bv.toNat next)
     (hres : verifier.ComputationContext.resolve_return_value ctx vctx retTy next =
       ok (.Ok retVal, vctx', next')) :
@@ -3435,7 +3504,8 @@ theorem resolve_return_value_ok_valid
     ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨innerS, rfl, hpm⟩ |
     ⟨relId, innerT, innerS, rfl, rfl, hnoV, hpm⟩ |
     ⟨innerT, innerS, rfl, rfl, hpm⟩ |
-    ⟨relId, innerT, innerS, rfl, rfl, hnoV, hpm⟩
+    ⟨relId, innerT, innerS, rfl, rfl, hnoV, hpm⟩ |
+    ⟨argIdx, rfl, rfl⟩ | ⟨argIdx, rfl, rfl⟩
   · -- ScalarValue unknownWrittenScalar64
     rw [verifier.ComputationContext.resolve_return_value.eq_def] at hres
     simp only [Type_clone_spec, bind_ok] at hres
@@ -3499,6 +3569,12 @@ theorem resolve_return_value_ok_valid
     dsimp only at hres
     rcases bind_eq_ok hres with ⟨⟨nullId, vc1⟩, hnid, hres⟩
     obtain ⟨hnull_eq, hvc1_eq, hvc1_cnt⟩ := VerificationContext_next_id_ok_spec hnid
+    rcases bind_eq_ok hres with ⟨b, hb, hres⟩
+    have hb_false : b = false := by
+      cases innerT with
+      | ReleasableParameter _ _ => cases innerS <;> exact False.elim hpm
+      | _ => exact (ok_inj hb).symm
+    subst hb_false
     rcases bind_eq_ok hres with ⟨⟨r_in, vc2, next1⟩, hres_in, hres⟩
     cases r_in with
     | Err _ => cases (Prod.mk.inj (ok_inj hres)).1
@@ -3519,6 +3595,8 @@ theorem resolve_return_value_ok_valid
     dsimp only at hres
     rcases bind_eq_ok hres with ⟨⟨nullId, vc1⟩, hnid0, hres⟩
     obtain ⟨hnull_eq, hvc1_eq, hvc1_cnt⟩ := VerificationContext_next_id_ok_spec hnid0
+    rcases bind_eq_ok hres with ⟨b, hb, hres⟩
+    cases ok_inj hb
     rcases bind_eq_ok hres with ⟨⟨r_rel, vc3, next2⟩, hres_rel, hres⟩
     cases r_rel with
     | Err _ => cases (Prod.mk.inj (ok_inj hres)).1
@@ -3559,7 +3637,7 @@ theorem resolve_return_value_ok_valid
         have hnullB3 : memIdBounded vc3'.counter.bv.toNat nullId = true := by
           rw [hnull_eq]; simp only [memIdBounded, decide_eq_true_eq]; omega
         have hretV : TypeValid env vc3'.counter.bv.toNat
-            (.NullOr nullId (.Releasable (memoryIdPrepend mi relId) t_ptr)) := by
+            (.NullOr nullId (.Releasable (memoryIdPrepend mi relId) t_ptr) true) := by
           rcases hshape with ⟨_, _, _, _, rfl⟩ | ⟨_, _, _, rfl⟩
           · exact ⟨hnullB3, trivial, hrelB3, htV⟩
           · exact ⟨hnullB3, trivial, hrelB3, htV⟩
@@ -3567,6 +3645,34 @@ theorem resolve_return_value_ok_valid
           by rw [hvc3_eq, hvc2_eq, hvc1_eq], by rw [hvc3_eq, hvc2_eq, hvc1_eq],
           by rw [hvc3_eq, hvc2_eq, hvc1_eq], by omega, rfl, rfl, rfl, rfl,
           CompCtxValid_mono (by omega) hnext_is, hretV⟩
+  · -- arg false argIdx
+    obtain ⟨hlt5, rfl, rfl, rfl⟩ := resolve_arg_return_ok_spec hres
+    exact ⟨rfl, rfl, rfl, rfl, rfl, Nat.le_refl _, rfl, rfl, rfl, rfl, hnext,
+      hctx.1 _ (List.getElem_mem (by rw [array10_len]; omega))⟩
+  · -- arg true argIdx
+    rw [verifier.ComputationContext.resolve_return_value.eq_def] at hres
+    dsimp only at hres
+    rcases bind_eq_ok hres with ⟨⟨nullId, vc1⟩, hnid, hres⟩
+    obtain ⟨hnull_eq, hvc1_eq, hvc1_cnt⟩ := VerificationContext_next_id_ok_spec hnid
+    rcases bind_eq_ok hres with ⟨b, hb, hres⟩
+    cases ok_inj hb
+    rcases bind_eq_ok hres with ⟨⟨r_in, vc2, next1⟩, hres_in, hres⟩
+    cases r_in with
+    | Err _ => cases (Prod.mk.inj (ok_inj hres)).1
+    | Ok t_arg =>
+      rcases Prod.mk.inj (ok_inj hres) with ⟨hr, hpair⟩
+      rcases Prod.mk.inj hpair with ⟨rfl, rfl⟩
+      cases core.result.Result.Ok.inj hr
+      obtain ⟨hlt5, rfl, rfl, rfl⟩ := resolve_arg_return_ok_spec hres_in
+      obtain ⟨_, hshape⟩ := harg_shape true argIdx.val rfl
+      have hnullB : memIdBounded vc2.counter.bv.toNat nullId = true := by
+        rw [hnull_eq]; simp only [memIdBounded, decide_eq_true_eq]; omega
+      have hreg_len : argIdx.val + 1 < ctx.registers.val.length := by rw [array10_len]; omega
+      have htV := TypeValid_mono (by omega : vctx.counter.bv.toNat ≤ vc2.counter.bv.toNat)
+        (hctx.1 _ (List.getElem_mem hreg_len))
+      refine ⟨by rw [hvc1_eq], by rw [hvc1_eq], by rw [hvc1_eq], by rw [hvc1_eq],
+        by rw [hvc1_eq], by omega, rfl, rfl, rfl, rfl,
+        CompCtxValid_mono (by omega) hnext, ⟨hnullB, hshape, htV⟩⟩
 
 /-! ### 4b. Relational 2-Safety of `resolve_return_value` against `Spec.evalHelperReturn` -/
 
@@ -3617,7 +3723,7 @@ private theorem evalHelperReturn_pointer_eq
             some (match target with
               | .inl (bid, orig, sz) => .memPtr bid orig resId? sz 0#64
               | .inr sid             => .structPtr sid resId? 0#64, wrld') := by
-  cases inner <;> rfl
+  cases inner <;> cases relSchema? <;> rfl
 
 private theorem freshMemId_root_ne_renamed
     {v rt allocIdx : Nat} {ρ : Std.U64 → Std.U64} {parent? : Option MemoryId} {m : MemoryId}
@@ -3875,6 +3981,8 @@ theorem resolve_return_value_sound
     (hret : ReturnTypeMatches env retTy retSpec)
     (hret_idx : HelperReturnIndexValid numArgs retSpec)
     (hargs_live : ∀ j < numArgs, DataDepsHasReg dPre (j + 1) = true)
+    (harg_not_arr : ∀ nullable idx, retSpec = .arg nullable idx →
+      ∃ h5 : idx < 5, pureIsArrayPtr (ctx.registers.val[idx + 1]'(by rw [array10_len]; omega)) = false)
     (hctx : CompCtxValid env vctx1.counter.bv.toNat ctx)
     (hnext1 : CompCtxValid env vctx1.counter.bv.toNat next1)
     (hrel : StateRel2Deps env ctx dPre ρ resActive isNullId st₁ st₂)
@@ -3922,7 +4030,8 @@ theorem resolve_return_value_sound
     ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨innerS, rfl, hpm⟩ |
     ⟨relId, innerT, innerS, rfl, rfl, hnoV, hpm⟩ |
     ⟨innerT, innerS, rfl, rfl, hpm⟩ |
-    ⟨relId, innerT, innerS, rfl, rfl, hnoV, hpm⟩
+    ⟨relId, innerT, innerS, rfl, rfl, hnoV, hpm⟩ |
+    ⟨argIdx, rfl, rfl⟩ | ⟨argIdx, rfl, rfl⟩
   · -- Case 1: `.ScalarValue unknownWrittenScalar64`, `.scalar true`
     rw [verifier.ComputationContext.resolve_return_value.eq_def] at hres
     simp only [Type_clone_spec, bind_ok] at hres
@@ -4131,6 +4240,12 @@ theorem resolve_return_value_sound
     dsimp only at hres
     rcases bind_eq_ok hres with ⟨⟨nullId, vc1⟩, hnid, hres⟩
     obtain ⟨hnull_eq, hvc1_eq, hvc1_cnt⟩ := VerificationContext_next_id_ok_spec hnid
+    rcases bind_eq_ok hres with ⟨b, hb, hres⟩
+    have hb_false : b = false := by
+      cases innerT with
+      | ReleasableParameter _ _ => cases innerS <;> exact False.elim hpm
+      | _ => exact (ok_inj hb).symm
+    subst hb_false
     rcases bind_eq_ok hres with ⟨⟨r_in, vc2, next_out⟩, hres_in, hres⟩
     cases r_in with
     | Err _ => cases (Prod.mk.inj (ok_inj hres)).1
@@ -4224,7 +4339,7 @@ theorem resolve_return_value_sound
           · dsimp only [isNull, N] at hisNull hev2
             simp only [evalHelperReturn_pointer_eq, Option.isSome, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
             rw [hev2]; simp [hisNull, wrldF, N]
-          · simp [TypeRel2, hren_null, isNullId', hisNull, nullInnerInactive]
+          · simp [TypeRel2, hren_null, isNullId', hisNull]
       · cases hisNull : isNull
         · refine ⟨.structPtr sid none 0#64, .structPtr sid none 0#64,
             wrldF, wrldF, { mem := ρ_out, buf := ρBuf_out }, resActive, isNullId',
@@ -4250,7 +4365,7 @@ theorem resolve_return_value_sound
           · dsimp only [isNull, N] at hisNull hev2
             simp only [evalHelperReturn_pointer_eq, Option.isSome, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
             rw [hev2]; simp [hisNull, wrldF, N]
-          · simp [TypeRel2, hren_null, isNullId', hisNull, nullInnerInactive]
+          · simp [TypeRel2, hren_null, isNullId', hisNull]
   · -- Case 6: `.pointer true (some relId) innerS`
     have hidx_map : ∀ idx, innerS = .mapValue idx → DataDepsHasReg dPre (idx + 1) = true := by
       intro idx heq; subst heq; exact hargs_live idx hret_idx
@@ -4260,6 +4375,8 @@ theorem resolve_return_value_sound
     dsimp only at hres
     rcases bind_eq_ok hres with ⟨⟨nullId, vc1⟩, hnid0, hres⟩
     obtain ⟨hnull_eq, hvc1_eq, hvc1_cnt⟩ := VerificationContext_next_id_ok_spec hnid0
+    rcases bind_eq_ok hres with ⟨b, hb, hres⟩
+    cases ok_inj hb
     rcases bind_eq_ok hres with ⟨⟨r_rel, vc3, next_out⟩, hres_rel, hres⟩
     cases r_rel with
     | Err _ => cases (Prod.mk.inj (ok_inj hres)).1
@@ -4468,6 +4585,279 @@ theorem resolve_return_value_sound
               rw [Nat.add_assoc, show 1 + 1 = 2 from rfl, hev2]
               simp [hisNull, wrldF, N]
             · simp [TypeRel2, hren_null, isNullId', hisNull, nullInnerInactive, hren_rel, resActive']
+  · -- Case 7: `.ArgParameter argIdx`, `.arg false argIdx.val`
+    obtain ⟨hlt5, rfl, rfl, rfl⟩ := resolve_arg_return_ok_spec hres
+    obtain ⟨_, hnot_arr⟩ := harg_not_arr false argIdx.val rfl
+    have hreg_len : argIdx.val + 1 < ctx.registers.val.length := by rw [array10_len]; omega
+    have hreg_rel := hrel.2.2.2.2.2.2.2.2.2.2.1 (argIdx.val + 1) (by omega) hreg_len
+      (hargs_live argIdx.val hret_idx)
+    have hreg_rel' := TypeRel2_congr_array_of_not_arrayPtr
+      (ep₂ := wrldBounds₁.arrayEpoch) (arr₂ := wrldBounds₁.arrayLen) hnot_arr hreg_rel
+    refine ⟨st₁.regs (argIdx.val + 1), st₂.regs (argIdx.val + 1), wrldBounds₁, wrldBounds₁,
+      ρ, resActive, isNullId, ?_, ?_, rfl, rfl, rfl, rfl, by omega, hρ,
+      (fun _ _ => rfl), (fun _ _ => rfl), (fun _ _ => rfl), (fun _ _ => rfl),
+      hwb_null, hwb_nodup, hwb_live, hreg_rel'⟩
+    · simp [evalHelperReturn]
+    · simp [evalHelperReturn]
+  · -- Case 8: `.NullOrParameter (.ArgParameter argIdx)`, `.arg true argIdx.val`
+    rw [verifier.ComputationContext.resolve_return_value.eq_def] at hres
+    dsimp only at hres
+    rcases bind_eq_ok hres with ⟨⟨nullId, vc1⟩, hnid, hres⟩
+    obtain ⟨hnull_eq, hvc1_eq, hvc1_cnt⟩ := VerificationContext_next_id_ok_spec hnid
+    rcases bind_eq_ok hres with ⟨b, hb, hres⟩
+    cases ok_inj hb
+    rcases bind_eq_ok hres with ⟨⟨r_in, vc2, next_out⟩, hres_in, hres⟩
+    cases r_in with
+    | Err _ => cases (Prod.mk.inj (ok_inj hres)).1
+    | Ok t_arg =>
+      rcases Prod.mk.inj (ok_inj hres) with ⟨hr, hpair⟩
+      rcases Prod.mk.inj hpair with ⟨rfl, rfl⟩
+      cases core.result.Result.Ok.inj hr
+      obtain ⟨hlt5, rfl, rfl, rfl⟩ := resolve_arg_return_ok_spec hres_in
+      obtain ⟨_, hnot_arr⟩ := harg_not_arr true argIdx.val rfl
+      set N := wrldBounds₁.nextAllocId
+      let nullRt : MemoryId := freshRuntimeId N
+      obtain ⟨hρ1, hag1, hnull_map⟩ := RhoValid_extend hρ
+        (oldId := vctx1.counter) (newId := ⟨BitVec.ofNat 64 N⟩) (rt' := N + 1)
+        rfl (by change N ≤ (BitVec.ofNat 64 N).toNat; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)])
+        (by change (BitVec.ofNat 64 N).toNat < N + 1; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)
+        (by change (BitVec.ofNat 64 N).toNat < 2 ^ 63; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)
+      set ρ_out : Std.U64 → Std.U64 := fun x => if x = vctx1.counter then ⟨BitVec.ofNat 64 N⟩ else ρ.mem x
+      have hρ_out : RhoValid vc2.counter.bv.toNat (N + 1) ρ_out := by
+        rw [hvc1_cnt]; exact hρ1
+      have hag_out : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ.mem x = ρ_out x :=
+        fun x hx => (hag1 x hx).symm
+      have hren_null : renameMemId ρ_out nullId = nullRt := by
+        rw [hnull_eq]; simp [renameMemId, renameNamespaceId, ρ_out, nullRt, freshRuntimeId]
+      have hnull_ne_old : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
+          nullRt ≠ renameMemId ρ.mem m :=
+        fun m hm => freshMemId_root_ne_renamed hρ (Nat.le_refl _) (by omega) hm
+      let isNull := env.helperNullOracle wrldBounds₁.stepCount helperIdx
+      let isNullId' : MemoryId → Bool := fun m => if m = nullRt then isNull else isNullId m
+      have hnull_agree : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
+          isNullId (renameMemId ρ.mem m) = isNullId' (renameMemId ρ_out m) := by
+        intro m hm
+        rw [← renameMemId_congr hag_out hm]
+        have hne : renameMemId ρ.mem m ≠ nullRt := (hnull_ne_old m hm).symm
+        simp [isNullId', hne]
+      have hnull_nonverif : ∀ m : MemoryId, m.namespace ≠ .Verification →
+          isNullId' m = wrldBounds₁.structFieldNull m := by
+        intro m hns
+        have hne : m ≠ nullRt := fun heq => hns (heq ▸ rfl)
+        simp [isNullId', hne, hwb_null m hns]
+      let wrldF := { wrldBounds₁ with nextAllocId := N + 1 }
+      have hliveF : ∀ m : MemoryId,
+          m ∈ wrldF.liveResources ↔
+            ∃ r ∈ next_out.resources.entries.val,
+              resActive (renameMemId ρ_out r) = true ∧ renameMemId ρ_out r = m := by
+        intro m; dsimp only [wrldF]; rw [hwb_live m]
+        constructor
+        · rintro ⟨r, hr_in, hact, rfl⟩
+          have hrB := hnext1.2.2.2.2 r hr_in
+          rw [renameMemId_congr hag_out hrB] at hact ⊢
+          exact ⟨r, hr_in, hact, rfl⟩
+        · rintro ⟨r, hr_in, hact, rfl⟩
+          have hrB := hnext1.2.2.2.2 r hr_in
+          rw [← renameMemId_congr hag_out hrB] at hact ⊢
+          exact ⟨r, hr_in, hact, rfl⟩
+      cases hisNull : isNull
+      · have hreg_len : argIdx.val + 1 < ctx.registers.val.length := by rw [array10_len]; omega
+        have hreg_valid := hctx.1 _ (List.getElem_mem hreg_len)
+        have hreg_rel := hrel.2.2.2.2.2.2.2.2.2.2.1 (argIdx.val + 1) (by omega) hreg_len
+          (hargs_live argIdx.val hret_idx)
+        have hreg_rel1 := TypeRel2_congr
+          (ρ₂ := { mem := ρ_out, buf := ρ.buf }) (res₂ := resActive) (null₂ := isNullId')
+          (ep₂ := st₁.world.arrayEpoch) (arr₂ := st₁.world.arrayLen)
+          hreg_valid hag_out (fun _ _ => rfl)
+          (fun m hm => by rw [renameMemId_congr hag_out hm])
+          hnull_agree
+          (fun m hm => by rw [renameMemId_congr hag_out hm])
+          (fun m hm h => by rwa [← renameMemId_congr hag_out hm])
+          hreg_rel
+        have hreg_rel2 := TypeRel2_congr_array_of_not_arrayPtr
+          (ep₂ := wrldBounds₁.arrayEpoch) (arr₂ := wrldBounds₁.arrayLen) hnot_arr hreg_rel1
+        refine ⟨st₁.regs (argIdx.val + 1), st₂.regs (argIdx.val + 1), wrldF, wrldF,
+          { mem := ρ_out, buf := ρ.buf }, resActive, isNullId',
+          ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_out,
+          (fun _ _ => rfl), (fun m hm => by rw [renameMemId_congr hag_out hm]),
+          hnull_agree, hnull_nonverif, hwb_nodup, hliveF, ?_⟩
+        · dsimp only [isNull] at hisNull
+          simp [evalHelperReturn, hisNull, wrldF, N]
+        · dsimp only [isNull] at hisNull
+          simp [evalHelperReturn, hisNull, wrldF, N]
+        · simp only [TypeRel2, hren_null]
+          have hfalse : isNullId' nullRt = false := by simp [isNullId', hisNull]
+          simp only [hfalse, Bool.false_eq_true, ↓reduceIte]
+          exact hreg_rel2
+      · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF,
+          { mem := ρ_out, buf := ρ.buf }, resActive, isNullId',
+          ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_out,
+          (fun _ _ => rfl), (fun m hm => by rw [renameMemId_congr hag_out hm]),
+          hnull_agree, hnull_nonverif, hwb_nodup, hliveF, ?_⟩
+        · dsimp only [isNull] at hisNull
+          simp [evalHelperReturn, hisNull, wrldF, N]
+        · dsimp only [isNull] at hisNull
+          simp [evalHelperReturn, hisNull, wrldF, N]
+        · simp [TypeRel2, hren_null, isNullId', hisNull]
+
+/-! ### 4c. Argument Shape Helper for `ArgParameter` Returns -/
+
+private theorem call_external_loop_structArg_shape
+    {ctx next nextOut : verifier.ComputationContext}
+    {vctx : verifier.VerificationContext}
+    {sigArgs : alloc.vec.Vec verifier.Type}
+    (hle5 : sigArgs.val.length ≤ 5)
+    (hloop : verifier.ComputationContext.Insts.Ebpf_coreVisitorBpfVisitorVerificationContext.call_external_loop
+      ctx.pc ctx.registers ctx.stack ctx.array_bounds ctx.resources
+      ctx.path_depth ctx.jmp_seq
+      vctx.calling_context vctx.log_enabled vctx.pending_log
+      vctx.pending_successors vctx.code vctx.counter
+      vctx.iteration vctx.terminating_contexts
+      vctx.memory_access_instructions sigArgs next none 0#usize = ok (nextOut, none))
+    {k : Nat} (hk : k < sigArgs.val.length) {schemaId : MemoryId}
+    (hsp : sigArgs.val[k]'hk = .StructParameter schemaId) :
+    let regTy := ctx.registers.val[k + 1]'(by rw [array10_len]; omega)
+    (∃ relId inner, regTy = .Releasable relId inner) ∨
+    (∃ id off sz orig, regTy = .PtrToMemory id off sz orig) ∨
+    (∃ id off sd, regTy = .PtrToStruct id off sd) := by
+  suffices ∀ n (cur : verifier.ComputationContext) (arg_idx : Std.Usize),
+      sigArgs.val.length - arg_idx.val = n →
+      arg_idx.val ≤ k →
+      verifier.ComputationContext.Insts.Ebpf_coreVisitorBpfVisitorVerificationContext.call_external_loop
+        ctx.pc ctx.registers ctx.stack ctx.array_bounds ctx.resources
+        ctx.path_depth ctx.jmp_seq
+        vctx.calling_context vctx.log_enabled vctx.pending_log
+        vctx.pending_successors vctx.code vctx.counter
+        vctx.iteration vctx.terminating_contexts
+        vctx.memory_access_instructions sigArgs cur none arg_idx = ok (nextOut, none) →
+      let regTy := ctx.registers.val[k + 1]'(by rw [array10_len]; omega)
+      (∃ relId inner, regTy = .Releasable relId inner) ∨
+      (∃ id off sz orig, regTy = .PtrToMemory id off sz orig) ∨
+      (∃ id off sd, regTy = .PtrToStruct id off sd) by
+    exact this sigArgs.val.length next 0#usize (by simp) (Nat.zero_le _) hloop
+  intro n
+  induction n with
+  | zero => intro _ _ hrem hle _; omega
+  | succ m ih =>
+    intro cur arg_idx hrem hle hl
+    have hlt_l : arg_idx.val < sigArgs.val.length := by omega
+    have hlt : arg_idx < alloc.vec.Vec.len sigArgs := hlt_l
+    unfold verifier.ComputationContext.Insts.Ebpf_coreVisitorBpfVisitorVerificationContext.call_external_loop at hl
+    rw [loop_unfold_step] at hl
+    unfold verifier.ComputationContext.Insts.Ebpf_coreVisitorBpfVisitorVerificationContext.call_external_loop.body at hl
+    rcases bind_eq_ok hl with ⟨cf, hbody, hl⟩
+    simp only [hlt, ↓reduceIte, core.option.Option.is_none, Option.isNone] at hbody
+    obtain ⟨i4, hi4, hi4_val⟩ := usize_add_eq_ok arg_idx 1#usize
+      (by rw [usize_one_val]; have := sigArgs.property; omega)
+    rw [usize_one_val] at hi4_val
+    rw [bind_ok_eq (vec_index_usize_eq_ok sigArgs arg_idx hlt_l)] at hbody
+    rcases bind_eq_ok hbody with ⟨⟨r1, next1⟩, hm_call, _⟩
+    rw [bind_pair_ok_eq hm_call] at hbody
+    cases r1 with
+    | Err _ =>
+      cases ok_inj hbody
+      dsimp only at hl
+      rw [loop_unfold_step] at hl
+      dsimp only at hl
+      by_cases hlt2 : arg_idx < alloc.vec.Vec.len sigArgs <;>
+        simp [hlt2, core.option.Option.is_none] at hl
+    | Ok u0 =>
+      cases u0
+      dsimp only at hbody
+      rw [bind_ok_eq hi4] at hbody
+      cases ok_inj hbody
+      dsimp only at hl
+      by_cases heq : arg_idx.val = k
+      · unfold verifier.ComputationContext.match_call_arg at hm_call
+        rw [bind_ok_eq hi4] at hm_call
+        simp only [lift_eq_ok, bind_ok] at hm_call
+        rcases bind_eq_ok hm_call with ⟨r_reg, hreg, hm⟩
+        cases r_reg with
+        | Err _ => cases (Prod.mk.inj (ok_inj hm)).1
+        | Ok arg_val =>
+          dsimp only at hm
+          have hreg_idx_val : (UScalar.cast .U8 i4).val = k + 1 := by
+            change (BitVec.setWidth 8 i4.bv).toNat = k + 1
+            rw [BitVec.toNat_setWidth, UScalar.bv_toNat, hi4_val, heq]
+            exact Nat.mod_eq_of_lt (by omega)
+          obtain ⟨r_reg', hreg', hreg_post⟩ := ComputationContext_reg_spec ctx (UScalar.cast .U8 i4)
+          rw [hreg'] at hreg
+          have hr_eq : r_reg' = .Ok arg_val := ok_inj hreg
+          have hn11 : ¬ ((UScalar.cast .U8 i4).val ≥ 11) := by omega
+          have hlt10 : (UScalar.cast .U8 i4).val < 10 := by omega
+          simp only [hn11, ↓reduceIte, hlt10, ↓reduceDIte] at hreg_post
+          have harg_eq : arg_val = ctx.registers.val[k + 1]'(by rw [array10_len]; omega) := by
+            have h1 := core.result.Result.Ok.inj (hr_eq.symm.trans hreg_post)
+            simpa [hreg_idx_val] using h1
+          have hparam_eq : sigArgs.val[arg_idx.val]'hlt_l = .StructParameter schemaId := by
+            simpa [heq] using hsp
+          rw [hparam_eq, harg_eq] at hm
+          rw [verifier.Type.match_parameter_type.eq_def] at hm
+          cases hty : ctx.registers.val[k + 1]'(by rw [array10_len]; omega) <;>
+            rw [hty] at hm
+          case Releasable relId inner => exact Or.inl ⟨relId, inner, rfl⟩
+          case PtrToMemory id off sz orig => exact Or.inr (Or.inl ⟨id, off, sz, orig, rfl⟩)
+          case PtrToStruct id off sd => exact Or.inr (Or.inr ⟨id, off, sd, rfl⟩)
+          all_goals cases (Prod.mk.inj (ok_inj hm)).1
+      · exact ih next1 i4 (by omega) (by omega) hl
+
+private theorem call_external_loop_arg_props
+    {env : ExecEnv} {vCounter : Nat}
+    {ctx next nextOut : verifier.ComputationContext}
+    {vctx : verifier.VerificationContext}
+    {sigArgs : alloc.vec.Vec verifier.Type} {specArgs : List HelperParamSpec}
+    {retSpec : HelperReturnSpec}
+    (hctx : CompCtxValid env vCounter ctx)
+    (hle5 : sigArgs.val.length ≤ 5)
+    (hforall : List.Forall₂ (ParamTypeMatches env) sigArgs.val specArgs)
+    (hret_idx : HelperReturnIndexValid specArgs.length retSpec)
+    (harg_struct : ∀ nullable idx, retSpec = .arg nullable idx →
+      match specArgs[idx]? with | some (.structArg _) => True | _ => False)
+    (hloop : verifier.ComputationContext.Insts.Ebpf_coreVisitorBpfVisitorVerificationContext.call_external_loop
+      ctx.pc ctx.registers ctx.stack ctx.array_bounds ctx.resources
+      ctx.path_depth ctx.jmp_seq
+      vctx.calling_context vctx.log_enabled vctx.pending_log
+      vctx.pending_successors vctx.code vctx.counter
+      vctx.iteration vctx.terminating_contexts
+      vctx.memory_access_instructions sigArgs next none 0#usize = ok (nextOut, none)) :
+    (∀ nullable idx, retSpec = .arg nullable idx →
+      ∃ h5 : idx < 5, NullOrInnerValid (ctx.registers.val[idx + 1]'(by rw [array10_len]; omega))) ∧
+    (∀ nullable idx, retSpec = .arg nullable idx →
+      ∃ h5 : idx < 5, pureIsArrayPtr (ctx.registers.val[idx + 1]'(by rw [array10_len]; omega)) = false) := by
+  have hboth : ∀ nullable idx, retSpec = .arg nullable idx →
+      ∃ h5 : idx < 5,
+        NullOrInnerValid (ctx.registers.val[idx + 1]'(by rw [array10_len]; omega)) ∧
+        pureIsArrayPtr (ctx.registers.val[idx + 1]'(by rw [array10_len]; omega)) = false := by
+    intro nullable idx hret_eq
+    subst hret_eq
+    have hidx_lt : idx < specArgs.length := hret_idx
+    have hlen_eq : sigArgs.val.length = specArgs.length := hforall.length_eq
+    have hidx_sig : idx < sigArgs.val.length := hlen_eq ▸ hidx_lt
+    have h5 : idx < 5 := by omega
+    have hst := harg_struct nullable idx rfl
+    rw [List.getElem?_eq_getElem hidx_lt] at hst
+    have hpm : ParamTypeMatches env (sigArgs.val[idx]'hidx_sig) (specArgs[idx]'hidx_lt) :=
+      (List.forall₂_iff_get.mp hforall).2 idx hidx_sig hidx_lt
+    obtain ⟨schemaId, hsp_sig⟩ :
+        ∃ schemaId, sigArgs.val[idx]'hidx_sig = .StructParameter schemaId := by
+      generalize ht_eq : sigArgs.val[idx]'hidx_sig = t_sig at hpm
+      generalize hs_eq : specArgs[idx]'hidx_lt = s_arg at hst hpm
+      cases s_arg <;> try exact False.elim hst
+      cases hpm
+      exact ⟨_, rfl⟩
+    have hshape := call_external_loop_structArg_shape hle5 hloop hidx_sig hsp_sig
+    have hreg_len : idx + 1 < ctx.registers.val.length := by rw [array10_len]; omega
+    have hregV := hctx.1 _ (List.getElem_mem hreg_len)
+    refine ⟨h5, ?_⟩
+    rcases hshape with ⟨relId, innerArg, hty⟩ | ⟨_, _, _, _, hty⟩ | ⟨_, _, _, hty⟩
+    · rw [hty] at hregV ⊢
+      cases innerArg <;> try exact False.elim hregV
+      · exact ⟨trivial, rfl⟩
+      · exact ⟨trivial, rfl⟩
+    · rw [hty]; exact ⟨trivial, rfl⟩
+    · rw [hty]; exact ⟨trivial, rfl⟩
+  exact ⟨fun n i h => let ⟨h5, hn, _⟩ := hboth n i h; ⟨h5, hn⟩,
+         fun n i h => let ⟨h5, _, ha⟩ := hboth n i h; ⟨h5, ha⟩⟩
 
 /-! ## 5. Forward & Backward Soundness of `BpfVisitor.call_external` -/
 
@@ -4508,7 +4898,7 @@ theorem visit_callExternal_forward
         have hcctx_vc1 : CallingContextEnvMatches vc1.calling_context env := by
           rw [he1]; exact hcctx.1
         obtain ⟨spec, _, hsig_match⟩ := CoreCallingContext_find_helper_ok_some_spec hcctx_vc1 hfind
-        rcases hsig_match with ⟨_, hforall, _, hret_match, _, _⟩
+        rcases hsig_match with ⟨hle5, hforall, _, hret_match, hret_idx, _, harg_struct⟩
         have hctx_vc1 : CompCtxValid env vc1.counter.bv.toNat ctx := by
           rw [he3]; exact hctx
         have hn_valid : CompCtxValid env vc1.counter.bv.toNat n := by
@@ -4522,6 +4912,8 @@ theorem visit_callExternal_forward
         | none =>
           obtain ⟨_, _, _, hnext_valid⟩ :=
             call_external_loop_ok_valid (vctx := vc1) hctx_vc1 hforall hn_valid hloop
+          obtain ⟨harg_shape, _⟩ :=
+            call_external_loop_arg_props hctx_vc1 hle5 hforall hret_idx harg_struct hloop
           rw [bind_ok_eq (Type_clone_spec sig.return_value)] at hcall'
           rcases bind_eq_ok hcall' with ⟨next1, hinv_bm, hcall'⟩
           have hnext1_valid : CompCtxValid env vc1.counter.bv.toNat next1 := by
@@ -4545,7 +4937,7 @@ theorem visit_callExternal_forward
             dsimp only at hcall'
             obtain ⟨hvc2_1, hvc2_2, hvc2_4, hvc2_5, hvc2_6, hvc2_cnt,
               _, _, _, _, hnext2_valid, hv_valid⟩ :=
-              resolve_return_value_ok_valid hret_match hnext1_valid hres_ret
+              resolve_return_value_ok_valid hret_match hctx_vc1 harg_shape hnext1_valid hres_ret
             rcases bind_eq_ok hcall' with ⟨p_set, hset, _⟩
             rcases p_set with ⟨r2, next3⟩
             rw [bind_pair_ok_eq hset] at hcall'
@@ -4627,7 +5019,7 @@ theorem visit_callExternal_backward
           rw [he1]; exact hcctx
         obtain ⟨spec, henv_hlp, hsig_match⟩ :=
           CoreCallingContext_find_helper_ok_some_spec hcctx_vc1.1 hfind
-        rcases hsig_match with ⟨hle5, hforall, hidx_params, hret_match, hret_idx, hinv_eq⟩
+        rcases hsig_match with ⟨hle5, hforall, hidx_params, hret_match, hret_idx, hinv_eq, harg_struct⟩
         have hctx_vc1 : CompCtxValid env vc1.counter.bv.toNat ctx := by
           rw [he3]; exact hctx
         have hn_valid : CompCtxValid env vc1.counter.bv.toNat n := by
@@ -4673,6 +5065,8 @@ theorem visit_callExternal_backward
               cases ok_inj hinv_bm
               exact ⟨rfl, rfl, hnext_valid, fun _ _ => rfl, fun _ _ => rfl, rfl⟩
           rcases hnext1_info with ⟨hpc_n1, hres_n1, hnext1_valid, hregs_n1, hstk_n1, hbm_n1_cond⟩
+          obtain ⟨harg_shape, harg_not_arr⟩ :=
+            call_external_loop_arg_props hctx_vc1 hle5 hforall hret_idx harg_struct hloop
           rcases bind_eq_ok hcall' with ⟨p_ret, hres_ret, _⟩
           rcases p_ret with ⟨r1, p_ret2⟩
           rcases p_ret2 with ⟨vc2, next2⟩
@@ -4683,7 +5077,7 @@ theorem visit_callExternal_backward
             dsimp only at hcall'
             obtain ⟨_, _, _, _, hvc2_6, hvc2_cnt,
               hpc_n2, hregs_n2, hstk_n2, hbm_n2, hnext2_valid, hv_valid⟩ :=
-              resolve_return_value_ok_valid hret_match hnext1_valid hres_ret
+              resolve_return_value_ok_valid hret_match hctx_vc1 harg_shape hnext1_valid hres_ret
             rcases bind_eq_ok hcall' with ⟨p_set, hset, _⟩
             rcases p_set with ⟨r2, next3⟩
             rw [bind_pair_ok_eq hset] at hcall'
@@ -4782,7 +5176,7 @@ theorem visit_callExternal_backward
                 hev_ret1, hev_ret2, hwf_eq, hwf_ep_eq, hwf_arr_eq, hwf_sfn_eq, hwf_alloc_le,
                 hρ', hag', hagBuf', hres_ag', hnull_ag', hnull_nv', hwf_nodup, hwf_live, hr0_rel⟩ :=
                 resolve_return_value_sound (s₁ := s₁) (s₂ := s₂)
-                  (helperIdx := idx32.val) hret_match hret_idx hargs_live_sp
+                  (helperIdx := idx32.val) hret_match hret_idx hargs_live_sp harg_not_arr
                   hctx_vc1 hnext1_valid hrel
                   (by rw [hwb_alloc]; exact hρ_vc1)
                   (by rw [hwb_alloc]; omega)
