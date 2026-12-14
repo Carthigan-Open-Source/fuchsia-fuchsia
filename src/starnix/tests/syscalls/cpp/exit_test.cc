@@ -5,10 +5,12 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <format>
 #include <thread>
 
 #include <gtest/gtest.h>
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
@@ -40,10 +42,27 @@ TEST(ExitTest, SysExitMultipleThread) {
       std::thread t([] { syscall(SYS_exit, 24); });
       t.join();
     }
-    std::thread t([] {
-      usleep(100'000);
+    const pid_t pid = getpid();
+    std::thread t([pid] {
+      // TODO(https://fxbug.dev/365540067): Wait for `/proc/<pid>/task/<pid>/stat` to disappear
+      // because Starnix removes the exited leader from procfs instead of reporting it as `'Z'`.
+      const std::string leader_stat_path = std::format("/proc/{}/task/{}/stat", pid, pid);
+      bool leader_exited = false;
+      for (int i = 0; i < 10000; ++i) {
+        if (!files::IsFile(leader_stat_path)) {
+          leader_exited = true;
+          break;
+        }
+        usleep(1000);
+      }
+      if (!leader_exited) {
+        ADD_FAILURE() << "Timed out waiting for leader thread " << pid << " to exit";
+        fflush(nullptr);
+        syscall(SYS_exit, 1);
+      }
       syscall(SYS_exit, 42);
     });
+    t.detach();
     syscall(SYS_exit, 24);
   });
 }
@@ -58,6 +77,7 @@ TEST(ExitTest, SysExitGroupMultipleThread) {
       t.join();
     }
     std::thread t([] { syscall(SYS_exit_group, 42); });
+    t.detach();
     syscall(SYS_exit, 24);
   });
 }

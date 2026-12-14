@@ -13,7 +13,9 @@
 #include <unistd.h>
 
 #include <format>
+#include <optional>
 #include <thread>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
@@ -32,7 +34,6 @@
 namespace {
 const size_t kMemSizeBytes = 1 * 1024 * 1024;  // 1MB
 
-int DoPidFdOpen(pid_t pid) { return static_cast<int>(syscall(SYS_pidfd_open, pid, 0u)); }
 int DoProcessMRelease(int pidfd, int flags = 0) {
   return static_cast<int>(syscall(SYS_process_mrelease, pidfd, flags));
 }
@@ -68,27 +69,31 @@ TEST_F(ProcessMemoryReleaseTest, InvalidPidfd) {
 
 TEST_F(ProcessMemoryReleaseTest, InvalidFlags) {
   test_helper::ForkHelper fork_helper;
+  fork_helper.KillChildrenOnDestroy();
   pid_t child_pid = fork_helper.RunInForkedProcess([]() {
     // Wait to be killed by the parent.
     pause();
   });
-  int child_pidfd = DoPidFdOpen(child_pid);
-  ASSERT_THAT(child_pidfd, SyscallSucceeds());
+  ASSERT_GT(child_pid, 0);
+  fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
+  ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
   ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
-  EXPECT_THAT(DoProcessMRelease(child_pidfd, -1), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(DoProcessMRelease(child_pidfd.get(), -1), SyscallFailsWithErrno(EINVAL));
   ASSERT_FALSE(fork_helper.WaitForChildren());
 }
 
 TEST_F(ProcessMemoryReleaseTest, NoPendingSIGKILL) {
   test_helper::ForkHelper fork_helper;
+  fork_helper.KillChildrenOnDestroy();
   pid_t child_pid = fork_helper.RunInForkedProcess([]() {
     // Wait to be killed by the parent.
     pause();
   });
-  int child_pidfd = DoPidFdOpen(child_pid);
-  ASSERT_THAT(child_pidfd, SyscallSucceeds());
+  ASSERT_GT(child_pid, 0);
+  fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
+  ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
   // Child process is still active when reaping.
-  EXPECT_THAT(DoProcessMRelease(child_pidfd), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(DoProcessMRelease(child_pidfd.get()), SyscallFailsWithErrno(EINVAL));
   ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
   ASSERT_FALSE(fork_helper.WaitForChildren());
 }
@@ -108,8 +113,8 @@ TEST_F(ProcessMemoryReleaseTest, SuccessfulReleaseImmediateSIGKILL) {
     test_helper::Rendezvous child_ready = test_helper::MakeRendezvous();
     pid_t child_pid =
         fork_helper.RunInForkedProcess([ready = std::move(child_ready.poker)]() mutable {
-          auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
-              nullptr, kMemSizeBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+          auto mapping =
+              ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(kMemSizeBytes));
           memset(mapping.mapping(), 0xab, kMemSizeBytes);
           ready.poke();
           pause();
@@ -117,7 +122,7 @@ TEST_F(ProcessMemoryReleaseTest, SuccessfulReleaseImmediateSIGKILL) {
     child_ready.holder.hold();
     ASSERT_TRUE(test_helper::WaitUntilBlocked(child_pid, /* ignore_tracer = */ true));
 
-    fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+    fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
     ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
 
     ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
@@ -139,7 +144,7 @@ TEST_F(ProcessMemoryReleaseTest, SuccessfulReleaseImmediateSIGKILL) {
 TEST_F(ProcessMemoryReleaseTest, ZombieProcessFailsWithEsrch) {
   test_helper::ForkHelper fork_helper;
   pid_t child_pid = fork_helper.RunInForkedProcess([]() { _exit(0); });
-  fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+  fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
   ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
 
   // Wait for the child to become a zombie without reaping it.
@@ -167,7 +172,7 @@ TEST_F(ProcessMemoryReleaseTest, ExitedLeaderWithSiblingThreadSucceeds) {
     syscall(SYS_exit, 0);
   });
 
-  fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+  fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
   ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
 
   int status = 0;
@@ -225,10 +230,10 @@ TEST_F(ProcessMemoryReleaseTest, VmsplicePreservesPipePayload) {
   ASSERT_GT(page_size, 0u);
 
   test_helper::ForkHelper fork_helper;
+  fork_helper.KillChildrenOnDestroy();
   pid_t child_pid = fork_helper.RunInForkedProcess([&data_pipe, page_size]() {
     data_pipe.ReadSide().reset();
-    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
-        nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(page_size));
     memset(mapping.mapping(), kPayload, page_size);
     iovec iov = {
         .iov_base = mapping.mapping(),
@@ -247,7 +252,7 @@ TEST_F(ProcessMemoryReleaseTest, VmsplicePreservesPipePayload) {
   ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
   ASSERT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, nullptr, PTRACE_O_TRACEEXIT), SyscallSucceeds());
 
-  fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+  fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
   ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
 
   // Hold the child in PTRACE_EVENT_EXIT so process_mrelease(2) deterministically reaps the
@@ -304,7 +309,7 @@ TEST_F(ProcessMemoryReleaseTest, VmspliceUnalignedCrossPagePreservesPipePayload)
   ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
   ASSERT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, nullptr, PTRACE_O_TRACEEXIT), SyscallSucceeds());
 
-  fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+  fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
   ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
 
   ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, 0), SyscallSucceeds());
@@ -330,6 +335,7 @@ TEST_F(ProcessMemoryReleaseTest, VmspliceUnalignedCrossPagePreservesPipePayload)
 
 TEST_F(ProcessMemoryReleaseTest, ReleaseDuringPtraceEventExit) {
   test_helper::ForkHelper fork_helper;
+  fork_helper.KillChildrenOnDestroy();
   pid_t child_pid = fork_helper.RunInForkedProcess([]() {
     test_helper::Rendezvous thread_ready = test_helper::MakeRendezvous();
     test_helper::Rendezvous hold_sibling = test_helper::MakeRendezvous();
@@ -351,7 +357,7 @@ TEST_F(ProcessMemoryReleaseTest, ReleaseDuringPtraceEventExit) {
   ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
 
   ASSERT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, nullptr, PTRACE_O_TRACEEXIT), SyscallSucceeds());
-  fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+  fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
   ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
 
   ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, 0), SyscallSucceeds());
@@ -371,71 +377,52 @@ TEST_F(ProcessMemoryReleaseTest, SuccessfulRelease) {
       << "sysconf(_SC_PAGE_SIZE) failed or returned invalid size";
   size_t num_pages = kMemSizeBytes / page_size;
 
-  // Create a pipe to share memory pointer
-  int pipe_fds[2];
-  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
-  int read_fd = pipe_fds[0];
-  int write_fd = pipe_fds[1];
+  test_helper::ScopedPipe pipe;
+  test_helper::ForkHelper fork_helper;
+  fork_helper.KillChildrenOnDestroy();
+  pid_t child_pid = fork_helper.RunInForkedProcess([&pipe, page_size, num_pages]() {
+    pipe.ReadSide().reset();
+    auto mem = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMapAnon(kMemSizeBytes));
 
-  // Using fork() instead of test_helper::ForkHelper to check details on the wait.
-  pid_t child_pid = fork();
-
-  if (child_pid == 0) {
-    // Child process
-    close(read_fd);
-    // Allocate memory
-    auto mem = test_helper::ScopedMMap::MMap(nullptr, kMemSizeBytes, PROT_READ | PROT_WRITE,
-                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem.is_error()) {
-      perror("child: mmap failed");
-      close(write_fd);  // Ensure pipe is closed before exiting.
-      _exit(EXIT_FAILURE);
-    }
-
-    // Touch memory to ensure pages are faulted in
-    volatile char* p = static_cast<volatile char*>(mem->mapping());
+    // Touch memory to ensure pages are faulted in.
+    volatile char* p = mem.as<volatile char>();
     for (size_t i = 0; i < num_pages; ++i) {
       p[i * page_size] = static_cast<char>(1 + (i % 255));
     }
-    ASSERT_THAT(dprintf(write_fd, "%p", (void*)p), SyscallSucceeds());
-    close(write_fd);
+    void* ptr = mem.mapping();
+    ASSERT_THAT(write(pipe.WriteSide().get(), &ptr, sizeof(ptr)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(ptr))));
+    pipe.WriteSide().reset();
 
-    // Wait the parent catches the WSTOPSIG and sends back SIGCONT
+    // Wait until the parent catches the WSTOPSIG and sends back SIGCONT.
     raise(SIGSTOP);
 
-    _exit(EXIT_SUCCESS);  // Should ideally not be reached if killed.
-  }
+    _exit(EXIT_SUCCESS);
+  });
+  ASSERT_THAT(child_pid, SyscallSucceeds());
 
-  // Parent process
-  close(write_fd);
+  pipe.WriteSide().reset();
 
   // Attach to the child with ptrace and wait for PTRACE_O_TRACEEXIT events.
-  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, PTRACE_O_TRACEEXIT), SyscallSucceeds())
-      << "ptrace PTRACE_SEIZE failed: " << strerror(errno);
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, PTRACE_O_TRACEEXIT), SyscallSucceeds());
 
   // Open a pidfd for the child process.
-  fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+  fbl::unique_fd child_pidfd(test_helper::PidFdOpen(child_pid, 0));
   ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
 
   int status;
-  // Sync with child when the child has completed the memory allocation
-  ASSERT_EQ(child_pid, waitpid(child_pid, &status, 0));
+  // Sync with child when the child has completed the memory allocation.
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
   ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
       << "status = " << status << " WIFSTOPPED = " << WIFSTOPPED(status)
       << " WSTOPSIG = " << WSTOPSIG(status);
-  ASSERT_EQ(0, ptrace(PTRACE_CONT, child_pid, 0, 0));
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
 
-  // Read the memory pointer
-  char pipe_buffer[64];
+  // Read the memory pointer.
   void* restored_ptr = nullptr;
-  ssize_t bytes_read = read(read_fd, pipe_buffer, sizeof(pipe_buffer));
-  close(read_fd);
-  ASSERT_GT(bytes_read, 0);
-  std::stringstream ss_read;
-  ss_read << std::hex;      // Set stream to interpret input as hexadecimal
-  ss_read << pipe_buffer;   // Put the string buffer into the stringstream
-  ss_read >> restored_ptr;  // Read the pointer directly
-  std::cout << "parent ptr: " << restored_ptr << "\n";
+  ASSERT_THAT(read(pipe.ReadSide().get(), &restored_ptr, sizeof(restored_ptr)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(restored_ptr))));
+  pipe.ReadSide().reset();
 
   // Use process_vm_readv to check the memory before release.
   std::vector<char> buffer(kMemSizeBytes);
@@ -451,9 +438,8 @@ TEST_F(ProcessMemoryReleaseTest, SuccessfulRelease) {
     }
   }
 
-  // Wait for the PTRACE_EVENT_EXIT
-  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid))
-      << "waitpid for PTRACE_EVENT_EXIT failed: " << strerror(errno);
+  // Wait for the PTRACE_EVENT_EXIT.
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
   ASSERT_FALSE(WIFEXITED(status)) << "Child not stopped for PTRACE_EVENT_EXIT";
   ASSERT_EQ(status >> 8, (SIGTRAP | (PTRACE_EVENT_EXIT << 8)))
       << "Child not stopped with PTRACE_EVENT_EXIT";
@@ -468,8 +454,7 @@ TEST_F(ProcessMemoryReleaseTest, SuccessfulRelease) {
   EXPECT_GT(*msize, *after_msize + 1024);
   EXPECT_EQ(maps_str, GetMapsString(child_pid));
 
-  // Wait for the child process to terminate and check its status.
+  // Resume the child and wait for it to terminate cleanly.
   ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
-  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceeds());
-  ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  ASSERT_TRUE(fork_helper.WaitForChildren());
 }

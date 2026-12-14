@@ -10,51 +10,51 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <fbl/unique_fd.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 namespace {
 
 TEST(PollTest, REventsIsCleared) {
-  int pipefd[2];
-  SAFE_SYSCALL(pipe2(pipefd, 0));
+  test_helper::ScopedPipe pipe;
 
   struct pollfd fds[] = {{
-                             .fd = pipefd[0],
+                             .fd = pipe.ReadSide().get(),
                              .events = POLLIN,
                              .revents = 42,
                          },
                          {
-                             .fd = pipefd[1],
+                             .fd = pipe.WriteSide().get(),
                              .events = POLLOUT,
                              .revents = 42,
                          }};
 
-  ASSERT_EQ(1, poll(fds, 2, 0));
+  ASSERT_THAT(poll(fds, 2, 0), SyscallSucceedsWithValue(1));
   ASSERT_EQ(0, fds[0].revents);
   ASSERT_EQ(POLLOUT, fds[1].revents);
 }
 
 TEST(PollTest, UnconnectedSocket) {
-  int fd = socket(PF_INET, SOCK_STREAM, 0);
-  ASSERT_GT(fd, 0);
+  fbl::unique_fd fd(socket(PF_INET, SOCK_STREAM, 0));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
 
   struct pollfd p;
-  p.fd = fd;
+  p.fd = fd.get();
   p.events = 0x7FFF;
 
-  EXPECT_EQ(poll(&p, 1, 0), 1);
+  EXPECT_THAT(poll(&p, 1, 0), SyscallSucceedsWithValue(1));
   EXPECT_EQ(p.revents, POLLHUP | POLLWRNORM | POLLOUT);
-
-  close(fd);
 }
 
 // Waits until the forked child reports that it is about to block, then gives it a moment to get
 // there.
 void WaitForChildToBlock(test_helper::ScopedPipe &ready) {
   char token;
-  ASSERT_EQ(read(ready.ReadSide().get(), &token, 1), ssize_t{1});
+  ASSERT_THAT(read(ready.ReadSide().get(), &token, 1), SyscallSucceedsWithValue(1));
   usleep(100000);
 }
 
@@ -65,22 +65,23 @@ TEST(PollTest, ResumesAfterStopAndContinue) {
   test_helper::ScopedPipe ready;
 
   test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
   pid_t child = helper.RunInForkedProcess([&] {
     SAFE_SYSCALL(write(ready.WriteSide().get(), "r", 1));
 
     struct pollfd p = {.fd = pipe.ReadSide().get(), .events = POLLIN, .revents = 0};
-    int result = poll(&p, 1, -1);
-    EXPECT_EQ(result, 1) << "poll reported an interruption, errno " << errno;
+    EXPECT_THAT(poll(&p, 1, -1), SyscallSucceedsWithValue(1));
     EXPECT_EQ(p.revents & POLLIN, POLLIN);
   });
+  ASSERT_THAT(child, SyscallSucceeds());
 
-  WaitForChildToBlock(ready);
-  ASSERT_EQ(kill(child, SIGSTOP), 0);
+  ASSERT_NO_FATAL_FAILURE(WaitForChildToBlock(ready));
+  ASSERT_THAT(kill(child, SIGSTOP), SyscallSucceeds());
   usleep(50000);
-  ASSERT_EQ(kill(child, SIGCONT), 0);
+  ASSERT_THAT(kill(child, SIGCONT), SyscallSucceeds());
   usleep(50000);
 
-  EXPECT_EQ(write(pipe.WriteSide().get(), "x", 1), ssize_t{1});
+  EXPECT_THAT(write(pipe.WriteSide().get(), "x", 1), SyscallSucceedsWithValue(1));
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
@@ -91,22 +92,23 @@ TEST(PollTest, PpollResumesAfterStopAndContinue) {
   test_helper::ScopedPipe ready;
 
   test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
   pid_t child = helper.RunInForkedProcess([&] {
     SAFE_SYSCALL(write(ready.WriteSide().get(), "r", 1));
 
     struct pollfd p = {.fd = pipe.ReadSide().get(), .events = POLLIN, .revents = 0};
-    int result = ppoll(&p, 1, nullptr, nullptr);
-    EXPECT_EQ(result, 1) << "ppoll reported an interruption, errno " << errno;
+    EXPECT_THAT(ppoll(&p, 1, nullptr, nullptr), SyscallSucceedsWithValue(1));
     EXPECT_EQ(p.revents & POLLIN, POLLIN);
   });
+  ASSERT_THAT(child, SyscallSucceeds());
 
-  WaitForChildToBlock(ready);
-  ASSERT_EQ(kill(child, SIGSTOP), 0);
+  ASSERT_NO_FATAL_FAILURE(WaitForChildToBlock(ready));
+  ASSERT_THAT(kill(child, SIGSTOP), SyscallSucceeds());
   usleep(50000);
-  ASSERT_EQ(kill(child, SIGCONT), 0);
+  ASSERT_THAT(kill(child, SIGCONT), SyscallSucceeds());
   usleep(50000);
 
-  EXPECT_EQ(write(pipe.WriteSide().get(), "x", 1), ssize_t{1});
+  EXPECT_THAT(write(pipe.WriteSide().get(), "x", 1), SyscallSucceedsWithValue(1));
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
@@ -117,19 +119,21 @@ TEST(PollTest, PreservesTimeoutOnRestart) {
   test_helper::ScopedPipe ready;
 
   test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
   pid_t child = helper.RunInForkedProcess([&] {
     SAFE_SYSCALL(write(ready.WriteSide().get(), "r", 1));
 
     struct pollfd p = {.fd = pipe.ReadSide().get(), .events = POLLIN, .revents = 0};
-    EXPECT_EQ(poll(&p, 1, 200), 0) << "poll failed instead of timing out, errno " << errno;
+    EXPECT_THAT(poll(&p, 1, 200), SyscallSucceedsWithValue(0));
   });
+  ASSERT_THAT(child, SyscallSucceeds());
 
-  WaitForChildToBlock(ready);
-  ASSERT_EQ(kill(child, SIGSTOP), 0);
+  ASSERT_NO_FATAL_FAILURE(WaitForChildToBlock(ready));
+  ASSERT_THAT(kill(child, SIGSTOP), SyscallSucceeds());
   // Let the original deadline expire while the child is stopped so the restarted wait finishes
   // immediately once continued.
   usleep(200000);
-  ASSERT_EQ(kill(child, SIGCONT), 0);
+  ASSERT_THAT(kill(child, SIGCONT), SyscallSucceeds());
 
   ASSERT_TRUE(helper.WaitForChildren());
 }
@@ -151,8 +155,7 @@ TEST(PollTest, ReportsEintrWhenHandlerRuns) {
     // Nothing is ever written to the pipe, so only the timer can end this wait. The timeout is a
     // backstop against hanging.
     struct pollfd p = {.fd = pipe.ReadSide().get(), .events = POLLIN, .revents = 0};
-    EXPECT_EQ(poll(&p, 1, 30000), -1);
-    EXPECT_EQ(errno, EINTR);
+    EXPECT_THAT(poll(&p, 1, 30000), SyscallFailsWithErrno(EINTR));
   });
 
   ASSERT_TRUE(helper.WaitForChildren());
