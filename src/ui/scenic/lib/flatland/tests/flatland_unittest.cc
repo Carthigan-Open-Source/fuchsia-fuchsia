@@ -6569,6 +6569,90 @@ TEST_F(FlatlandDisplayTest, ViewBoundsAreLogicalSizeAtDevicePixelRatio) {
             (view_tree::BoundingBox{.min = {0, 0}, .max = {400, 300}}));
 }
 
+// `FlatlandDisplay::SetDevicePixelRatio()` delivers the new ratio to an already-attached child
+// view in its `LayoutInfo`.
+TEST_F(FlatlandDisplayTest, SetDevicePixelRatioReachesChildLayoutInfo) {
+  constexpr uint32_t kWidth = 800;
+  constexpr uint32_t kHeight = 600;
+
+  std::shared_ptr<FlatlandDisplay> display = CreateFlatlandDisplay(kWidth, kHeight);
+  std::shared_ptr<Flatland> child = CreateFlatland();
+
+  auto [child_view_watcher_client_end, child_view_watcher_server_end] =
+      fidl::Endpoints<ChildViewWatcher>::Create();
+  auto [parent_viewport_watcher_client_end, parent_viewport_watcher_server_end] =
+      fidl::Endpoints<ParentViewportWatcher>::Create();
+  fidl::Client parent_viewport_watcher(std::move(parent_viewport_watcher_client_end), dispatcher());
+
+  SetDisplayContent(display.get(), child.get(), std::move(child_view_watcher_server_end),
+                    std::move(parent_viewport_watcher_server_end));
+
+  {  // The initial layout carries the default ratio.
+    std::optional<LayoutInfo> layout;
+    parent_viewport_watcher->GetLayout().ThenExactlyOnce(
+        [&](ParentViewportWatcher_GetLayoutResult& result) {
+          ASSERT_TRUE(result.is_ok());
+          layout = result->info();
+        });
+    RunLoopUntilIdle();
+
+    ASSERT_TRUE(layout.has_value());
+    ASSERT_TRUE(layout->device_pixel_ratio().has_value());
+    EXPECT_EQ(layout->device_pixel_ratio()->x(), 1.f);
+    EXPECT_EQ(layout->device_pixel_ratio()->y(), 1.f);
+  }
+
+  display->SetDevicePixelRatio({2.f, 3.f});
+
+  {  // The hanging get only completes if the new ratio reached the child's `LayoutInfo`.
+    std::optional<LayoutInfo> layout;
+    parent_viewport_watcher->GetLayout().ThenExactlyOnce(
+        [&](ParentViewportWatcher_GetLayoutResult& result) {
+          ASSERT_TRUE(result.is_ok());
+          layout = result->info();
+        });
+    RunLoopUntilIdle();
+
+    ASSERT_TRUE(layout.has_value());
+    ASSERT_TRUE(layout->device_pixel_ratio().has_value());
+    EXPECT_EQ(layout->device_pixel_ratio()->x(), 2.f);
+    EXPECT_EQ(layout->device_pixel_ratio()->y(), 3.f);
+  }
+}
+
+// `FlatlandDisplay::New()` seeds `LinkSystem` with the display's initial device pixel ratio so a
+// child view attached before any `SetDevicePixelRatio()` call receives it in `LayoutInfo`.
+TEST_F(FlatlandDisplayTest, InitialDevicePixelRatioSeedsChildLayoutInfo) {
+  constexpr uint32_t kWidth = 800;
+  constexpr uint32_t kHeight = 600;
+
+  std::shared_ptr<FlatlandDisplay> display =
+      CreateFlatlandDisplay(kWidth, kHeight, /*device_pixel_ratio=*/{2.f, 3.f});
+  std::shared_ptr<Flatland> child = CreateFlatland();
+
+  auto [child_view_watcher_client_end, child_view_watcher_server_end] =
+      fidl::Endpoints<ChildViewWatcher>::Create();
+  auto [parent_viewport_watcher_client_end, parent_viewport_watcher_server_end] =
+      fidl::Endpoints<ParentViewportWatcher>::Create();
+  fidl::Client parent_viewport_watcher(std::move(parent_viewport_watcher_client_end), dispatcher());
+
+  SetDisplayContent(display.get(), child.get(), std::move(child_view_watcher_server_end),
+                    std::move(parent_viewport_watcher_server_end));
+
+  std::optional<LayoutInfo> layout;
+  parent_viewport_watcher->GetLayout().ThenExactlyOnce(
+      [&](ParentViewportWatcher_GetLayoutResult& result) {
+        ASSERT_TRUE(result.is_ok());
+        layout = result->info();
+      });
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(layout.has_value());
+  ASSERT_TRUE(layout->device_pixel_ratio().has_value());
+  EXPECT_EQ(layout->device_pixel_ratio()->x(), 2.f);
+  EXPECT_EQ(layout->device_pixel_ratio()->y(), 3.f);
+}
+
 // TODO(https://fxbug.dev/42156567): other FlatlandDisplayTests that should be written:
 // - version of SimpleSetContent where the child presents before SetDisplayContent() is called.
 
