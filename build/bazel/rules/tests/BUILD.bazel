@@ -142,6 +142,8 @@ filegroup(
         "//build/bazel/debug_symbols/tests:a_rustc_library_doc",
         "//build/bazel/debug_symbols/tests:verify_fuchsia_debug_binaries",
         "//build/bazel/debug_symbols/tests:verify_host_and_oot_debug_binaries_from_fuchsia",
+        # Build verification for BEADS Fuchsia example executables and shared libraries.
+        "//build/beads/verifications:beads_fuchsia_binaries",
     ] + select({
         # Starnix Linux C++/Rust binaries are not supported on riscv64.
         "@platforms//cpu:riscv64": [],
@@ -193,6 +195,7 @@ filegroup(
         "//build/bazel/rules/rust/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/rust/tests/rules_rust_flags:analysis_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:build_only_tests",
+        "//build/beads/verifications:beads_host_binaries",
         "//build/config/sanitizers/tests:analysis_tests",
         "//build/rbe:type_checked_scripts",
         "//src/testing/end_to_end/honeydew/build/tests:analysis_tests",
