@@ -171,6 +171,50 @@ TEST_F(TrustedFlatlandFactoryIntegrationTest,
   }
 }
 
+TEST_F(TrustedFlatlandFactoryIntegrationTest, SkipsPresentCreditsStillReceivesOnNextFrameBegin) {
+  auto [flatland_client_end, flatland_server_end] =
+      fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>().value();
+  size_t received_on_next_frame_begin_count = 0;
+  size_t presents_presented = 0;
+  FlatlandClientWithEventHandler flatland(std::move(flatland_client_end), this->dispatcher());
+  flatland.set_on_next_frame_begin(
+      [&received_on_next_frame_begin_count](
+          FlatlandClientWithEventHandler::OnNextFrameBeginEvent& event) {
+        ++received_on_next_frame_begin_count;
+        EXPECT_FALSE(event.values().additional_present_credits().has_value());
+        ASSERT_TRUE(event.values().future_presentation_infos().has_value());
+        EXPECT_FALSE(event.values().future_presentation_infos()->empty());
+      });
+  flatland.set_on_frame_presented(
+      [&presents_presented](FlatlandClientWithEventHandler::OnFramePresentedEvent& event) {
+        presents_presented += event.frame_presented_info().presentation_infos().size();
+      });
+
+  fuchsia_ui_composition::TrustedFlatlandConfig config;
+  config.skips_present_credits() = true;
+
+  auto result = factory_->CreateFlatland(
+      {{.server_end = std::move(flatland_server_end), .config = std::move(config)}});
+  ASSERT_TRUE(result.is_ok());
+
+  // Two back-to-back unsquashable `Present()` calls succeed without waiting for present credits
+  // (exceeding the initial 1-credit budget of a normal session), and Scenic still delivers
+  // `OnNextFrameBegin` with `future_presentation_infos` populated and `additional_present_credits`
+  // omitted.
+  for (int i = 0; i < 2; ++i) {
+    fuchsia_ui_composition::PresentArgs present_args;
+    present_args.unsquashable(true);
+    ASSERT_TRUE(flatland->Clear().is_ok());
+    ASSERT_TRUE(flatland->Present(std::move(present_args)).is_ok());
+  }
+
+  RunLoopUntil([&presents_presented, &received_on_next_frame_begin_count] {
+    return presents_presented >= 2 && received_on_next_frame_begin_count >= 1;
+  });
+
+  EXPECT_TRUE(flatland.is_bound());
+}
+
 TEST_F(TrustedFlatlandFactoryIntegrationTest, SkipsOnNextFrameBeginSuppressesEvent) {
   auto [flatland_client_end, flatland_server_end] =
       fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>().value();
@@ -197,6 +241,7 @@ TEST_F(TrustedFlatlandFactoryIntegrationTest, SkipsOnNextFrameBeginSuppressesEve
   }
 
   RunLoopUntilIdle();
+  EXPECT_TRUE(flatland.is_bound());
 }
 
 }  // namespace integration_tests

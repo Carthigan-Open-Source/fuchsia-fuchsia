@@ -233,10 +233,12 @@ void Flatland::BindingData::SendOnFramePresented(
   }
 }
 
-void Flatland::BindingData::SendOnNextFrameBegin(uint32_t additional_present_credits,
+void Flatland::BindingData::SendOnNextFrameBegin(std::optional<uint32_t> additional_present_credits,
                                                  FuturePresentationInfos presentation_infos) {
   OnNextFrameBeginValues values;
-  values.additional_present_credits(additional_present_credits);
+  if (additional_present_credits.has_value()) {
+    values.additional_present_credits(*additional_present_credits);
+  }
   values.future_presentation_infos(std::move(presentation_infos));
 
   auto result = fidl::SendEvent(binding_)->OnNextFrameBegin(
@@ -3658,24 +3660,33 @@ void Flatland::handle_unknown_method(
 void Flatland::OnNextFrameBegin(uint32_t additional_present_credits,
                                 FuturePresentationInfos presentation_infos) {
   TRACE_DURATION("gfx", "Flatland::OnNextFrameBegin");
-  if (!config_.skips_present_credits) {
-    present_credits_ += additional_present_credits;
-  }
 
   FLATLAND_VERBOSE_LOG << "Flatland::OnNextFrameBegin() session_id=" << session_id_
                        << "  additional_present_credits=" << additional_present_credits
                        << "  skips_present_credits=" << config_.skips_present_credits
                        << "  skips_on_next_frame_begin=" << config_.skips_on_next_frame_begin;
 
-  // Only send an `OnNextFrameBegin` event if the client has not opted out of it and either skips
-  // present credits or has at least one present credit. It is guaranteed that this won't stall
-  // clients because the current policy is to always return present tokens upon processing them.
-  // If and when a new policy is adopted, we should take care to ensure this guarantee is upheld.
-  if (binding_data_ && !config_.skips_on_next_frame_begin) {
-    if (config_.skips_present_credits || present_credits_ > 0) {
+  if (config_.skips_on_next_frame_begin) {
+    // This is not harmful. However, we expect that `FlatlandManager` will avoid calling this, to
+    // avoid posting this no-op call on this Flatland session's dispatcher.
+    FX_LOGS(WARNING) << "Skipping OnNextFrameBegin for session_id=" << session_id_;
+    return;
+  }
+
+  if (!config_.skips_present_credits) {
+    present_credits_ += additional_present_credits;
+    // Only send an `OnNextFrameBegin` event if the client has at least one present credit. It is
+    // guaranteed that this won't stall clients because the current policy is to always return
+    // present tokens upon processing them. If and when a new policy is adopted, we should take
+    // care to ensure this guarantee is upheld.
+    if (binding_data_ && present_credits_ > 0) {
       binding_data_->SendOnNextFrameBegin(additional_present_credits,
                                           std::move(presentation_infos));
     }
+  } else if (binding_data_) {
+    // When `skips_present_credits` is true, `Present()` does not decrement `present_credits_`, so
+    // do not mutate it here and omit `additional_present_credits` from the event.
+    binding_data_->SendOnNextFrameBegin(std::nullopt, std::move(presentation_infos));
   }
 }
 

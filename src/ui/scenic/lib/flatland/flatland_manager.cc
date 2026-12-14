@@ -104,10 +104,6 @@ std::optional<scheduling::SessionId> FlatlandManager::CreateTrustedFlatland(
 
   instance->loop = std::make_shared<utils::UnownedDispatcherHolder>(executor_.dispatcher());
 
-  if (!config.skips_on_next_frame_begin) {
-    all_clients_opt_out_present_info_ = false;
-  }
-
   instance->impl = NewFlatland(
       instance->loop, std::move(request), id, [this, id] { DestroyInstanceFunction(id); },
       flatland_presenter_, link_system_, uber_struct_system_->AllocateQueueForSession(id),
@@ -157,13 +153,6 @@ std::optional<scheduling::SessionId> FlatlandManager::CreateUntrustedFlatland(
       FX_LOGS(INFO) << "Failed to apply profile to flatland thread: " << status;
     }
   });
-
-  // TODO(https://fxbug.dev/491886218): Address the edge case where the only Flatland connection(s)
-  // that receive `OnNextFrameBegin` get disconnected, but we continue to compute
-  // `FuturePresentationInfo` for no reason.
-  if (!config.skips_on_next_frame_begin) {
-    all_clients_opt_out_present_info_ = false;
-  }
 
   instance->impl = NewFlatland(
       instance->loop, std::move(request), id, [this, id] { DestroyInstanceFunction(id); },
@@ -259,22 +248,22 @@ void FlatlandManager::UpdateInstances(
 
   const auto results = uber_struct_system_->UpdateInstances(instances_to_update);
 
-  // Prepares the return of tokens to each session that didn't fail to update.
+  // Prepares the return of tokens and future presentation info to each session that didn't fail to
+  // update and expects `OnNextFrameBegin`.
   for (const auto& [session_id, present_credits_returned] : results.present_credits_returned) {
-    FX_DCHECK((flatland_instances_.find(session_id) != flatland_instances_.end()) ||
-              (flatland_display_instances_.find(session_id) != flatland_display_instances_.end()));
-
-    // TODO(https://fxbug.dev/42156567): we currently only keep track of present tokens for Flatland
-    // sessions, not FlatlandDisplay sessions.  It's not clear what we could do with them for
-    // FlatlandDisplay: there is no API that would allow sending them to the client.  Maybe the
-    // current approach is OK?  Maybe we should DCHECK that |present_credits_returned| is only
-    // non-zero for Flatlands, not FlatlandDisplays?
-
-    // Add the session to the map of updated_sessions, and increment the number of present tokens it
-    // should receive after the firing of the SendHintsToStartRendering().
-    if (flatland_instances_updated_.find(session_id) == flatland_instances_updated_.end()) {
-      flatland_instances_updated_[session_id] = 0;
+    auto instance_kv = flatland_instances_.find(session_id);
+    if (instance_kv == flatland_instances_.end()) {
+      // `FlatlandDisplay` sessions do not have an `OnNextFrameBegin` event.
+      FX_DCHECK(flatland_display_instances_.find(session_id) != flatland_display_instances_.end());
+      continue;
     }
+
+    if (instance_kv->second->impl->config().skips_on_next_frame_begin) {
+      continue;
+    }
+
+    // Add the session to `flatland_instances_updated_` and accumulate the present credits it should
+    // receive when `SendHintsToStartRendering()` runs.
     flatland_instances_updated_[session_id] += present_credits_returned;
   }
 }
@@ -283,30 +272,26 @@ void FlatlandManager::SendHintsToStartRendering() {
   TRACE_DURATION("gfx", "FlatlandManager::SendHintsToStartRendering");
   utils::CheckIsOnMainThread();
 
-  if (all_clients_opt_out_present_info_) {
-    // We know that no clients want to receive `-> OnNextFrameBegin`, so avoid the costly
-    // computation of `GetFuturePresentationInfos()` below.
+  if (flatland_instances_updated_.empty()) {
+    // No updated sessions expect `OnNextFrameBegin`, so avoid the costly computation of
+    // `GetFuturePresentationInfos()`.
     return;
   }
 
   // Compute future frame info and send it to all Flatland instances that had updates this frame.
-  //
-  // `this` is safe to capture, as the callback is guaranteed to run on the calling thread.
   const std::vector<scheduling::FuturePresentationInfo> presentation_infos =
       flatland_presenter_->GetFuturePresentationInfos();
   for (const auto& [session_id, present_credits_returned] : flatland_instances_updated_) {
     auto instance_kv = flatland_instances_.find(session_id);
 
-    // Skip sessions that have exited since their frame was rendered.
+    // `RemoveFlatlandInstance()` erases exited sessions from `flatland_instances_updated_`.
+    FX_DCHECK(instance_kv != flatland_instances_.end());
     if (instance_kv == flatland_instances_.end()) {
       continue;
     }
 
-    // Skip sessions that opt out of `OnNextFrameBegin`.
     const FlatlandConfig& config = instance_kv->second->impl->config();
-    if (config.skips_on_next_frame_begin) {
-      continue;
-    }
+    FX_DCHECK(!config.skips_on_next_frame_begin);
 
     // Make a copy of the vector manually.
     Flatland::FuturePresentationInfos presentation_infos_copy(presentation_infos.size());
@@ -319,11 +304,14 @@ void FlatlandManager::SendHintsToStartRendering() {
     }
 
     // The first time we send credits we should send the maximum amount for the client to get
-    // started.
-    uint32_t credits_returned = present_credits_returned;
-    if (!instance_kv->second->initial_credits_returned) {
-      credits_returned = scheduling::FrameScheduler::kMaxPresentsInFlight;
-      instance_kv->second->initial_credits_returned = true;
+    // started. Sessions with `skips_present_credits` ignore `additional_present_credits`.
+    uint32_t credits_returned = 0;
+    if (!config.skips_present_credits) {
+      credits_returned = present_credits_returned;
+      if (!instance_kv->second->initial_credits_returned) {
+        credits_returned = scheduling::FrameScheduler::kMaxPresentsInFlight;
+        instance_kv->second->initial_credits_returned = true;
+      }
     }
 
     SendPresentCredits(instance_kv->second.get(), credits_returned,
@@ -446,6 +434,7 @@ void FlatlandManager::RemoveFlatlandInstance(scheduling::SessionId session_id) {
         });
       }
       flatland_instances_.erase(session_id);
+      flatland_instances_updated_.erase(session_id);
     }
   }
   {

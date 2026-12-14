@@ -181,8 +181,6 @@ class FlatlandManager {
   // destroyed.
   std::atomic<uint32_t> alive_sessions_ = 0;
 
-  bool all_clients_opt_out_present_info_ = true;
-
   // Callbacks for registering View-bound protocols.
   std::function<void(fidl::ServerEnd<fuchsia_ui_views::Focuser>, zx_koid_t)> register_view_focuser_;
   std::function<void(fidl::ServerEnd<fuchsia_ui_views::ViewRefFocused>, zx_koid_t)>

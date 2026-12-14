@@ -27,17 +27,12 @@ bool TrustedFlatlandFactoryImpl::IsValidConfig(
 // static
 FlatlandConfig TrustedFlatlandFactoryImpl::ToInternalConfig(
     const fuchsia_ui_composition::TrustedFlatlandConfig& config) {
-  const bool skips_present_credits = config.skips_present_credits().value_or(false);
-  // TODO(https://fxbug.dev/549201450): Default absent `skips_on_next_frame_begin` to `false` once
-  // all clients that opt out of `OnNextFrameBegin` set `skips_on_next_frame_begin` explicitly.
-  const bool skips_on_next_frame_begin =
-      config.skips_on_next_frame_begin().value_or(skips_present_credits);
   return FlatlandConfig{
       .schedule_asap = config.schedule_asap().value_or(false),
       .pass_acquire_fences = config.pass_acquire_fences().value_or(false),
-      .skips_present_credits = skips_present_credits,
+      .skips_present_credits = config.skips_present_credits().value_or(false),
       .skips_on_frame_presented = config.skips_on_frame_presented().value_or(false),
-      .skips_on_next_frame_begin = skips_on_next_frame_begin,
+      .skips_on_next_frame_begin = config.skips_on_next_frame_begin().value_or(false),
       .use_flatland2 = config.use_flatland2_api().value_or(false),
       .use_trusted_flatland_api = true,
   };
