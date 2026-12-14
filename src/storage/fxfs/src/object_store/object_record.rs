@@ -1577,11 +1577,23 @@ impl std::fmt::Display for AttributeId {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttributeId, ObjectKey, TimestampV49};
-    use crate::lsm_tree::types::{FuzzyHash as _, LayerKey};
+    use super::{
+        AttributeId, AttributeKey, DirType, EncryptionKey, EncryptionKeyV56, ObjectKey,
+        ObjectValue, PosixOwner, TimestampV49,
+    };
+    use crate::errors::FxfsError;
+    use crate::lsm_tree::types::{
+        Coalesce as _, FuzzyHash as _, Item, LayerKey, OrdLowerBound as _, OrdUpperBound as _,
+    };
+    use crate::object_store::ProjectId;
     use crate::object_store::extent::MIN_BLOCK_SIZE;
+    use crate::object_store::extent_record::ExtentValue;
+    use fxfs_crypto::{FXFS_WRAPPED_KEY_SIZE, FxfsKey, WrappedKeyBytes};
+    use std::cmp::Ordering;
     use std::ops::Add;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const MIB: u64 = 1024 * 1024;
 
     // Smoke test to ensure hash stability for Fxfs objects.
     // If this test fails, the hash algorithm changed, and that won't do -- Fxfs relies on stable
@@ -1689,6 +1701,243 @@ mod tests {
     }
 
     #[test]
+    fn test_object_key_ordering() {
+        let p1 = ProjectId::new(1).unwrap();
+
+        // ObjectKeyData::Object must sort before every other key for the same object_id because it
+        // doubles as a tombstone that merges with all following keys for that object.
+        let obj = ObjectKey::object(10);
+        let other_keys_same_obj = [
+            ObjectKey::keys(10),
+            ObjectKey::attribute(10, AttributeId::DATA, AttributeKey::Attribute),
+            ObjectKey::extent(10, AttributeId::DATA, 0..512),
+            ObjectKey::child(10, "a", DirType::Normal),
+            ObjectKey::graveyard_entry(10, 1),
+            ObjectKey::project_limit(10, p1),
+            ObjectKey::project_usage(10, p1),
+            ObjectKey::extended_attribute(10, b"x".to_vec()),
+            ObjectKey::graveyard_attribute_entry(10, 1, AttributeId::DATA),
+            ObjectKey::encrypted_child(10, vec![1], Some(0)),
+            ObjectKey::child(10, "a", DirType::LegacyCasefold),
+            ObjectKey::encrypted_child(10, vec![1], None),
+            ObjectKey::child(10, "a", DirType::Casefold),
+            ObjectKey::posix_owner_usage(10, PosixOwner::User(0)),
+            ObjectKey::posix_owner_usage(10, PosixOwner::Group(0)),
+        ];
+        for key in &other_keys_same_obj {
+            assert!(obj < *key, "{obj:?} must sort before {key:?}");
+            assert_eq!(obj.cmp_upper_bound(key), Ordering::Less);
+            assert_eq!(obj.cmp_lower_bound(key), Ordering::Less);
+        }
+
+        // AttributeKey::Attribute must precede AttributeKey::Extent for the same attribute_id.
+        let attr_meta = ObjectKey::attribute(10, AttributeId::DATA, AttributeKey::Attribute);
+        let attr_extent = ObjectKey::extent(10, AttributeId::DATA, 0..512);
+        assert!(attr_meta < attr_extent);
+        assert_eq!(attr_meta.cmp_upper_bound(&attr_extent), Ordering::Less);
+        assert_eq!(attr_meta.cmp_lower_bound(&attr_extent), Ordering::Less);
+
+        // OrdUpperBound vs OrdLowerBound for overlapping extents on the same (object_id, attr_id).
+        let wide = ObjectKey::extent(10, AttributeId::DATA, 0..1024);
+        let short_same_end = ObjectKey::extent(10, AttributeId::DATA, 512..1024);
+        let later_end = ObjectKey::extent(10, AttributeId::DATA, 512..2048);
+
+        // Upper-bound ordering compares `end` ascending, tie-breaking by `start` descending.
+        assert_eq!(short_same_end.cmp_upper_bound(&wide), Ordering::Less);
+        assert_eq!(wide.cmp_upper_bound(&later_end), Ordering::Less);
+        assert_eq!(short_same_end.cmp_upper_bound(&later_end), Ordering::Less);
+
+        // Lower-bound ordering compares `start` only.
+        assert_eq!(wide.cmp_lower_bound(&short_same_end), Ordering::Less);
+        assert_eq!(short_same_end.cmp_lower_bound(&later_end), Ordering::Equal);
+
+        // Different object_id or attribute_id takes precedence over extent bounds.
+        let next_attr = ObjectKey::extent(10, AttributeId::DATA.next(), 0..512);
+        let next_obj = ObjectKey::extent(11, AttributeId::DATA, 0..512);
+        assert_eq!(later_end.cmp_upper_bound(&next_attr), Ordering::Less);
+        assert_eq!(later_end.cmp_lower_bound(&next_attr), Ordering::Less);
+        assert_eq!(next_attr.cmp_upper_bound(&next_obj), Ordering::Less);
+        assert_eq!(next_attr.cmp_lower_bound(&next_obj), Ordering::Less);
+    }
+
+    #[test]
+    fn test_coalesce_extents() {
+        // Adjacent deleted extents within a single 1 MiB FuzzyHash bucket coalesce, including up to
+        // the exact bucket boundary.
+        let left_del = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, 0..512),
+            ObjectValue::deleted_extent(),
+        );
+        let right_del = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, 512..MIB),
+            ObjectValue::deleted_extent(),
+        );
+        assert_eq!(
+            ObjectKey::coalesce(left_del.as_item_ref(), right_del.as_item_ref()).unwrap(),
+            Some(Item::new(
+                ObjectKey::extent(1, AttributeId::DATA, 0..MIB),
+                ObjectValue::deleted_extent(),
+            ))
+        );
+
+        // Adjacent Raw extents with matching key_id and contiguous device_offset coalesce.
+        let left_raw = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, 0..1024),
+            ObjectValue::extent(4096, 2),
+        );
+        let right_raw = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, 1024..2048),
+            ObjectValue::extent(5120, 2),
+        );
+        assert_eq!(
+            ObjectKey::coalesce(left_raw.as_item_ref(), right_raw.as_item_ref()).unwrap(),
+            Some(Item::new(
+                ObjectKey::extent(1, AttributeId::DATA, 0..2048),
+                ObjectValue::extent(4096, 2),
+            ))
+        );
+
+        // Adjacent Overwrite extents with matching key_id and contiguous device_offset coalesce.
+        let left_ow = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, MIB..MIB + 1024),
+            ObjectValue::Extent(ExtentValue::initialized_overwrite_extent(8192, 3)),
+        );
+        let right_ow = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, MIB + 1024..2 * MIB),
+            ObjectValue::Extent(ExtentValue::initialized_overwrite_extent(9216, 3)),
+        );
+        assert_eq!(
+            ObjectKey::coalesce(left_ow.as_item_ref(), right_ow.as_item_ref()).unwrap(),
+            Some(Item::new(
+                ObjectKey::extent(1, AttributeId::DATA, MIB..2 * MIB),
+                ObjectValue::Extent(ExtentValue::initialized_overwrite_extent(8192, 3)),
+            ))
+        );
+
+        // Must not coalesce across a 1 MiB FuzzyHash bucket boundary.
+        let before_boundary = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, MIB - 512..MIB),
+            ObjectValue::deleted_extent(),
+        );
+        let after_boundary = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, MIB..MIB + 512),
+            ObjectValue::deleted_extent(),
+        );
+        assert_eq!(
+            ObjectKey::coalesce(before_boundary.as_item_ref(), after_boundary.as_item_ref())
+                .unwrap(),
+            None
+        );
+
+        let non_coalescing_pairs = [
+            // Different object_id.
+            (
+                left_raw.clone(),
+                Item::new(
+                    ObjectKey::extent(2, AttributeId::DATA, 1024..2048),
+                    ObjectValue::extent(5120, 2),
+                ),
+            ),
+            // Different attribute_id.
+            (
+                left_raw.clone(),
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA.next(), 1024..2048),
+                    ObjectValue::extent(5120, 2),
+                ),
+            ),
+            // Non-extent key.
+            (Item::new(ObjectKey::object(1), ObjectValue::None), right_raw.clone()),
+            // Logical range gap with contiguous device offsets.
+            (
+                left_raw.clone(),
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 2048..3072),
+                    ObjectValue::extent(5120, 2),
+                ),
+            ),
+            // Zero-length left extent with compatible Raw value and matching device_offset.
+            (
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 1024..1024),
+                    ObjectValue::extent(5120, 2),
+                ),
+                right_raw.clone(),
+            ),
+            // Zero-length right extent with compatible Raw value and matching device_offset.
+            (
+                left_raw.clone(),
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 1024..1024),
+                    ObjectValue::extent(5120, 2),
+                ),
+            ),
+            // Mismatched extent modes (Raw vs Overwrite).
+            (
+                left_raw.clone(),
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 1024..2048),
+                    ObjectValue::Extent(ExtentValue::initialized_overwrite_extent(5120, 2)),
+                ),
+            ),
+            // OverwritePartial extents carry per-block bitmaps and do not coalesce.
+            (
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 0..1024),
+                    ObjectValue::Extent(ExtentValue::blank_overwrite_extent(4096, 2, 2)),
+                ),
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 1024..2048),
+                    ObjectValue::Extent(ExtentValue::blank_overwrite_extent(5120, 2, 2)),
+                ),
+            ),
+            // Mismatched key_id.
+            (
+                left_raw.clone(),
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 1024..2048),
+                    ObjectValue::extent(5120, 99),
+                ),
+            ),
+            // Non-contiguous device_offset.
+            (
+                left_raw.clone(),
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 1024..2048),
+                    ObjectValue::extent(8192, 2),
+                ),
+            ),
+            // device_offset addition overflow (wraps to 512 without checked_add).
+            (
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 0..1024),
+                    ObjectValue::extent(u64::MAX - 511, 2),
+                ),
+                Item::new(
+                    ObjectKey::extent(1, AttributeId::DATA, 1024..2048),
+                    ObjectValue::extent(512, 2),
+                ),
+            ),
+        ];
+        for (left, right) in &non_coalescing_pairs {
+            assert_eq!(
+                ObjectKey::coalesce(left.as_item_ref(), right.as_item_ref()).unwrap(),
+                None,
+                "unexpected coalesce of {left:?} and {right:?}"
+            );
+        }
+
+        // Overlapping extents violate LSM stream invariants and return FxfsError::Inconsistent.
+        let overlap_right = Item::new(
+            ObjectKey::extent(1, AttributeId::DATA, 512..1536),
+            ObjectValue::extent(4608, 2),
+        );
+        let err = ObjectKey::coalesce(left_raw.as_item_ref(), overlap_right.as_item_ref())
+            .expect_err("overlapping extents must fail coalescing");
+        assert!(FxfsError::Inconsistent.matches(&err), "unexpected error: {err:?}");
+    }
+
+    #[test]
     fn test_timestamp() {
         fn compare_time(std_time: Duration) {
             let ts_time: TimestampV49 = std_time.into();
@@ -1710,15 +1959,18 @@ mod tests {
 
     #[test]
     fn test_legacy_fxfs_key_decoding_fails() {
-        use fxfs_crypto::{EncryptionKey, FXFS_WRAPPED_KEY_SIZE, FxfsKey, WrappedKeyBytes};
+        let fxfs_key =
+            FxfsKey { wrapping_key_id: [1; 16], key: WrappedKeyBytes([2; FXFS_WRAPPED_KEY_SIZE]) };
 
-        let key = EncryptionKey::LegacyFxfs(FxfsKey {
-            wrapping_key_id: [1; 16],
-            key: WrappedKeyBytes([2; FXFS_WRAPPED_KEY_SIZE]),
-        });
+        let key = EncryptionKey::LegacyFxfs(fxfs_key.clone());
         let mut buf = Vec::new();
         bincode::serialize_into(&mut buf, &key).expect("serialize succeeds");
         assert!(bincode::deserialize::<EncryptionKey>(&buf).is_err());
+
+        let key_v56 = EncryptionKeyV56::LegacyFxfs(fxfs_key);
+        let mut buf_v56 = Vec::new();
+        bincode::serialize_into(&mut buf_v56, &key_v56).expect("serialize succeeds");
+        assert!(bincode::deserialize::<EncryptionKeyV56>(&buf_v56).is_err());
     }
 
     #[test]
