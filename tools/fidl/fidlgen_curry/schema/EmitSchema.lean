@@ -25,6 +25,5 @@ open FidlgenCurry.Lower
 structure SchemaEmitConfig where
   namespaceName : String
   library : LoweredLibrary
-  deriving BEq, DecidableEq, Repr
 
 end FidlgenCurry.EmitSchema

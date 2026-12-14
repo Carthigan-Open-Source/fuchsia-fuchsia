@@ -74,6 +74,10 @@ _VALID_PACKAGE_ROLE_CASES = [
     ),
     # FIDL TCB (`trusted`), FIDL specs (`spec`), and `fidlgen_curry` (`proof`/`test`).
     ("//sdk/vx/tcb/fidl:wire", "sdk/vx/tcb/fidl", "trusted", "Wire.lean", "trusted"),
+    ("//sdk/vx/tcb/fidl:schema", "sdk/vx/tcb/fidl", "trusted", "Schema.lean", "trusted"),
+    ("//sdk/vx/tcb/fidl:ir", "sdk/vx/tcb/fidl", "trusted", "Ir.lean", "trusted"),
+    ("//sdk/vx/tcb/fidl:persist", "sdk/vx/tcb/fidl", "trusted", "Persist.lean", "trusted"),
+    ("//sdk/vx/tcb/fidl/tests:fidl_tcb_conformance_test", "sdk/vx/tcb/fidl/tests", "", "FidlTcbConformanceTest.lean", "test"),
     ("//sdk/vx/specs/fidl:coding_table", "sdk/vx/specs/fidl", "spec", "CodingTable.lean", "spec"),
     ("//tools/fidl/fidlgen_curry/ir:ir", "tools/fidl/fidlgen_curry/ir", "", "Ir.lean", "proof"),
     ("//tools/fidl/fidlgen_curry/tests:smoke", "tools/fidl/fidlgen_curry/tests", "", "ArchitectureSmokeTest.lean", "test"),

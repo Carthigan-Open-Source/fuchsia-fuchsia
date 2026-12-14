@@ -26,6 +26,5 @@ open Sdk.Vx.Tcb.Fidl.Schema
 structure LibraryValidatorSpec where
   protocols : List FidlProtocol
   table : CodingTable
-  deriving BEq, DecidableEq, Repr
 
 end Sdk.Vx.Specs.Fidl

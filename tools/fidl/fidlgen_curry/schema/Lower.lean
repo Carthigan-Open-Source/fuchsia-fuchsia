@@ -25,7 +25,6 @@ open FidlgenCurry.Ir
 structure LoweredLibrary where
   name : String
   protocols : List FidlProtocol := []
-  deriving BEq, DecidableEq, Repr
 
 /-- Placeholder lowerer mapping an `IrLibrary` to a `LoweredLibrary`. -/
 def lowerIrToSchema (lib : IrLibrary) : LoweredLibrary :=

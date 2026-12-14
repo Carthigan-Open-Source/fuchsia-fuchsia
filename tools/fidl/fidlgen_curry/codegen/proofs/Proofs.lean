@@ -28,6 +28,5 @@ open FidlgenCurry.Lower
 structure ProofEmitConfig where
   targetAbi : TargetAbi := .arm64
   library : LoweredLibrary
-  deriving BEq, DecidableEq, Repr
 
 end FidlgenCurry.Codegen.Proofs
