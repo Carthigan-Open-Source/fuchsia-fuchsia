@@ -82,3 +82,33 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "platform_device_helper_dfv2",
+    hdrs = ["platform_device_helper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-vsi-vip:__pkg__",
+        "//src/graphics/drivers/msd-vsi-vip/tests/unit_tests:__pkg__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:device_dfv2",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "pci_driver_gtest",
+    testonly = True,
+    srcs = ["pci_driver_test_gtest.cc"],
+    implementation_deps = [
+        ":platform_msd_device_helper",
+        ":platform_pci_device_helper",
+        "//src/graphics/magma/lib/magma/platform:device_dfv2",
+        "@com_google_googletest//:gtest",
+    ],
+    visibility = ["//src/graphics/drivers/msd-intel-gen:__pkg__"],
+    alwayslink = True,
+)
