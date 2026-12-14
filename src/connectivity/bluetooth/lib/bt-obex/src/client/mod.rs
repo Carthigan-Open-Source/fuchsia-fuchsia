@@ -15,7 +15,6 @@ use crate::header::{
 use crate::operation::{OpCode, RequestPacket, ResponseCode, ResponsePacket, SetPathFlags};
 pub use crate::transport::TransportType;
 use crate::transport::{ObexTransportManager, max_packet_size_from_transport};
-use fuchsia_sync::Mutex;
 
 /// Implements the OBEX PUT operation.
 mod put;
@@ -80,8 +79,6 @@ enum ConnectionStatus {
     /// `id` contains the optional identifier for this connection. This is configured during the
     /// CONNECT operation and is a unique value assigned by the remote OBEX server.
     Connected { id: Option<ConnectionIdentifier> },
-    /// The transport is considered disconnected -- the OBEX client has Disconnected the session.
-    Disconnected,
 }
 
 impl ConnectionStatus {
@@ -97,9 +94,9 @@ impl ConnectionStatus {
 #[derive(Debug)]
 pub struct ObexClient {
     /// Whether the CONNECT operation has completed.
-    connected: Mutex<ConnectionStatus>,
+    connected: ConnectionStatus,
     /// The maximum OBEX packet length for this OBEX session.
-    max_packet_size: Mutex<u16>,
+    max_packet_size: u16,
     /// Manages the RFCOMM or L2CAP transport and provides a reservation system for starting
     /// new operations.
     transport: ObexTransportManager,
@@ -109,48 +106,40 @@ impl ObexClient {
     pub fn new(channel: Channel, type_: TransportType) -> Self {
         let max_packet_size = max_packet_size_from_transport(channel.max_tx_size());
         let transport = ObexTransportManager::new(channel, type_);
-        Self {
-            connected: Mutex::new(ConnectionStatus::default()),
-            max_packet_size: Mutex::new(max_packet_size),
-            transport,
-        }
+        Self { connected: ConnectionStatus::default(), max_packet_size, transport }
     }
 
     pub fn is_transport_connected(&self) -> bool {
         !self.transport.is_transport_closed()
     }
 
-    fn set_connection_status(&self, status: ConnectionStatus) {
-        *self.connected.lock() = status;
-    }
-
-    fn connection_status(&self) -> ConnectionStatus {
-        *self.connected.lock()
+    fn set_connection_status(&mut self, status: ConnectionStatus) {
+        self.connected = status;
     }
 
     pub fn is_connected(&self) -> bool {
-        matches!(*self.connected.lock(), ConnectionStatus::Connected { .. })
+        matches!(self.connected, ConnectionStatus::Connected { .. })
     }
 
     pub fn connection_id(&self) -> Option<ConnectionIdentifier> {
-        match self.connection_status() {
-            ConnectionStatus::Connected { id } => id.clone(),
+        match self.connected {
+            ConnectionStatus::Connected { id } => id,
             _ => None,
         }
     }
 
-    fn set_max_packet_size(&self, peer_max_packet_size: u16) {
+    fn set_max_packet_size(&mut self, peer_max_packet_size: u16) {
         // We have no opinion on the preferred max packet size, so just use the peer's.
-        *self.max_packet_size.lock() = peer_max_packet_size;
+        self.max_packet_size = peer_max_packet_size;
         trace!("Max packet size set to {peer_max_packet_size}");
     }
 
     fn max_packet_size(&self) -> u16 {
-        *self.max_packet_size.lock()
+        self.max_packet_size
     }
 
     fn handle_connect_response(
-        &self,
+        &mut self,
         response: ResponsePacket,
         is_directed: bool,
     ) -> Result<HeaderSet, Error> {
@@ -190,7 +179,7 @@ impl ObexClient {
     /// Initiates a CONNECT request to the remote peer.
     /// Returns the Headers associated with the response on success.
     /// Returns Error if the CONNECT operation could not be completed.
-    pub async fn connect(&self, headers: HeaderSet) -> Result<HeaderSet, Error> {
+    pub async fn connect(&mut self, headers: HeaderSet) -> Result<HeaderSet, Error> {
         if self.is_connected() {
             return Err(Error::operation(OpCode::Connect, "already connected"));
         }
@@ -226,13 +215,12 @@ impl ObexClient {
             trace!("Successfully made DISCONNECT request");
             transport.receive_response(opcode).await?
         };
-        self.set_connection_status(ConnectionStatus::Disconnected);
         response.expect_code(opcode, ResponseCode::Ok).map(Into::into)
     }
 
     /// Initializes a GET Operation to retrieve data from the remote OBEX Server.
     /// Returns a `GetOperation` on success, Error if the new operation couldn't be started.
-    pub fn get(&self) -> Result<GetOperation<'_>, Error> {
+    pub fn get(&mut self) -> Result<GetOperation<'_>, Error> {
         // A GET can only be initiated after the OBEX session is connected.
         if !self.is_connected() {
             return Err(Error::operation(OpCode::Get, "session not connected"));
@@ -248,7 +236,7 @@ impl ObexClient {
 
     /// Initializes a PUT Operation to write data to the remote OBEX Server.
     /// Returns a `PutOperation` on success, Error if the new operation couldn't be started.
-    pub fn put(&self) -> Result<PutOperation<'_>, Error> {
+    pub fn put(&mut self) -> Result<PutOperation<'_>, Error> {
         // A PUT can only be initiated after the OBEX session is connected.
         if !self.is_connected() {
             return Err(Error::operation(OpCode::Put, "session not connected"));
@@ -267,7 +255,7 @@ impl ObexClient {
     /// Returns `Error::NotImplemented` if the remote server does not support SETPATH.
     /// Returns Error for all other errors.
     pub async fn set_path(
-        &self,
+        &mut self,
         flags: SetPathFlags,
         mut headers: HeaderSet,
     ) -> Result<HeaderSet, Error> {
@@ -330,7 +318,7 @@ mod tests {
     /// completion of the OBEX CONNECT procedure.
     fn new_obex_client(connected: ConnectionStatus, transport: Transport) -> (ObexClient, Channel) {
         let (local, remote) = create_test_channels(transport);
-        let client = ObexClient::new(local, TransportType::Rfcomm);
+        let mut client = ObexClient::new(local, TransportType::Rfcomm);
         client.set_connection_status(connected);
         (client, remote)
     }
@@ -340,7 +328,7 @@ mod tests {
     #[fuchsia::test]
     fn client_connect_success(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
+        let (mut client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
 
         assert!(!client.is_connected());
         assert_eq!(client.max_packet_size(), Channel::DEFAULT_MAX_TX as u16);
@@ -385,7 +373,7 @@ mod tests {
     #[fuchsia::test]
     fn client_connect_undirected_success(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
+        let (mut client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
 
         assert!(!client.is_connected());
         assert_eq!(client.connection_id(), None);
@@ -429,7 +417,7 @@ mod tests {
     #[fuchsia::test]
     fn client_connect_directed_missing_connection_id_is_error(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
+        let (mut client, mut remote) = new_obex_client(ConnectionStatus::default(), transport);
         let initial_max = client.max_packet_size();
 
         {
@@ -467,7 +455,7 @@ mod tests {
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
     async fn multiple_connect_is_error(transport: Transport) {
-        let (client, _remote) = new_obex_client(ConnectionStatus::connected_no_id(), transport);
+        let (mut client, _remote) = new_obex_client(ConnectionStatus::connected_no_id(), transport);
 
         // Trying to connect again is an Error since it can only be done once.
         let result = client.connect(HeaderSet::new()).await;
@@ -479,7 +467,7 @@ mod tests {
     #[fuchsia::test]
     fn get_before_connect_is_error(transport: Transport) {
         let _exec = fasync::TestExecutor::new();
-        let (client, _remote) = new_obex_client(ConnectionStatus::default(), transport);
+        let (mut client, _remote) = new_obex_client(ConnectionStatus::default(), transport);
 
         let get_result = client.get();
         assert_matches!(get_result, Err(Error::OperationError { .. }));
@@ -490,7 +478,7 @@ mod tests {
     #[fuchsia::test]
     fn sequential_get_operations_is_ok(transport: Transport) {
         let _exec = fasync::TestExecutor::new();
-        let (client, _remote) = new_obex_client(ConnectionStatus::connected_no_id(), transport);
+        let (mut client, _remote) = new_obex_client(ConnectionStatus::connected_no_id(), transport);
 
         // Creating the first GET operation should succeed.
         let _get_operation1 = client.get().expect("can initialize first get");
@@ -566,7 +554,8 @@ mod tests {
     #[fuchsia::test]
     fn setpath_success(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (client, mut remote) = new_obex_client(ConnectionStatus::connected_no_id(), transport);
+        let (mut client, mut remote) =
+            new_obex_client(ConnectionStatus::connected_no_id(), transport);
 
         let headers = HeaderSet::from_header(Header::name("myfolder"));
         let setpath_fut = client.set_path(SetPathFlags::empty(), headers);
@@ -595,7 +584,8 @@ mod tests {
     #[fuchsia::test]
     fn setpath_error_response_is_error(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (client, mut remote) = new_obex_client(ConnectionStatus::connected_no_id(), transport);
+        let (mut client, mut remote) =
+            new_obex_client(ConnectionStatus::connected_no_id(), transport);
 
         // Peer doesn't support SetPath.
         {

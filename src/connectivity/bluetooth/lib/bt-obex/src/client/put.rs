@@ -27,8 +27,8 @@ enum Status {
 ///
 /// Example Usage:
 /// ```
-/// let obex_client = ObexClient::new(..);
-/// let put_operation = obex_client.put()?;
+/// let mut obex_client = ObexClient::new(..);
+/// let mut put_operation = obex_client.put()?;
 /// let user_data: Vec<u8> = vec![];
 /// for user_data_chunk in user_data.chunks(50) {
 ///   let received_headers = put_operation.write(&user_data_chunk[..], HeaderSet::new()).await?;

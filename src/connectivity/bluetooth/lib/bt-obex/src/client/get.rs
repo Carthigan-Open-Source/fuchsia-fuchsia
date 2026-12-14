@@ -15,8 +15,8 @@ use crate::transport::ObexTransport;
 ///
 /// Example Usage:
 /// ```
-/// let obex_client = ObexClient::new(..);
-/// let get_operation = obex_client.get()?;
+/// let mut obex_client = ObexClient::new(..);
+/// let mut get_operation = obex_client.get()?;
 /// // Optionally make request for information about the payload.
 /// let initial_headers: HeaderSet = ...;
 /// let received_headers = get_operation.get_information(initial_headers).await?;
