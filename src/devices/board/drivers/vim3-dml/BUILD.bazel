@@ -3,11 +3,213 @@
 # found in the LICENSE file.
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/drivers:board_dml_outputs.bzl", "board_dml_outputs")
+load("//build/bazel/rules/drivers:dml_constants_library.bzl", "dml_constants_library")
+load("//build/bazel/rules/drivers:dml_parsed.bzl", "dml_parsed")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
 
 package(
     default_applicable_licenses = ["//:license"],
 )
 
+board_dml_outputs(
+    name = "gen-board-config",
+    srcs = [
+        "meta/a311d-gpio.constants.dml",
+        "meta/a311d-hw.constants.dml",
+        "meta/a311d-pwm.constants.dml",
+        "meta/adc.shard.dml",
+        "meta/audio.shard.dml",
+        "meta/bluetooth.shard.dml",
+        "meta/buttons.shard.dml",
+        "meta/canvas.shard.dml",
+        "meta/clock.shard.dml",
+        "meta/cpu.shard.dml",
+        "meta/display.shard.dml",
+        "meta/dt-root.shard.dml",
+        "meta/ethernet.shard.dml",
+        "meta/g12b-clk.constants.dml",
+        "meta/gic.shard.dml",
+        "meta/gpio.shard.dml",
+        "meta/gpu.shard.dml",
+        "meta/hrtimer.shard.dml",
+        "meta/i2c.shard.dml",
+        "meta/mcu.shard.dml",
+        "meta/nna.shard.dml",
+        "meta/power.shard.dml",
+        "meta/pwm.shard.dml",
+        "meta/registers.shard.dml",
+        "meta/rtc.shard.dml",
+        "meta/sdmmc.shard.dml",
+        "meta/suspend.shard.dml",
+        "meta/thermal.shard.dml",
+        "meta/usb.shard.dml",
+        "meta/video.shard.dml",
+        "meta/vim3-bti.constants.dml",
+        "meta/wifi.shard.dml",
+    ],
+    board_name = "vim3-dml",
+    dml = "meta/vim3.dml",
+)
+
+dml_constants_library(
+    name = "a311d-hw-constants",
+    src = "meta/a311d-hw.constants.dml",
+)
+
+dml_constants_library(
+    name = "g12b-clk-constants",
+    src = "meta/g12b-clk.constants.dml",
+)
+
+dml_parsed(
+    name = "vim3-dml-parsed",
+    srcs = [
+        "src/driver_specific_data.rs",
+        "src/dump_parsed.rs",
+    ],
+    crate_root = "src/dump_parsed.rs",
+    dml = ":gen-board-config",
+    golden = "meta/vim3.dml.parsed",
+    deps = [
+        ":a311d-hw-constants_rust",
+        ":g12b-clk-constants_rust",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
+        "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_rust_common",
+        "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_rust_common",
+        "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_rust_common",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_rust_common",
+        "//src/devices/lib/broadcom/fuchsia.wlan.broadcom:fuchsia.wlan.broadcom_rust_common",
+        "//src/devices/usb/lib/fuchsia.hardware.usb.dwc2:fuchsia.hardware.usb.dwc2_rust_common",
+        "//src/lib/fidl/rust/fidl",
+        "//third_party/rust_crates/vendor:phf",
+    ],
+)
+
+driver_bind_bytecode(
+    name = "vim3-dml-bind",
+    bind_output = "vim3-dml.bindbc",
+    dml = ":gen-board-config",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+resource(
+    name = "board-config",
+    src = ":gen-board-config",
+    dest = "config/board-config.fidl",
+    deps = [":gen-board-config"],
+)
+
+rust_driver(
+    name = "vim3-dml-driver",
+    srcs = [
+        "src/driver_specific_data.rs",
+        "src/lib.rs",
+    ],
+    build_flags = ["//build/config/rust:bootfs"],
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    output_name = "vim3-dml",
+    deps = [
+        ":a311d-hw-constants_rust",
+        ":g12b-clk-constants_rust",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
+        "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_rust_common",
+        "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_rust_common",
+        "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_rust_next",
+        "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_rust_common",
+        "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_rust_common",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/runtime/rust/fidl",
+        "//src/devices/board/lib/dml-config",
+        "//src/devices/lib/broadcom/fuchsia.wlan.broadcom:fuchsia.wlan.broadcom_rust_common",
+        "//src/devices/usb/lib/fuchsia.hardware.usb.dwc2:fuchsia.hardware.usb.dwc2_rust_common",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:phf",
+    ],
+)
+
+rustc_test(
+    name = "vim3-dml-driver_test",
+    build_flags = ["//build/config/rust:bootfs"],
+    crate = ":vim3-dml-driver_cdylib",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_unittest_component(
+    name = "vim3-dml-unittests-component",
+    binary = ":vim3-dml-driver_test",
+    component_name = "vim3-dml-unittests",
+)
+
+fx_package(
+    name = "vim3-dml-unittests",
+    testonly = True,
+    resources = [":board-config"],
+    test_components = [":vim3-dml-unittests-component"],
+)
+
+fx_test(
+    name = "vim3-dml-unittests_test",
+    environments = [
+        "//build/testing/environments:emu_env",
+        "//build/testing/environments:vim3_env",
+    ],
+    package = ":vim3-dml-unittests",
+)
+
+driver_component(
+    name = "component",
+    cm_label = ":gen-board-config_manifest",
+    visibility = ["//src/devices/board:__pkg__"],
+    deps = [
+        ":board-config",
+        ":vim3-dml-bind",
+        ":vim3-dml-driver",
+        ":vim3-dml-parsed",
+    ],
+)
+
+# Test target
+fx_cc_binary(
+    name = "vim3-dml-test-bin",
+    testonly = True,
+    srcs = ["vim3-dml-test.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//sdk/lib/zbi-format",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/ddk-platform-defs",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+# This is the target that will be referenced by board input bundle.
+# @bazel2gn:skip
 fuchsia_prebuilt_package(
     name = "package",
     archive = "@gn_targets//src/devices/board/drivers/vim3-dml:package",
