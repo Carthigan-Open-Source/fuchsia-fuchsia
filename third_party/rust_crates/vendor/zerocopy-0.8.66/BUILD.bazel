@@ -23,7 +23,7 @@ package_info(
     name = "package_info",
     package_name = "zerocopy",
     package_url = "https://github.com/google/zerocopy",
-    package_version = "0.8.65",
+    package_version = "0.8.66",
 )
 
 license(
@@ -64,7 +64,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2021",
     proc_macro_deps = [
-        "//third_party/rust_crates/vendor/zerocopy-derive-0.8.65:zerocopy_derive",
+        "//third_party/rust_crates/vendor/zerocopy-derive-0.8.66:zerocopy_derive",
     ],
     rustc_flags = [
         "--cap-lints=allow",
@@ -85,7 +85,7 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.8.65",
+    version = "0.8.66",
     deps = [
         ":build_script_build",
     ],
@@ -144,7 +144,7 @@ cargo_build_script(
         "noclippy",
         "norustfmt",
     ],
-    version = "0.8.65",
+    version = "0.8.66",
     visibility = ["//visibility:private"],
 )
 

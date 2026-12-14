@@ -539,7 +539,7 @@ _NORMAL_DEPENDENCIES = {
             "which": Label("//third_party/rust_crates/vendor/which-8.0.6:which"),
             "winnow": Label("//third_party/rust_crates/vendor/winnow-1.0.5:winnow"),
             "xml": Label("//third_party/rust_crates/vendor/xml-1.4.0:xml"),
-            "zerocopy": Label("//third_party/rust_crates/vendor/zerocopy-0.8.65:zerocopy"),
+            "zerocopy": Label("//third_party/rust_crates/vendor/zerocopy-0.8.66:zerocopy"),
             "zerotrie": Label("//third_party/rust_crates/vendor/zerotrie-0.2.5:zerotrie"),
             "zstd": Label("//third_party/rust_crates/vendor/zstd-0.14.4:zstd"),
             "zstd-safe": Label("//third_party/rust_crates/vendor/zstd-safe-8.3.0:zstd_safe"),

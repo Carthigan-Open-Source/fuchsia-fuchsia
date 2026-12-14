@@ -3698,14 +3698,14 @@ alias(
 )
 
 alias(
-    name = "zerocopy-0.8.65",
-    actual = "//third_party/rust_crates/vendor/zerocopy-0.8.65:zerocopy",
+    name = "zerocopy-0.8.66",
+    actual = "//third_party/rust_crates/vendor/zerocopy-0.8.66:zerocopy",
     tags = ["manual"],
 )
 
 alias(
     name = "zerocopy",
-    actual = "//third_party/rust_crates/vendor/zerocopy-0.8.65:zerocopy",
+    actual = "//third_party/rust_crates/vendor/zerocopy-0.8.66:zerocopy",
     tags = ["manual"],
 )
 
