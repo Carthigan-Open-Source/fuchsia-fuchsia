@@ -322,11 +322,6 @@ platform_bus_nodes {
         name = "dsi-controller"
       }
       mmio {
-        base = 0xff800000
-        length = 0x1000
-        name = "always-on-rti"
-      }
-      mmio {
         base = 0xffd01000
         length = 0x100
         name = "ee-reset"
@@ -1313,6 +1308,12 @@ platform_bus_nodes {
         registers[].mmio_id = 0
         registers[].masks[].offset = 232
         registers[].masks[].size = 4
+        registers[].masks[].mask = 768
+        registers[].id = 3657498923
+        registers[].name = "display-ff900000"
+        registers[].mmio_id = 0
+        registers[].masks[].offset = 232
+        registers[].masks[].size = 4
         registers[].masks[].mask = 196608
         registers[].masks[].offset = 236
         registers[].masks[].size = 4
@@ -1930,6 +1931,16 @@ composite_node_specs {
       properties {
         property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
         property { fuchsia.NAME = "display-hiu" }
+      }
+    }
+    parent {
+      bind_rules {
+        Accept(fuchsia.Service, ["fuchsia.hardware.registers.Service"])
+        Accept(fuchsia.ID, [3657498923])
+      }
+      properties {
+        property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
+        property { fuchsia.NAME = "display-ao-rti" }
       }
     }
   }

@@ -31,6 +31,10 @@
             service: "fuchsia.hardware.registers.Service",
         },
         {
+            name: "display-ao-rti",
+            service: "fuchsia.hardware.registers.Service",
+        },
+        {
             name: "gpio-lcd-reset",
             service: "fuchsia.hardware.gpio.Service",
         },

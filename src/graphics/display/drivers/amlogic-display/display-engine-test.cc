@@ -1097,14 +1097,20 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
     for (const auto& entry : aml_registers::kDisplayHiuMasks) {
       hhi_registers_.SetMask<uint32_t>(entry.mmio_offset, entry.value, entry.count);
     }
-    ASSERT_OK(hhi_loop_.StartThread("hhi-registers"));
+    ao_rti_registers_.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                        aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK);
+    ASSERT_OK(registers_loop_.StartThread("display-registers"));
     zx::result hhi_client = hhi_registers_.Connect();
     ASSERT_OK(hhi_client);
     zx::result hhi_regs = registers::Registers::Create(std::move(*hhi_client));
     ASSERT_OK(hhi_regs);
+    zx::result ao_rti_client = ao_rti_registers_.Connect();
+    ASSERT_OK(ao_rti_client);
+    zx::result ao_rti_regs = registers::Registers::Create(std::move(*ao_rti_client));
+    ASSERT_OK(ao_rti_regs);
     display_engine_->SetVpuForTesting(
         std::make_unique<Vpu>(vpu_mmio_.GetMmioBuffer(), std::move(*hhi_regs),
-                              aobus_mmio_.GetMmioBuffer(), reset_mmio_.GetMmioBuffer()));
+                              std::move(*ao_rti_regs), reset_mmio_.GetMmioBuffer()));
 
     zx::bti dma_bti;
     ASSERT_OK(display_engine_->bti_for_testing().duplicate(ZX_RIGHT_SAME_RIGHTS, &dma_bti));
@@ -1147,7 +1153,7 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
     display_engine_.reset();
     driver_test_.RunInEnvironmentTypeContext(
         [](AmlogicDisplayTestEnvironment& env) { env.canvas().CheckThatNoEntriesInUse(); });
-    hhi_loop_.Shutdown();
+    registers_loop_.Shutdown();
     vpu_mmio_[VPU_RDMA_ACCESS_AUTO3].SetWriteCallback([](uint64_t) {});
     FakeSysmemTest::TearDown();
   }
@@ -1251,9 +1257,9 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
   std::vector<display::DriverLayer> linear_layers_;
   std::vector<display::DriverLayer> afbc_layers_;
 
-  async::Loop hhi_loop_{&kAsyncLoopConfigNeverAttachToThread};
-  fake_registers::FakeRegisters hhi_registers_{hhi_loop_.dispatcher()};
-  ddk_fake::FakeMmioRegRegion aobus_mmio_{/*reg_size=*/4, /*reg_count=*/0x1000};
+  async::Loop registers_loop_{&kAsyncLoopConfigNeverAttachToThread};
+  fake_registers::FakeRegisters hhi_registers_{registers_loop_.dispatcher()};
+  fake_registers::FakeRegisters ao_rti_registers_{registers_loop_.dispatcher()};
   ddk_fake::FakeMmioRegRegion reset_mmio_{/*reg_size=*/4, /*reg_count=*/0x1000};
   inspect::Inspector inspector_;
   inspect::Node inspect_node_;

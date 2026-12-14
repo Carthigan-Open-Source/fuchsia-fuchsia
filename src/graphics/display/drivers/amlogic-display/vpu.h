@@ -51,13 +51,13 @@ class Vpu {
   // `hhi_registers` provides mediated access to the "HIU" region in Section
   // 8.1 "Memory Map" of the AMLogic A311D datasheet.
   //
-  // `aobus_mmio` is the region documented as "RTI" in Section 8.1 "Memory Map"
-  // of the AMLogic A311D datasheet. It must be valid.
+  // `ao_rti_registers` provides mediated access to the "RTI" region in Section
+  // 8.1 "Memory Map" of the AMLogic A311D datasheet.
   //
   // `reset_mmio` is the region documented as "RESET" in Section 8.1
   // "Memory Map" of the AMLogic A311D datasheet. It must be valid.
-  Vpu(fdf::MmioBuffer vpu_mmio, registers::Registers hhi_registers, fdf::MmioBuffer aobus_mmio,
-      fdf::MmioBuffer reset_mmio);
+  Vpu(fdf::MmioBuffer vpu_mmio, registers::Registers hhi_registers,
+      registers::Registers ao_rti_registers, fdf::MmioBuffer reset_mmio);
 
   ~Vpu() = default;
 
@@ -109,7 +109,7 @@ class Vpu {
 
   fdf::MmioBuffer vpu_mmio_;
   registers::Registers hhi_registers_;
-  fdf::MmioBuffer aobus_mmio_;
+  registers::Registers ao_rti_registers_;
   fdf::MmioBuffer reset_mmio_;
 
   uint32_t first_time_load_ = false;

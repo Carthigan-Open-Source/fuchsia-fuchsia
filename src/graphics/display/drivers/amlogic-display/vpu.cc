@@ -92,11 +92,12 @@ zx::result<std::unique_ptr<Vpu>> Vpu::Create(
   }
   registers::Registers hhi_registers = std::move(hhi_registers_result).value();
 
-  zx::result<fdf::MmioBuffer> aobus_mmio_result = MapMmio(kMmioNameAlwaysOnRti, platform_device);
-  if (aobus_mmio_result.is_error()) {
-    return aobus_mmio_result.take_error();
+  zx::result<registers::Registers> ao_rti_registers_result =
+      ConnectAndCreateRegisters(kRegistersNameDisplayAoRti, incoming);
+  if (ao_rti_registers_result.is_error()) {
+    return ao_rti_registers_result.take_error();
   }
-  fdf::MmioBuffer aobus_mmio = std::move(aobus_mmio_result).value();
+  registers::Registers ao_rti_registers = std::move(ao_rti_registers_result).value();
 
   zx::result<fdf::MmioBuffer> reset_mmio_result = MapMmio(kMmioNameEeReset, platform_device);
   if (reset_mmio_result.is_error()) {
@@ -107,7 +108,7 @@ zx::result<std::unique_ptr<Vpu>> Vpu::Create(
   fbl::AllocChecker alloc_checker;
   auto vpu =
       fbl::make_unique_checked<Vpu>(&alloc_checker, std::move(vpu_mmio), std::move(hhi_registers),
-                                    std::move(aobus_mmio), std::move(reset_mmio));
+                                    std::move(ao_rti_registers), std::move(reset_mmio));
   if (!alloc_checker.check()) {
     fdf::error("Failed to allocate memory for Vpu");
     return zx::error(ZX_ERR_NO_MEMORY);
@@ -116,11 +117,11 @@ zx::result<std::unique_ptr<Vpu>> Vpu::Create(
   return zx::ok(std::move(vpu));
 }
 
-Vpu::Vpu(fdf::MmioBuffer vpu_mmio, registers::Registers hhi_registers, fdf::MmioBuffer aobus_mmio,
-         fdf::MmioBuffer reset_mmio)
+Vpu::Vpu(fdf::MmioBuffer vpu_mmio, registers::Registers hhi_registers,
+         registers::Registers ao_rti_registers, fdf::MmioBuffer reset_mmio)
     : vpu_mmio_(std::move(vpu_mmio)),
       hhi_registers_(std::move(hhi_registers)),
-      aobus_mmio_(std::move(aobus_mmio)),
+      ao_rti_registers_(std::move(ao_rti_registers)),
       reset_mmio_(std::move(reset_mmio)),
       capture_state_(CAPTURE_RESET) {}
 
@@ -295,7 +296,6 @@ void SetPowerUnits(registers::RegistersIo& mmio, bool powered_on, int begin_unit
 }  // namespace
 
 zx::result<> Vpu::PowerOn() {
-  registers::RegistersIo hhi_io(hhi_registers_);
   // Implements the power sequences documented below.
   //
   // A311D datasheet Section 8.2.3 "EE Top Level Power Modes", Table 8-6 "Power
@@ -305,9 +305,20 @@ zx::result<> Vpu::PowerOn() {
   // S905D2 datasheet Section 6.2.3 "EE Top Level Power Modes", Table 6-4 "Power
   //     Sequence of EE Domain", page 84
 
-  auto general_power = AlwaysOnGeneralPowerSleep::Get().ReadFrom(&aobus_mmio_);
-  general_power.set_vpu_hdmi_powered_off(false).WriteTo(&aobus_mmio_);
+  {
+    registers::RegistersIo ao_rti_io(ao_rti_registers_);
+    AlwaysOnGeneralPowerSleep::Get()
+        .ReadFrom(&ao_rti_io)
+        .set_vpu_hdmi_powered_off(false)
+        .WriteTo(&ao_rti_io);
+    zx::result<> ao_rti_result = ao_rti_io.status();
+    if (ao_rti_result.is_error()) {
+      fdf::error("Failed to power on VPU AO-RTI domain: {}", ao_rti_result);
+      return ao_rti_result.take_error();
+    }
+  }
 
+  registers::RegistersIo hhi_io(hhi_registers_);
   // TODO(fxbug.com/132123): The A311D power sequence waits for bits 9-8 in
   // `AlwaysOnGeneralPowerAck`here. The S905D3 and S905D2 power sequences only
   // wait for bit 8 in the same register. AMLogic-supplied bringup code uses a
@@ -365,7 +376,18 @@ zx::result<> Vpu::PowerOn() {
   // TODO(fxbug.com/132123): The S905D3 power sequence and AMLogic-supplied
   // bringup code configure VPU/HDMI isolation in the
   // `AlwaysOnGeneralPowerIsolation` register instead.
-  general_power.set_vpu_hdmi_isolation_enabled_s905d2_a311d(false).WriteTo(&aobus_mmio_);
+  {
+    registers::RegistersIo ao_rti_io(ao_rti_registers_);
+    AlwaysOnGeneralPowerSleep::Get()
+        .ReadFrom(&ao_rti_io)
+        .set_vpu_hdmi_isolation_enabled_s905d2_a311d(false)
+        .WriteTo(&ao_rti_io);
+    zx::result<> ao_rti_result = ao_rti_io.status();
+    if (ao_rti_result.is_error()) {
+      fdf::error("Failed to disable VPU AO-RTI isolation: {}", ao_rti_result);
+      return ao_rti_result.take_error();
+    }
+  }
 
   // release Reset
   reset_mmio_.Write32(
@@ -383,49 +405,88 @@ zx::result<> Vpu::PowerOn() {
 }
 
 zx::result<> Vpu::PowerOff() {
-  registers::RegistersIo hhi_io(hhi_registers_);
   // Implements the steps in Table 8-6 "Power Sequence of VPU" in A311D
   // datasheet Section 8.2.3 "EE Top Level Power Modes", in reverse order.
 
-  auto general_power = AlwaysOnGeneralPowerSleep::Get().ReadFrom(&aobus_mmio_);
-  general_power.set_vpu_hdmi_isolation_enabled_s905d2_a311d(true).WriteTo(&aobus_mmio_);
+  {
+    registers::RegistersIo ao_rti_io(ao_rti_registers_);
+    AlwaysOnGeneralPowerSleep::Get()
+        .ReadFrom(&ao_rti_io)
+        .set_vpu_hdmi_isolation_enabled_s905d2_a311d(true)
+        .WriteTo(&ao_rti_io);
+    zx::result<> ao_rti_result = ao_rti_io.status();
+    if (ao_rti_result.is_error()) {
+      fdf::error("Failed to enable VPU AO-RTI isolation: {}", ao_rti_result);
+      return ao_rti_result.take_error();
+    }
+  }
   zx::nanosleep(zx::deadline_after(zx::usec(20)));
+
+  zx::result<> result = zx::ok();
 
   // TODO(fxbug.com/132123): The memories are powered down in exactly the same
   // order as powering up. If the order doesn't matter, we can unify the code.
+  {
+    registers::RegistersIo hhi_io(hhi_registers_);
+    SetPowerUnits<VpuMemoryPower0>(hhi_io, /*powered_on=*/false, 0, 16);
+    SetPowerUnits<VpuMemoryPower1>(hhi_io, /*powered_on=*/false, 0, 16);
 
-  SetPowerUnits<VpuMemoryPower0>(hhi_io, /*powered_on=*/false, 0, 16);
-  SetPowerUnits<VpuMemoryPower1>(hhi_io, /*powered_on=*/false, 0, 16);
+    // The S905D2 power sequence does not include `VpuMemoryPower2`. However, the
+    // datasheet has a register-level reference for it, which indicates that all
+    // fields outside of `vpp_watermark_power` are unused. So, the sequence below
+    // is harmless on S905D2.
 
-  // The S905D2 power sequence does not include `VpuMemoryPower2`. However, the
-  // datasheet has a register-level reference for it, which indicates that all
-  // fields outside of `vpp_watermark_power` are unused. So, the sequence below
-  // is harmless on S905D2.
+    SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 0, 1);
+    SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 2, 9);
+    SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 15, 16);
 
-  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 0, 1);
-  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 2, 9);
-  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 15, 16);
-
-  SetPowerBits<MemoryPower0>(hhi_io, /*powered_on=*/false, 8, 16);
+    SetPowerBits<MemoryPower0>(hhi_io, /*powered_on=*/false, 8, 16);
+    zx::result<> hhi_mem_result = hhi_io.status();
+    if (hhi_mem_result.is_error()) {
+      fdf::error("Failed to power off VPU memory domains: {}", hhi_mem_result);
+      if (result.is_ok()) {
+        result = hhi_mem_result;
+      }
+    }
+  }
   zx::nanosleep(zx::deadline_after(zx::usec(20)));
 
   // TODO(fxbug.com/132123): The A311D power sequence waits for bits 9-8 in
   // `AlwaysOnGeneralPowerAck`here. The S905D3 and S905D2 power sequences only
   // wait for bit 8 in the same register.
 
-  general_power.set_vpu_hdmi_powered_off(true).WriteTo(&aobus_mmio_);
-
-  VideoAdvancedPeripheralBusClockControl::Get()
-      .ReadFrom(&hhi_io)
-      .set_branch0_mux_enabled(false)
-      .WriteTo(&hhi_io);
-  VpuClockControl::Get().ReadFrom(&hhi_io).set_branch0_mux_enabled(false).WriteTo(&hhi_io);
-  zx::result<> hhi_result = hhi_io.status();
-  if (hhi_result.is_error()) {
-    fdf::error("Failed to power off VPU HIU domains and clocks: {}", hhi_result);
-    return hhi_result.take_error();
+  {
+    registers::RegistersIo ao_rti_io(ao_rti_registers_);
+    AlwaysOnGeneralPowerSleep::Get()
+        .ReadFrom(&ao_rti_io)
+        .set_vpu_hdmi_powered_off(true)
+        .WriteTo(&ao_rti_io);
+    zx::result<> ao_rti_sleep_result = ao_rti_io.status();
+    if (ao_rti_sleep_result.is_error()) {
+      fdf::error("Failed to power off VPU AO-RTI domain: {}", ao_rti_sleep_result);
+      if (result.is_ok()) {
+        result = ao_rti_sleep_result;
+      }
+    }
   }
-  return zx::ok();
+
+  {
+    registers::RegistersIo hhi_io(hhi_registers_);
+    VideoAdvancedPeripheralBusClockControl::Get()
+        .ReadFrom(&hhi_io)
+        .set_branch0_mux_enabled(false)
+        .WriteTo(&hhi_io);
+    VpuClockControl::Get().ReadFrom(&hhi_io).set_branch0_mux_enabled(false).WriteTo(&hhi_io);
+    zx::result<> hhi_clock_result = hhi_io.status();
+    if (hhi_clock_result.is_error()) {
+      fdf::error("Failed to power off VPU HIU clocks: {}", hhi_clock_result);
+      if (result.is_ok()) {
+        result = hhi_clock_result;
+      }
+    }
+  }
+
+  return result;
 }
 
 zx::result<> Vpu::AfbcPower(bool power_on) {

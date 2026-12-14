@@ -156,6 +156,8 @@ class DisplayHiuRegistersTest : public ::testing::Test {
   void SetUp() override {
     ASSERT_OK(loop_.StartThread("fake-registers-loop"));
     ConfigureDisplayHiuMasks(fake_registers_);
+    ao_rti_registers_.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                        aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK);
   }
 
   void TearDown() override { loop_.Shutdown(); }
@@ -168,6 +170,28 @@ class DisplayHiuRegistersTest : public ::testing::Test {
     return registers::Registers::Create(std::move(*client));
   }
 
+  zx::result<registers::Registers> CreateAoRtiRegisters() {
+    zx::result client = ao_rti_registers_.Connect();
+    if (client.is_error()) {
+      return client.take_error();
+    }
+    return registers::Registers::Create(std::move(*client));
+  }
+
+  zx::result<std::unique_ptr<Vpu>> CreateVpu() {
+    zx::result hhi_registers = CreateHiuRegisters();
+    if (hhi_registers.is_error()) {
+      return hhi_registers.take_error();
+    }
+    zx::result ao_rti_regs = CreateAoRtiRegisters();
+    if (ao_rti_regs.is_error()) {
+      return ao_rti_regs.take_error();
+    }
+    return zx::ok(std::make_unique<Vpu>(fdf_testing::CreateMmioBuffer(0x40000),
+                                        std::move(*hhi_registers), std::move(*ao_rti_regs),
+                                        fdf_testing::CreateMmioBuffer(0x1000)));
+  }
+
   void SeedHdmiPllLocked() {
     const uint32_t kHdmiPllLockBits =
         HdmiPllControl0::Get().FromValue(0).set_is_locked(true).set_is_locked_a(true).reg_value();
@@ -176,11 +200,13 @@ class DisplayHiuRegistersTest : public ::testing::Test {
   }
 
   fake_registers::FakeRegisters& fake_registers() { return fake_registers_; }
+  fake_registers::FakeRegisters& ao_rti_registers() { return ao_rti_registers_; }
 
  private:
   fdf_testing::ScopedGlobalLogger logger_;
   async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
   fake_registers::FakeRegisters fake_registers_{loop_.dispatcher()};
+  fake_registers::FakeRegisters ao_rti_registers_{loop_.dispatcher()};
 };
 
 TEST_F(DisplayHiuRegistersTest, DisableUpdatesHiuRegistersViaRegistersIo) {
@@ -220,11 +246,11 @@ TEST_F(DisplayHiuRegistersTest, VpuPowerAndClockPreserveNonDisplayHiuBits) {
   fake_registers().SetRegister<uint32_t>(MemoryPower0::Get().addr(), 0xffff'ffff);
   fake_registers().SetRegister<uint32_t>(VpuMemoryPower2::Get().addr(), 0xffff'ffff);
 
-  zx::result hhi_registers = CreateHiuRegisters();
-  ASSERT_OK(hhi_registers);
+  zx::result<std::unique_ptr<Vpu>> vpu_result = CreateVpu();
+  ASSERT_OK(vpu_result);
+  std::unique_ptr<Vpu> vpu_ptr = std::move(vpu_result).value();
+  Vpu& vpu = *vpu_ptr;
 
-  Vpu vpu(fdf_testing::CreateMmioBuffer(0x40000), std::move(*hhi_registers),
-          fdf_testing::CreateMmioBuffer(0x1000), fdf_testing::CreateMmioBuffer(0x1000));
   EXPECT_OK(vpu.PowerOn());
   EXPECT_EQ(
       fake_registers().GetRegister<uint32_t>(MemoryPower0::Get().addr()) & kNonDisplayMemPdBits,
@@ -252,14 +278,129 @@ TEST_F(DisplayHiuRegistersTest, VpuPowerAndClockPreserveNonDisplayHiuBits) {
   EXPECT_FALSE(vpu_clk.branch0_mux_enabled());
 }
 
-TEST_F(DisplayHiuRegistersTest, VpuPowerOnReturnsHiuWriteError) {
-  zx::result hhi_registers = CreateHiuRegisters();
-  ASSERT_OK(hhi_registers);
+TEST_F(DisplayHiuRegistersTest, VpuPowerOnAndOffUpdateAoRtiAndPreserveUngrantedBits) {
+  constexpr uint32_t kNonDisplayAoRtiBits = ~aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK;
+  const uint32_t kIsolatedOnly = AlwaysOnGeneralPowerSleep::Get()
+                                     .FromValue(0)
+                                     .set_vpu_hdmi_isolation_enabled_s905d2_a311d(true)
+                                     .reg_value();
+  const uint32_t kIsolatedAndPoweredOff = AlwaysOnGeneralPowerSleep::Get()
+                                              .FromValue(0)
+                                              .set_vpu_hdmi_isolation_enabled_s905d2_a311d(true)
+                                              .set_vpu_hdmi_powered_off(true)
+                                              .reg_value();
+  ao_rti_registers().SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                           0xffff'ffffu);
 
-  Vpu vpu(fdf_testing::CreateMmioBuffer(0x40000), std::move(*hhi_registers),
-          fdf_testing::CreateMmioBuffer(0x1000), fdf_testing::CreateMmioBuffer(0x1000));
+  zx::result<std::unique_ptr<Vpu>> vpu_result = CreateVpu();
+  ASSERT_OK(vpu_result);
+  std::unique_ptr<Vpu> vpu_ptr = std::move(vpu_result).value();
+  Vpu& vpu = *vpu_ptr;
+
+  EXPECT_OK(vpu.PowerOn());
+
+  const auto power_on_writes = ao_rti_registers().writes();
+  ASSERT_EQ(power_on_writes.size(), 2u);
+  EXPECT_EQ(power_on_writes[0].offset, aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+  EXPECT_EQ(power_on_writes[0].mask, aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK);
+  EXPECT_EQ(power_on_writes[0].value, kIsolatedOnly);
+  EXPECT_EQ(power_on_writes[1].offset, aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+  EXPECT_EQ(power_on_writes[1].mask, aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK);
+  EXPECT_EQ(power_on_writes[1].value, 0u);
+  EXPECT_EQ(ao_rti_registers().GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET),
+            kNonDisplayAoRtiBits);
+
+  EXPECT_OK(vpu.PowerOff());
+
+  const auto all_writes = ao_rti_registers().writes();
+  ASSERT_EQ(all_writes.size(), 4u);
+  EXPECT_EQ(all_writes[2].offset, aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+  EXPECT_EQ(all_writes[2].mask, aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK);
+  EXPECT_EQ(all_writes[2].value, kIsolatedOnly);
+  EXPECT_EQ(all_writes[3].offset, aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+  EXPECT_EQ(all_writes[3].mask, aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK);
+  EXPECT_EQ(all_writes[3].value, kIsolatedAndPoweredOff);
+  EXPECT_EQ(ao_rti_registers().GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET),
+            0xffff'ffffu);
+}
+
+TEST_F(DisplayHiuRegistersTest, VpuPowerOnReturnsHiuWriteError) {
+  zx::result<std::unique_ptr<Vpu>> vpu_result = CreateVpu();
+  ASSERT_OK(vpu_result);
+  std::unique_ptr<Vpu> vpu_ptr = std::move(vpu_result).value();
+  Vpu& vpu = *vpu_ptr;
+
   fake_registers().InjectNextWriteError(ZX_ERR_IO);
   EXPECT_STATUS(vpu.PowerOn(), ZX_ERR_IO);
+}
+
+TEST_F(DisplayHiuRegistersTest, VpuPowerOnReturnsAoRtiWriteError) {
+  zx::result<std::unique_ptr<Vpu>> vpu_result = CreateVpu();
+  ASSERT_OK(vpu_result);
+  std::unique_ptr<Vpu> vpu_ptr = std::move(vpu_result).value();
+  Vpu& vpu = *vpu_ptr;
+
+  ao_rti_registers().InjectNextWriteError(ZX_ERR_IO);
+  EXPECT_STATUS(vpu.PowerOn(), ZX_ERR_IO);
+  EXPECT_TRUE(fake_registers().writes().empty());
+}
+
+TEST_F(DisplayHiuRegistersTest, VpuPowerOffReturnsAoRtiWriteError) {
+  zx::result<std::unique_ptr<Vpu>> vpu_result = CreateVpu();
+  ASSERT_OK(vpu_result);
+  std::unique_ptr<Vpu> vpu_ptr = std::move(vpu_result).value();
+  Vpu& vpu = *vpu_ptr;
+
+  ao_rti_registers().InjectNextWriteError(ZX_ERR_IO);
+  EXPECT_STATUS(vpu.PowerOff(), ZX_ERR_IO);
+  EXPECT_TRUE(fake_registers().writes().empty());
+}
+
+TEST_F(DisplayHiuRegistersTest, VpuPowerOffHiuMemoryWriteErrorStillPowersOffAoRti) {
+  const uint32_t kIsolatedOnly = AlwaysOnGeneralPowerSleep::Get()
+                                     .FromValue(0)
+                                     .set_vpu_hdmi_isolation_enabled_s905d2_a311d(true)
+                                     .reg_value();
+  const uint32_t kIsolatedAndPoweredOff = AlwaysOnGeneralPowerSleep::Get()
+                                              .FromValue(0)
+                                              .set_vpu_hdmi_isolation_enabled_s905d2_a311d(true)
+                                              .set_vpu_hdmi_powered_off(true)
+                                              .reg_value();
+  ao_rti_registers().SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET, 0u);
+  fake_registers().SetRegister<uint32_t>(VideoAdvancedPeripheralBusClockControl::Get().addr(),
+                                         VideoAdvancedPeripheralBusClockControl::Get()
+                                             .FromValue(0)
+                                             .set_branch0_mux_enabled(true)
+                                             .reg_value());
+  fake_registers().SetRegister<uint32_t>(
+      VpuClockControl::Get().addr(),
+      VpuClockControl::Get().FromValue(0).set_branch0_mux_enabled(true).reg_value());
+
+  zx::result<std::unique_ptr<Vpu>> vpu_result = CreateVpu();
+  ASSERT_OK(vpu_result);
+  std::unique_ptr<Vpu> vpu_ptr = std::move(vpu_result).value();
+  Vpu& vpu = *vpu_ptr;
+
+  fake_registers().InjectNextWriteError(ZX_ERR_IO);
+  EXPECT_STATUS(vpu.PowerOff(), ZX_ERR_IO);
+
+  const auto ao_rti_writes = ao_rti_registers().writes();
+  ASSERT_EQ(ao_rti_writes.size(), 2u);
+  EXPECT_EQ(ao_rti_writes[0].offset, aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+  EXPECT_EQ(ao_rti_writes[0].mask, aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK);
+  EXPECT_EQ(ao_rti_writes[0].value, kIsolatedOnly);
+  EXPECT_EQ(ao_rti_writes[1].offset, aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+  EXPECT_EQ(ao_rti_writes[1].mask, aml_registers::DISPLAY_AO_RTI_SLEEP0_MASK);
+  EXPECT_EQ(ao_rti_writes[1].value, kIsolatedAndPoweredOff);
+  EXPECT_EQ(ao_rti_registers().GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET),
+            kIsolatedAndPoweredOff);
+
+  auto vapb_clk = VideoAdvancedPeripheralBusClockControl::Get().FromValue(
+      fake_registers().GetRegister<uint32_t>(VideoAdvancedPeripheralBusClockControl::Get().addr()));
+  EXPECT_FALSE(vapb_clk.branch0_mux_enabled());
+  auto vpu_clk = VpuClockControl::Get().FromValue(
+      fake_registers().GetRegister<uint32_t>(VpuClockControl::Get().addr()));
+  EXPECT_FALSE(vpu_clk.branch0_mux_enabled());
 }
 
 TEST_F(DisplayHiuRegistersTest, EnableUpdatesHiuRegistersViaRegistersIo) {

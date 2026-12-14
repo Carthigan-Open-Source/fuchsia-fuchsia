@@ -74,11 +74,6 @@
                         size: "a311d_hw.MIPI_DSI_LENGTH",
                     },
                     {
-                        name: "always-on-rti",
-                        address: "a311d_hw.AOBUS_BASE",
-                        size: 0x1000,
-                    },
-                    {
                         name: "ee-reset",
                         address: "a311d_hw.RESET_BASE",
                         size: "a311d_hw.RESET_LENGTH",
@@ -242,6 +237,27 @@
                         offset: 0x3b4,
                         size: 4,
                         mask: 0xffffffff,
+                    },
+                ],
+            },
+        },
+        {
+            name: "display-ao-rti",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff800000",
+            to: "#display-ff900000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    // AO_RTI_GEN_PWR_SLEEP0 (0xe8) bits read/written by amlogic-display
+                    // (AlwaysOnGeneralPowerSleep in
+                    // src/graphics/display/drivers/amlogic-display/power-regs.h):
+                    //   bit 8: vpu_hdmi_powered_off
+                    //   bit 9: vpu_hdmi_isolation_enabled_s905d2_a311d
+                    {
+                        offset: 0xe8,
+                        size: 0x4,
+                        mask: 0x300,
                     },
                 ],
             },
