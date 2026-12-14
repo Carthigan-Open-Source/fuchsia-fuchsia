@@ -1,0 +1,109 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "ddk-fallback-test-driver-dml",
+    dml = "meta/ddk-fallback-test-driver.dml",
+    driver_name = "ddk-fallback-test-driver",
+)
+
+driver_bind_bytecode(
+    name = "test-driver-bind",
+    bind_output = "test-driver-bind.bindbc",
+    dml = ":ddk-fallback-test-driver-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "ddk-fallback-test-driver-module",
+    srcs = ["test-driver.cc"],
+    deps = [
+        "//sdk/lib/fdio",
+        "//src/devices/lib/driver",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/lib/files",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "ddk-fallback-test-driver",
+    dml = ":ddk-fallback-test-driver-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":ddk-fallback-test-driver-module",
+        ":test-driver-bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    aspect_hints = ["//sdk/lib/driver_test_realm:client_includes"],
+    # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+    # rather than builders.
+    build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
+    gn_output_name = "ddk-fallback-test",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio",
+        "//src/lib/ddk",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "component",
+    binary = ":test",
+    component_name = "ddk-fallback-test-v2",
+)
+
+# Needs reviewer attention (bazel2gn skip): cut over to Bazel (//src/devices:bazel_tests); uses DriverTestRealm lists.
+# @bazel2gn:skip
+fx_package(
+    name = "ddk-fallback-test-v2-package",
+    package_name = "ddk-fallback-test-v2",
+    testonly = True,
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        ":ddk-fallback-test-driver",
+        "//src/devices/misc/drivers/test-parent",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "ddk-fallback-test-v2-test",
+    package = ":ddk-fallback-test-v2-package",
+)

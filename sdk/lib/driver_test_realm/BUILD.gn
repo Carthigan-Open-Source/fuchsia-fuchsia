@@ -359,6 +359,7 @@ expect_includes("client_includes") {
     "//examples/drivers/driver_test_realm/non_hermetic/simple/cpp:*",
     "//examples/drivers/driver_test_realm/non_hermetic/simple/rust:*",
     "//src/devices/tests/autobind:*",
+    "//src/devices/tests/ddk-fallback-test-v2:*",
     "//src/devices/tests/devfs:*",
     "//src/devices/tests/runtime-composite-test:*",
   ]
