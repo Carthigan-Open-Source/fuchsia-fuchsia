@@ -63,7 +63,7 @@ mod scheduled_scans;
 mod security;
 
 use default_drop::{DefaultDrop, WithDefaultDrop};
-use ifaces::{ClientIface, ConnectResult, IfaceManager, ScanEnd};
+use ifaces::{ClientIface, ConnectResult, ConnectionGuard, IfaceManager, NetworkId, ScanEnd};
 use nl80211::{
     Nl80211, Nl80211Attr, Nl80211BandAttr, Nl80211Cmd, Nl80211FrequencyAttr,
     Nl80211SchedScanMatchAttr, Nl80211SchedScanPlanAttr,
@@ -1176,6 +1176,7 @@ async fn serve_wifi<I: IfaceManager, P: PowerManager>(
 }
 
 struct SupplicantStaNetworkState {
+    network_id: NetworkId,
     ssid: Option<Vec<u8>>,
     credential: Credential,
     bssid: Option<Bssid>,
@@ -1186,7 +1187,13 @@ struct SupplicantStaNetworkState {
 
 impl Default for SupplicantStaNetworkState {
     fn default() -> Self {
-        Self { ssid: None, credential: Credential::None, bssid: None, key_mgmt: None }
+        Self {
+            network_id: NetworkId::default(),
+            ssid: None,
+            credential: Credential::None,
+            bssid: None,
+            key_mgmt: None,
+        }
     }
 }
 
@@ -1199,6 +1206,7 @@ struct ConnectionContext {
     original_bss_desc: Box<BssDescription>,
     most_recent_connect_time: fasync::BootInstant,
     current_channel: Channel,
+    _connection_guard: ConnectionGuard,
 }
 
 fn send_disconnect_event<C: ClientIface>(
@@ -1695,10 +1703,10 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                 &iface_name,
             )
             .await?;
-            let (ssid, credential, bssid, key_mgmt) = {
+            let (network_id, ssid, credential, bssid, key_mgmt) = {
                 let state = sta_network_state.lock();
                 let credential = state.credential.clone();
-                (state.ssid.clone(), credential, state.bssid, state.key_mgmt)
+                (state.network_id, state.ssid.clone(), credential, state.bssid, state.key_mgmt)
             };
 
             // Respond to select call and handle missing SSID from request
@@ -1719,6 +1727,8 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             let sta_iface_state_on_start = Arc::clone(&sta_iface_state);
             let associating_wake_lease =
                 wake_lease.as_ref().and_then(WakeLease::duplicate_token).map(WakeLease::from_token);
+            let connect_started = Arc::new(Mutex::new(None));
+            let connect_started_cb = Arc::clone(&connect_started);
             let on_connect_started = Box::new(move |bssid: Bssid, ssid: Ssid| {
                 send_state_changed_event(
                     fidl_wlanix::StaIfaceCallbackState::Associating,
@@ -1727,11 +1737,33 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                     &mut sta_iface_state_on_start.lock(),
                     associating_wake_lease.as_ref(),
                 );
+                *connect_started_cb.lock() = Some((bssid, ssid));
             });
             let (status_code, connected_bssid, connection_ctx) = match iface
-                .connect_to_network(&ssid[..], credential, bssid, key_mgmt, on_connect_started)
+                .connect_to_network(
+                    network_id,
+                    &ssid[..],
+                    credential,
+                    bssid,
+                    key_mgmt,
+                    on_connect_started,
+                )
                 .await
             {
+                Ok(ConnectResult::Cancelled) => {
+                    info!("Connect attempt cancelled");
+                    // If Android saw this attempt start, tell it the attempt ended.
+                    if let Some((bssid, ssid)) = connect_started.lock().take() {
+                        send_state_changed_event(
+                            fidl_wlanix::StaIfaceCallbackState::Disconnected,
+                            bssid,
+                            &ssid,
+                            &mut sta_iface_state.lock(),
+                            wake_lease.as_ref(),
+                        );
+                    }
+                    return Ok(());
+                }
                 Ok(ConnectResult::Success(connected)) => {
                     info!("Connected to requested network");
                     let ifaces::ConnectSuccess {
@@ -1739,6 +1771,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                         transaction_stream,
                         ssid_if_owe_transition,
                         wake_lease: sme_wake_lease,
+                        connection_guard,
                     } = connected;
                     drop(sme_wake_lease);
                     // Report the requested SSID for OWE transition networks.
@@ -1766,6 +1799,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                             original_bss_desc: bss.clone(),
                             most_recent_connect_time: fasync::BootInstant::now(),
                             current_channel: bss.channel,
+                            _connection_guard: connection_guard,
                         }),
                     )
                 }
@@ -1858,7 +1892,18 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             }
         }
         fidl_wlanix::SupplicantStaNetworkRequest::Disable { responder } => {
-            info!("fidl_wlanix::SupplicantStaNetworkRequest::Disable");
+            let _wake_lease = power_manager.take_wake_lease("wlanix-supplicant-disable").await;
+            let network_id = sta_network_state.lock().network_id;
+            if let Ok((iface, _)) = get_iface_and_log(
+                "fidl_wlanix::SupplicantStaNetworkRequest::Disable",
+                iface_manager,
+                &iface_name,
+            )
+            .await
+                && let Err(e) = iface.disconnect_network(network_id).await
+            {
+                warn!("iface.disconnect_network() error: {}", e);
+            }
             responder.send().context("failed to send Disable response")?;
         }
         fidl_wlanix::SupplicantStaNetworkRequest::_UnknownMethod { ordinal, .. } => {
@@ -5228,6 +5273,120 @@ mod tests {
         test.run(&mut exec, network.disable()).expect("Disable failed");
     }
 
+    fn add_network_with_ssid(
+        test: &WlanixTestHelper,
+        sta_iface: &fidl_wlanix::SupplicantStaIfaceProxy,
+        ssid: &[u8],
+    ) -> fidl_wlanix::SupplicantStaNetworkProxy {
+        let network = test.add_supplicant_sta_network(sta_iface);
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+                ssid: Some(ssid.to_vec()),
+                ..Default::default()
+            })
+            .expect("SetSsid failed");
+        network
+    }
+
+    #[fuchsia::test]
+    fn test_disable_disconnects_only_its_own_network() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let network_a = add_network_with_ssid(&test, &sta_iface, b"foo");
+        let network_b = add_network_with_ssid(&test, &sta_iface, b"bar");
+        assert_eq!(test.run(&mut exec, network_a.select()).unwrap(), Ok(()));
+
+        test.run(&mut exec, network_b.disable()).expect("Disable failed");
+        test.run(&mut exec, network_a.disable()).expect("Disable failed");
+
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        let (selected, disabled_b, disabled_a) = assert_matches!(
+            &iface_calls.lock()[..],
+            [
+                ClientIfaceCall::ConnectToNetwork { network_id, .. },
+                ClientIfaceCall::DisconnectNetwork(b),
+                ClientIfaceCall::DisconnectNetwork(a),
+            ] => (*network_id, b.clone(), a.clone())
+        );
+        assert_eq!(disabled_a, selected);
+        assert_ne!(disabled_b, selected);
+    }
+
+    #[test_case(false; "before starting")]
+    #[test_case(true; "after starting")]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_cancelled_connect_attempt(started: bool) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        *test.iface_manager.get_client_iface().connect_cancelled.lock() = Some(started);
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = add_network_with_ssid(&test, &sta_iface, b"foo");
+
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
+
+        // Android only hears about an attempt that started.
+        if started {
+            for state in [
+                fidl_wlanix::StaIfaceCallbackState::Associating,
+                fidl_wlanix::StaIfaceCallbackState::Disconnected,
+            ] {
+                let event = assert_matches!(
+                    exec.run_until_stalled(&mut cb_stream.next()),
+                    Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload
+                );
+                assert_eq!(event.new_state, Some(state));
+            }
+        }
+        assert_matches!(exec.run_until_stalled(&mut cb_stream.next()), Poll::Pending);
+        assert_matches!(
+            exec.run_until_stalled(&mut pin!(next_mcast_message(&mut mcast_stream))),
+            Poll::Pending
+        );
+        assert!(test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
+    }
+
+    #[fuchsia::test]
+    fn test_connection_guard_held_until_disconnect_reported() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let (_sta_iface, _network, mut cb_stream, _mcast_stream) =
+            establish_open_connection(&mut test, &mut exec);
+        let client_iface = test.iface_manager.get_client_iface();
+        let connection_lock =
+            client_iface.connection_lock.lock().clone().expect("No connection guard handed out");
+        assert!(connection_lock.try_lock().is_none());
+
+        let transaction_handle =
+            client_iface.transaction_handle.lock().take().expect("No control handle found");
+        transaction_handle
+            .send_on_disconnect(
+                &fidl_sme::DisconnectInfo {
+                    is_sme_reconnecting: false,
+                    disconnect_source: fidl_sme::DisconnectSource::User(
+                        fidl_sme::UserDisconnectReason::Unknown,
+                    ),
+                },
+                None,
+            )
+            .expect("Failed to send OnDisconnect");
+        drop(transaction_handle);
+        test.run_daemon_until_stalled(&mut exec);
+
+        assert_matches!(
+            exec.run_until_stalled(&mut cb_stream.next()),
+            Poll::Ready(Some(Ok(
+                fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnDisconnected { .. }
+            )))
+        );
+        assert!(connection_lock.try_lock().is_some());
+    }
+
     #[fuchsia::test]
     fn test_supplicant_sta_iface_get_mac_address() {
         let mut exec = fasync::TestExecutor::new();
@@ -5554,7 +5713,7 @@ mod tests {
         let iface_calls = test.iface_manager.get_iface_call_history();
         let (ssid, credential, bssid, key_mgmt) = assert_matches!(
             iface_calls.lock()[0].clone(),
-            ClientIfaceCall::ConnectToNetwork { ssid, credential, bssid, key_mgmt } => {
+            ClientIfaceCall::ConnectToNetwork { ssid, credential, bssid, key_mgmt, .. } => {
                 (ssid, credential, bssid, key_mgmt)
             }
         );
