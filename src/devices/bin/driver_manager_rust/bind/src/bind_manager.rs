@@ -41,6 +41,7 @@ pub struct BindRequest {
 pub trait BindManagerBridge {
     fn box_clone(&self) -> Box<dyn BindManagerBridge>;
     fn on_binding_state_changed(&self);
+    fn match_parent_specs(&self, node: &Rc<Node>) -> Vec<fdf::CompositeParent>;
     fn node_matches_any_parent_spec(
         &self,
         node: &Rc<Node>,
@@ -239,32 +240,45 @@ impl BindManager {
             }
         };
 
-        let mut args =
-            fdi::MatchDriverArgs { name: Some(node.name().to_string()), ..Default::default() };
+        let composite_parents = if request.driver_url_suffix.is_empty() {
+            self.bridge.match_parent_specs(&node)
+        } else {
+            Vec::new()
+        };
 
-        if *node.node_type() == NodeType::Normal
-            && let Some(props) = node.get_node_properties(None)
+        let bind_result = if !composite_parents.is_empty() {
+            match self.bind_node_to_spec(&node, &composite_parents).await {
+                Ok(bound_parents) => BindResult::Composite(bound_parents),
+                Err(_) => BindResult::NotBound,
+            }
+        } else if request.composite_only
+            || (request.driver_url_suffix.is_empty() && *node.node_type() != NodeType::Normal)
         {
-            args.properties = Some(props);
-        }
+            BindResult::NotBound
+        } else {
+            let mut args =
+                fdi::MatchDriverArgs { name: Some(node.name().to_string()), ..Default::default() };
 
-        if !request.driver_url_suffix.is_empty() {
-            args.driver_url_suffix = Some(request.driver_url_suffix.clone());
-        }
+            if *node.node_type() == NodeType::Normal
+                && let Some(props) = node.get_node_properties(None)
+            {
+                args.properties = Some(props);
+            }
 
-        let result = self.bridge.request_match_from_driver_index(args).await;
+            if !request.driver_url_suffix.is_empty() {
+                args.driver_url_suffix = Some(request.driver_url_suffix.clone());
+            }
 
-        let node = match request.node.upgrade() {
-            Some(node) => node,
-            None => {
+            let result = self.bridge.request_match_from_driver_index(args).await;
+
+            let Some(node) = request.node.upgrade() else {
                 warn!("Node was freed before it could be bound");
                 request.tracker.borrow_mut().report_no_bind();
                 return;
-            }
-        };
+            };
 
-        let bind_result =
-            self.bind_node_to_result(&node, request.composite_only, result, true).await;
+            self.bind_node_to_result(&node, result, true).await
+        };
 
         let node_moniker = node.make_component_moniker();
 
@@ -297,7 +311,6 @@ impl BindManager {
     async fn bind_node_to_result(
         &self,
         node: &Rc<Node>,
-        composite_only: bool,
         result: fidl::Result<fdi::MatchDriverResult>,
         has_tracker: bool,
     ) -> BindResult {
@@ -321,12 +334,7 @@ impl BindManager {
 
         match matched_driver {
             fdi::MatchDriverResult::Driver(driver_info) => {
-                if composite_only
-                    || self
-                        .bind_node_set
-                        .borrow()
-                        .multibind_contains(&node.make_component_moniker())
-                {
+                if self.bind_node_set.borrow().multibind_contains(&node.make_component_moniker()) {
                     return BindResult::NotBound;
                 }
                 match self.bridge.start_driver(node, driver_info).await {
@@ -335,12 +343,6 @@ impl BindManager {
                         error!("Failed to start driver '{}': {}", node.name(), e);
                         BindResult::NotBound
                     }
-                }
-            }
-            fdi::MatchDriverResult::CompositeParents(parents) => {
-                match self.bind_node_to_spec(node, &parents).await {
-                    Ok(bound_parents) => BindResult::Composite(bound_parents),
-                    Err(_) => BindResult::NotBound,
                 }
             }
             _ => {
@@ -634,6 +636,7 @@ mod tests {
         start_driver_calls: Vec<String>,
         bind_spec_calls: Vec<(String, bool)>,
         match_responses: HashMap<String, VecDeque<fidl::Result<fdi::MatchDriverResult>>>,
+        parent_spec_matches: HashMap<String, VecDeque<Vec<fdf::CompositeParent>>>,
         match_gates: HashMap<String, MatchGate>,
     }
 
@@ -651,6 +654,15 @@ mod tests {
             if let Some(tx) = &self.state.borrow().state_changed_tx {
                 let _ = tx.unbounded_send(());
             }
+        }
+
+        fn match_parent_specs(&self, node: &Rc<Node>) -> Vec<fdf::CompositeParent> {
+            self.state
+                .borrow_mut()
+                .parent_spec_matches
+                .get_mut(node.name())
+                .and_then(|queue| queue.pop_front())
+                .unwrap_or_default()
         }
 
         fn node_matches_any_parent_spec(
@@ -724,8 +736,8 @@ mod tests {
         }))
     }
 
-    fn composite_match(spec_name: &str) -> fidl::Result<fdi::MatchDriverResult> {
-        Ok(fdi::MatchDriverResult::CompositeParents(vec![fdf::CompositeParent {
+    fn composite_parent(spec_name: &str) -> fdf::CompositeParent {
+        fdf::CompositeParent {
             composite: Some(fdf::CompositeInfo {
                 spec: Some(fdf::CompositeNodeSpec {
                     name: Some(spec_name.to_string()),
@@ -735,7 +747,7 @@ mod tests {
             }),
             index: Some(0),
             ..Default::default()
-        }]))
+        }
     }
 
     fn sample_parent_spec(key: &str, val: u32) -> fdf::ParentSpec2 {
@@ -803,14 +815,14 @@ mod tests {
 
         {
             let mut s = state.borrow_mut();
-            s.match_responses
+            s.parent_spec_matches
                 .entry("multibind_match".into())
                 .or_default()
-                .push_back(composite_match("spec_a"));
-            s.match_responses
+                .push_back(vec![composite_parent("spec_a")]);
+            s.parent_spec_matches
                 .entry("multibind_no_match".into())
                 .or_default()
-                .push_back(composite_match("spec_b"));
+                .push_back(vec![composite_parent("spec_b")]);
         }
         assert_eq!(start_tracked_bind(&handle, &multibind_match).await.unwrap().len(), 1);
         wait_until_idle(&handle, &mut state_rx).await;
@@ -826,15 +838,16 @@ mod tests {
             s.bind_spec_calls.clear();
             s.matching_nodes.insert("orphan_match".into());
             s.matching_nodes.insert("multibind_match".into());
-            // Orphan binds regular driver (composite_only = false); multibind binds composite spec.
+            // Orphan binds regular driver (composite_only = false); multibind binds locally via
+            // match_parent_specs without querying DriverIndex.
             s.match_responses
                 .entry("orphan_match".into())
                 .or_default()
                 .push_back(driver_match("driver://orphan_bound"));
-            s.match_responses
+            s.parent_spec_matches
                 .entry("multibind_match".into())
                 .or_default()
-                .push_back(composite_match("spec_new"));
+                .push_back(vec![composite_parent("spec_new")]);
         }
 
         // Empty parent_specs is a no-op.
@@ -846,7 +859,7 @@ mod tests {
 
         let s = state.borrow();
         let match_set: HashSet<&str> = s.match_calls.iter().map(String::as_str).collect();
-        assert_eq!(match_set, HashSet::from(["orphan_match", "multibind_match"]));
+        assert_eq!(match_set, HashSet::from(["orphan_match"]));
         assert_eq!(s.start_driver_calls, vec!["orphan_match".to_string()]);
         assert_eq!(s.bind_spec_calls, vec![("multibind_match".to_string(), true)]);
     }

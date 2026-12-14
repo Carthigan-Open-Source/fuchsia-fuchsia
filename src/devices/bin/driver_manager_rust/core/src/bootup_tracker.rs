@@ -215,6 +215,9 @@ mod tests {
             Box::new(MockBindManagerBridge)
         }
         fn on_binding_state_changed(&self) {}
+        fn match_parent_specs(&self, _node: &Rc<Node>) -> Vec<fdf::CompositeParent> {
+            Vec::new()
+        }
         fn node_matches_any_parent_spec(
             &self,
             _node: &Rc<Node>,

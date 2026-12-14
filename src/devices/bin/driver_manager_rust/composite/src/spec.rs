@@ -96,6 +96,26 @@ trait BindValueMatch {
     fn is_bool_false(&self) -> bool;
 }
 
+impl BindValueMatch for NodePropertyValue {
+    fn matches_prop(&self, prop_val: &fdf::NodePropertyValue) -> bool {
+        match (self, prop_val) {
+            (NodePropertyValue::IntValue(a), fdf::NodePropertyValue::IntValue(b)) => a == b,
+            (NodePropertyValue::StringValue(a), fdf::NodePropertyValue::StringValue(b)) => {
+                a.as_str() == b.as_str()
+            }
+            (NodePropertyValue::BoolValue(a), fdf::NodePropertyValue::BoolValue(b)) => a == b,
+            (NodePropertyValue::EnumValue(a), fdf::NodePropertyValue::EnumValue(b)) => {
+                a.as_str() == b.as_str()
+            }
+            _ => false,
+        }
+    }
+
+    fn is_bool_false(&self) -> bool {
+        matches!(self, NodePropertyValue::BoolValue(false))
+    }
+}
+
 impl BindValueMatch for fdf::NodePropertyValue {
     fn matches_prop(&self, prop_val: &fdf::NodePropertyValue) -> bool {
         match (self, prop_val) {
@@ -114,7 +134,7 @@ impl BindValueMatch for fdf::NodePropertyValue {
     }
 }
 
-fn build_node_property_map(
+pub fn build_node_property_map(
     properties: &[fdf::NodeProperty2],
 ) -> Option<HashMap<&str, &fdf::NodePropertyValue>> {
     let mut prop_map: HashMap<&str, &fdf::NodePropertyValue> =
@@ -173,113 +193,17 @@ pub fn any_parent_spec_matches(
     parent_specs.iter().any(|spec| parent_spec_matches_with_map(spec, &prop_map))
 }
 
-#[derive(Clone)]
-pub struct NodeSpec {
-    pub name: String,
-    pub parents: Vec<ParentSpec>,
-    pub driver_host: Option<String>,
-}
-
-impl std::convert::From<fdf::CompositeNodeSpec> for NodeSpec {
-    fn from(source: fdf::CompositeNodeSpec) -> Self {
-        Self {
-            name: source.name.unwrap(),
-            parents: source.parents2.unwrap().into_iter().map(|p| p.into()).collect(),
-            driver_host: source.driver_host,
+impl ParentSpec {
+    pub fn matches_with_property_map(
+        &self,
+        prop_map: &HashMap<&str, &fdf::NodePropertyValue>,
+    ) -> bool {
+        if self.bind_rules.is_empty() {
+            return false;
         }
-    }
-}
-
-#[derive(Clone)]
-pub struct DriverInfo {
-    pub url: String,
-    pub name: Option<String>,
-    pub colocate: bool,
-    pub package_type: fdf::DriverPackageType,
-    pub is_fallback: bool,
-    pub device_categories: Vec<fdf::DeviceCategory>,
-    pub bind_rules_bytecode: Vec<u8>,
-    pub driver_framework_version: u8,
-    pub is_disabled: bool,
-}
-
-impl std::convert::From<fdf::DriverInfo> for DriverInfo {
-    fn from(source: fdf::DriverInfo) -> Self {
-        Self {
-            url: source.url.unwrap(),
-            name: source.name,
-            colocate: source.colocate.unwrap(),
-            package_type: source.package_type.unwrap(),
-            is_fallback: source.is_fallback.unwrap(),
-            device_categories: source.device_categories.unwrap(),
-            bind_rules_bytecode: source.bind_rules_bytecode.unwrap_or_default(),
-            driver_framework_version: source.driver_framework_version.unwrap(),
-            is_disabled: source.is_disabled.unwrap(),
-        }
-    }
-}
-
-impl std::convert::From<DriverInfo> for fdf::DriverInfo {
-    fn from(source: DriverInfo) -> fdf::DriverInfo {
-        fdf::DriverInfo {
-            url: Some(source.url),
-            name: source.name,
-            colocate: Some(source.colocate),
-            package_type: Some(source.package_type),
-            is_fallback: Some(source.is_fallback),
-            device_categories: Some(source.device_categories),
-            bind_rules_bytecode: Some(source.bind_rules_bytecode),
-            driver_framework_version: Some(source.driver_framework_version),
-            is_disabled: Some(source.is_disabled),
-            ..Default::default()
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct CompositeDriverInfo {
-    pub composite_name: String,
-    pub driver_info: DriverInfo,
-}
-
-impl std::convert::From<fdf::CompositeDriverInfo> for CompositeDriverInfo {
-    fn from(source: fdf::CompositeDriverInfo) -> Self {
-        Self {
-            composite_name: source.composite_name.unwrap(),
-            driver_info: source.driver_info.unwrap().into(),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct CompositeDriverMatch {
-    pub composite_driver: CompositeDriverInfo,
-    pub parent_names: Vec<String>,
-    pub primary_parent_index: u32,
-}
-
-impl std::convert::From<fdf::CompositeDriverMatch> for CompositeDriverMatch {
-    fn from(source: fdf::CompositeDriverMatch) -> Self {
-        Self {
-            composite_driver: source.composite_driver.unwrap().into(),
-            parent_names: source.parent_names.unwrap(),
-            primary_parent_index: source.primary_parent_index.unwrap_or(0),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct CompositeInfo {
-    pub spec: NodeSpec,
-    pub matched_driver: CompositeDriverMatch,
-}
-
-impl std::convert::From<fdf::CompositeInfo> for CompositeInfo {
-    fn from(source: fdf::CompositeInfo) -> Self {
-        Self {
-            spec: source.spec.unwrap().into(),
-            matched_driver: source.matched_driver.unwrap().into(),
-        }
+        self.bind_rules
+            .iter()
+            .all(|rule| eval_bind_rule(rule.key.as_str(), rule.condition, &rule.values, prop_map))
     }
 }
 
@@ -288,9 +212,8 @@ pub struct CompositeNodeSpec {
     parent_specs: Vec<ParentSpec>,
     parent_nodes: Vec<Option<Weak<Node>>>,
     parent_set_collector: Option<ParentSetCollector>,
-    driver_url: String,
     node_manager: Box<dyn NodeManager>,
-    composite_info: Option<CompositeInfo>,
+    matched_driver: Option<fdf::CompositeDriverMatch>,
     driver_host_name_for_colocation: String,
 }
 
@@ -307,9 +230,8 @@ impl CompositeNodeSpec {
             parent_specs: parent_specs.into_iter().map(|p| p.into()).collect(),
             parent_nodes,
             parent_set_collector: None,
-            driver_url: String::new(),
             node_manager,
-            composite_info: None,
+            matched_driver: None,
             driver_host_name_for_colocation,
         }
     }
@@ -324,33 +246,102 @@ impl CompositeNodeSpec {
             && self.parent_specs == other.parent_specs
     }
 
+    pub fn matched_driver(&self) -> Option<&fdf::CompositeDriverMatch> {
+        self.matched_driver.as_ref()
+    }
+
+    pub fn set_matched_driver(&mut self, matched_driver: Option<fdf::CompositeDriverMatch>) {
+        self.matched_driver = matched_driver;
+    }
+
+    pub fn matched_driver_url(&self) -> Option<&str> {
+        self.matched_driver
+            .as_ref()
+            .and_then(|md| md.composite_driver.as_ref())
+            .and_then(|cd| cd.driver_info.as_ref())
+            .and_then(|di| di.url.as_deref())
+    }
+
+    pub fn parent_specs_fidl(&self) -> Vec<fdf::ParentSpec2> {
+        self.parent_specs.iter().cloned().map(|p| p.into()).collect()
+    }
+
+    pub fn parent_properties_fidl(&self) -> Vec<Vec<fdf::NodeProperty2>> {
+        self.parent_specs
+            .iter()
+            .map(|p| p.properties.iter().cloned().map(Into::into).collect())
+            .collect()
+    }
+
+    fn build_composite_spec_info(&self, parents2: Vec<fdf::ParentSpec2>) -> fdf::CompositeInfo {
+        fdf::CompositeInfo {
+            spec: Some(fdf::CompositeNodeSpec {
+                name: Some(self.name.clone()),
+                parents2: Some(parents2),
+                driver_host: (!self.driver_host_name_for_colocation.is_empty())
+                    .then(|| self.driver_host_name_for_colocation.clone()),
+                ..Default::default()
+            }),
+            matched_driver: self.matched_driver.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn get_composite_spec_info(&self) -> fdf::CompositeInfo {
+        self.build_composite_spec_info(self.parent_specs_fidl())
+    }
+
+    pub fn get_stripped_composite_spec_info(&self) -> fdf::CompositeInfo {
+        let stripped_parents = (0..self.parent_specs.len())
+            .map(|_| fdf::ParentSpec2 { bind_rules: Vec::new(), properties: Vec::new() })
+            .collect();
+        self.build_composite_spec_info(stripped_parents)
+    }
+
+    pub fn match_parent_specs_with_property_map(
+        &self,
+        prop_map: &HashMap<&str, &fdf::NodePropertyValue>,
+    ) -> Vec<fdf::CompositeParent> {
+        if self.matched_driver.is_none() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        let mut composite_info: Option<fdf::CompositeInfo> = None;
+        for (index, parent_spec) in self.parent_specs.iter().enumerate() {
+            if parent_spec.matches_with_property_map(prop_map) {
+                let composite = composite_info
+                    .get_or_insert_with(|| self.get_stripped_composite_spec_info())
+                    .clone();
+                matches.push(fdf::CompositeParent {
+                    composite: Some(composite),
+                    index: Some(index as u32),
+                    ..Default::default()
+                });
+            }
+        }
+        matches
+    }
+
     fn bind_parent_impl(
         &mut self,
         composite_parent: fdf::CompositeParent,
         node_ptr: Weak<Node>,
     ) -> Result<Option<Weak<Node>>, zx::Status> {
-        if self.composite_info.is_none() {
-            self.composite_info = composite_parent.composite.map(|c| c.into());
+        if self.matched_driver.is_none() {
+            self.matched_driver = composite_parent.composite.and_then(|c| c.matched_driver);
         }
 
-        let composite_info = self.composite_info.as_ref().unwrap();
-        let spec = &composite_info.spec;
-        let matched_driver = &composite_info.matched_driver;
-        let spec_name = &spec.name;
-        let composite_driver = &matched_driver.composite_driver;
-        let driver_info = &composite_driver.driver_info;
-        let parent_names = &matched_driver.parent_names;
-        let primary_index = matched_driver.primary_parent_index;
-        let url = &driver_info.url;
+        let matched_driver = self.matched_driver.as_ref().ok_or(zx::Status::INVALID_ARGS)?;
+        let parent_names = matched_driver.parent_names.as_ref().ok_or(zx::Status::INVALID_ARGS)?;
+        let primary_index = matched_driver.primary_parent_index.unwrap_or(0);
 
         if self.parent_set_collector.is_none() {
             self.parent_set_collector = Some(ParentSetCollector::new(
-                spec_name.clone(),
+                self.name.clone(),
                 parent_names.clone(),
                 primary_index,
                 self.driver_host_name_for_colocation.clone(),
             ));
-            self.driver_url = url.clone();
         }
 
         let collector = self.parent_set_collector.as_mut().unwrap();
@@ -389,45 +380,10 @@ impl CompositeNodeSpec {
     }
 
     pub fn get_composite_info(&self) -> fdd::CompositeNodeInfo {
-        let mut info = fdd::CompositeNodeInfo::default();
-
-        let (spec, matched_driver) = if let Some(composite_info) = &self.composite_info {
-            let spec = Some(fdf::CompositeNodeSpec {
-                name: Some(composite_info.spec.name.clone()),
-                parents2: Some(
-                    composite_info.spec.parents.clone().into_iter().map(|p| p.into()).collect(),
-                ),
-                ..Default::default()
-            });
-
-            let md = &composite_info.matched_driver;
-            let matched_driver = Some(fdf::CompositeDriverMatch {
-                composite_driver: Some({
-                    fdf::CompositeDriverInfo {
-                        composite_name: Some(md.composite_driver.composite_name.clone()),
-                        driver_info: Some(md.composite_driver.driver_info.clone().into()),
-                        ..Default::default()
-                    }
-                }),
-                parent_names: Some(md.parent_names.clone()),
-                primary_parent_index: Some(md.primary_parent_index),
-                ..Default::default()
-            });
-            (spec, matched_driver)
-        } else {
-            let spec = Some(fdf::CompositeNodeSpec {
-                name: Some(self.name.clone()),
-                parents2: Some(self.parent_specs.clone().into_iter().map(|p| p.into()).collect()),
-                ..Default::default()
-            });
-            (spec, None)
-        };
-
-        info.composite = Some(fdd::CompositeInfo::Composite(fdf::CompositeInfo {
-            spec,
-            matched_driver,
+        let mut info = fdd::CompositeNodeInfo {
+            composite: Some(fdd::CompositeInfo::Composite(self.get_composite_spec_info())),
             ..Default::default()
-        }));
+        };
 
         if self.parent_set_collector.is_none() {
             info.parent_topological_paths = Some(vec![None; self.parent_nodes.len()]);
@@ -450,28 +406,21 @@ impl CompositeNodeSpec {
 
     pub fn remove(&mut self, callback: oneshot::Sender<Result<(), zx::Status>>) {
         self.parent_nodes = vec![None; self.parent_specs.len()];
-        if self.parent_set_collector.is_none() {
+        self.matched_driver = None;
+        let Some(collector) = self.parent_set_collector.as_mut() else {
             let _ = callback.send(Ok(()));
             return;
-        }
+        };
 
-        let collector = self.parent_set_collector.as_mut().unwrap();
         collector.release_nodes();
-
-        if let Some(node_weak) = collector.completed_composite_node()
-            && let Some(node) = node_weak.upgrade()
-        {
-            node.remove_composite_node_for_rebind(callback);
-            self.parent_set_collector = None;
-            self.driver_url.clear();
-            self.composite_info = None;
-            return;
-        }
-
+        let completed_node = collector.completed_composite_node().and_then(|w| w.upgrade());
         self.parent_set_collector = None;
-        self.driver_url.clear();
-        self.composite_info = None;
-        let _ = callback.send(Ok(()));
+
+        if let Some(node) = completed_node {
+            node.remove_composite_node_for_rebind(callback);
+        } else {
+            let _ = callback.send(Ok(()));
+        }
     }
 }
 

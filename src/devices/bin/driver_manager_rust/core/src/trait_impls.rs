@@ -218,6 +218,17 @@ impl BindManagerBridge for DriverRunnerBridge {
         }
     }
 
+    fn match_parent_specs(&self, node: &Rc<Node>) -> Vec<fdf::CompositeParent> {
+        let Some(runner) = self.0.upgrade() else {
+            return Vec::new();
+        };
+        if *node.node_type() != driver_manager_types::NodeType::Normal {
+            return Vec::new();
+        }
+        let properties = node.get_node_properties(None).unwrap_or_default();
+        runner.match_parent_specs(&properties)
+    }
+
     fn node_matches_any_parent_spec(
         &self,
         node: &Rc<Node>,
@@ -262,36 +273,28 @@ impl CompositeManagerBridge for DriverRunnerBridge {
         }
     }
 
-    async fn add_spec_to_driver_index(
+    async fn match_composite_node_spec(
         &self,
-        spec: fidl_fuchsia_driver_framework::CompositeNodeSpec,
-    ) -> Result<(), zx::Status> {
-        if let Some(runner) = self.0.upgrade() {
-            runner
-                .driver_index
-                .add_composite_node_spec(&spec)
-                .await
-                .map_err(|_| zx::Status::INTERNAL)?
-                .map_err(zx::Status::err_from_raw)
-        } else {
-            Err(zx::Status::INTERNAL)
-        }
-    }
-
-    async fn request_rebind_from_driver_index(
-        &self,
-        spec: String,
-        driver_url_suffix: Option<String>,
-    ) -> Result<(), zx::Status> {
-        if let Some(runner) = self.0.upgrade() {
-            runner
-                .driver_index
-                .rebind_composite_node_spec(&spec, driver_url_suffix.as_deref())
-                .await
-                .map_err(|_| zx::Status::INTERNAL)?
-                .map_err(zx::Status::err_from_raw)
-        } else {
-            Err(zx::Status::INTERNAL)
+        name: &str,
+        parent_properties: &[Vec<fdf::NodeProperty2>],
+        driver_url_suffix: Option<&str>,
+    ) -> Result<Option<fdf::CompositeDriverMatch>, zx::Status> {
+        let Some(runner) = self.0.upgrade() else {
+            return Err(zx::Status::INTERNAL);
+        };
+        let args = fdi::MatchCompositeNodeSpecArgs {
+            name: Some(name.to_string()),
+            parent_properties: Some(parent_properties.to_vec()),
+            driver_url_suffix: driver_url_suffix.map(str::to_string),
+            ..Default::default()
+        };
+        match runner.driver_index.match_composite_node_spec(&args).await {
+            Ok(Ok(res)) => Ok(res.driver),
+            Ok(Err(raw)) => match zx::Status::ok(raw) {
+                Err(zx::Status::NOT_FOUND) | Ok(()) => Ok(None),
+                Err(status) => Err(status),
+            },
+            Err(_) => Err(zx::Status::INTERNAL),
         }
     }
 }
