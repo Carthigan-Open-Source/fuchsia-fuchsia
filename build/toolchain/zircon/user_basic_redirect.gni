@@ -2,9 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/config/fuchsia/target_api_level.gni")
 import("//build/toolchain/toolchain_environment.gni")
-
-_user_basic = "//build/toolchain/zircon:user.basic_$current_cpu"
 
 # Refer to a compiling target that must be compiled for the basic machine ABI.
 #
@@ -56,6 +55,14 @@ template("user_basic_redirect") {
   no_abi = toolchain_variant.tags + [ "no-compiler-abi" ] -
            [ "no-compiler-abi" ] != toolchain_variant.tags
 
+  if (current_build_target_api_level == "PLATFORM") {
+    _api_suffix = ""
+  } else {
+    _api_suffix = "_api${current_build_target_api_level}"
+  }
+  _user_basic =
+      "//build/toolchain/zircon:user.basic_${current_cpu}${_api_suffix}"
+
   if (!always_fuchsia && is_linux) {
     # For Linux tests, the equivalent of user.basic is the linux_$cpu toolchain
     # (as opposed to the host toolchain), and excluding instrumentation-runtime
@@ -63,6 +70,7 @@ template("user_basic_redirect") {
     exclude_tags += [ "instrumentation-runtime" ]
     no_abi = !is_host
     needs_abi = is_host
+    _api_suffix = ""
     _user_basic = "//build/toolchain:linux_$current_cpu"
   }
 
@@ -125,7 +133,7 @@ template("user_basic_redirect") {
     }
   }
 
-  if ("${toolchain_environment}_${current_cpu}" ==
+  if ("${toolchain_environment}_${current_cpu}${_api_suffix}" ==
       get_label_info(_user_basic, "name")) {
     # When user_basic_redirect() is evaluated in an incompatible toolchain it
     # will redirect to this target to do generic variant selection in the right

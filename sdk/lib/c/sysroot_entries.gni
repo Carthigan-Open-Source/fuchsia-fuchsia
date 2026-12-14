@@ -187,7 +187,12 @@ _optional_sysroot_variants = [
   "profile-use-rust",
 ]
 
-if (target_cpu == "arm64") {
+if (is_fuchsia) {
+  _sysroot_cpu = current_cpu
+} else {
+  _sysroot_cpu = target_cpu
+}
+if (_sysroot_cpu == "arm64") {
   # TODO(https://fxbug.dev/327442322): Support hwasan for x64 and riscv64.
   sysroot_variants += [ "hwasan" ]
   _optional_sysroot_variants += [ "hwasan-ubsan" ]
@@ -245,7 +250,7 @@ foreach(variant, sysroot_variants) {
       _libc_unstripped = system_libc_unstripped
     } else {
       _libprefix = string_replace(variant, "-fuzzer", "") + "/"
-      _libc_toolchain = "//sdk/lib/c:user.libc_${current_cpu}-$variant"
+      _libc_toolchain = "${sysroot_libc_base_toolchain}-$variant"
       _libc_target = "$sysroot_libc_label:libc($_libc_toolchain)"
       _libc_stripped = get_label_info(_libc_target, "root_out_dir") + "/libc.so"
       _libc_unstripped = _libc_stripped + ".debug"
