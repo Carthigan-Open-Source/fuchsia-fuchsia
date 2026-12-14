@@ -2,16 +2,35 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""IR lowering, declarative Lean schema emission, and IR-conformance proof emission."""
+"""IR lowering, declarative Lean schema/decoder emission, and IR-conformance proof emission."""
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/vx:lean_binary.bzl", "lean_binary")
 load("//build/vx:lean_library.bzl", "lean_library")
+load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
 
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
     ["verify_ir_literal.py"],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "BUILD.bazel",
+        "Common.lean",
+        "Decoders.lean",
+        "IrConformance.lean",
+        "Lower.lean",
+        "Schema.lean",
+        "SchemaProofTest.lean",
+        "SchemaTest.lean",
+        "verify_ir_literal.py",
+    ],
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
 )
 
@@ -56,6 +75,23 @@ lean_library(
 )
 
 lean_library(
+    name = "decoders",
+    src = "Decoders.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":common",
+        ":lower",
+        ":schema",
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+lean_library(
     name = "ir_conformance",
     src = "IrConformance.lean",
     role = "proof",
@@ -68,6 +104,191 @@ lean_library(
         "//sdk/vx/tcb/fidl:ir",
         "//sdk/vx/tcb/fidl:schema",
         "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+_SCHEMA_TEST_GOLDENS = [
+    "//examples/components/routing/fidl:echo",
+    "//examples/fidl/fuchsia.examples",
+    "//sdk/fidl/fuchsia.io",
+    "//sdk/fidl/fuchsia.unknown",
+    "//src/tests/fidl/conformance_suite:conformance_fidl",
+]
+
+lean_binary(
+    name = "schema_test_bin",
+    testonly = True,
+    src = "SchemaTest.lean",
+    role = "test",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":decoders",
+        ":ir_conformance",
+        ":lower",
+        ":schema",
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/ir",
+    ],
+)
+
+host_test(
+    name = "schema_test",
+    size = "small",
+    binary = ":schema_test_bin",
+    data = _SCHEMA_TEST_GOLDENS,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_args = [
+        "$(rootpath //examples/components/routing/fidl:echo)",
+        "$(rootpath //examples/fidl/fuchsia.examples)",
+        "$(rootpath //sdk/fidl/fuchsia.io)",
+        "$(rootpath //sdk/fidl/fuchsia.unknown)",
+        "$(rootpath //src/tests/fidl/conformance_suite:conformance_fidl)",
+    ],
+)
+
+_GOLDEN_DECODER_STEMS = [
+    "Echo",
+    "Examples",
+    "Unknown",
+    "BinderShadow",
+]
+
+genrule(
+    name = "golden_decoders_gen",
+    testonly = True,
+    srcs = [
+        "//examples/components/routing/fidl:echo",
+        "//examples/fidl/fuchsia.examples",
+        "//sdk/fidl/fuchsia.unknown",
+    ],
+    outs = [
+        "golden_decoders/{}Schema.lean".format(stem)
+        for stem in _GOLDEN_DECODER_STEMS
+    ] + [
+        "golden_decoders/{}Decoders.lean".format(stem)
+        for stem in _GOLDEN_DECODER_STEMS
+    ],
+    cmd = " ".join([
+        "$(execpath :schema_test_bin)",
+        "--emit-golden-decoders",
+        "$(execpath //examples/components/routing/fidl:echo)",
+        "$(execpath //examples/fidl/fuchsia.examples)",
+        "$(execpath //sdk/fidl/fuchsia.unknown)",
+        "$$(dirname $(execpath golden_decoders/EchoSchema.lean))",
+    ]),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tools = [":schema_test_bin"],
+)
+
+[
+    lean_library(
+        name = "golden_{}_schema".format(stem.lower()),
+        testonly = True,
+        src = ":golden_decoders/{}Schema.lean".format(stem),
+        role = "test",
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        deps = ["//sdk/vx/tcb/fidl:schema"],
+    )
+    for stem in _GOLDEN_DECODER_STEMS
+]
+
+[
+    lean_library(
+        name = "golden_{}_decoders".format(stem.lower()),
+        testonly = True,
+        src = ":golden_decoders/{}Decoders.lean".format(stem),
+        role = "test",
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        deps = [
+            ":golden_{}_schema".format(stem.lower()),
+            "//sdk/vx/tcb/fidl:persist",
+            "//sdk/vx/tcb/fidl:schema",
+            "//sdk/vx/tcb/fidl:wire",
+        ],
+    )
+    for stem in _GOLDEN_DECODER_STEMS
+]
+
+genrule(
+    name = "golden_decoders_compile_test_src",
+    testonly = True,
+    outs = ["golden_decoders/CompileTest.lean"],
+    cmd = "\n".join([
+        "cat <<'EOF' > $@",
+        "-- Copyright 2026 The Fuchsia Authors. All rights reserved.",
+        "-- Use of this source code is governed by a BSD-style license that can be",
+        "-- found in the LICENSE file.",
+        "import sdk.vx.tcb.fidl.Wire",
+        "import sdk.vx.tcb.fidl.Schema",
+        "import tools.fidl.fidlgen_curry.schema.golden_decoders.EchoDecoders",
+        "import tools.fidl.fidlgen_curry.schema.golden_decoders.ExamplesDecoders",
+        "import tools.fidl.fidlgen_curry.schema.golden_decoders.UnknownDecoders",
+        "import tools.fidl.fidlgen_curry.schema.golden_decoders.BinderShadowDecoders",
+        "",
+        "open Sdk.Vx.Tcb.Fidl.Wire (Byte)",
+        "open Sdk.Vx.Tcb.Fidl.Schema (FidlHandle)",
+        "open FidlGen.SchemaGoldenTest.BinderShadow.Decoders",
+        "",
+        "private def getChildRespBytes : List Byte :=",
+        "  [ 0x01#8, 0x00#8, 0x00#8, 0x00#8, 0x02#8, 0x00#8, 0x00#8, 0x01#8,",
+        "    0xef#8, 0xcd#8, 0xab#8, 0x90#8, 0x78#8, 0x56#8, 0x34#8, 0x12#8,",
+        "    0xff#8, 0xff#8, 0xff#8, 0xff#8, 0x00#8, 0x00#8, 0x00#8, 0x00#8 ]",
+        "",
+        "private def validChannelHandle : FidlHandle :=",
+        "  { handle := 1#32, objType := 4#32, rights := 0x0000000f#32 }",
+        "",
+        "private def wrongTypeVmoHandle : FidlHandle :=",
+        "  { handle := 1#32, objType := 3#32, rights := 0x0000000f#32 }",
+        "",
+        "private def noRightsChannelHandle : FidlHandle :=",
+        "  { handle := 1#32, objType := 4#32, rights := 0#32 }",
+        "",
+        "theorem withHandles_accepts_valid_channel :",
+        "    decodeChildSvcGetChildResponseWithHandles getChildRespBytes [validChannelHandle] =",
+        "      .ok { txid := 1#32, ch := () } := rfl",
+        "",
+        "theorem withHandles_rejects_wrong_obj_type :",
+        "    decodeChildSvcGetChildResponseWithHandles getChildRespBytes [wrongTypeVmoHandle] =",
+        "      .error (.schema .handleTypeMismatch) := rfl",
+        "",
+        "theorem withHandles_rejects_insufficient_rights :",
+        "    decodeChildSvcGetChildResponseWithHandles getChildRespBytes [noRightsChannelHandle] =",
+        "      .error (.schema .handleRightsMismatch) := rfl",
+        "EOF",
+    ]),
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+lean_proof_test(
+    name = "golden_decoders_compile_test",
+    size = "small",
+    src = ":golden_decoders/CompileTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+    ] + [
+        ":golden_{}_decoders".format(stem.lower())
+        for stem in _GOLDEN_DECODER_STEMS
+    ],
+)
+
+lean_proof_test(
+    name = "schema_proof_test",
+    size = "small",
+    src = "SchemaProofTest.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":common",
+        ":decoders",
+        ":lower",
+        ":schema",
+        "//sdk/vx/tcb/fidl:schema",
+        "//sdk/vx/tcb/fidl:wire",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
         "//tools/fidl/fidlgen_curry/ir",
     ],
 )

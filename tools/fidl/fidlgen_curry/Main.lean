@@ -22,6 +22,7 @@ specs, and downstream VX component proofs.
 import tools.fidl.fidlgen_curry.ir.Ir
 import tools.fidl.fidlgen_curry.schema.Lower
 import tools.fidl.fidlgen_curry.schema.Schema
+import tools.fidl.fidlgen_curry.schema.Decoders
 import tools.fidl.fidlgen_curry.schema.IrConformance
 import tools.fidl.fidlgen_curry.arch.Target
 import tools.fidl.fidlgen_curry.codegen.coding_table.LowerToTable

@@ -17,6 +17,7 @@ _CONFORMANCE_SUITE_VISIBILITY = [
     "//src/lib/fidl/rust:__pkg__",
     "//src/lib/fidl/rust_next/conformance:__pkg__",
     "//src/lib/fidl_codec/rust:__pkg__",
+    "//tools/fidl/fidlgen_curry:__subpackages__",
     "//tools/fidl/gidl:__subpackages__",
     "//tools/fidl/measure-tape/rust-tests:__pkg__",
 ]
