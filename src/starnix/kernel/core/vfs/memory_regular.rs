@@ -13,8 +13,8 @@ use crate::vfs::{
     Anon, AppendLockWriteGuard, DEFAULT_BYTES_PER_BLOCK, DirEntry, FallocMode, FileHandle,
     FileObject, FileOps, FileSystemHandle, FsNode, FsNodeFlags, FsNodeInfo, FsNodeLinkBehavior,
     FsNodeOps, FsString, MAX_LFS_FILESIZE, MemoryXattrStorage, Mount, NamespaceNode,
-    OpenAccessCheck, WhatToMount, XattrStorage as _, anon_fs, fileops_impl_noop_sync,
-    fs_node_impl_not_dir, fs_node_impl_xattr_delegate,
+    OpenAccessCheck, PosixAclCachePolicy, WhatToMount, XattrStorage as _, anon_fs,
+    fileops_impl_noop_sync, fs_node_impl_not_dir, fs_node_impl_xattr_delegate,
 };
 use linux_uapi::{ASHMEM_GET_SIZE, ASHMEM_SET_SIZE};
 use memory_pinning::PinnedMapping;
@@ -140,6 +140,10 @@ impl MemoryRegularNode {
 impl FsNodeOps for MemoryRegularNode {
     fs_node_impl_not_dir!();
     fs_node_impl_xattr_delegate!(self, self.xattrs);
+
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        PosixAclCachePolicy::InMemory
+    }
 
     fn initial_info(&self, info: &mut FsNodeInfo) {
         info.size = self.memory.get_content_size() as usize;
@@ -952,14 +956,18 @@ mod test {
         UserBuffersOutputBuffer, VecInputBuffer, VecOutputBuffer,
     };
     use crate::vfs::file_server::serve_file;
-    use crate::vfs::{CloseFreeSafe, FdFlags, LookupContext, Namespace, SeekTarget};
+    use crate::vfs::{
+        CloseFreeSafe, FdFlags, FsStr, LookupContext, MountInfo, Namespace, PosixAcl,
+        PosixAclEntry, PosixAclTag, SeekTarget, ValueOrSize, XattrOp,
+    };
     use fidl::endpoints::ClientEnd;
     use fidl_fuchsia_io as fio;
+    use linux_uapi::{XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT};
     use smallvec::smallvec;
     use starnix_types::user_buffer::UserBuffer;
     use starnix_uapi::auth::{CAP_FSETID, Credentials};
     use starnix_uapi::device_id::DeviceId;
-    use starnix_uapi::file_mode::FileMode;
+    use starnix_uapi::file_mode::{Access, FileMode};
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE, rlimit};
 
@@ -2119,6 +2127,83 @@ mod test {
             set_suid(&file);
             file.fallocate(current_task, FallocMode::PunchHole, 0, 16).expect("punch hole");
             assert!(!file.node().info().mode.contains(FileMode::ISUID));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn memory_regular_node_non_acl_fs_rejects_posix_acl() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = anon_fs(current_task.kernel());
+            assert!(!fs.supports_posix_acl());
+
+            let node = fs.create_node_and_allocate_node_id(
+                MemoryRegularNode::new().expect("MemoryRegularNode::new"),
+                FsNodeInfo::new(mode!(IFREG, 0o644), current_task.current_fscred()),
+            );
+            let mount = MountInfo::detached();
+            let acl_bytes = PosixAcl::from_mode(mode!(IFREG, 0o600)).to_xattr();
+
+            for acl_name in [
+                XATTR_NAME_POSIX_ACL_ACCESS.to_bytes().into(),
+                XATTR_NAME_POSIX_ACL_DEFAULT.to_bytes().into(),
+            ] {
+                assert_eq!(
+                    node.get_xattr(current_task, &mount, acl_name, usize::MAX),
+                    error!(ENOTSUP)
+                );
+                assert_eq!(
+                    node.set_xattr(current_task, &mount, acl_name, &acl_bytes, XattrOp::Set),
+                    error!(ENOTSUP),
+                );
+                assert_eq!(node.remove_xattr(current_task, &mount, acl_name), error!(ENOTSUP));
+            }
+            assert_eq!(node.info().mode, mode!(IFREG, 0o644));
+            assert_eq!(
+                node.list_xattrs(current_task, usize::MAX),
+                Ok(ValueOrSize::Value(Vec::new())),
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn memory_regular_node_memfd_supports_posix_acl() {
+        spawn_kernel_and_run(async |current_task| {
+            let memfd =
+                new_memfd(current_task, b"acl_memfd".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            assert!(memfd.node().fs().supports_posix_acl());
+
+            let acl_name: &FsStr = XATTR_NAME_POSIX_ACL_ACCESS.to_bytes().into();
+            let acl_bytes = PosixAcl::new(vec![
+                PosixAclEntry { tag: PosixAclTag::UserObj, perm: Access::READ | Access::WRITE },
+                PosixAclEntry { tag: PosixAclTag::User(2000), perm: Access::READ },
+                PosixAclEntry { tag: PosixAclTag::GroupObj, perm: Access::READ },
+                PosixAclEntry { tag: PosixAclTag::Mask, perm: Access::READ },
+                PosixAclEntry { tag: PosixAclTag::Other, perm: Access::EXIST },
+            ])
+            .expect("valid sample ACL")
+            .to_xattr();
+
+            memfd
+                .node()
+                .set_xattr(current_task, &memfd.name.mount, acl_name, &acl_bytes, XattrOp::Set)
+                .expect("set access ACL on memfd");
+            assert_eq!(
+                memfd.node().get_xattr(current_task, &memfd.name.mount, acl_name, acl_bytes.len()),
+                Ok(ValueOrSize::Value(acl_bytes.into_boxed_slice())),
+            );
+            assert_eq!(memfd.node().info().mode.bits() & 0o777, 0o640);
+
+            memfd
+                .node()
+                .remove_xattr(current_task, &memfd.name.mount, acl_name)
+                .expect("remove access ACL on memfd");
+            assert_eq!(
+                memfd.node().get_xattr(current_task, &memfd.name.mount, acl_name, usize::MAX),
+                error!(ENODATA),
+            );
         })
         .await;
     }
