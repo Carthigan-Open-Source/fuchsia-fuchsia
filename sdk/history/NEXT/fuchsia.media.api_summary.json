@@ -1075,14 +1075,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.media/AudioCore.BindUsageVolumeControl",
-        "strictness": "strict",
-        "ordinal": "8225189276475572535",
-        "direction": "one_way",
-        "request": "fuchsia.media/AudioCoreBindUsageVolumeControlRequest"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.media/AudioCore.BindUsageVolumeControl2",
         "strictness": "flexible",
         "ordinal": "516189893657481301",
@@ -1115,30 +1107,12 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.media/AudioCore.GetDbFromVolume",
-        "strictness": "strict",
-        "ordinal": "4507799933006023642",
-        "direction": "two_way",
-        "request": "fuchsia.media/AudioCoreGetDbFromVolumeRequest",
-        "response": "fuchsia.media/AudioCoreGetDbFromVolumeResponse"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.media/AudioCore.GetDbFromVolume2",
         "strictness": "flexible",
         "ordinal": "6864077982460697587",
         "direction": "two_way",
         "request": "fuchsia.media/AudioCoreGetDbFromVolume2Request",
         "response": "fuchsia.media/AudioCore_GetDbFromVolume2_Response"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.media/AudioCore.GetVolumeFromDb",
-        "strictness": "strict",
-        "ordinal": "5828724741801210047",
-        "direction": "two_way",
-        "request": "fuchsia.media/AudioCoreGetVolumeFromDbRequest",
-        "response": "fuchsia.media/AudioCoreGetVolumeFromDbResponse"
     },
     {
         "kind": "protocol/member",
@@ -1165,14 +1139,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.media/AudioCore.SetCaptureUsageGain",
-        "strictness": "strict",
-        "ordinal": "5007203584518824520",
-        "direction": "one_way",
-        "request": "fuchsia.media/AudioCoreSetCaptureUsageGainRequest"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.media/AudioCore.SetCaptureUsageGain2",
         "strictness": "flexible",
         "ordinal": "1515002653857565424",
@@ -1181,27 +1147,11 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.media/AudioCore.SetInteraction",
-        "strictness": "strict",
-        "ordinal": "8934808797615810487",
-        "direction": "one_way",
-        "request": "fuchsia.media/AudioCoreSetInteractionRequest"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.media/AudioCore.SetInteraction2",
         "strictness": "flexible",
         "ordinal": "8225481426530584111",
         "direction": "one_way",
         "request": "fuchsia.media/AudioCoreSetInteraction2Request"
-    },
-    {
-        "kind": "protocol/member",
-        "name": "fuchsia.media/AudioCore.SetRenderUsageGain",
-        "strictness": "strict",
-        "ordinal": "5190819983992731879",
-        "direction": "one_way",
-        "request": "fuchsia.media/AudioCoreSetRenderUsageGainRequest"
     },
     {
         "kind": "protocol/member",
@@ -1232,23 +1182,6 @@
     {
         "kind": "struct",
         "name": "fuchsia.media/AudioCoreBindUsageVolumeControl2Request",
-        "resourceness": "resource"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreBindUsageVolumeControlRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/Usage"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreBindUsageVolumeControlRequest.volume_control",
-        "ordinal": "2",
-        "type": "server_end:fuchsia.media.audio/VolumeControl"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCoreBindUsageVolumeControlRequest",
         "resourceness": "resource"
     },
     {
@@ -1320,32 +1253,6 @@
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreGetDbFromVolumeRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/Usage"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreGetDbFromVolumeRequest.volume",
-        "ordinal": "2",
-        "type": "float32"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCoreGetDbFromVolumeRequest"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreGetDbFromVolumeResponse.gain_db",
-        "ordinal": "1",
-        "type": "float32"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCoreGetDbFromVolumeResponse"
-    },
-    {
-        "kind": "struct/member",
         "name": "fuchsia.media/AudioCoreGetVolumeFromDb2Request.gain_db",
         "ordinal": "2",
         "type": "float32"
@@ -1362,32 +1269,6 @@
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreGetVolumeFromDbRequest.gain_db",
-        "ordinal": "2",
-        "type": "float32"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreGetVolumeFromDbRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/Usage"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCoreGetVolumeFromDbRequest"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreGetVolumeFromDbResponse.volume",
-        "ordinal": "1",
-        "type": "float32"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCoreGetVolumeFromDbResponse"
-    },
-    {
-        "kind": "struct/member",
         "name": "fuchsia.media/AudioCoreSetCaptureUsageGain2Request.gain_db",
         "ordinal": "2",
         "type": "float32"
@@ -1401,22 +1282,6 @@
     {
         "kind": "struct",
         "name": "fuchsia.media/AudioCoreSetCaptureUsageGain2Request"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreSetCaptureUsageGainRequest.gain_db",
-        "ordinal": "2",
-        "type": "float32"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreSetCaptureUsageGainRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/AudioCaptureUsage"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCoreSetCaptureUsageGainRequest"
     },
     {
         "kind": "struct/member",
@@ -1442,28 +1307,6 @@
     },
     {
         "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreSetInteractionRequest.active",
-        "ordinal": "1",
-        "type": "fuchsia.media/Usage"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreSetInteractionRequest.affected",
-        "ordinal": "2",
-        "type": "fuchsia.media/Usage"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreSetInteractionRequest.behavior",
-        "ordinal": "3",
-        "type": "fuchsia.media/Behavior"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCoreSetInteractionRequest"
-    },
-    {
-        "kind": "struct/member",
         "name": "fuchsia.media/AudioCoreSetRenderUsageGain2Request.gain_db",
         "ordinal": "2",
         "type": "float32"
@@ -1477,22 +1320,6 @@
     {
         "kind": "struct",
         "name": "fuchsia.media/AudioCoreSetRenderUsageGain2Request"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreSetRenderUsageGainRequest.gain_db",
-        "ordinal": "2",
-        "type": "float32"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCoreSetRenderUsageGainRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/AudioRenderUsage"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCoreSetRenderUsageGainRequest"
     },
     {
         "kind": "struct/member",
@@ -1858,22 +1685,6 @@
     {
         "kind": "bits",
         "name": "fuchsia.media/AudioGainValidFlags",
-        "strictness": "strict",
-        "type": "uint32"
-    },
-    {
-        "kind": "enum/member",
-        "name": "fuchsia.media/AudioOutputRoutingPolicy.ALL_PLUGGED_OUTPUTS",
-        "value": "0"
-    },
-    {
-        "kind": "enum/member",
-        "name": "fuchsia.media/AudioOutputRoutingPolicy.LAST_PLUGGED_OUTPUT",
-        "value": "1"
-    },
-    {
-        "kind": "enum",
-        "name": "fuchsia.media/AudioOutputRoutingPolicy",
         "strictness": "strict",
         "type": "uint32"
     },
