@@ -41,7 +41,10 @@ ffx_tool(
     description = "Driver daemon for UART transport",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/developer/ffx/tools/uart:__pkg__"],
+    visibility = [
+        "//src/developer/ffx/tests/uart:__pkg__",
+        "//src/developer/ffx/tools/uart:__pkg__",
+    ],
     deps = [
         ":lib",
         "//src/developer/ffx/lib/fho:lib",
