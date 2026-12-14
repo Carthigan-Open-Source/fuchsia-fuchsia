@@ -402,6 +402,12 @@ impl OverlayNode {
                                 Ok(())
                             },
                         )?;
+                        if !self.stack.upper_manages_timestamps() {
+                            // Seed `upper`'s `time_status_change` floor from `lower` so subsequent
+                            // mutations (`XATTR_NAME_CAPS` copy, `set_xattr`, `chmod`, `rename`)
+                            // strictly advance past `lower`'s `ctime`.
+                            entry.entry().node.advance_ctime_to(info.time_status_change);
+                        }
                         if info.mode.is_reg() {
                             match lower.entry.node.get_xattr(
                                 current_task,
@@ -962,7 +968,7 @@ impl FsNodeOps for OverlayNodeOps {
                 &*underlying_node.fetch_and_refresh_info_with_flags(current_task, flags)?,
             );
             let mut lock = info.write();
-            *lock = real_info;
+            self.node.stack.store_node_info(&mut lock, real_info);
             Ok(LockDepWriteGuard::downgrade(lock))
         })
     }
@@ -1043,11 +1049,13 @@ impl FsNodeOps for OverlayNodeOps {
     }
 
     fn update_ctime(&self, node: &FsNode) {
-        // Mirror `upper`'s already-updated `time_status_change` instead of sampling the clock a
-        // second time, so `overlay` never jumps ahead of `upper` and steps backwards on refresh.
+        // Mirror `upper`'s already-updated `time_status_change` when it moved forward, and still
+        // advance `overlay` strictly past its prior `ctime` when `upper` lagged (for example after
+        // `write` or `fallocate`). `OverlayStack::store_node_info` preserves that floor across
+        // refreshes on unmanaged upper filesystems.
         if let Some(upper) = self.node.upper.get() {
             let upper_ctime = upper.entry().node.info().time_status_change;
-            node.set_ctime(upper_ctime);
+            node.advance_ctime_past(upper_ctime);
         } else {
             node.default_update_ctime();
         }
@@ -1409,7 +1417,9 @@ impl FileOps for OverlayFile {
         //    the overlay node even if the upper `fallocate` returns an error.
         let copy_upper_attr = || {
             let real_info = clone_overlay_node_info(&upper_file.node().info());
-            file.node().update_info(|info| **info = real_info);
+            file.node().update_info(|info| {
+                self.node.stack.store_node_info(info, real_info);
+            });
             if upper_file.node().has_no_privileges() {
                 file.node().set_has_no_privileges_if_not_suid_or_sgid();
             }
@@ -1568,6 +1578,20 @@ impl OverlayStack {
 
     fn stack_depth(&self) -> u32 {
         Self::compute_stack_depth(&self.lower_fs, &self.upper_fs)
+    }
+
+    fn upper_manages_timestamps(&self) -> bool {
+        self.upper_fs.timestamp_policy() == TimestampPolicy::FilesystemManaged
+    }
+
+    /// Stores `real_info` cloned from a backing node into `overlay_info`, keeping
+    /// `time_status_change` monotonic when `upper_fs` does not manage timestamps.
+    fn store_node_info(&self, overlay_info: &mut FsNodeInfo, mut real_info: FsNodeInfo) {
+        if !self.upper_manages_timestamps() {
+            real_info.time_status_change =
+                real_info.time_status_change.max(overlay_info.time_status_change);
+        }
+        *overlay_info = real_info;
     }
 
     fn build_fs(
@@ -6671,5 +6695,294 @@ mod test {
         })
         .await;
         fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlayfs_monotonic_ctime_across_copy_up_and_refresh() {
+        spawn_kernel_and_run(async move |current_task| {
+            current_task.set_creds(Credentials::clone(&Credentials::root()));
+            let (lower_root, upper_root, overlay_root) =
+                new_tmpfs_overlay(current_task, Credentials::root());
+            assert_eq!(upper_root.entry.node.fs().timestamp_policy(), TimestampPolicy::VfsManaged);
+
+            let future_ctime = zx::Instant::from_nanos(
+                starnix_core::time::utc::utc_now().into_nanos().saturating_add(60_000_000_000),
+            );
+
+            // 1. `set_xattr` copy-up from a lower node with a future `ctime` onto an unmanaged
+            // `upper` seeds `upper` with at least `future_ctime`, advances strictly on `set_xattr`,
+            // and does not regress on `fetch_and_refresh_info`.
+            let lower_xattr = lower_root
+                .create_node(current_task, "xattr_file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create lower xattr_file");
+            lower_xattr.entry.node.update_info(|info| info.time_status_change = future_ctime);
+            let overlay_xattr = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "xattr_file".into())
+                .expect("lookup overlay xattr_file");
+            assert_eq!(overlay_xattr.entry.node.info().time_status_change, future_ctime);
+
+            overlay_xattr
+                .entry
+                .node
+                .set_xattr(
+                    current_task,
+                    &overlay_xattr.mount,
+                    "user.test".into(),
+                    b"v",
+                    XattrOp::Set,
+                )
+                .expect("set_xattr copy-up");
+            let upper_xattr = upper_root
+                .lookup_child(current_task, &mut LookupContext::default(), "xattr_file".into())
+                .expect("lookup upper xattr_file");
+            let upper_xattr_ctime = upper_xattr.entry.node.info().time_status_change;
+            assert!(upper_xattr_ctime > future_ctime);
+            assert_eq!(overlay_xattr.entry.node.info().time_status_change, upper_xattr_ctime);
+            assert_eq!(
+                overlay_xattr
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh overlay xattr_file")
+                    .time_status_change,
+                upper_xattr_ctime
+            );
+
+            // 2. `chmod` copy-up from a lower node with a future `ctime` onto an unmanaged `upper`
+            // also inherits the floor, advances strictly, and stays monotonic across refresh.
+            let lower_chmod = lower_root
+                .create_node(current_task, "chmod_file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create lower chmod_file");
+            lower_chmod.entry.node.update_info(|info| info.time_status_change = future_ctime);
+            let overlay_chmod = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "chmod_file".into())
+                .expect("lookup overlay chmod_file");
+            assert_eq!(overlay_chmod.entry.node.info().time_status_change, future_ctime);
+
+            overlay_chmod
+                .entry
+                .node
+                .chmod(current_task, &overlay_chmod.mount, mode!(IFREG, 0o600))
+                .expect("chmod copy-up");
+            let upper_chmod = upper_root
+                .lookup_child(current_task, &mut LookupContext::default(), "chmod_file".into())
+                .expect("lookup upper chmod_file");
+            let upper_chmod_ctime = upper_chmod.entry.node.info().time_status_change;
+            let overlay_chmod_ctime = overlay_chmod.entry.node.info().time_status_change;
+            assert!(upper_chmod_ctime > future_ctime);
+            assert!(overlay_chmod_ctime > future_ctime);
+            assert!(upper_chmod_ctime >= overlay_chmod_ctime);
+            let refreshed_chmod_ctime = overlay_chmod
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("refresh overlay chmod_file")
+                .time_status_change;
+            assert!(refreshed_chmod_ctime >= overlay_chmod_ctime);
+            assert_eq!(refreshed_chmod_ctime, upper_chmod_ctime);
+
+            // 3. `OverlayNodeOps::update_ctime`, `fetch_and_refresh_info`, and
+            // `OverlayFile::fallocate` never step `overlay`'s `ctime` backwards when
+            // `upper_ctime <= overlay_ctime`, and `update_ctime` / `set_xattr` strictly advance
+            // `overlay`'s `ctime` even when `upper` lags (while still mirroring forward `upper`
+            // timestamps).
+            let ahead_ctime = zx::Instant::from_nanos(future_ctime.into_nanos() + 5_000);
+            overlay_chmod.entry.node.advance_ctime_to(ahead_ctime);
+            assert!(upper_chmod.entry.node.info().time_status_change < ahead_ctime);
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh overlay chmod_file when upper lags")
+                    .time_status_change,
+                ahead_ctime
+            );
+
+            let overlay_file =
+                overlay_chmod.open(current_task, OpenFlags::RDWR).expect("open overlay chmod_file");
+            assert_eq!(
+                overlay_file.fallocate(current_task, FallocMode::Collapse, 0, 16),
+                error!(EOPNOTSUPP)
+            );
+            assert_eq!(overlay_chmod.entry.node.info().time_status_change, ahead_ctime);
+
+            overlay_chmod.entry.node.update_ctime();
+            let after_lagging_update = zx::Instant::from_nanos(ahead_ctime.into_nanos() + 1);
+            assert_eq!(overlay_chmod.entry.node.info().time_status_change, after_lagging_update);
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh overlay chmod_file after lagging update_ctime")
+                    .time_status_change,
+                after_lagging_update
+            );
+
+            overlay_file
+                .fallocate(current_task, FallocMode::Allocate { keep_size: false }, 0, 16)
+                .expect("fallocate overlay chmod_file");
+            let after_fallocate_ctime = overlay_chmod.entry.node.info().time_status_change;
+            assert!(after_fallocate_ctime > after_lagging_update);
+            assert!(upper_chmod.entry.node.info().time_status_change < after_fallocate_ctime);
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh overlay chmod_file after fallocate")
+                    .time_status_change,
+                after_fallocate_ctime
+            );
+
+            overlay_chmod
+                .entry
+                .node
+                .set_xattr(
+                    current_task,
+                    &overlay_chmod.mount,
+                    "user.after_fallocate".into(),
+                    b"1",
+                    XattrOp::Set,
+                )
+                .expect("set_xattr after fallocate");
+            let after_xattr_ctime = overlay_chmod.entry.node.info().time_status_change;
+            assert_eq!(
+                after_xattr_ctime,
+                zx::Instant::from_nanos(after_fallocate_ctime.into_nanos() + 1)
+            );
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh overlay chmod_file after set_xattr")
+                    .time_status_change,
+                after_xattr_ctime
+            );
+
+            // Equal `upper_ctime` still advances strictly by `+1ns`, while a strictly forward
+            // `upper_ctime` is mirrored directly without stepping backwards on refresh.
+            upper_chmod.entry.node.advance_ctime_to(after_xattr_ctime);
+            overlay_chmod.entry.node.update_ctime();
+            let after_equal_update = zx::Instant::from_nanos(after_xattr_ctime.into_nanos() + 1);
+            assert_eq!(overlay_chmod.entry.node.info().time_status_change, after_equal_update);
+
+            let forward_upper_ctime =
+                zx::Instant::from_nanos(after_equal_update.into_nanos() + 10_000);
+            upper_chmod.entry.node.advance_ctime_to(forward_upper_ctime);
+            overlay_chmod.entry.node.update_ctime();
+            assert_eq!(overlay_chmod.entry.node.info().time_status_change, forward_upper_ctime);
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh overlay chmod_file after forward upper ctime")
+                    .time_status_change,
+                forward_upper_ctime
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlayfs_managed_upper_does_not_clamp_ctime() {
+        spawn_kernel_and_run(async move |current_task| {
+            current_task.set_creds(Credentials::clone(&Credentials::root()));
+            let kernel = current_task.kernel();
+            let lower_fs = TmpFs::new_fs(kernel);
+            let lower_root = Namespace::new(lower_fs).root();
+            let future_ctime = zx::Instant::from_nanos(
+                starnix_core::time::utc::utc_now().into_nanos().saturating_add(60_000_000_000),
+            );
+            let lower_file = lower_root
+                .create_node(
+                    current_task,
+                    "managed_file".into(),
+                    mode!(IFREG, 0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create lower managed_file");
+            lower_file.entry.node.update_info(|info| info.time_status_change = future_ctime);
+
+            let state = Arc::new(RecordingCopyUpState {
+                events: starnix_sync::Mutex::new(Vec::new()),
+                deny_parent_setattr: AtomicBool::new(false),
+                initial_atime_nanos: 10_000_000_000,
+                initial_mtime_nanos: 20_000_000_000,
+                backing_mtime: None,
+                rename_transient_mtime: None,
+                on_child_update_attributes: None,
+                on_parent_check_setattr: None,
+            });
+            let overlay_root = mount_recording_copy_up_overlay(
+                current_task,
+                state,
+                TimestampPolicy::FilesystemManaged,
+                lower_root,
+            );
+            assert_eq!(
+                overlay_root.entry.node.fs().timestamp_policy(),
+                TimestampPolicy::FilesystemManaged
+            );
+
+            let overlay_file = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "managed_file".into())
+                .expect("lookup overlay managed_file");
+            assert_eq!(overlay_file.entry.node.info().time_status_change, future_ctime);
+
+            // 1. Copy-up (`open(O_RDWR)` -> `ensure_upper`) onto a
+            // `TimestampPolicy::FilesystemManaged` upper must NOT seed `upper`'s `ctime` floor
+            // from an ahead `lower` node (`ensure_upper` guard).
+            let overlay_fd = overlay_file
+                .open(current_task, OpenFlags::RDWR)
+                .expect("open copy-up on managed upper");
+            let upper_node = overlay_file
+                .entry
+                .node
+                .downcast_ops::<OverlayNodeOps>()
+                .expect("overlay ops")
+                .node
+                .upper
+                .get()
+                .expect("upper created on copy-up")
+                .entry()
+                .node
+                .clone();
+            let upper_ctime = upper_node.info().time_status_change;
+            assert!(
+                upper_ctime < future_ctime,
+                "managed upper ctime ({upper_ctime:?}) must not be seeded from ahead lower ({future_ctime:?})"
+            );
+
+            // 2. Refreshing `overlay` from a managed `upper` mirrors `upper`'s authoritative
+            // `ctime` instead of clamping to an ahead cached `overlay` `ctime` (`store_node_info`
+            // guard on `fetch_and_refresh_info`).
+            let ahead_ctime = zx::Instant::from_nanos(future_ctime.into_nanos() + 5_000);
+            overlay_file.entry.node.advance_ctime_to(ahead_ctime);
+            assert_eq!(overlay_file.entry.node.info().time_status_change, ahead_ctime);
+            assert_eq!(
+                overlay_file
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh overlay managed_file")
+                    .time_status_change,
+                upper_ctime
+            );
+
+            // 3. `OverlayFile::fallocate`'s `copy_upper_attr` also mirrors `upper`'s authoritative
+            // `ctime` without clamping to stale `overlay` `ctime` (`store_node_info` guard on
+            // `fallocate`).
+            overlay_file.entry.node.advance_ctime_to(ahead_ctime);
+            assert_eq!(
+                overlay_fd.fallocate(current_task, FallocMode::Allocate { keep_size: false }, 0, 16),
+                error!(EOPNOTSUPP)
+            );
+            assert_eq!(overlay_file.entry.node.info().time_status_change, upper_ctime);
+        })
+        .await;
     }
 }

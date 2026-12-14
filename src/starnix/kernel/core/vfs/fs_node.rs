@@ -2706,7 +2706,10 @@ impl FsNode {
             self.check_setattr_access(current_task, has, None, security::Auditable::None)?;
         }
 
-        new_info.time_status_change = utc::utc_now();
+        // Advance `time_status_change` strictly past `info.time_status_change` so concurrent
+        // lookups detect same-tick or UTC-step-back ABA attribute mutations and attribute updates
+        // cannot regress a backing-filesystem or synthetic timestamp floor.
+        new_info.time_status_change = self.next_ctime_for_mutation(info.time_status_change);
 
         // Call `update_attributes(..)` if any persisted attributes changed or were requested.
         if !has.is_empty() {
@@ -3356,7 +3359,7 @@ impl FsNode {
             return;
         }
         let mut info = self.info.write();
-        let now = utc::utc_now();
+        let now = Self::advance_ctime(info.time_status_change);
         info.time_status_change = now;
         info.time_modify = now;
     }
@@ -3378,15 +3381,54 @@ impl FsNode {
         self.ops().update_ctime(self);
     }
 
+    /// Returns a status-change timestamp strictly later than `prev_ctime`, using `utc::utc_now()`
+    /// when the UTC clock has moved forward and `prev_ctime + 1ns` otherwise.
+    pub(super) fn advance_ctime(prev_ctime: UtcInstant) -> UtcInstant {
+        Self::clamp_ctime_past(utc::utc_now(), prev_ctime)
+    }
+
+    /// Returns `candidate` if it is strictly later than `prev_ctime`, or `prev_ctime + 1ns`
+    /// (saturating at `i64::MAX`) otherwise.
+    pub(super) fn clamp_ctime_past(candidate: UtcInstant, prev_ctime: UtcInstant) -> UtcInstant {
+        if candidate > prev_ctime {
+            candidate
+        } else {
+            UtcInstant::from_nanos(prev_ctime.into_nanos().saturating_add(1))
+        }
+    }
+
+    /// Returns the next status-change timestamp for an in-memory attribute or ACL mutation.
+    ///
+    /// For `fs_manages_timestamps()` (`TimestampPolicy::FilesystemManaged`) nodes, bumps by `+1ns`
+    /// rather than jumping to `utc::utc_now()` so cached `ctime` stays anchored in the backing
+    /// filesystem's clock domain until the next backing refresh. For `VfsManaged` and
+    /// `SkipWriteUpdates` nodes, uses [`Self::advance_ctime`].
+    pub(super) fn next_ctime_for_mutation(&self, current_ctime: UtcInstant) -> UtcInstant {
+        if self.fs_manages_timestamps() {
+            Self::clamp_ctime_past(current_ctime, current_ctime)
+        } else {
+            Self::advance_ctime(current_ctime)
+        }
+    }
+
     /// Default status-change-time update for [`FsNodeOps::update_ctime`]: updates
     /// `time_status_change` in memory to now.
     pub fn default_update_ctime(&self) {
-        self.set_ctime(utc::utc_now());
+        let mut info = self.info.write();
+        info.time_status_change = Self::advance_ctime(info.time_status_change);
     }
 
-    /// Sets `time_status_change` directly in memory.
-    pub fn set_ctime(&self, ctime: UtcInstant) {
-        self.info.write().time_status_change = ctime;
+    /// Advances `time_status_change` in memory to at least `ctime`.
+    pub fn advance_ctime_to(&self, ctime: UtcInstant) {
+        let mut info = self.info.write();
+        info.time_status_change = info.time_status_change.max(ctime);
+    }
+
+    /// Advances `time_status_change` in memory strictly past its current value, jumping to
+    /// `min_ctime` when `min_ctime` is already strictly later and bumping by `+1ns` otherwise.
+    pub fn advance_ctime_past(&self, min_ctime: UtcInstant) {
+        let mut info = self.info.write();
+        info.time_status_change = Self::clamp_ctime_past(min_ctime, info.time_status_change);
     }
 
     /// Default access-time update for [`FsNodeOps::update_atime`]: updates `time_access` in memory
@@ -4469,6 +4511,167 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_update_attributes_keeps_ctime_monotonic() {
+        spawn_kernel_and_run(async |current_task| {
+            let mount = current_task.fs().root().mount;
+            for timestamp_policy in [
+                TimestampPolicy::VfsManaged,
+                TimestampPolicy::SkipWriteUpdates,
+                TimestampPolicy::FilesystemManaged,
+            ] {
+                let fs_manages_timestamps = timestamp_policy == TimestampPolicy::FilesystemManaged;
+                let fixture = make_recording_node(
+                    current_task.kernel(),
+                    timestamp_policy,
+                    FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+                );
+                let future_ctime = UtcInstant::from_nanos(
+                    utc::utc_now().into_nanos().saturating_add(60_000_000_000),
+                );
+                fixture.node.update_info(|info| {
+                    info.time_status_change = future_ctime;
+                });
+
+                // `chmod` and `set_attributes` (`utimensat`/`chown`) must strictly advance cached
+                // `time_status_change` rather than regressing below an existing later timestamp.
+                fixture
+                    .node
+                    .chmod(&current_task, &mount, mode!(IFREG, 0o600))
+                    .expect("chmod with future ctime");
+                assert_eq!(
+                    fixture.node.info().time_status_change,
+                    UtcInstant::from_nanos(future_ctime.into_nanos() + 1)
+                );
+
+                fixture
+                    .node
+                    .set_attributes(
+                        &current_task,
+                        &mount,
+                        FsNodeAttributesUpdate {
+                            atime: Some(UtcInstant::from_nanos(1234)),
+                            mtime: Some(UtcInstant::from_nanos(5678)),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("utimens with future ctime");
+                assert_eq!(
+                    fixture.node.info().time_status_change,
+                    UtcInstant::from_nanos(future_ctime.into_nanos() + 2)
+                );
+
+                // `update_ctime` and `update_ctime_mtime` on `VfsManaged` and `SkipWriteUpdates`
+                // nodes must also advance strictly past a future `time_status_change` rather than
+                // stepping back to `utc::utc_now()`.
+                if !fs_manages_timestamps {
+                    fixture.node.update_ctime();
+                    assert_eq!(
+                        fixture.node.info().time_status_change,
+                        UtcInstant::from_nanos(future_ctime.into_nanos() + 3)
+                    );
+                    fixture.node.update_ctime_mtime();
+                    let info = fixture.node.info();
+                    assert_eq!(
+                        info.time_status_change,
+                        UtcInstant::from_nanos(future_ctime.into_nanos() + 4)
+                    );
+                    assert_eq!(info.time_modify, info.time_status_change);
+                }
+
+                // An earlier `time_status_change` advances to at least `utc_now()` for `VfsManaged`
+                // and `SkipWriteUpdates` nodes, while `FilesystemManaged` bumps by `+1ns` to stay
+                // anchored in the backing filesystem's clock domain until the next refresh.
+                let past_ctime = UtcInstant::from_nanos(1);
+                fixture.node.update_info(|info| {
+                    info.time_status_change = past_ctime;
+                });
+                let before_update = utc::utc_now();
+                fixture
+                    .node
+                    .chmod(&current_task, &mount, mode!(IFREG, 0o640))
+                    .expect("chmod with past ctime");
+                if fs_manages_timestamps {
+                    assert_eq!(
+                        fixture.node.info().time_status_change,
+                        UtcInstant::from_nanos(past_ctime.into_nanos() + 1)
+                    );
+                } else {
+                    assert!(fixture.node.info().time_status_change >= before_update);
+                }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_advance_ctime_to() {
+        spawn_kernel_and_run(async |current_task| {
+            let fixture = make_recording_node(
+                current_task.kernel(),
+                TimestampPolicy::VfsManaged,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            );
+            let advanced_ctime = UtcInstant::from_nanos(
+                fixture.node.info().time_status_change.into_nanos().saturating_add(10_000),
+            );
+            fixture.node.advance_ctime_to(advanced_ctime);
+            assert_eq!(fixture.node.info().time_status_change, advanced_ctime);
+            fixture
+                .node
+                .advance_ctime_to(UtcInstant::from_nanos(advanced_ctime.into_nanos() - 5_000));
+            assert_eq!(fixture.node.info().time_status_change, advanced_ctime);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_advance_ctime_past() {
+        spawn_kernel_and_run(async |current_task| {
+            let fixture = make_recording_node(
+                current_task.kernel(),
+                TimestampPolicy::VfsManaged,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            );
+            let jumped_ctime = UtcInstant::from_nanos(
+                fixture.node.info().time_status_change.into_nanos().saturating_add(10_000),
+            );
+            fixture.node.advance_ctime_past(jumped_ctime);
+            assert_eq!(fixture.node.info().time_status_change, jumped_ctime);
+
+            // Equal and older `min_ctime` values still advance strictly by `+1ns`.
+            fixture.node.advance_ctime_past(jumped_ctime);
+            let after_equal = UtcInstant::from_nanos(jumped_ctime.into_nanos() + 1);
+            assert_eq!(fixture.node.info().time_status_change, after_equal);
+
+            fixture
+                .node
+                .advance_ctime_past(UtcInstant::from_nanos(jumped_ctime.into_nanos() - 5_000));
+            assert_eq!(
+                fixture.node.info().time_status_change,
+                UtcInstant::from_nanos(after_equal.into_nanos() + 1)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_clamp_ctime_past() {
+        let prev = UtcInstant::from_nanos(1_000);
+        assert_eq!(
+            FsNode::clamp_ctime_past(UtcInstant::from_nanos(1_500), prev),
+            UtcInstant::from_nanos(1_500)
+        );
+        assert_eq!(FsNode::clamp_ctime_past(prev, prev), UtcInstant::from_nanos(1_001));
+        assert_eq!(
+            FsNode::clamp_ctime_past(UtcInstant::from_nanos(500), prev),
+            UtcInstant::from_nanos(1_001)
+        );
+        let max = UtcInstant::from_nanos(i64::MAX);
+        assert_eq!(FsNode::clamp_ctime_past(max, max), max);
+        assert_eq!(FsNode::clamp_ctime_past(prev, max), max);
     }
 
     #[::fuchsia::test]

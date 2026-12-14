@@ -5,6 +5,7 @@
 use super::*;
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::testing::spawn_kernel_and_run;
+use crate::time::utc;
 use crate::vfs::{
     CacheMode, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions,
     FsNodeHandle, FsNodeInfo, FsNodeOps, FsString, PosixAclEntry, PosixAclTag, TimestampPolicy,
@@ -2654,6 +2655,69 @@ async fn xattr_concurrency_cold_read_during_in_flight_mutation_not_cached() {
         let reads_before = state.get_xattr_calls.load(Ordering::SeqCst);
         assert_eq!(node.get_posix_acl(&current_task, PosixAclKind::Access), Ok(Some(acl_v2)));
         assert_eq!(state.get_xattr_calls.load(Ordering::SeqCst), reads_before + 1);
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn simple_set_posix_acl_keeps_ctime_monotonic() {
+    spawn_kernel_and_run(async |current_task| {
+        for timestamp_policy in [
+            TimestampPolicy::VfsManaged,
+            TimestampPolicy::SkipWriteUpdates,
+            TimestampPolicy::FilesystemManaged,
+        ] {
+            let fs_manages_timestamps = timestamp_policy == TimestampPolicy::FilesystemManaged;
+            let fs = create_test_fs_with_timestamps(&current_task, true, timestamp_policy);
+            let node = make_node(
+                &fs,
+                InMemoryNodeOps,
+                mode!(IFREG, 0o644),
+                FsCred::root(),
+                FsNodeFlags::empty(),
+            );
+            let acl = Arc::new(sample_extended_acl());
+
+            // Past timestamp relative to UTC: `FilesystemManaged` nodes bump by `+1ns` to stay
+            // anchored in the backing clock domain, while `VfsManaged` and `SkipWriteUpdates`
+            // nodes advance to at least `utc_now()`.
+            let now_before = utc::utc_now();
+            let past_ctime = UtcInstant::from_nanos(now_before.into_nanos() - 60_000_000_000);
+            node.update_info(|info| {
+                info.time_status_change = past_ctime;
+            });
+            node.apply_posix_acl_op(
+                &current_task,
+                PosixAclKind::Access,
+                PosixAclSetOp::FromXattr { acl: Some(Arc::clone(&acl)), keep_sgid: false },
+            )
+            .expect("simple_set_posix_acl with past ctime");
+            if fs_manages_timestamps {
+                assert_eq!(
+                    node.info().time_status_change,
+                    UtcInstant::from_nanos(past_ctime.into_nanos() + 1)
+                );
+            } else {
+                assert!(node.info().time_status_change >= now_before);
+            }
+
+            // Future timestamp relative to UTC: all policies bump strictly by `+1ns`.
+            let future_ctime =
+                UtcInstant::from_nanos(utc::utc_now().into_nanos().saturating_add(60_000_000_000));
+            node.update_info(|info| {
+                info.time_status_change = future_ctime;
+            });
+            node.apply_posix_acl_op(
+                &current_task,
+                PosixAclKind::Access,
+                PosixAclSetOp::FromXattr { acl: Some(acl), keep_sgid: false },
+            )
+            .expect("simple_set_posix_acl with future ctime");
+            assert_eq!(
+                node.info().time_status_change,
+                UtcInstant::from_nanos(future_ctime.into_nanos() + 1)
+            );
+        }
     })
     .await;
 }

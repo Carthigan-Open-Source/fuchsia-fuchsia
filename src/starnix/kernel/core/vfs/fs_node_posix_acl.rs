@@ -9,7 +9,6 @@
 //! negative fast paths on [`FsNode`], cache invalidation, and direct mutation dispatch.
 
 use crate::task::CurrentTask;
-use crate::time::utc;
 use crate::vfs::{FsNode, FsNodeFlags, FsNodeInfo, FsStr, PosixAcl, ValueOrSize, XattrOp};
 use fuchsia_runtime::UtcInstant;
 use linux_uapi::{XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT};
@@ -488,20 +487,6 @@ impl FsNode {
         Ok(())
     }
 
-    /// Returns a status-change timestamp strictly later than `prev_ctime`, using `utc::utc_now()`
-    /// when the UTC clock has moved forward and `prev_ctime + 1ns` otherwise.
-    pub(super) fn advance_ctime(prev_ctime: UtcInstant) -> UtcInstant {
-        Self::clamp_ctime_past(utc::utc_now(), prev_ctime)
-    }
-
-    fn clamp_ctime_past(candidate: UtcInstant, prev_ctime: UtcInstant) -> UtcInstant {
-        if candidate > prev_ctime {
-            candidate
-        } else {
-            UtcInstant::from_nanos(prev_ctime.into_nanos().saturating_add(1))
-        }
-    }
-
     fn commit_xattr_acl_info(
         &self,
         info: &mut FsNodeInfo,
@@ -648,8 +633,8 @@ impl FsNode {
             self.sync_cached_mode(info.mode);
         }
         self.store_in_memory_posix_acl(kind, resolved.stored_acl);
-        if is_from_xattr && !self.fs_manages_timestamps() {
-            info.time_status_change = utc::utc_now();
+        if is_from_xattr {
+            info.time_status_change = self.next_ctime_for_mutation(info.time_status_change);
         }
         Ok(())
     }
