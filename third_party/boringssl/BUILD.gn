@@ -11,7 +11,30 @@ import("BUILD.generated_tests.gni")
 # Public targets
 
 # LINT.IfChange(boringssl_groups)
+# Only the specifically allowlisted targets below need direct access to these
+# umbrella targets; everything else should go through the `:crypto` or `:ssl`
+# aliases so targets that only need crypto do not transitively pull `libssl.so`
+# into BootFS or packages.
 group("boringssl") {
+  # Only these specific targets need direct access to the umbrella target;
+  # everything else should go through the `:crypto` or `:ssl` aliases so
+  # targets that only need crypto do not transitively pull `libssl.so` into
+  # BootFS or packages.
+  visibility = [
+    "//src/sys/fuzzing/libfuzzer:*",
+    "//third_party/cobalt/src/algorithms/random:*",
+    "//third_party/cobalt/src/lib/crypto_util:*",
+    "//third_party/cobalt/src/pb:*",
+    "//third_party/crashpad:*",
+    "//third_party/crashpad/src/util:*",
+    "//third_party/curl:*",
+    "//third_party/grpc:*",
+    "//third_party/openssl-ecjpake:*",
+    "//third_party/openssl-ecjpake/src:*",
+    "//third_party/openweave-core/src/include:*",
+    "//tools/fidl/fidlc/tests:*",
+    "//vendor/*",
+  ]
   public_deps = [
     ":crypto",
     ":ssl",
@@ -19,6 +42,10 @@ group("boringssl") {
 }
 
 group("boringssl-shared") {
+  visibility = [
+    "//third_party/boringssl/rust:*",
+    "//vendor/*",
+  ]
   public_deps = [
     ":crypto-shared",
     ":ssl-shared",
@@ -26,6 +53,10 @@ group("boringssl-shared") {
 }
 
 group("boringssl-static") {
+  visibility = [
+    "//third_party/boringssl/rust:*",
+    "//vendor/*",
+  ]
   public_deps = [
     ":crypto-static",
     ":ssl-static",
