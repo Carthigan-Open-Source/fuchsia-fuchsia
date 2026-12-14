@@ -41,6 +41,7 @@ fx_cc_library(
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
     implementation_deps = [
+        "//sdk/lib/driver/mmio/cpp",
         "//zircon/system/ulib/ddk-platform-defs",
         "//zircon/system/ulib/trace",
         "//zircon/system/ulib/trace-engine",
@@ -50,10 +51,13 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.amlogic.metadata:fuchsia.hardware.amlogic.metadata_cpp",
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
         "//sdk/fidl/fuchsia.hardware.cpu.ctrl:fuchsia.hardware.cpu.ctrl_cpp",
+        "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/fit",
         "//src/devices/lib/amlogic",
+        "//zircon/system/ulib/inspect",
     ],
     alwayslink = True,
 )

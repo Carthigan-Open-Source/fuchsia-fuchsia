@@ -48,4 +48,6 @@ executable("temperature-cli") {
     "//sdk/lib/component/incoming/cpp",
     "//zircon/system/ulib/zx",
   ]
+  public = []
+  deps += [ "//sdk/lib/fidl/cpp/wire" ]
 }

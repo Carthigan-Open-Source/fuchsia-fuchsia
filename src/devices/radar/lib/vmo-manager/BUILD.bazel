@@ -18,6 +18,7 @@ fx_cc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.radar:fuchsia.hardware.radar_cpp",
+        "//sdk/lib/fidl/cpp/wire",
         "//sdk/lib/fit",
         "//sdk/lib/stdcompat",
         "//src/lib/vmo_store",

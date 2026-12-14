@@ -41,11 +41,18 @@ cc_test_executable("aml-rawnand-unittest-bin") {
   sources = [ "aml-rawnand-test.cc" ]
   output_name = "aml-rawnand-unittest"
   deps = [
+    "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/fdio",
+    "//sdk/lib/fit",
+    "//src/devices/lib/amlogic",
     "//src/devices/nand/drivers/aml-rawnand:common",
     "//src/devices/testing/fake-bti",
     "//src/devices/testing/mock-ddk",
     "//src/devices/testing/mock-mmio-reg:mock-mmio-reg-zxtest",
+    "//src/lib/ddk",
+    "//src/lib/ddktl",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
   ]
   testonly = true

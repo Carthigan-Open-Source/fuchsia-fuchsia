@@ -49,6 +49,8 @@ fx_cc_library(
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
     implementation_deps = [
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+        "//sdk/lib/async-default",
         "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
         "//zircon/system/ulib/fbl",
         "//zircon/third_party/ulib/safemath",
@@ -105,6 +107,9 @@ fuchsia_prebuilt_package(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
+# Includes headers from visibility-restricted targets or transitive deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_test_binary(
     name = "aml-securemem-test-bin",
     srcs = ["test/aml-securemem-test.cc"],
@@ -115,11 +120,14 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
         "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+        "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/async_patterns/testing/cpp",
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
         "//sdk/lib/fit-promise",
         "//src/devices/testing/mock-ddk",
         "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",

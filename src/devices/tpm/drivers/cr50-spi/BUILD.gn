@@ -71,12 +71,14 @@ fuchsia_cc_driver("fuchsia_driver") {
     "//sdk/lib/component/outgoing/cpp",
     "//src/devices/lib/acpi",
     "//src/devices/lib/driver",
+    "//src/lib/ddk",
     "//src/lib/ddktl",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zx",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("cr50-spi-driver") {
@@ -111,6 +113,7 @@ cc_test_executable("cr50-spi-test-bin") {
     "//src/devices/lib/driver",
     "//src/devices/testing/mock-ddk",
     "//src/lib/ddktl",
+    "//src/zircon/lib/zircon",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zx",
@@ -118,6 +121,7 @@ cc_test_executable("cr50-spi-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("cr50-spi-test") {

@@ -8,6 +8,7 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "spmi-ctl",
     srcs = [
@@ -20,10 +21,12 @@ fx_cc_binary(
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/device-watcher/cpp",
         "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/zx",
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "spmi-ctl-test-bin",
     srcs = [
@@ -35,10 +38,13 @@ fx_cc_test_binary(
     deps = [
         "//sdk/fidl/fuchsia.hardware.spmi:fuchsia.hardware.spmi_cpp",
         "//sdk/fidl/fuchsia.hardware.spmi:fuchsia.hardware.spmi_cpp_testing",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],

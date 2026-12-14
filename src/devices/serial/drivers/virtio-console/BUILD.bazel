@@ -32,6 +32,10 @@ driver_bind_bytecode(
     ],
 )
 
+# Includes headers from //zircon/system/ulib/virtio:virtio, which is not
+# visible to this target.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "common",
     srcs = ["console.cc"],
@@ -51,6 +55,10 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# Includes headers from //src/devices/bus/lib/virtio:virtio-headers, which
+# restricts visibility to //src/devices/bus/lib/virtio.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "virtio_console-driver",
     srcs = ["console_driver.cc"],
@@ -59,7 +67,11 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
     output_name = "virtio_console",
-    deps = [":common"],
+    deps = [
+        ":common",
+        "//src/lib/ddk",
+        "//zircon/system/public",
+    ],
 )
 
 fx_cc_test_binary(

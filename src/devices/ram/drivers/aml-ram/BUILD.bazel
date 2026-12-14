@@ -65,7 +65,16 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
     deps = [
         ":common",
         "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/lib/amlogic",
         "//src/devices/lib/driver",
+        "//src/devices/testing/driver-unit-test",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
     ],
 )
 
@@ -105,8 +114,17 @@ fx_cc_test_binary(
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/driver/fake-mmio-reg/cpp",
         "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//src/devices/lib/amlogic",
+        "//src/devices/testing/driver-unit-test",
         "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/mock-function",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
     ],
 )
 

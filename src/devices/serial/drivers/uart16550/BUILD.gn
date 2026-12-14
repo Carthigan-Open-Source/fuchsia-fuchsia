@@ -33,7 +33,10 @@ template("define_common_lib") {
       "//build/config/fuchsia:enable_zircon_asserts",
     ]
     sources = [ "uart16550.cc" ]
-    deps = [ ":uart16550_bind" ]
+    deps = [
+      ":uart16550_bind",
+      "//zircon/system/public",
+    ]
     public_deps = [
       "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
       "//sdk/lib/driver/outgoing/cpp",

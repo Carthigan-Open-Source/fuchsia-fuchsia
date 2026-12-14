@@ -72,12 +72,18 @@ fuchsia_cc_driver("fuchsia_driver") {
     "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
     "//src/devices/lib/driver",
     "//src/devices/pci/lib/pci",
+    "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/zx",
     "//zircon/third_party/ulib/safemath",
   ]
   legacy = true
+  check_includes = false
+  public = []
 }
 
 fuchsia_driver_component("driver") {
@@ -112,15 +118,21 @@ cc_test_executable("intel-spi-flash-test-bin") {
     "//src/devices/pci/lib/pci",
     "//src/devices/testing/fake-mmio-reg",
     "//src/devices/testing/mock-ddk",
+    "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/mock-function",
+    "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
     "//zircon/third_party/ulib/safemath",
   ]
   testonly = true
   emit_tool_path = false
+  check_includes = false
+  public = []
 }
 
 fuchsia_unittest_package("intel-spi-flash-test") {

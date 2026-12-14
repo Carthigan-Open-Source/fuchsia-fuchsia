@@ -51,7 +51,12 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
     output_name = "shtv3",
-    deps = [":common"],
+    deps = [
+        ":common",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/ddk-platform-defs",
+    ],
 )
 
 deprecated_do_not_use_legacy_dfv1_driver_component(
@@ -89,6 +94,9 @@ fx_cc_test_binary(
         "//sdk/lib/driver/runtime/testing/cpp",
         "//src/devices/bin/driver_runtime",
         "//src/devices/i2c/testing/fake-i2c",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/ddk-platform-defs",
         "//zircon/system/ulib/zxtest",
     ],
 )

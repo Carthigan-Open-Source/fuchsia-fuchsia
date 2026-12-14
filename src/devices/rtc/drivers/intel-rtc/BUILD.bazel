@@ -45,6 +45,7 @@ driver_bind_bytecode_test(
     test_specification = "meta/bind-tests.json",
 )
 
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "intel-rtc-driver",
     srcs = [
@@ -82,6 +83,7 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "intel-rtc-test-bin",
     srcs = [
@@ -130,6 +132,7 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/ddk",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",

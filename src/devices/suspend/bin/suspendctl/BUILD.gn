@@ -49,9 +49,11 @@ executable("suspendctl") {
     "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
     "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fidl/cpp/wire",
     "//sdk/lib/fit",
     "//zircon/system/ulib/zx",
   ]
+  public = []
 }
 
 cc_test_executable("suspendctl-test-bin") {
@@ -62,7 +64,9 @@ cc_test_executable("suspendctl-test-bin") {
   ]
   output_name = "suspendctl-test"
   deps = [
+    "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
     "//sdk/fidl/fuchsia.device:fuchsia.device_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp",
     "//sdk/fidl/fuchsia.hardware.power.suspend:fuchsia.hardware.power.suspend_cpp_testing",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/incoming/cpp",
@@ -71,6 +75,7 @@ cc_test_executable("suspendctl-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("suspendctl-test") {

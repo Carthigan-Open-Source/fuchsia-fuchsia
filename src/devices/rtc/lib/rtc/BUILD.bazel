@@ -32,14 +32,14 @@ fx_cc_source_library_zx(
     name = "rtc_wire",
     srcs = ["librtc_wire.cc"],
     hdrs = ["include/librtc_wire.h"],
-    implementation_deps = [
-        "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp",
-    ],
     includes = ["include"],
     visibility = [
         "//src/devices/rtc/drivers/intel-rtc:__pkg__",
         "//src/devices/rtc/drivers/pl031-rtc:__pkg__",
         "//src/devices/rtc/lib/rtc/tests:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp",
     ],
 )
 

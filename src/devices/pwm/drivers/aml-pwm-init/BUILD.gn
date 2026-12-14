@@ -86,6 +86,7 @@ fuchsia_cc_driver("aml-pwm-init-driver") {
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zircon-internal",
   ]
+  public = []
 }
 
 fuchsia_driver_component("aml-pwm-init-component") {
@@ -107,6 +108,7 @@ cc_test_executable("aml-pwm-init-test-bin") {
   deps = [
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
     "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+    "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
     "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
     "//sdk/lib/async-default",
     "//sdk/lib/async-loop:async-loop-cpp",
@@ -126,6 +128,7 @@ cc_test_executable("aml-pwm-init-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("aml-pwm-init-test") {

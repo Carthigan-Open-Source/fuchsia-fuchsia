@@ -95,12 +95,14 @@ fuchsia_cc_driver("aml-thermal-s905d2g-legacy-driver") {
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zx",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("aml-thermal-s905d2g-legacy-component") {
@@ -128,7 +130,9 @@ cc_test_executable("aml-thermal-s905d2g-legacy-test-bin") {
   configs += [ "//build/config:all_source" ]
   output_name = "aml-thermal-s905d2g-legacy-test"
   deps = [
+    "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
     "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
     "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
     "//sdk/lib/async-default",
@@ -145,6 +149,7 @@ cc_test_executable("aml-thermal-s905d2g-legacy-test-bin") {
     "//src/devices/testing/no_ddk",
     "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/mock-function",
@@ -154,6 +159,7 @@ cc_test_executable("aml-thermal-s905d2g-legacy-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("aml-thermal-s905d2g-legacy-test") {

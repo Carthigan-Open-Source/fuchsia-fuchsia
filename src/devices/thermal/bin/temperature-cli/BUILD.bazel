@@ -6,6 +6,10 @@ load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 
 package(default_applicable_licenses = ["//:license"])
 
+# In GN, temperature-cli includes //sdk/lib/fidl/cpp/wire headers directly;
+# Bazel visibility on //sdk/lib/fidl/cpp/wire is restricted.
+# @bazel2gn:raw_attribute:public = []
+# @bazel2gn:raw_attribute:deps += [ "//sdk/lib/fidl/cpp/wire" ]
 fx_cc_binary(
     name = "temperature-cli",
     srcs = [

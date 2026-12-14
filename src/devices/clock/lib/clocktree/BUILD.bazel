@@ -21,12 +21,12 @@ cc_library(
         "-Isrc/devices/clock/lib/clocktree/include",
     ],
     implementation_deps = [
-        "//sdk/lib/stdcompat",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
     ],
     visibility = ["//src/devices/clock/lib/clocktree/tests:__pkg__"],
     deps = [
+        "//sdk/lib/stdcompat",
         "//zircon/system/ulib/zircon-internal",
     ],
     alwayslink = True,

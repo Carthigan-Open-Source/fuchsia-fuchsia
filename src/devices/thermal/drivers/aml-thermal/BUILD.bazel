@@ -60,7 +60,9 @@ fx_cc_library(
         "//src/devices/lib/driver",
         "//src/lib/ddk",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/hwreg:headers",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
@@ -106,6 +108,7 @@ fx_cc_test_binary(
         "//src/devices/testing/mock-mmio-reg:mock-mmio-reg-zxtest",
         "//src/devices/testing/no_ddk",
         "//src/lib/ddk",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/mock-function",

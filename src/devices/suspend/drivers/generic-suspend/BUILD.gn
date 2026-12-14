@@ -99,12 +99,14 @@ fuchsia_cc_driver("generic-suspend-driver") {
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/inspect/component/cpp",
     "//src/devices/lib/driver:driver_runtime",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zx",
   ]
+  public = []
 }
 
 fuchsia_driver_component("generic-suspend-component") {
@@ -154,12 +156,14 @@ fuchsia_cc_driver("generic-suspend-driver-with-fake-syscall") {
     "//sdk/lib/inspect/component/cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/testing/syscall-intercept:lib",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zx",
   ]
+  public = []
 }
 
 fuchsia_driver_component("generic-suspend-with-fake-syscall") {

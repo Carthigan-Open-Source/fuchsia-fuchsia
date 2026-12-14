@@ -29,6 +29,9 @@ driver_bind_bytecode(
     ],
 )
 
+# Includes headers from visibility-restricted fuchsia.hardware.nandinfo_banjo_c.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "common",
     srcs = [
@@ -53,6 +56,7 @@ fx_cc_library(
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/ddk",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/sync",

@@ -39,6 +39,13 @@ fuchsia_cc_driver("fuchsia_driver") {
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
   configs += [ "//build/config:Wno-conversion" ]
+  if (!defined(deps)) {
+    deps = []
+  }
+  deps += [
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
+  ]
 }
 
 fuchsia_driver_component("tpm-driver") {
@@ -69,7 +76,11 @@ test("tpm-driver-test-bin") {
   # another ASan bug that should also be investigated and fixed. Rather than
   # fixing them now, let's temporarily disable this particular ASan check to
   # unblock the clang roll.
-  deps += [ "//build/config/sanitizers:suppress-asan-new-delete-type-mismatch.DO-NOT-USE-THIS" ]
+  deps += [
+    "//build/config/sanitizers:suppress-asan-new-delete-type-mismatch.DO-NOT-USE-THIS",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
+  ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
   configs += [ "//build/config:Wno-conversion" ]

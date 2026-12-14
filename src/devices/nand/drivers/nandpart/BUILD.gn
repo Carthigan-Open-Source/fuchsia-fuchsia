@@ -83,23 +83,27 @@ source_set("common") {
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.nand:fuchsia.nand_cpp",
     "//src/devices/lib/dev-operation",
+    "//src/lib/ddk",
     "//src/lib/ddk:ddk_metadata",
     "//zircon/system/ulib/sync",
     "//zircon/third_party/ulib/safemath",
   ]
   public_deps = [
+    "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
     "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
     "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
     "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/zbi-format",
     "//src/devices/lib/driver:driver_runtime",
     "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",
   ]
+  check_includes = false
 }
 
 fuchsia_cc_driver("nandpart-driver") {
@@ -133,10 +137,21 @@ cc_test_executable("nandpart-test-bin") {
   output_name = "nandpart-test"
   deps = [
     ":common",
+    "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_c",
+    "//sdk/banjo/fuchsia.hardware.nand:fuchsia.hardware.nand_banjo_cpp",
+    "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+    "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+    "//sdk/fidl/fuchsia.hardware.badblock:fuchsia.hardware.badblock_cpp",
+    "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
+    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/metadata/cpp",
+    "//sdk/lib/driver/outgoing/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
     "//sdk/lib/fdio",
+    "//sdk/lib/stdcompat",
+    "//src/lib/ddk",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
@@ -147,6 +162,8 @@ cc_test_executable("nandpart-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  check_includes = false
+  deps += [ "//sdk/lib/fidl/cpp:cpp_base" ]
 }
 
 fuchsia_unittest_package("nandpart-test") {

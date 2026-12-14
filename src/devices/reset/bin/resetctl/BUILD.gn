@@ -54,9 +54,11 @@ cc_test_executable("bin") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("resetctl-test-package") {
@@ -76,5 +78,7 @@ executable("resetctl") {
     "//sdk/fidl/fuchsia.hardware.reset:fuchsia.hardware.reset_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/fdio",
+    "//zircon/system/ulib/zx",
   ]
+  public = []
 }

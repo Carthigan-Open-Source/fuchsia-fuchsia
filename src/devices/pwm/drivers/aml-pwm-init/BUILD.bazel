@@ -27,6 +27,9 @@ driver_bind_bytecode(
     ],
 )
 
+# aml-pwm-init.h is private to the driver loadable module; clear `public` so
+# private `deps` do not fail strict include checking.
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "aml-pwm-init-driver",
     srcs = [
@@ -75,6 +78,9 @@ fuchsia_prebuilt_package(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
+# aml-pwm-init.h is private to the unit-test executable; clear `public` so
+# private `deps` do not fail strict include checking.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "aml-pwm-init-test-bin",
     srcs = [
@@ -87,6 +93,7 @@ fx_cc_test_binary(
     deps = [
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
         "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp",
         "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
         "//sdk/lib/async-default",
         "//sdk/lib/async-loop:async-loop-cpp",

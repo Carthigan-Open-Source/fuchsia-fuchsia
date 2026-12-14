@@ -30,6 +30,8 @@ driver_bind_bytecode(
     ],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "fuchsia_driver",
     srcs = [
@@ -45,6 +47,7 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "//sdk/lib/component/outgoing/cpp",
         "//src/devices/lib/acpi",
         "//src/devices/lib/driver",
+        "//src/lib/ddk",
         "//src/lib/ddktl",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/sync",
@@ -62,6 +65,8 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
     ],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "cr50-spi-test-bin",
     srcs = [
@@ -83,6 +88,7 @@ fx_cc_test_binary(
         "//src/devices/lib/driver",
         "//src/devices/testing/mock-ddk",
         "//src/lib/ddktl",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zx",

@@ -62,6 +62,7 @@ executable("clock") {
     "//sdk/fidl/fuchsia.hardware.rtc:fuchsia.hardware.rtc_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/files",
+    "//src/zircon/lib/zircon",
   ]
 }
 
@@ -74,12 +75,14 @@ executable("clkctl") {
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/files",
   ]
+  public = []
 }
 
 cc_test_executable("clkctl-test-bin") {
   sources = [ "clock_debug_test.cc" ]
   deps = [
     ":clock_debug",
+    "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//src/lib/fxl/test:gtest_main",

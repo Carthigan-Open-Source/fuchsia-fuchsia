@@ -73,6 +73,7 @@ fuchsia_cc_driver("power-driver") {
     "//zircon/system/ulib/zx",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("power") {
@@ -97,6 +98,7 @@ cc_test_executable("power-test-bin") {
   ]
   output_name = "generic-power-driver-test"
   deps = [
+    "//sdk/banjo/fuchsia.hardware.powerimpl:fuchsia.hardware.powerimpl_banjo_c",
     "//sdk/banjo/fuchsia.hardware.powerimpl:fuchsia.hardware.powerimpl_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
     "//sdk/lib/async_patterns/testing/cpp",
@@ -115,6 +117,7 @@ cc_test_executable("power-test-bin") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("power-test") {

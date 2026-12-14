@@ -27,6 +27,8 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
+# Clear public headers because power.h is an internal driver header in srcs.
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "power-driver",
     srcs = [
@@ -66,6 +68,8 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
     ],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "power-test-bin",
     srcs = [
@@ -76,6 +80,7 @@ fx_cc_test_binary(
     gn_output_name = "generic-power-driver-test",
     tags = ["manual"],
     deps = [
+        "//sdk/banjo/fuchsia.hardware.powerimpl:fuchsia.hardware.powerimpl_banjo_c",
         "//sdk/banjo/fuchsia.hardware.powerimpl:fuchsia.hardware.powerimpl_banjo_cpp",
         "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_cpp",
         "//sdk/lib/async_patterns/testing/cpp",

@@ -69,6 +69,7 @@ fx_cc_library(
         ":tee_smc",
         "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
         "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
         "//sdk/fidl/fuchsia.tee.manager:fuchsia.tee.manager_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
@@ -83,6 +84,7 @@ fx_cc_library(
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/ddktl",
         "//src/security/lib/tee/tee-client-api:tee-client-api-headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/region-alloc",
         "//zircon/system/ulib/zircon-internal",
@@ -127,6 +129,7 @@ fx_cc_test_binary(
     gn_output_name = "optee-message-test",
     deps = [
         ":optee_lib",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
         "//zircon/system/ulib/zxtest",
     ],
 )
@@ -139,6 +142,9 @@ fx_cc_test_binary(
     gn_output_name = "optee-controller-test",
     deps = [
         ":optee_lib",
+        ":tee_smc",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/async_patterns/testing/cpp",
         "//sdk/lib/component/incoming/cpp",
@@ -150,6 +156,10 @@ fx_cc_test_binary(
         "//sdk/lib/driver/runtime/testing/cpp",
         "//src/devices/bin/driver_runtime",
         "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/security/lib/tee/tee-client-api:tee-client-api-headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zxtest",
     ],
 )
@@ -162,10 +172,20 @@ fx_cc_test_binary(
     gn_output_name = "optee-client-test",
     deps = [
         ":optee_lib",
+        ":tee_smc",
+        "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+        "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
+        "//sdk/fidl/fuchsia.tee.manager:fuchsia.tee.manager_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/mmio/cpp",
         "//src/devices/testing/fake-bti",
         "//src/devices/testing/fake-resource",
         "//src/devices/testing/mock-ddk",
+        "//src/lib/ddktl",
+        "//src/security/lib/tee/tee-client-api:tee-client-api-headers",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zxtest",
     ],
 )
@@ -176,6 +196,7 @@ fx_cc_test_binary(
     gn_output_name = "optee-uuid-test",
     deps = [
         ":optee_lib",
+        "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
         "//sdk/fidl/fuchsia.tee:fuchsia.tee_cpp",
         "//zircon/system/ulib/zxtest",
     ],

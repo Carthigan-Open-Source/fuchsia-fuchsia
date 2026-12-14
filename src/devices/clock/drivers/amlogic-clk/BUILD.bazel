@@ -70,6 +70,7 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
         "//sdk/fidl/fuchsia.hardware.clock.measure:fuchsia.hardware.clock.measure_cpp",
         "//sdk/fidl/fuchsia.hardware.clockimpl:fuchsia.hardware.clockimpl_cpp",
+        "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/devfs/cpp",
         "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/metadata/cpp",
@@ -78,6 +79,7 @@ fx_cc_library(
         "//src/devices/lib/amlogic",
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/ddk",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/zircon-internal",
@@ -126,8 +128,10 @@ fx_cc_test_binary(
         "//sdk/lib/driver/mmio/cpp",
         "//sdk/lib/driver/mmio/testing/cpp",
         "//sdk/lib/driver/testing/cpp",
+        "//src/devices/lib/amlogic",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//zircon/system/ulib/ddk-platform-defs",
         "//zircon/system/ulib/mmio-ptr",
     ],
 )

@@ -4,9 +4,9 @@
 
 #include "src/devices/clock/bin/clock/clock_debug.h"
 
+#include <fidl/fuchsia.hardware.clock/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
-#include <lib/fidl/cpp/wire/channel.h>
 
 #include <atomic>
 

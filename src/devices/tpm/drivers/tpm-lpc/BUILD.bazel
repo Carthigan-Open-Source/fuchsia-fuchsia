@@ -27,6 +27,8 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia.acpi"],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "fuchsia_driver",
     srcs = [
@@ -61,6 +63,8 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
     ],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "tpm-lpc-unit-tests",
     srcs = [

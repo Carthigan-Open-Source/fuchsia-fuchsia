@@ -48,6 +48,8 @@ fuchsia_structured_config_cpp_elf_lib(
     ],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "generic-suspend-driver",
     srcs = [
@@ -72,6 +74,7 @@ cc_driver(
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//sdk/lib/inspect/component/cpp",
         "//src/devices/lib/driver:driver_runtime",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/inspect",
@@ -120,6 +123,8 @@ driver_bind_bytecode(
     ],
 )
 
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "generic-suspend-driver-with-fake-syscall",
     testonly = True,
@@ -148,6 +153,7 @@ cc_driver(
         "//src/devices/lib/driver:driver_runtime",
         # Overrides the default vDSO call to zx_system_suspend_enter.
         "//src/devices/testing/syscall-intercept:lib",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/inspect",

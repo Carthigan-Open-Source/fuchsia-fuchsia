@@ -111,13 +111,17 @@ cc_test_executable("aml-meson-power-test-bin") {
   output_name = "aml-meson-power-test"
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
     "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
     "//sdk/fidl/fuchsia.hardware.vreg:fuchsia.hardware.vreg_cpp_testing",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/fake-vreg/cpp",
+    "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//src/devices/lib/amlogic",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
+    "//zircon/system/ulib/ddk-platform-defs",
   ]
   testonly = true
   emit_tool_path = false
