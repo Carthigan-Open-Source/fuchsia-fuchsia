@@ -8,9 +8,9 @@ use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, Kernel};
 use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
 use crate::vfs::{
-    DirectoryEntryType, DirectoryMode, DirentSink, FileHandle, FileObject, FsNodeAttributesUpdate,
-    FsStr, FsString, LookupContext, NamespaceNode, OpenAccessCheck, RenameFlags, SeekTarget,
-    UnlinkKind,
+    CreationStatus, DirectoryEntryType, DirectoryMode, DirentSink, FileHandle, FileObject,
+    FsNodeAttributesUpdate, FsStr, FsString, LookupContext, NamespaceNode, OpenAccessCheck,
+    RenameFlags, SeekTarget, SymlinkMode, UnlinkKind,
 };
 use fidl::endpoints::{ClientEnd, ServerEnd};
 use fidl_fuchsia_io as fio;
@@ -760,10 +760,8 @@ impl StarnixNodeConnection {
         }
 
         enum OpenStrategy {
-            CreateDir {
-                open_flags: OpenFlags,
-                dir_flags: OpenFlags,
-            },
+            CreateDirAlways(OpenFlags),
+            CreateDirAllowExisting(OpenFlags),
             LookupExisting {
                 file_open_flags: Result<OpenFlags, zx::Status>,
                 dir_open_flags: Result<OpenFlags, zx::Status>,
@@ -775,21 +773,11 @@ impl StarnixNodeConnection {
         }
 
         let creation_mode = flags.creation_mode();
-        let create_directory = matches!(
-            creation_mode,
-            vfs::common::CreationMode::AllowExisting | vfs::common::CreationMode::Always
-        ) && flags.create_directory();
         if flags.is_file_allowed()
             && flags.is_truncate()
             && !flags.rights().unwrap_or_default().contains(fio::Operations::WRITE_BYTES)
         {
             return Err(zx::Status::INVALID_ARGS);
-        }
-        if !flags.is_file_allowed()
-            && !create_directory
-            && creation_mode != vfs::common::CreationMode::Never
-        {
-            return Err(zx::Status::NOT_SUPPORTED);
         }
         // Validate directory/node flags upfront when creating a directory or opening a directory
         // without permitting regular files. For non-creating opens that may resolve to a
@@ -797,37 +785,41 @@ impl StarnixNodeConnection {
         // create paths avoid unused validation while resolved directories either open with
         // `O_PATH | O_DIRECTORY` / `O_RDONLY | O_DIRECTORY` or fail before invoking
         // `create_file_ops`, `security::file_open`, or `from_opened_file`.
-        let strategy = if create_directory {
-            OpenStrategy::CreateDir {
-                open_flags: to_open_flags(&flags) | OpenFlags::DIRECTORY,
-                dir_flags: try_directory_open_flags(flags)?,
+        let strategy = match creation_mode {
+            vfs::CreationMode::Always if flags.create_directory() => {
+                OpenStrategy::CreateDirAlways(try_directory_open_flags(flags)?)
             }
-        } else if !flags.is_file_allowed() && flags.is_dir_allowed() {
-            OpenStrategy::OpenAt {
+            vfs::CreationMode::AllowExisting if flags.create_directory() => {
+                OpenStrategy::CreateDirAllowExisting(try_directory_open_flags(flags)?)
+            }
+            mode if !flags.is_file_allowed() && mode != vfs::CreationMode::Never => {
+                return Err(zx::Status::NOT_SUPPORTED);
+            }
+            _ if !flags.is_file_allowed() && flags.is_dir_allowed() => OpenStrategy::OpenAt {
                 open_flags: try_directory_open_flags(flags)?,
                 dir_fallback_err: None,
-            }
-        } else {
-            let open_flags = to_open_flags(&flags);
-            if creation_mode == vfs::common::CreationMode::Never
-                && !open_flags.contains(OpenFlags::TRUNC)
-            {
-                let file_open_flags = if flags.is_node() {
-                    validate_node_options(flags, fio::DirentType::File).map(|_| open_flags)
+            },
+            _ => {
+                let open_flags = to_open_flags(&flags);
+                if creation_mode == vfs::CreationMode::Never
+                    && !open_flags.contains(OpenFlags::TRUNC)
+                {
+                    let file_open_flags = if flags.is_node() {
+                        validate_node_options(flags, fio::DirentType::File).map(|_| open_flags)
+                    } else {
+                        validate_file_options(&flags).map(|_| open_flags)
+                    };
+                    OpenStrategy::LookupExisting {
+                        file_open_flags,
+                        dir_open_flags: try_directory_open_flags(flags),
+                    }
                 } else {
-                    validate_file_options(&flags).map(|_| open_flags)
-                };
-                OpenStrategy::LookupExisting {
-                    file_open_flags,
-                    dir_open_flags: try_directory_open_flags(flags),
-                }
-            } else {
-                let dir_fallback_err =
-                    (creation_mode == vfs::common::CreationMode::Never).then(|| {
+                    let dir_fallback_err = (creation_mode == vfs::CreationMode::Never).then(|| {
                         try_directory_open_flags(flags)
                             .expect_err("FILE_TRUNCATE is invalid for directories")
                     });
-                OpenStrategy::OpenAt { open_flags, dir_fallback_err }
+                    OpenStrategy::OpenAt { open_flags, dir_fallback_err }
+                }
             }
         };
 
@@ -837,30 +829,49 @@ impl StarnixNodeConnection {
             let stats = self.stats.clone();
             async move |current_task, file| -> Result<Result<Arc<Self>, zx::Status>, Errno> {
                 let file = match strategy {
-                    OpenStrategy::CreateDir { open_flags, dir_flags } => {
-                        let (node, name) = lookup_parent(current_task, file, path)?;
-                        match current_task.open_namespace_node_at(
-                            node.clone(),
-                            name.as_ref(),
-                            open_flags,
-                            FileMode::ALLOW_ALL,
-                            ResolveFlags::empty(),
-                        ) {
-                            Err(e) if e == errno!(EISDIR) => {
-                                let mode = FileMode::from_bits(0o777) | FileMode::IFDIR;
-                                let created = node.create_node(
-                                    current_task,
-                                    name.as_ref(),
-                                    mode,
-                                    DeviceId::NONE,
-                                )?;
-                                open_node_with_lsm(
-                                    current_task,
-                                    &created,
-                                    OpenAccessCheck::skip(dir_flags),
-                                )?
+                    OpenStrategy::CreateDirAlways(dir_flags) => {
+                        let (node, name) = current_task.lookup_parent(
+                            &mut LookupContext::default(),
+                            &file.name,
+                            path.as_ref().into(),
+                        )?;
+                        let created = node.create_node(
+                            current_task,
+                            name,
+                            FileMode::ALLOW_ALL | FileMode::IFDIR,
+                            DeviceId::NONE,
+                        )?;
+                        open_node_with_lsm(
+                            current_task,
+                            &created,
+                            OpenAccessCheck::skip(dir_flags),
+                        )?
+                    }
+                    OpenStrategy::CreateDirAllowExisting(dir_flags) => {
+                        let mut context = LookupContext::default()
+                            .with(SymlinkMode::Follow, DirectoryMode::MustBeDirectory);
+                        let (node, name) = current_task.lookup_parent(
+                            &mut context,
+                            &file.name,
+                            path.as_ref().into(),
+                        )?;
+                        let (child, status) = node.open_create_node(
+                            current_task,
+                            name,
+                            FileMode::ALLOW_ALL | FileMode::IFDIR,
+                            DeviceId::NONE,
+                        )?;
+                        match status {
+                            CreationStatus::Created(_guard) => open_node_with_lsm(
+                                current_task,
+                                &child,
+                                OpenAccessCheck::skip(dir_flags),
+                            )?,
+                            CreationStatus::Existed => {
+                                let target =
+                                    node.resolve_child(current_task, &mut context, child)?;
+                                open_node_with_lsm(current_task, &target, dir_flags)?
                             }
-                            f => f?,
                         }
                     }
                     OpenStrategy::LookupExisting { file_open_flags, dir_open_flags } => {
@@ -1996,6 +2007,18 @@ mod tests {
         with_served_proxy::<fio::DirectoryMarker, _>(client, scope, f).await;
     }
 
+    fn open_child<P: fidl::endpoints::ProtocolMarker>(
+        dir_proxy: &fio::DirectoryProxy,
+        path: &str,
+        flags: fio::Flags,
+    ) -> P::Proxy {
+        let (proxy, server) = fidl::endpoints::create_proxy::<P>();
+        dir_proxy
+            .open(path, flags, &fio::Options::default(), server.into_channel())
+            .expect("open fidl");
+        proxy
+    }
+
     async fn update_file_attrs(
         proxy: &fio::FileProxy,
         attrs: &fio::MutableNodeAttributes,
@@ -2008,6 +2031,64 @@ mod tests {
         attrs: &fio::MutableNodeAttributes,
     ) -> Result<(), zx::Status> {
         proxy.update_attributes(attrs).await.expect("fidl call").map_err(zx::Status::err_from_raw)
+    }
+
+    #[track_caller]
+    fn assert_empty_dir(
+        dir_proxy: &fio::DirectoryProxy,
+        expected_mode: Option<FileMode>,
+    ) -> impl std::future::Future<Output = ()> + '_ {
+        let caller = std::panic::Location::caller();
+        async move {
+            let mode = get_dir_mode(dir_proxy).await;
+            if let Some(expected_mode) = expected_mode {
+                assert_eq!(mode, expected_mode.bits(), "expected dir mode at {caller}");
+            } else {
+                assert_eq!(
+                    FileMode::from_bits(mode) & FileMode::IFMT,
+                    FileMode::IFDIR,
+                    "expected IFDIR mode at {caller}"
+                );
+            }
+            assert!(
+                fuchsia_fs::directory::readdir(dir_proxy)
+                    .await
+                    .unwrap_or_else(|e| panic!("readdir failed at {caller}: {e:?}"))
+                    .is_empty(),
+                "expected empty directory at {caller}"
+            );
+        }
+    }
+
+    #[track_caller]
+    fn assert_readdir_denied(
+        dir_proxy: &fio::DirectoryProxy,
+    ) -> impl std::future::Future<Output = ()> + '_ {
+        let caller = std::panic::Location::caller();
+        async move {
+            assert!(
+                matches!(
+                    fuchsia_fs::directory::readdir(dir_proxy).await,
+                    Err(fuchsia_fs::directory::EnumerateError::Rewind(zx::Status::ACCESS_DENIED))
+                ),
+                "directory opened without PERM_ENUMERATE should deny readdir at {caller}"
+            );
+        }
+    }
+
+    #[track_caller]
+    fn assert_child_enoent(current_task: &CurrentTask, parent: &NamespaceNode, name: &str) {
+        assert_eq!(
+            parent
+                .lookup_child(
+                    current_task,
+                    &mut LookupContext::new(SymlinkMode::NoFollow),
+                    name.into(),
+                )
+                .err(),
+            Some(errno!(ENOENT)),
+            "{name} must not exist"
+        );
     }
 
     fn unprivileged_creds(uid: u32, gid: u32, groups: Vec<u32>, caps: Capabilities) -> Credentials {
@@ -4324,6 +4405,15 @@ mod tests {
                 .root()
                 .create_node(
                     current_task,
+                    "subdir".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create subdir");
+            rw_setup_ns
+                .root()
+                .create_node(
+                    current_task,
                     "rw_mount".into(),
                     FileMode::IFDIR | FileMode::from_bits(0o755),
                     DeviceId::NONE,
@@ -4480,8 +4570,58 @@ mod tests {
                             .is_ok()
                     );
 
-                    // Mutating the RO root or opening an RO file for writing still fails with
-                    // ACCESS_DENIED.
+                    // Opening an existing subdirectory under the RO root with writable rights
+                    // (including maybe-create directory opens) succeeds (so traversal into
+                    // writable submounts works), while mutating the RO root or opening an RO file
+                    // for writing still fails with ACCESS_DENIED.
+                    for flags in [
+                        fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::PROTOCOL_DIRECTORY,
+                        fio::PERM_READABLE | fio::PERM_WRITABLE,
+                        fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY,
+                    ] {
+                        let sub_proxy =
+                            open_child::<fio::DirectoryMarker>(&cloned_proxy, "subdir", flags);
+                        assert_empty_dir(
+                            &sub_proxy,
+                            Some(FileMode::IFDIR | FileMode::from_bits(0o755)),
+                        )
+                        .await;
+                    }
+                    assert_open_fails(
+                        &cloned_proxy,
+                        "missing_subdir",
+                        fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY,
+                        zx::Status::ACCESS_DENIED,
+                    )
+                    .await;
+                    assert_child_enoent(current_task, &ro_root, "missing_subdir");
+                    assert_open_fails(
+                        &cloned_proxy,
+                        "subdir",
+                        fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::FLAG_MUST_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY,
+                        zx::Status::ALREADY_EXISTS,
+                    )
+                    .await;
+                    assert_open_fails(
+                        &cloned_proxy,
+                        "missing_subdir",
+                        fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::FLAG_MUST_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY,
+                        zx::Status::ACCESS_DENIED,
+                    )
+                    .await;
+                    assert_child_enoent(current_task, &ro_root, "missing_subdir");
                     assert_eq!(
                         update_dir_attrs(
                             &cloned_proxy,
@@ -4498,9 +4638,49 @@ mod tests {
                     )
                     .await;
 
-                    // Creating and writing a file inside the writable submount via the cloned root
-                    // proxy succeeds.
+                    // Creating files and directories inside the writable submount via the cloned
+                    // root proxy succeeds.
                     create_and_verify_file(&cloned_proxy, "rw_mount/out", b"ok").await;
+                    let rw_mount_proxy = open_child::<fio::DirectoryMarker>(
+                        &cloned_proxy,
+                        "rw_mount",
+                        fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY,
+                    );
+                    assert_eq!(
+                        FileMode::from_bits(get_dir_mode(&rw_mount_proxy).await) & FileMode::IFMT,
+                        FileMode::IFDIR
+                    );
+                    assert!(
+                        fuchsia_fs::directory::dir_contains(&rw_mount_proxy, "out")
+                            .await
+                            .expect("rw_mount dir_contains out")
+                    );
+                    for (sub_name, create_flag) in [
+                        ("rw_mount/new_dir", fio::Flags::FLAG_MUST_CREATE),
+                        ("rw_mount/new_dir", fio::Flags::FLAG_MAYBE_CREATE),
+                        ("rw_mount/maybe_dir", fio::Flags::FLAG_MAYBE_CREATE),
+                    ] {
+                        let created_proxy = open_child::<fio::DirectoryMarker>(
+                            &cloned_proxy,
+                            sub_name,
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | create_flag
+                                | fio::Flags::PROTOCOL_DIRECTORY,
+                        );
+                        assert_empty_dir(&created_proxy, None).await;
+                    }
+                    for dir_name in ["new_dir", "maybe_dir"] {
+                        assert!(
+                            fuchsia_fs::directory::dir_contains(&rw_mount_proxy, dir_name)
+                                .await
+                                .expect("rw_mount dir_contains subdir"),
+                            "rw_mount should contain {dir_name}"
+                        );
+                    }
                 },
             )
             .await;
@@ -5881,6 +6061,38 @@ mod tests {
                         );
                     }
 
+                    // Reopening an already-existing directory via
+                    // `FLAG_MAYBE_CREATE | PROTOCOL_DIRECTORY` (`CreationStatus::Existed`) must
+                    // likewise enforce `security::file_open` for enumerating opens while
+                    // succeeding via `O_PATH` when `PERM_ENUMERATE` is omitted.
+                    assert_open_fails(
+                        dir_proxy,
+                        "enforcing_enum_maybe",
+                        fio::Flags::PROTOCOL_DIRECTORY
+                            | fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::PERM_READABLE,
+                        zx::Status::ACCESS_DENIED,
+                    )
+                    .await;
+                    let existed_opath_proxy = open_child::<fio::DirectoryMarker>(
+                        dir_proxy,
+                        "enforcing_enum_maybe",
+                        fio::Flags::PROTOCOL_DIRECTORY
+                            | fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::Flags::PERM_GET_ATTRIBUTES
+                            | fio::Flags::PERM_TRAVERSE,
+                    );
+                    assert_eq!(
+                        existed_opath_proxy.query().await.expect("existed opath query fidl"),
+                        fio::DirectoryMarker::PROTOCOL_NAME.as_bytes()
+                    );
+                    assert_eq!(
+                        FileMode::from_bits(get_dir_mode(&existed_opath_proxy).await)
+                            & FileMode::IFMT,
+                        FileMode::IFDIR
+                    );
+                    assert_readdir_denied(&existed_opath_proxy).await;
+
                     // Directory creation with incompatible file flags must fail upfront with
                     // `INVALID_ARGS` without creating the entry.
                     for (name, invalid_flag) in [
@@ -6460,6 +6672,600 @@ mod tests {
             })
             .await;
             std::mem::drop(ns);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn open_existing_subdirectory_rights_and_creation() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let subdir_mode = FileMode::IFDIR | FileMode::from_bits(0o750);
+            let subdir = root
+                .create_node(current_task, "subdir".into(), subdir_mode, DeviceId::NONE)
+                .expect("create subdir");
+            let regular_mode = FileMode::IFREG | FileMode::from_bits(0o644);
+            let regular = root
+                .create_node(current_task, "regular".into(), regular_mode, DeviceId::NONE)
+                .expect("create regular");
+            let ro_parent = root
+                .create_node(
+                    current_task,
+                    "ro_parent".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create ro_parent");
+            let existing_child_mode = FileMode::IFDIR | FileMode::from_bits(0o755);
+            let existing_child = ro_parent
+                .create_node(
+                    current_task,
+                    "existing_child".into(),
+                    existing_child_mode,
+                    DeviceId::NONE,
+                )
+                .expect("create existing_child");
+            ro_parent
+                .entry
+                .node
+                .chmod(current_task, &ro_parent.mount, FileMode::from_bits(0o555))
+                .expect("chmod ro_parent 0o555");
+
+            let root_file =
+                root.open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            with_writable_dir_proxy(
+                current_task,
+                &root_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    // Opening an existing subdirectory with
+                    // `FLAG_MAYBE_CREATE | PROTOCOL_DIRECTORY` reopens the existing directory
+                    // with enumeration rights.
+                    let sub_proxy = open_child::<fio::DirectoryMarker>(
+                        dir_proxy,
+                        "subdir",
+                        fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY,
+                    );
+                    assert_empty_dir(&sub_proxy, Some(subdir_mode)).await;
+
+                    // Creating a new directory with non-enumerating flags also succeeds for both
+                    // `FLAG_MUST_CREATE` and `FLAG_MAYBE_CREATE`, returning a non-enumerating
+                    // directory connection.
+                    for (name, create_flag) in [
+                        ("new_non_enum_dir", fio::Flags::FLAG_MUST_CREATE),
+                        ("new_non_enum_maybe_dir", fio::Flags::FLAG_MAYBE_CREATE),
+                    ] {
+                        let created_non_enum = open_child::<fio::DirectoryMarker>(
+                            dir_proxy,
+                            name,
+                            create_flag
+                                | fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::Flags::PERM_GET_ATTRIBUTES,
+                        );
+                        assert_eq!(
+                            FileMode::from_bits(get_dir_mode(&created_non_enum).await)
+                                & FileMode::IFMT,
+                            FileMode::IFDIR,
+                            "{name} should be created as a directory"
+                        );
+                        assert_readdir_denied(&created_non_enum).await;
+                        assert!(
+                            root.lookup_child(
+                                current_task,
+                                &mut LookupContext::default(),
+                                name.into(),
+                            )
+                            .is_ok(),
+                            "{name} should exist on disk after non-enumerating creation"
+                        );
+                    }
+
+                    let created_enum = open_child::<fio::DirectoryMarker>(
+                        dir_proxy,
+                        "new_enum_maybe_dir",
+                        fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY
+                            | fio::PERM_READABLE
+                            | fio::PERM_WRITABLE,
+                    );
+                    assert_empty_dir(&created_enum, None).await;
+                    assert!(
+                        root.lookup_child(
+                            current_task,
+                            &mut LookupContext::default(),
+                            "new_enum_maybe_dir".into(),
+                        )
+                        .is_ok(),
+                        "new_enum_maybe_dir should exist on disk after creation"
+                    );
+
+                    let created_slash_dir = open_child::<fio::DirectoryMarker>(
+                        dir_proxy,
+                        "new_slash_dir/",
+                        fio::Flags::FLAG_MUST_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY
+                            | fio::PERM_READABLE
+                            | fio::PERM_WRITABLE,
+                    );
+                    assert_empty_dir(&created_slash_dir, None).await;
+                    let created_slash_node = root
+                        .lookup_child(
+                            current_task,
+                            &mut LookupContext::default(),
+                            "new_slash_dir".into(),
+                        )
+                        .expect("new_slash_dir should exist on disk after trailing-slash creation");
+
+                    // `FLAG_MAYBE_CREATE | PROTOCOL_DIRECTORY` also supports trailing-slash paths,
+                    // both when creating a new directory and when reopening existing directories.
+                    let created_slash_maybe = open_child::<fio::DirectoryMarker>(
+                        dir_proxy,
+                        "new_slash_maybe_dir/",
+                        fio::Flags::FLAG_MAYBE_CREATE
+                            | fio::Flags::PROTOCOL_DIRECTORY
+                            | fio::PERM_READABLE
+                            | fio::PERM_WRITABLE,
+                    );
+                    assert_empty_dir(&created_slash_maybe, None).await;
+                    assert!(
+                        root.lookup_child(
+                            current_task,
+                            &mut LookupContext::default(),
+                            "new_slash_maybe_dir".into(),
+                        )
+                        .is_ok(),
+                        "new_slash_maybe_dir should exist on disk after trailing-slash maybe-create"
+                    );
+                    for (slash_path, expected_mode, expected_ino) in [
+                        ("subdir/", Some(subdir_mode), subdir.entry.node.ino),
+                        ("new_slash_dir/", None, created_slash_node.entry.node.ino),
+                    ] {
+                        let slash_proxy = open_child::<fio::DirectoryMarker>(
+                            dir_proxy,
+                            slash_path,
+                            fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::PERM_READABLE
+                                | fio::PERM_WRITABLE,
+                        );
+                        assert_empty_dir(&slash_proxy, expected_mode).await;
+                        let (_, immutable) = slash_proxy
+                            .get_attributes(fio::NodeAttributesQuery::ID)
+                            .await
+                            .expect("trailing-slash reopen get_attributes fidl")
+                            .map_err(zx::Status::err_from_raw)
+                            .expect("trailing-slash reopen get_attributes");
+                        assert_eq!(
+                            immutable.id,
+                            Some(expected_ino),
+                            "{slash_path} should reopen the existing directory node"
+                        );
+                    }
+
+                    // Creating or opening a directory through a non-directory parent fails with
+                    // `NOT_DIR` for both `FLAG_MUST_CREATE` and `FLAG_MAYBE_CREATE`, leaving the
+                    // parent regular file untouched.
+                    for create_flag in [fio::Flags::FLAG_MUST_CREATE, fio::Flags::FLAG_MAYBE_CREATE]
+                    {
+                        assert_open_fails(
+                            dir_proxy,
+                            "regular/child",
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | create_flag
+                                | fio::Flags::PROTOCOL_DIRECTORY,
+                            zx::Status::NOT_DIR,
+                        )
+                        .await;
+                    }
+                    let regular_after = root
+                        .lookup_child(current_task, &mut LookupContext::default(), "regular".into())
+                        .expect("lookup regular after non-dir parent opens");
+                    assert_eq!(regular_after.entry.node.ino, regular.entry.node.ino);
+                    assert_eq!(regular_after.entry.node.info().mode, regular_mode);
+
+                    // FLAG_MUST_CREATE | PROTOCOL_DIRECTORY fails with ALREADY_EXISTS on both
+                    // existing directories and regular files (including trailing-slash paths);
+                    // FLAG_MAYBE_CREATE | PROTOCOL_DIRECTORY fails with NOT_DIR on regular files.
+                    for existing_target in ["subdir", "subdir/", "regular", "regular/"] {
+                        assert_open_fails(
+                            dir_proxy,
+                            existing_target,
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::FLAG_MUST_CREATE
+                                | fio::Flags::PROTOCOL_DIRECTORY,
+                            zx::Status::ALREADY_EXISTS,
+                        )
+                        .await;
+                    }
+                    for regular_target in ["regular", "regular/"] {
+                        assert_open_fails(
+                            dir_proxy,
+                            regular_target,
+                            fio::PERM_READABLE
+                                | fio::PERM_WRITABLE
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::PROTOCOL_DIRECTORY,
+                            zx::Status::NOT_DIR,
+                        )
+                        .await;
+                    }
+
+                    // Directory-only creation with file-only flags (`FILE_TRUNCATE` /
+                    // `FILE_APPEND`) must fail upfront with `INVALID_ARGS` without creating an
+                    // entry on disk.
+                    for (name, invalid_dir_create_flags) in [
+                        (
+                            "must_not_create_trunc_dir",
+                            fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::Flags::FLAG_MUST_CREATE
+                                | fio::Flags::FILE_TRUNCATE,
+                        ),
+                        (
+                            "must_not_create_append_dir",
+                            fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::Flags::FLAG_MUST_CREATE
+                                | fio::Flags::FILE_APPEND,
+                        ),
+                        (
+                            "maybe_not_create_trunc_dir",
+                            fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::FILE_TRUNCATE,
+                        ),
+                        (
+                            "maybe_not_create_append_dir",
+                            fio::Flags::PROTOCOL_DIRECTORY
+                                | fio::Flags::FLAG_MAYBE_CREATE
+                                | fio::Flags::FILE_APPEND,
+                        ),
+                    ] {
+                        assert_open_fails(
+                            dir_proxy,
+                            name,
+                            invalid_dir_create_flags,
+                            zx::Status::INVALID_ARGS,
+                        )
+                        .await;
+                        assert_child_enoent(current_task, &root, name);
+                    }
+                },
+            )
+            .await;
+
+            // `FLAG_MAYBE_CREATE | PROTOCOL_DIRECTORY` on an existing directory inside a 0o555
+            // read-only parent succeeds under unprivileged credentials with enumeration rights
+            // while mutations (`update_attributes` and child creation) still fail with
+            // ACCESS_DENIED, and a missing child fails with ACCESS_DENIED.
+            // `FLAG_MUST_CREATE | PROTOCOL_DIRECTORY` preserves ALREADY_EXISTS on the existing
+            // child and fails with ACCESS_DENIED on the missing child.
+            let user_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+            with_writable_dir_proxy(current_task, &root_file, user_creds, async |user_dir_proxy| {
+                let maybe_create_dir_flags = fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::FLAG_MAYBE_CREATE
+                    | fio::Flags::PROTOCOL_DIRECTORY;
+                let child_proxy = open_child::<fio::DirectoryMarker>(
+                    user_dir_proxy,
+                    "ro_parent/existing_child",
+                    maybe_create_dir_flags,
+                );
+                assert_empty_dir(&child_proxy, Some(existing_child_mode)).await;
+                assert_eq!(
+                    update_dir_attrs(
+                        &child_proxy,
+                        &fio::MutableNodeAttributes { mode: Some(0o700), ..Default::default() },
+                    )
+                    .await,
+                    Err(zx::Status::ACCESS_DENIED),
+                    "update_attributes on ro_parent/existing_child must fail"
+                );
+                assert_open_fails(
+                    &child_proxy,
+                    "denied_child",
+                    fio::Flags::FLAG_MUST_CREATE | fio::Flags::PROTOCOL_FILE | fio::PERM_WRITABLE,
+                    zx::Status::ACCESS_DENIED,
+                )
+                .await;
+                assert_child_enoent(current_task, &existing_child, "denied_child");
+                assert_open_fails(
+                    user_dir_proxy,
+                    "ro_parent/missing_child",
+                    maybe_create_dir_flags,
+                    zx::Status::ACCESS_DENIED,
+                )
+                .await;
+                assert_child_enoent(current_task, &ro_parent, "missing_child");
+                let must_create_dir_flags = fio::PERM_READABLE
+                    | fio::PERM_WRITABLE
+                    | fio::Flags::FLAG_MUST_CREATE
+                    | fio::Flags::PROTOCOL_DIRECTORY;
+                assert_open_fails(
+                    user_dir_proxy,
+                    "ro_parent/existing_child",
+                    must_create_dir_flags,
+                    zx::Status::ALREADY_EXISTS,
+                )
+                .await;
+                assert_open_fails(
+                    user_dir_proxy,
+                    "ro_parent/missing_child",
+                    must_create_dir_flags,
+                    zx::Status::ACCESS_DENIED,
+                )
+                .await;
+            })
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn create_directory_symlink_handling() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let subdir_mode = FileMode::IFDIR | FileMode::from_bits(0o755);
+            root.create_node(current_task, "subdir".into(), subdir_mode, DeviceId::NONE)
+                .expect("create subdir");
+            root.create_node(
+                current_task,
+                "regular".into(),
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                DeviceId::NONE,
+            )
+            .expect("create regular");
+            root.create_symlink(current_task, "link_to_dir".into(), "subdir".into())
+                .expect("create link_to_dir");
+            root.create_symlink(current_task, "link_to_file".into(), "regular".into())
+                .expect("create link_to_file");
+            root.create_symlink(current_task, "link_dangling".into(), "missing_target".into())
+                .expect("create link_dangling");
+            root.create_symlink(current_task, "loop_a".into(), "loop_b".into())
+                .expect("create loop_a");
+            root.create_symlink(current_task, "loop_b".into(), "loop_a".into())
+                .expect("create loop_b");
+
+            // Split the `MAX_SYMLINK_FOLLOWS` budget across an intermediate parent chain (resolved
+            // during `lookup_parent`) and a final child chain (resolved during `resolve_child`) so
+            // each half fits comfortably on its own while `leaf_over` exceeds the shared budget.
+            let max_follows = usize::from(crate::vfs::MAX_SYMLINK_FOLLOWS);
+            let parent_follows = max_follows / 2;
+            let leaf_follows = max_follows - parent_follows;
+            let chain_dir = root
+                .create_node(current_task, "chain_dir".into(), subdir_mode, DeviceId::NONE)
+                .expect("create chain_dir");
+            for i in 0..parent_follows {
+                let name = format!("p_{i}");
+                let target = if i + 1 < parent_follows {
+                    format!("p_{}", i + 1)
+                } else {
+                    "chain_dir".to_string()
+                };
+                root.create_symlink(current_task, name.as_str().into(), target.as_str().into())
+                    .expect("create parent chain symlink");
+            }
+            for i in 0..leaf_follows {
+                let name = format!("leaf_{i}");
+                let target = if i + 1 < leaf_follows {
+                    format!("leaf_{}", i + 1)
+                } else {
+                    "../subdir".to_string()
+                };
+                chain_dir
+                    .create_symlink(current_task, name.as_str().into(), target.as_str().into())
+                    .expect("create leaf chain symlink");
+            }
+            chain_dir
+                .create_symlink(current_task, "leaf_over".into(), "leaf_0".into())
+                .expect("create leaf_over symlink");
+
+            let root_file =
+                root.open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            with_writable_dir_proxy(
+                current_task,
+                &root_file,
+                Credentials::root(),
+                async |dir_proxy| {
+                    let maybe_create_dir_flags = fio::PERM_READABLE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::PROTOCOL_DIRECTORY;
+                    let must_create_dir_flags = fio::PERM_READABLE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::FLAG_MUST_CREATE
+                        | fio::Flags::PROTOCOL_DIRECTORY;
+                    let must_and_maybe_dir_flags =
+                        must_create_dir_flags | fio::Flags::FLAG_MAYBE_CREATE;
+
+                    let proxy = open_child::<fio::DirectoryMarker>(
+                        dir_proxy,
+                        "link_to_dir",
+                        maybe_create_dir_flags,
+                    );
+                    assert_empty_dir(&proxy, Some(subdir_mode)).await;
+
+                    assert_open_fails(
+                        dir_proxy,
+                        "link_to_file",
+                        maybe_create_dir_flags,
+                        zx::Status::NOT_DIR,
+                    )
+                    .await;
+                    assert_open_fails(
+                        dir_proxy,
+                        "link_dangling",
+                        maybe_create_dir_flags,
+                        zx::Status::NOT_FOUND,
+                    )
+                    .await;
+
+                    // `FLAG_MUST_CREATE` fails with `ALREADY_EXISTS` on symlinks regardless of
+                    // target type, and takes precedence over `FLAG_MAYBE_CREATE` on existing
+                    // directories and symlinks.
+                    for target in ["link_to_dir", "link_to_file", "link_dangling"] {
+                        assert_open_fails(
+                            dir_proxy,
+                            target,
+                            must_create_dir_flags,
+                            zx::Status::ALREADY_EXISTS,
+                        )
+                        .await;
+                    }
+                    for target in ["subdir", "link_to_dir", "link_to_file", "link_dangling"] {
+                        assert_open_fails(
+                            dir_proxy,
+                            target,
+                            must_and_maybe_dir_flags,
+                            zx::Status::ALREADY_EXISTS,
+                        )
+                        .await;
+                    }
+
+                    // Symlink loops fail with `ELOOP` (mapped to `NOT_SUPPORTED`), and combined
+                    // parent + final symlink chains share a single `LookupContext` follow budget.
+                    assert_open_fails(
+                        dir_proxy,
+                        "loop_a",
+                        maybe_create_dir_flags,
+                        zx::Status::NOT_SUPPORTED,
+                    )
+                    .await;
+                    for within_budget_path in ["p_0/leaf_0", "chain_dir/leaf_over"] {
+                        let proxy = open_child::<fio::DirectoryMarker>(
+                            dir_proxy,
+                            within_budget_path,
+                            maybe_create_dir_flags,
+                        );
+                        assert_empty_dir(&proxy, Some(subdir_mode)).await;
+                    }
+                    assert_open_fails(
+                        dir_proxy,
+                        "p_0/leaf_over",
+                        maybe_create_dir_flags,
+                        zx::Status::NOT_SUPPORTED,
+                    )
+                    .await;
+                },
+            )
+            .await;
+
+            let dangling_entry = root
+                .lookup_child(
+                    current_task,
+                    &mut LookupContext::new(SymlinkMode::NoFollow),
+                    "link_dangling".into(),
+                )
+                .expect("lookup link_dangling");
+            assert!(
+                dangling_entry.entry.node.is_lnk(),
+                "dangling symlink must remain intact after failed directory create opens"
+            );
+            assert_child_enoent(current_task, &root, "missing_target");
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn create_directory_on_non_readable_directories() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+
+            let exec_only_subdir = root
+                .create_node(
+                    current_task,
+                    "exec_only_subdir".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o111),
+                    DeviceId::NONE,
+                )
+                .expect("create exec_only_subdir");
+            exec_only_subdir
+                .entry
+                .node
+                .chown(current_task, &exec_only_subdir.mount, Some(1000), Some(1000))
+                .expect("chown exec_only_subdir");
+            let no_perm_parent = root
+                .create_node(
+                    current_task,
+                    "no_perm_parent".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o000),
+                    DeviceId::NONE,
+                )
+                .expect("create no_perm_parent");
+            no_perm_parent
+                .create_node(
+                    current_task,
+                    "child_dir".into(),
+                    FileMode::IFDIR | FileMode::from_bits(0o755),
+                    DeviceId::NONE,
+                )
+                .expect("create no_perm_parent/child_dir");
+
+            let root_file =
+                root.open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            let user_creds =
+                Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+            with_writable_dir_proxy(current_task, &root_file, user_creds, async |user_dir_proxy| {
+                // `FLAG_MAYBE_CREATE | PROTOCOL_DIRECTORY` on a non-readable (0o111) existing
+                // directory succeeds without `PERM_ENUMERATE` (opened `O_PATH | O_DIRECTORY`) and
+                // fails with `ACCESS_DENIED` when `PERM_ENUMERATE` is requested.
+                let sub_proxy = open_child::<fio::DirectoryMarker>(
+                    user_dir_proxy,
+                    "exec_only_subdir",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::PERM_GET_ATTRIBUTES,
+                );
+                assert_eq!(
+                    get_dir_mode(&sub_proxy).await,
+                    (FileMode::IFDIR | FileMode::from_bits(0o111)).bits(),
+                    "0o111 subdir maybe-create open returned wrong mode"
+                );
+                assert_readdir_denied(&sub_proxy).await;
+
+                assert_open_fails(
+                    user_dir_proxy,
+                    "exec_only_subdir",
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::PERM_READABLE,
+                    zx::Status::ACCESS_DENIED,
+                )
+                .await;
+
+                for dir_create_flags in [
+                    fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PERM_GET_ATTRIBUTES,
+                    fio::Flags::FLAG_MUST_CREATE
+                        | fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PERM_GET_ATTRIBUTES,
+                ] {
+                    assert_open_fails(
+                        user_dir_proxy,
+                        "no_perm_parent/child_dir",
+                        dir_create_flags,
+                        zx::Status::ACCESS_DENIED,
+                    )
+                    .await;
+                }
+            })
+            .await;
         })
         .await;
     }
