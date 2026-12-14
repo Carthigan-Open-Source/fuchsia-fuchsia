@@ -6053,15 +6053,6 @@ Profile data path that is used by PGO.
 
 From //build/config/profile/config.gni:48
 
-### prebuilt_dart_sdk
-
-Directory containing prebuilt Dart SDK.
-This must have in its `bin/` subdirectory `gen_snapshot.OS-CPU` binaries.
-
-**Current value (from the default):** `"//prebuilt/third_party/dart/linux-x64"`
-
-From //build/dart/dart.gni:8
-
 ### prebuilt_fastboot
 
 Path to a custom `fastboot` host binary. If empty, the default CIPD
