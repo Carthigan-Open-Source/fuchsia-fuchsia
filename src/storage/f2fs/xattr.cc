@@ -25,8 +25,10 @@ XattrOperator::XattrOperator(LockedPage &ipage, LockedPage &xattr_page)
                 xattr_page->GetAddress<uint8_t>(), kValidXattrBlockSize);
   }
 
-  if (buffer_->at(0) != kXattrMagic) {
-    XattrHeader header{
+  XattrHeader header{};
+  std::memcpy(&header, buffer_->data(), sizeof(XattrHeader));
+  if (header.magic != kXattrMagic) {
+    header = {
         .magic = kXattrMagic,
         .refcount = 1,
     };

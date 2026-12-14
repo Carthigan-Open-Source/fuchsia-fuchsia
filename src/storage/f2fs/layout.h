@@ -5,31 +5,54 @@
 #ifndef SRC_STORAGE_F2FS_LAYOUT_H_
 #define SRC_STORAGE_F2FS_LAYOUT_H_
 
-#include <endian.h>
 #include <lib/syslog/cpp/macros.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 
+#include <bit>
+#include <utility>
+
 #include <safemath/checked_math.h>
 
 namespace f2fs {
 
-#if BYTE_ORDER == BIG_ENDIAN
-inline uint16_t LeToCpu(uint16_t x) { return SWAP_16(x); }
-inline uint32_t LeToCpu(uint32_t x) { return SWAP_32(x); }
-inline uint64_t LeToCpu(uint64_t x) { return SWAP_64(x); }
-inline uint16_t CpuToLe(uint16_t x) { return SWAP_16(x); }
-inline uint32_t CpuToLe(uint32_t x) { return SWAP_32(x); }
-inline uint64_t CpuToLe(uint64_t x) { return SWAP_64(x); }
-#else
-inline uint16_t LeToCpu(uint16_t x) { return x; }
-inline uint32_t LeToCpu(uint32_t x) { return x; }
-inline uint64_t LeToCpu(uint64_t x) { return x; }
-inline uint16_t CpuToLe(uint16_t x) { return x; }
-inline uint32_t CpuToLe(uint32_t x) { return x; }
-inline uint64_t CpuToLe(uint64_t x) { return x; }
-#endif
+// An integer that f2fs keeps in little endian on a device. It converts the integer to and from the
+// byte order of the host when it is read or written, so that the code using the on-disk layout
+// below does not need to.
+template <typename T>
+class LittleEndian {
+ public:
+  LittleEndian() = default;
+  // NOLINTNEXTLINE(google-explicit-constructor, misc-explicit-constructor)
+  constexpr LittleEndian(T value) : raw_(ToOrFromHost(value)) {}
+  // NOLINTNEXTLINE(google-explicit-constructor, misc-explicit-constructor)
+  constexpr operator T() const { return ToOrFromHost(raw_); }
+  // It is for where the type of the integer has to be T, such as an argument of a template.
+  constexpr T get() const { return ToOrFromHost(raw_); }
+
+  constexpr LittleEndian &operator+=(T value) { return *this = static_cast<T>(*this + value); }
+  constexpr LittleEndian &operator|=(T value) { return *this = static_cast<T>(*this | value); }
+  constexpr LittleEndian &operator&=(T value) { return *this = static_cast<T>(*this & value); }
+
+ private:
+  static constexpr T ToOrFromHost(T value) {
+    if constexpr (std::endian::native == std::endian::little) {
+      return value;
+    } else {
+      return std::byteswap(value);
+    }
+  }
+
+  T raw_;
+} __attribute__((packed));
+
+using Le16 = LittleEndian<uint16_t>;
+using Le32 = LittleEndian<uint32_t>;
+using Le64 = LittleEndian<uint64_t>;
+static_assert(sizeof(Le16) == sizeof(uint16_t) && alignof(Le16) == 1);
+static_assert(sizeof(Le32) == sizeof(uint32_t) && alignof(Le32) == 1);
+static_assert(sizeof(Le64) == sizeof(uint64_t) && alignof(Le64) == 1);
 
 constexpr uint32_t kBlockSize = 4096;  // F2fs block size in byte
 constexpr uint32_t kBitsPerByte = 8;
@@ -111,40 +134,40 @@ constexpr uint32_t kMinVolumeSegments =
     kMinMetaSegments + kMinReservedSectionsForGc + kNrCursegType;
 
 struct Superblock {
-  uint32_t magic = 0;                  // Magic Number
-  uint16_t major_ver = 0;              // Major Version
-  uint16_t minor_ver = 0;              // Minor Version
-  uint32_t log_sectorsize = 0;         // log2 sector size in bytes
-  uint32_t log_sectors_per_block = 0;  // log2 # of sectors per block
-  uint32_t log_blocksize = 0;          // log2 block size in bytes
-  uint32_t log_blocks_per_seg = 0;     // log2 # of blocks per segment
-  uint32_t segs_per_sec = 0;           // # of segments per section
-  uint32_t secs_per_zone = 0;          // # of sections per zone
-  uint32_t checksum_offset = 0;        // checksum offset inside super block
-  uint64_t block_count = 0;            // total # of user blocks
-  uint32_t section_count = 0;          // total # of sections
-  uint32_t segment_count = 0;          // total # of segments
-  uint32_t segment_count_ckpt = 0;     // # of segments for checkpoint
-  uint32_t segment_count_sit = 0;      // # of segments for SIT
-  uint32_t segment_count_nat = 0;      // # of segments for NAT
-  uint32_t segment_count_ssa = 0;      // # of segments for SSA
-  uint32_t segment_count_main = 0;     // # of segments for main area
-  uint32_t segment0_blkaddr = 0;       // start block address of segment 0
-  uint32_t cp_blkaddr = 0;             // start block address of checkpoint
-  uint32_t sit_blkaddr = 0;            // start block address of SIT
-  uint32_t nat_blkaddr = 0;            // start block address of NAT
-  uint32_t ssa_blkaddr = 0;            // start block address of SSA
-  uint32_t main_blkaddr = 0;           // start block address of main area
-  uint32_t root_ino = 0;               // root inode number
-  uint32_t node_ino = 0;               // node inode number
-  uint32_t meta_ino = 0;               // meta inode number
+  Le32 magic = 0;                  // Magic Number
+  Le16 major_ver = 0;              // Major Version
+  Le16 minor_ver = 0;              // Minor Version
+  Le32 log_sectorsize = 0;         // log2 sector size in bytes
+  Le32 log_sectors_per_block = 0;  // log2 # of sectors per block
+  Le32 log_blocksize = 0;          // log2 block size in bytes
+  Le32 log_blocks_per_seg = 0;     // log2 # of blocks per segment
+  Le32 segs_per_sec = 0;           // # of segments per section
+  Le32 secs_per_zone = 0;          // # of sections per zone
+  Le32 checksum_offset = 0;        // checksum offset inside super block
+  Le64 block_count = 0;            // total # of user blocks
+  Le32 section_count = 0;          // total # of sections
+  Le32 segment_count = 0;          // total # of segments
+  Le32 segment_count_ckpt = 0;     // # of segments for checkpoint
+  Le32 segment_count_sit = 0;      // # of segments for SIT
+  Le32 segment_count_nat = 0;      // # of segments for NAT
+  Le32 segment_count_ssa = 0;      // # of segments for SSA
+  Le32 segment_count_main = 0;     // # of segments for main area
+  Le32 segment0_blkaddr = 0;       // start block address of segment 0
+  Le32 cp_blkaddr = 0;             // start block address of checkpoint
+  Le32 sit_blkaddr = 0;            // start block address of SIT
+  Le32 nat_blkaddr = 0;            // start block address of NAT
+  Le32 ssa_blkaddr = 0;            // start block address of SSA
+  Le32 main_blkaddr = 0;           // start block address of main area
+  Le32 root_ino = 0;               // root inode number
+  Le32 node_ino = 0;               // node inode number
+  Le32 meta_ino = 0;               // meta inode number
   uint8_t uuid[16] = {
       0,
   };  // 128-bit uuid for volume
-  uint16_t volume_name[512] = {};                 // volume name
-  uint32_t extension_count = 0;                   // # of extensions below
+  Le16 volume_name[512] = {};                     // volume name
+  Le32 extension_count = 0;                       // # of extensions below
   uint8_t extension_list[kMaxExtension][8] = {};  // extension array
-  uint32_t cp_payload = 0;                        // # of checkpoint trailing blocks for SIT bitmap
+  Le32 cp_payload = 0;                            // # of checkpoint trailing blocks for SIT bitmap
 } __attribute__((packed));
 
 // For checkpoint
@@ -157,29 +180,29 @@ enum class CpFlag {
 };
 
 struct Checkpoint {
-  uint64_t checkpoint_ver = 0;          // checkpoint block version number
-  uint64_t user_block_count = 0;        // # of user blocks
-  uint64_t valid_block_count = 0;       // # of valid blocks in main area
-  uint32_t rsvd_segment_count = 0;      // # of reserved segments for gc
-  uint32_t overprov_segment_count = 0;  // # of overprovision segments
-  uint32_t free_segment_count = 0;      // # of free segments in main area
+  Le64 checkpoint_ver = 0;          // checkpoint block version number
+  Le64 user_block_count = 0;        // # of user blocks
+  Le64 valid_block_count = 0;       // # of valid blocks in main area
+  Le32 rsvd_segment_count = 0;      // # of reserved segments for gc
+  Le32 overprov_segment_count = 0;  // # of overprovision segments
+  Le32 free_segment_count = 0;      // # of free segments in main area
 
   // information of current node segments
-  uint32_t cur_node_segno[kMaxActiveNodeLogs];
-  uint16_t cur_node_blkoff[kMaxActiveNodeLogs];
+  Le32 cur_node_segno[kMaxActiveNodeLogs];
+  Le16 cur_node_blkoff[kMaxActiveNodeLogs];
   // information of current data segments
-  uint32_t cur_data_segno[kMaxActiveDataLogs];
-  uint16_t cur_data_blkoff[kMaxActiveDataLogs];
-  uint32_t ckpt_flags = 0;                 // Flags : umount and journal_present
-  uint32_t cp_pack_total_block_count = 0;  // total # of one cp pack
-  uint32_t cp_pack_start_sum = 0;          // start block number of data summary
-  uint32_t valid_node_count = 0;           // Total number of valid nodes
-  uint32_t valid_inode_count = 0;          // Total number of valid inodes
-  uint32_t next_free_nid = 0;              // Next free node number
-  uint32_t sit_ver_bitmap_bytesize = 0;    // Default value 64
-  uint32_t nat_ver_bitmap_bytesize = 0;    // Default value 256
-  uint32_t checksum_offset = 0;            // checksum offset inside cp block
-  uint64_t elapsed_time = 0;               // mounted time
+  Le32 cur_data_segno[kMaxActiveDataLogs];
+  Le16 cur_data_blkoff[kMaxActiveDataLogs];
+  Le32 ckpt_flags = 0;                 // Flags : umount and journal_present
+  Le32 cp_pack_total_block_count = 0;  // total # of one cp pack
+  Le32 cp_pack_start_sum = 0;          // start block number of data summary
+  Le32 valid_node_count = 0;           // Total number of valid nodes
+  Le32 valid_inode_count = 0;          // Total number of valid inodes
+  Le32 next_free_nid = 0;              // Next free node number
+  Le32 sit_ver_bitmap_bytesize = 0;    // Default value 64
+  Le32 nat_ver_bitmap_bytesize = 0;    // Default value 256
+  Le32 checksum_offset = 0;            // checksum offset inside cp block
+  Le64 elapsed_time = 0;               // mounted time
   // allocation type of current segment
   uint8_t alloc_type[kMaxActiveLogs];
 
@@ -199,19 +222,19 @@ inline uint64_t VersionBitmapByteSize(uint32_t segment_count, uint32_t log_block
 constexpr uint16_t kOrphansPerBlock = 1020;
 
 struct OrphanBlock {
-  uint32_t ino[kOrphansPerBlock];  // inode numbers
-  uint32_t reserved = 0;           // reserved
-  uint16_t blk_addr = 0;           // block index in current CP
-  uint16_t blk_count = 0;          // Number of orphan inode blocks in CP
-  uint32_t entry_count = 0;        // Total number of orphan nodes in current CP
-  uint32_t check_sum = 0;          // CRC32 for orphan inode block
+  Le32 ino[kOrphansPerBlock];  // inode numbers
+  Le32 reserved = 0;           // reserved
+  Le16 blk_addr = 0;           // block index in current CP
+  Le16 blk_count = 0;          // Number of orphan inode blocks in CP
+  Le32 entry_count = 0;        // Total number of orphan nodes in current CP
+  Le32 check_sum = 0;          // CRC32 for orphan inode block
 } __attribute__((packed));
 
 // For NODE structure
 struct Extent {
-  uint32_t fofs = 0;      // start file offset of the extent
-  uint32_t blk_addr = 0;  // start block address of the extent
-  uint32_t len = 0;       // lengh of the extent
+  Le32 fofs = 0;      // start file offset of the extent
+  Le32 blk_addr = 0;  // start block address of the extent
+  Le32 len = 0;       // length of the extent
 } __attribute__((packed));
 
 constexpr uint32_t kMaxNameLen = NAME_MAX;
@@ -231,40 +254,40 @@ constexpr uint8_t kDataExist = 0x08;       // file inline data exist flag
 constexpr uint8_t kExtraAttr = 0x20;       // file having extra attribute
 
 struct Inode {
-  uint16_t i_mode = 0;           // file mode
-  uint8_t i_advise = 0;          // file hints
-  uint8_t i_inline = 0;          // file inline flags
-  uint32_t i_uid = 0;            // user ID
-  uint32_t i_gid = 0;            // group ID
-  uint32_t i_links = 0;          // links count
-  uint64_t i_size = 0;           // file size in bytes
-  uint64_t i_blocks = 0;         // file size in blocks
-  uint64_t i_atime = 0;          // access time
-  uint64_t i_ctime = 0;          // change time
-  uint64_t i_mtime = 0;          // modification time
-  uint32_t i_atime_nsec = 0;     // access time in nano scale
-  uint32_t i_ctime_nsec = 0;     // change time in nano scale
-  uint32_t i_mtime_nsec = 0;     // modification time in nano scale
-  uint32_t i_generation = 0;     // file version (for NFS)
-  uint32_t i_current_depth = 0;  // only for directory depth
-  uint32_t i_xattr_nid = 0;      // nid to save xattr
-  uint32_t i_flags = 0;          // file attributes
-  uint32_t i_pino = 0;           // parent inode number
-  uint32_t i_namelen = 0;        // file name length
-  uint8_t i_name[kMaxNameLen];   // file name for SPOR
-  uint8_t i_dir_level = 0;       // dentry_level for large dir
+  Le16 i_mode = 0;              // file mode
+  uint8_t i_advise = 0;         // file hints
+  uint8_t i_inline = 0;         // file inline flags
+  Le32 i_uid = 0;               // user ID
+  Le32 i_gid = 0;               // group ID
+  Le32 i_links = 0;             // links count
+  Le64 i_size = 0;              // file size in bytes
+  Le64 i_blocks = 0;            // file size in blocks
+  Le64 i_atime = 0;             // access time
+  Le64 i_ctime = 0;             // change time
+  Le64 i_mtime = 0;             // modification time
+  Le32 i_atime_nsec = 0;        // access time in nano scale
+  Le32 i_ctime_nsec = 0;        // change time in nano scale
+  Le32 i_mtime_nsec = 0;        // modification time in nano scale
+  Le32 i_generation = 0;        // file version (for NFS)
+  Le32 i_current_depth = 0;     // only for directory depth
+  Le32 i_xattr_nid = 0;         // nid to save xattr
+  Le32 i_flags = 0;             // file attributes
+  Le32 i_pino = 0;              // parent inode number
+  Le32 i_namelen = 0;           // file name length
+  uint8_t i_name[kMaxNameLen];  // file name for SPOR
+  uint8_t i_dir_level = 0;      // dentry_level for large dir
 
   Extent i_ext;  // caching a largest extent
 
   union {
     struct {
-      uint16_t i_extra_isize;        // extra inode attribute size in bytes
-      uint16_t i_inline_xattr_size;  // inline xattr size
+      Le16 i_extra_isize;        // extra inode attribute size in bytes
+      Le16 i_inline_xattr_size;  // inline xattr size
     };
-    uint32_t i_addr[kAddrsPerInode];  // Pointers to data blocks
+    Le32 i_addr[kAddrsPerInode];  // Pointers to data blocks
   };
 
-  uint32_t i_nid[kNidsPerInode];  // direct(2), indirect(2), double_indirect(1) node id
+  Le32 i_nid[kNidsPerInode];  // direct(2), indirect(2), double_indirect(1) node id
 } __attribute__((packed));
 
 // Span of the extra attribute fields Linux f2fs defines, from i_extra_isize through
@@ -283,7 +306,7 @@ inline bool IsValidInlineLayout(const Inode &inode) {
   if (!(inode.i_inline & kExtraAttr)) {
     return true;
   }
-  const uint16_t extra_isize = LeToCpu(inode.i_extra_isize);
+  const uint16_t extra_isize = inode.i_extra_isize;
   if (extra_isize < kMinExtraAttrSize || extra_isize > kMaxExtraAttrSize ||
       extra_isize % sizeof(uint32_t)) {
     FX_LOGS(WARNING) << "inode reserves " << extra_isize
@@ -295,7 +318,7 @@ inline bool IsValidInlineLayout(const Inode &inode) {
   // implementation always reserves kInlineXattrAddrs entries, so any other size describes a
   // layout it cannot honor.
   if (inode.i_inline & kInlineXattr) {
-    const uint16_t inline_xattr_size = LeToCpu(inode.i_inline_xattr_size);
+    const uint16_t inline_xattr_size = inode.i_inline_xattr_size;
     if (inline_xattr_size != kInlineXattrAddrs) {
       FX_LOGS(WARNING) << "inode reserves " << inline_xattr_size
                        << " address entries for its inline xattr, and this implementation "
@@ -308,21 +331,21 @@ inline bool IsValidInlineLayout(const Inode &inode) {
 }
 
 struct DirectNode {
-  uint32_t addr[kAddrsPerBlock];  // aray of data block address
+  Le32 addr[kAddrsPerBlock];  // array of data block address
 } __attribute__((packed));
 
 struct IndirectNode {
-  uint32_t nid[kNidsPerBlock];  // aray of data block address
+  Le32 nid[kNidsPerBlock];  // array of data block address
 } __attribute__((packed));
 
 enum class BitShift { kColdBitShift = 0, kFsyncBitShift, kDentBitShift, kOffsetBitShift };
 
 struct NodeFooter {
-  uint32_t nid = 0;           // node id
-  uint32_t ino = 0;           // inode number
-  uint32_t flag = 0;          // include cold/fsync/dentry marks and offset
-  uint64_t cp_ver = 0;        // checkpoint version
-  uint32_t next_blkaddr = 0;  // next node page block address
+  Le32 nid = 0;           // node id
+  Le32 ino = 0;           // inode number
+  Le32 flag = 0;          // include cold/fsync/dentry marks and offset
+  Le64 cp_ver = 0;        // checkpoint version
+  Le32 next_blkaddr = 0;  // next node page block address
 } __attribute__((packed));
 
 struct Node {
@@ -337,9 +360,9 @@ struct Node {
 
 // For NAT entries
 struct RawNatEntry {
-  uint8_t version = 0;      // latest version of cached nat entry
-  uint32_t ino = 0;         // inode number
-  uint32_t block_addr = 0;  // block address
+  uint8_t version = 0;  // latest version of cached nat entry
+  Le32 ino = 0;         // inode number
+  Le32 block_addr = 0;  // block address
 } __attribute__((packed));
 
 constexpr uint32_t kNatEntryPerBlock = kBlockSize / sizeof(RawNatEntry);
@@ -368,9 +391,9 @@ constexpr uint16_t kSitVblocksMask = (1 << kSitVblocksShift) - 1;
 constexpr uint16_t kCurSegNull = 0x003f;  // use 6bit - 0x3f
 
 struct SitEntry {
-  uint16_t vblocks = 0;                  // reference above
+  Le16 vblocks = 0;                      // reference above
   uint8_t valid_map[kSitVBlockMapSize];  // bitmap for valid blocks
-  uint64_t mtime = 0;                    // segment age for cleaning
+  Le64 mtime = 0;                        // segment age for cleaning
 } __attribute__((packed));
 
 constexpr uint32_t kSitEntryPerBlock = kBlockSize / sizeof(SitEntry);
@@ -381,11 +404,15 @@ constexpr uint32_t kMaxSitBitmapSize =
 constexpr uint32_t kMaxCpPayload = (kMaxSitBitmapSize + kBlockSize - 1) / kBlockSize;
 static_assert(kMaxCpPayload == 5);
 
-inline uint16_t GetSitVblocks(const SitEntry &raw_sit) {
-  return LeToCpu(raw_sit.vblocks) & kSitVblocksMask;
-}
+inline uint16_t GetSitVblocks(const SitEntry &raw_sit) { return raw_sit.vblocks & kSitVblocksMask; }
 inline uint8_t GetSitType(const SitEntry &raw_sit) {
-  return (LeToCpu(raw_sit.vblocks) & ~kSitVblocksMask) >> kSitVblocksShift;
+  return static_cast<uint8_t>((uint32_t{raw_sit.vblocks} & ~uint32_t{kSitVblocksMask}) >>
+                              kSitVblocksShift);
+}
+// It gives |vblocks| of a SitEntry for a segment of |type| that has |valid_blocks| valid blocks.
+constexpr uint16_t ToSitVblocks(CursegType type, uint32_t valid_blocks) {
+  return static_cast<uint16_t>(
+      (static_cast<uint32_t>(std::to_underlying(type)) << kSitVblocksShift) | valid_blocks);
 }
 
 struct SitBlock {
@@ -408,12 +435,12 @@ struct SitBlock {
 
 // a summary entry for a 4KB-sized block in a segment
 struct Summary {
-  uint32_t nid = 0;  // parent node id
+  Le32 nid = 0;  // parent node id
   union {
     uint8_t reserved[3];
     struct {
-      uint8_t version;       // node version number
-      uint16_t ofs_in_node;  // block index in parent node
+      uint8_t version;   // node version number
+      Le16 ofs_in_node;  // block index in parent node
     } __attribute__((packed));
   };
 } __attribute__((packed));
@@ -428,7 +455,7 @@ constexpr uint8_t kSumTypeData = 0;
 
 struct SummaryFooter {
   uint8_t entry_type = 0;  // SUM_TYPE_XXX
-  uint32_t check_sum = 0;  // summary checksum
+  Le32 check_sum = 0;      // summary checksum
 } __attribute__((packed));
 
 constexpr uint32_t kSumFooterSize = sizeof(SummaryFooter);
@@ -442,7 +469,7 @@ inline void SetSumType(SummaryFooter *footer, uint8_t type) { footer->entry_type
 enum class JournalType { kNatJournal = 0, kSitJournal };
 
 struct NatJournalEntry {
-  uint32_t nid = 0;
+  Le32 nid = 0;
   RawNatEntry ne;
 } __attribute__((packed));
 
@@ -454,7 +481,7 @@ struct NatJournal {
 } __attribute__((packed));
 
 struct SitJournalEntry {
-  uint32_t segno = 0;
+  Le32 segno = 0;
   SitEntry se;
 } __attribute__((packed));
 
@@ -470,8 +497,8 @@ struct SitJournal {
 struct SummaryBlock {
   Summary entries[kEntriesInSum];
   union {
-    uint16_t n_nats;
-    uint16_t n_sits;
+    Le16 n_nats;
+    Le16 n_sits;
   };
   // spare area is used by NAT or SIT journals
   union {
@@ -508,10 +535,10 @@ constexpr size_t kSizeOfReserved =
 
 // One directory entry slot representing kNameLen-sized file name
 struct DirEntry {
-  uint32_t hash_code = 0;  // hash code of file name
-  uint32_t ino = 0;        // inode number
-  uint16_t name_len = 0;   // lengh of file name
-  uint8_t file_type = 0;   // file type
+  Le32 hash_code = 0;     // hash code of file name
+  Le32 ino = 0;           // inode number
+  Le16 name_len = 0;      // length of file name
+  uint8_t file_type = 0;  // file type
 } __attribute__((packed));
 
 // 4KB-sized directory entry block

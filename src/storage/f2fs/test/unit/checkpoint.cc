@@ -57,16 +57,16 @@ class CheckpointTest : public F2fsTest {
       // Check header CRC
       cp_block = cp_page[i]->GetAddress<Checkpoint>();
       ASSERT_NE(cp_block, nullptr);
-      crc_offset = LeToCpu(cp_block->checksum_offset);
+      crc_offset = cp_block->checksum_offset;
       ASSERT_LT(crc_offset, fs().GetSuperblockInfo().GetBlocksize());
-      crc = *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(cp_block) + crc_offset);
+      crc = *reinterpret_cast<Le32 *>(reinterpret_cast<uint8_t *>(cp_block) + crc_offset);
       ASSERT_TRUE(F2fsCrcValid(crc, cp_block, crc_offset));
 
       // Get the version number
-      version[i] = LeToCpu(cp_block->checkpoint_ver);
+      version[i] = cp_block->checkpoint_ver;
 
       // Read checkpoint pack footer
-      cp_addr += LeToCpu(cp_block->cp_pack_total_block_count) - 1;
+      cp_addr += cp_block->cp_pack_total_block_count - 1;
     }
     ASSERT_EQ(version[0], version[1]);
 
@@ -84,12 +84,12 @@ class CheckpointTest : public F2fsTest {
     Checkpoint *cp_block1 = nullptr, *cp_block2 = nullptr;
     LockedPage cp_page1, cp_page2;
 
-    block_t cp_addr = LeToCpu(raw_superblock.cp_blkaddr);
+    block_t cp_addr = raw_superblock.cp_blkaddr;
     ReadCheckpoint(cp_addr, &cp_page1);
     cp_block1 = cp_page1->GetAddress<Checkpoint>();
 
     if (!after_mkfs) {
-      cp_addr += 1 << LeToCpu(raw_superblock.log_blocks_per_seg);
+      cp_addr += 1U << raw_superblock.log_blocks_per_seg;
       ReadCheckpoint(cp_addr, &cp_page2);
       cp_block2 = cp_page2->GetAddress<Checkpoint>();
     }
@@ -287,8 +287,8 @@ TEST_F(CheckpointTest, AddOrphanInode) {
         OrphanBlock *orphan_blk;
 
         orphan_blk = page->GetAddress<OrphanBlock>();
-        for (block_t j = 0; j < LeToCpu(orphan_blk->entry_count); ++j) {
-          nid_t ino = LeToCpu(orphan_blk->ino[j]);
+        for (block_t j = 0; j < orphan_blk->entry_count; ++j) {
+          nid_t ino = orphan_blk->ino[j];
           cp_inos.push_back(ino);
         }
       }
@@ -373,8 +373,8 @@ TEST_F(CheckpointTest, RemoveOrphanInode) {
         OrphanBlock *orphan_blk;
 
         orphan_blk = page->GetAddress<OrphanBlock>();
-        for (block_t j = 0; j < LeToCpu(orphan_blk->entry_count); ++j) {
-          nid_t ino = LeToCpu(orphan_blk->ino[j]);
+        for (block_t j = 0; j < orphan_blk->entry_count; ++j) {
+          nid_t ino = orphan_blk->ino[j];
           cp_inos.push_back(ino);
           fs().RemoveFromVnodeSet(VnodeSet::kOrphan, ino);
         }
@@ -710,7 +710,7 @@ TEST_F(CheckpointTest, SitJournal) TA_NO_THREAD_SAFETY_ANALYSIS {
 
       SummaryBlock *sum = &curseg->sum_blk;
       for (int i = 0; i < SitsInCursum(*sum); ++i) {
-        uint32_t segno = LeToCpu(SegnoInJournal(*sum, i));
+        uint32_t segno = SegnoInJournal(*sum, i);
         ASSERT_EQ(segno, segnos[i]);
       }
     }
@@ -896,7 +896,7 @@ TEST_F(CheckpointTest, CpError) {
 TEST_F(CheckpointTest, ValidateCheckpointFirstCpPackDiskFail) {
   fs().GetMetaVnode().Writeback(true, true);
 
-  block_t cp_start_blk_no = LeToCpu(fs().GetSuperblockInfo().GetSuperblock().cp_blkaddr);
+  block_t cp_start_blk_no = fs().GetSuperblockInfo().GetSuperblock().cp_blkaddr;
   block_t target_addr = cp_start_blk_no * kDefaultSectorsPerBlock;
 
   auto hook = [target_addr](const BlockFifoRequest &_req, const zx::vmo *_vmo) {
@@ -923,13 +923,13 @@ TEST_F(CheckpointTest, ValidateCheckpointFirstCpPackDiskFail) {
 TEST_F(CheckpointTest, ValidateCheckpointSecondCpPackDiskFail) {
   fs().GetMetaVnode().Writeback(true, true);
 
-  block_t cp_start_blk_no = LeToCpu(fs().GetSuperblockInfo().GetSuperblock().cp_blkaddr);
+  block_t cp_start_blk_no = fs().GetSuperblockInfo().GetSuperblock().cp_blkaddr;
   block_t first_cp_blk_no = cp_start_blk_no;
 
   LockedPage cp_page;
   ASSERT_EQ(fs().GetMetaPage(first_cp_blk_no, &cp_page), ZX_OK);
   Checkpoint *cp_block = cp_page->GetAddress<Checkpoint>();
-  block_t second_cp_blk_no = first_cp_blk_no + LeToCpu(cp_block->cp_pack_total_block_count) - 1;
+  block_t second_cp_blk_no = first_cp_blk_no + cp_block->cp_pack_total_block_count - 1;
   cp_page.reset();
 
   block_t target_addr = second_cp_blk_no * kDefaultSectorsPerBlock;
@@ -977,10 +977,10 @@ TEST_F(CheckpointTest, InvalidFooterVersion) {
   const uint64_t version = fs().GetSuperblockInfo().GetCheckpointVer();
   const block_t header_addr = fs().GetSuperblockInfo().StartCpAddr();
   const block_t footer_addr =
-      header_addr + LeToCpu(fs().GetSuperblockInfo().GetCheckpoint().cp_pack_total_block_count) - 1;
+      header_addr + fs().GetSuperblockInfo().GetCheckpoint().cp_pack_total_block_count - 1;
   const Superblock &superblock = fs().GetSuperblockInfo().GetSuperblock();
-  const block_t first_pack_addr = LeToCpu(superblock.cp_blkaddr);
-  const block_t second_pack_addr = first_pack_addr + (1 << LeToCpu(superblock.log_blocks_per_seg));
+  const block_t first_pack_addr = superblock.cp_blkaddr;
+  const block_t second_pack_addr = first_pack_addr + (1U << superblock.log_blocks_per_seg);
   const block_t previous_header_addr =
       header_addr == first_pack_addr ? second_pack_addr : first_pack_addr;
   env_.PowerCut();
@@ -989,7 +989,7 @@ TEST_F(CheckpointTest, InvalidFooterVersion) {
   // footer has a valid CRC, but its version is different from that of the header.
   BlockBuffer<Checkpoint> previous_header;
   ASSERT_EQ(env_.device().Readblk(previous_header_addr, previous_header.get()), ZX_OK);
-  ASSERT_EQ(LeToCpu(previous_header->checkpoint_ver), version - 1);
+  ASSERT_EQ(previous_header->checkpoint_ver, version - 1);
   ASSERT_EQ(env_.device().Writeblk(footer_addr, previous_header.get()), ZX_OK);
 
   // f2fs mounts with the previous checkpoint.
@@ -1144,8 +1144,7 @@ TEST_F(CheckpointTest, InvalidJournalEntryCount) TA_NO_THREAD_SAFETY_ANALYSIS {
   for (const Journal &journal : journals) {
     uint16_t entries = 0;
     ASSERT_EQ(summary_page->Read(&entries, journal.offset, sizeof(entries)), ZX_OK);
-    const uint16_t invalid_entries =
-        CpuToLe(safemath::checked_cast<uint16_t>(journal.max_entries + 1));
+    const Le16 invalid_entries = safemath::checked_cast<uint16_t>(journal.max_entries + 1);
     ASSERT_EQ(summary_page->Write(&invalid_entries, journal.offset, sizeof(invalid_entries)),
               ZX_OK);
     EXPECT_EQ(segment_manager.ReadCompactedSummaries(), ZX_ERR_OUT_OF_RANGE);
@@ -1201,13 +1200,13 @@ TEST_F(CheckpointTest, InvalidCursegBlkoff) {
 
   for (size_t i = 0; i < kNrCursegDataType; ++i) {
     BlockBuffer<Checkpoint> ckpt_block = sb_info.GetCheckpointBlock();
-    ckpt_block->cur_data_blkoff[i] = CpuToLe(invalid_blkoff);
+    ckpt_block->cur_data_blkoff[i] = invalid_blkoff;
     ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
   }
 
   for (size_t i = 0; i < kNrCursegNodeType; ++i) {
     BlockBuffer<Checkpoint> ckpt_block = sb_info.GetCheckpointBlock();
-    ckpt_block->cur_node_blkoff[i] = CpuToLe(invalid_blkoff);
+    ckpt_block->cur_node_blkoff[i] = invalid_blkoff;
     ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
   }
 }
@@ -1215,14 +1214,14 @@ TEST_F(CheckpointTest, InvalidCursegBlkoff) {
 TEST_F(CheckpointTest, InvalidCursegSegno) {
   env_.DisableFsck();
   SuperblockInfo &sb_info = fs().GetSuperblockInfo();
-  const uint32_t main_segs = LeToCpu(sb_info.GetSuperblock().segment_count_main);
+  const uint32_t main_segs = sb_info.GetSuperblock().segment_count_main;
   const std::vector<uint32_t> invalid_segnos = {main_segs, main_segs + 100,
                                                 std::numeric_limits<uint32_t>::max()};
 
   for (size_t i = 0; i < kNrCursegDataType; ++i) {
     for (uint32_t invalid_segno : invalid_segnos) {
       BlockBuffer<Checkpoint> ckpt_block = sb_info.GetCheckpointBlock();
-      ckpt_block->cur_data_segno[i] = CpuToLe(invalid_segno);
+      ckpt_block->cur_data_segno[i] = invalid_segno;
       ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
     }
   }
@@ -1230,7 +1229,7 @@ TEST_F(CheckpointTest, InvalidCursegSegno) {
   for (size_t i = 0; i < kNrCursegNodeType; ++i) {
     for (uint32_t invalid_segno : invalid_segnos) {
       BlockBuffer<Checkpoint> ckpt_block = sb_info.GetCheckpointBlock();
-      ckpt_block->cur_node_segno[i] = CpuToLe(invalid_segno);
+      ckpt_block->cur_node_segno[i] = invalid_segno;
       ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
     }
   }
@@ -1239,7 +1238,7 @@ TEST_F(CheckpointTest, InvalidCursegSegno) {
 TEST_F(CheckpointTest, InvalidRsvdSegmentCount) {
   env_.DisableFsck();
   SuperblockInfo &sb_info = fs().GetSuperblockInfo();
-  const uint32_t total_segments = LeToCpu(sb_info.GetSuperblock().segment_count);
+  const uint32_t total_segments = sb_info.GetSuperblock().segment_count;
   const std::vector<uint32_t> invalid_rsvd_segment_counts = {
       total_segments,
       total_segments + 100,
@@ -1249,7 +1248,7 @@ TEST_F(CheckpointTest, InvalidRsvdSegmentCount) {
 
   for (uint32_t invalid_count : invalid_rsvd_segment_counts) {
     BlockBuffer<Checkpoint> ckpt_block = sb_info.GetCheckpointBlock();
-    ckpt_block->rsvd_segment_count = CpuToLe(invalid_count);
+    ckpt_block->rsvd_segment_count = invalid_count;
     ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
   }
 }
@@ -1261,21 +1260,21 @@ TEST_F(CheckpointTest, InvalidChecksumOffset) {
   // Aligned offset below header
   BlockBuffer<Checkpoint> ckpt_block = sb_info.GetCheckpointBlock();
   ckpt_block->checksum_offset =
-      CpuToLe(static_cast<uint32_t>(Checkpoint::GetHeaderByteSize() - sizeof(uint32_t)));
+      static_cast<uint32_t>(Checkpoint::GetHeaderByteSize() - sizeof(uint32_t));
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   // Unaligned offset within bounds
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->checksum_offset = CpuToLe(static_cast<uint32_t>(Checkpoint::GetHeaderByteSize() + 1));
+  ckpt_block->checksum_offset = Checkpoint::GetHeaderByteSize() + 1;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   // Aligned offset exceeding block size (testing upper bounds check independently of alignment)
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->checksum_offset = CpuToLe(static_cast<uint32_t>(kBlockSize));
+  ckpt_block->checksum_offset = static_cast<uint32_t>(kBlockSize);
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->checksum_offset = CpuToLe(static_cast<uint32_t>(kBlockSize + sizeof(uint32_t)));
+  ckpt_block->checksum_offset = static_cast<uint32_t>(kBlockSize + sizeof(uint32_t));
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 }
 
@@ -1285,26 +1284,25 @@ TEST_F(CheckpointTest, InvalidCpPackBlockCounts) {
 
   // Test invalid cp_pack_total_block_count (must be in [3, blocks_per_seg])
   BlockBuffer<Checkpoint> ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_total_block_count = CpuToLe(0u);
+  ckpt_block->cp_pack_total_block_count = 0u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_total_block_count = CpuToLe(1u);
+  ckpt_block->cp_pack_total_block_count = 1u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_total_block_count = CpuToLe(2u);
+  ckpt_block->cp_pack_total_block_count = 2u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_total_block_count =
-      CpuToLe(static_cast<uint32_t>(sb_info.GetBlocksPerSeg() + 1));
+  ckpt_block->cp_pack_total_block_count = static_cast<uint32_t>(sb_info.GetBlocksPerSeg() + 1);
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   // Test invalid cp_pack_start_sum (must be in [cp_payload + 1, blocks_per_seg - 1 -
   // kNrCursegType] and < cp_pack_total_block_count)
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_start_sum = CpuToLe(0u);
+  ckpt_block->cp_pack_start_sum = 0u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   ckpt_block = sb_info.GetCheckpointBlock();
@@ -1312,56 +1310,55 @@ TEST_F(CheckpointTest, InvalidCpPackBlockCounts) {
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_start_sum = CpuToLe(LeToCpu(ckpt_block->cp_pack_total_block_count) + 1);
+  ckpt_block->cp_pack_start_sum = ckpt_block->cp_pack_total_block_count + 1;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_start_sum =
-      CpuToLe(static_cast<uint32_t>(sb_info.GetBlocksPerSeg() - kNrCursegType));
+  ckpt_block->cp_pack_start_sum = static_cast<uint32_t>(sb_info.GetBlocksPerSeg() - kNrCursegType);
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   // When kCpCompactSumFlag and kCpUmountFlag are both set, min_sum_blocks is 4
   // (1 compact data summary + 3 normal node summaries).
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_start_sum = CpuToLe(1u);
-  ckpt_block->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpCompactSumFlag));
-  ckpt_block->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpUmountFlag));
-  ckpt_block->cp_pack_total_block_count = CpuToLe(6u);
+  ckpt_block->cp_pack_start_sum = 1u;
+  ckpt_block->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpCompactSumFlag));
+  ckpt_block->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpUmountFlag));
+  ckpt_block->cp_pack_total_block_count = 6u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_OK);
 
   // If cp_pack_total_block_count is less than cp_pack_start_sum + min_sum_blocks + 1, it is
   // rejected.
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_start_sum = CpuToLe(1u);
-  ckpt_block->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpCompactSumFlag));
-  ckpt_block->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpUmountFlag));
-  ckpt_block->cp_pack_total_block_count = CpuToLe(5u);
+  ckpt_block->cp_pack_start_sum = 1u;
+  ckpt_block->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpCompactSumFlag));
+  ckpt_block->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpUmountFlag));
+  ckpt_block->cp_pack_total_block_count = 5u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   // When kCpCompactSumFlag is set without kCpUmountFlag, min_sum_blocks is 1.
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_start_sum = CpuToLe(1u);
-  ckpt_block->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpCompactSumFlag));
-  ckpt_block->ckpt_flags &= ~CpuToLe(static_cast<uint32_t>(CpFlag::kCpUmountFlag));
-  ckpt_block->cp_pack_total_block_count = CpuToLe(3u);
+  ckpt_block->cp_pack_start_sum = 1u;
+  ckpt_block->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpCompactSumFlag));
+  ckpt_block->ckpt_flags &= ~static_cast<uint32_t>(std::to_underlying(CpFlag::kCpUmountFlag));
+  ckpt_block->cp_pack_total_block_count = 3u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_OK);
 
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_start_sum = CpuToLe(1u);
-  ckpt_block->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpCompactSumFlag));
-  ckpt_block->ckpt_flags &= ~CpuToLe(static_cast<uint32_t>(CpFlag::kCpUmountFlag));
-  ckpt_block->cp_pack_total_block_count = CpuToLe(2u);
+  ckpt_block->cp_pack_start_sum = 1u;
+  ckpt_block->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpCompactSumFlag));
+  ckpt_block->ckpt_flags &= ~static_cast<uint32_t>(std::to_underlying(CpFlag::kCpUmountFlag));
+  ckpt_block->cp_pack_total_block_count = 2u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   // Without kCpCompactSumFlag, unmount requires 6 summary blocks (3 data + 3 node).
   ckpt_block = sb_info.GetCheckpointBlock();
-  ckpt_block->cp_pack_start_sum = CpuToLe(1u);
-  ckpt_block->ckpt_flags &= ~CpuToLe(static_cast<uint32_t>(CpFlag::kCpCompactSumFlag));
-  ckpt_block->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpUmountFlag));
-  ckpt_block->cp_pack_total_block_count = CpuToLe(7u);
+  ckpt_block->cp_pack_start_sum = 1u;
+  ckpt_block->ckpt_flags &= ~static_cast<uint32_t>(std::to_underlying(CpFlag::kCpCompactSumFlag));
+  ckpt_block->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpUmountFlag));
+  ckpt_block->cp_pack_total_block_count = 7u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
-  ckpt_block->cp_pack_total_block_count = CpuToLe(8u);
+  ckpt_block->cp_pack_total_block_count = 8u;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_OK);
 }
 
@@ -1371,68 +1368,68 @@ TEST_F(CheckpointTest, InvalidBitmapByteSizes) {
 
   // When cp_payload == 0: sit_size + nat_size > max_cp_bitmap_size
   BlockBuffer<Checkpoint> ckpt_block = sb_info.GetCheckpointBlock();
-  const uint32_t sit_size = LeToCpu(ckpt_block->sit_ver_bitmap_bytesize);
-  const uint32_t nat_size = LeToCpu(ckpt_block->nat_ver_bitmap_bytesize);
+  const uint32_t sit_size = ckpt_block->sit_ver_bitmap_bytesize;
+  const uint32_t nat_size = ckpt_block->nat_ver_bitmap_bytesize;
   // Set checksum_offset (4-byte aligned) such that max_cp_bitmap_size < sit_size + nat_size
   const uint32_t tight_offset =
       fbl::round_down(static_cast<uint32_t>(Checkpoint::GetHeaderByteSize() +
                                             (sit_size + nat_size) - sizeof(uint32_t)),
                       static_cast<uint32_t>(sizeof(uint32_t)));
-  ckpt_block->checksum_offset = CpuToLe(tight_offset);
+  ckpt_block->checksum_offset = tight_offset;
   ASSERT_EQ(sb_info.SetCheckpoint(ckpt_block), ZX_ERR_BAD_STATE);
 
   // When cp_payload > 0: nat_ver_bitmap_bytesize > max_cp_bitmap_size
   auto sb = std::make_unique<Superblock>();
-  sb->log_blocksize = CpuToLe(12u);
-  sb->log_blocks_per_seg = CpuToLe(kDefaultLogBlocksPerSegment);
-  sb->segment_count_ckpt = CpuToLe(2u);
-  sb->segment_count_sit = CpuToLe(2u);
-  sb->segment_count_nat = CpuToLe(2u);
-  sb->segment_count_ssa = CpuToLe(1u);
-  sb->segment_count_main = CpuToLe(10u);
-  sb->segment_count = CpuToLe(100u);
-  sb->cp_payload = CpuToLe(1u);
+  sb->log_blocksize = 12u;
+  sb->log_blocks_per_seg = kDefaultLogBlocksPerSegment;
+  sb->segment_count_ckpt = 2u;
+  sb->segment_count_sit = 2u;
+  sb->segment_count_nat = 2u;
+  sb->segment_count_ssa = 1u;
+  sb->segment_count_main = 10u;
+  sb->segment_count = 100u;
+  sb->cp_payload = 1u;
   SuperblockInfo payload_sb_info(std::move(sb));
 
   BlockBuffer<Checkpoint> payload_block;
-  payload_block->cp_pack_total_block_count = CpuToLe(10u);
-  payload_block->cp_pack_start_sum = CpuToLe(2u);
+  payload_block->cp_pack_total_block_count = 10u;
+  payload_block->cp_pack_start_sum = 2u;
   payload_block->ckpt_flags = static_cast<uint32_t>(CpFlag::kCpCompactSumFlag);
   payload_block->sit_ver_bitmap_bytesize =
-      CpuToLe(static_cast<uint32_t>(VersionBitmapByteSize(2u, kDefaultLogBlocksPerSegment)));
+      static_cast<uint32_t>(VersionBitmapByteSize(2u, kDefaultLogBlocksPerSegment));
   payload_block->nat_ver_bitmap_bytesize =
-      CpuToLe(static_cast<uint32_t>(VersionBitmapByteSize(2u, kDefaultLogBlocksPerSegment)));
+      static_cast<uint32_t>(VersionBitmapByteSize(2u, kDefaultLogBlocksPerSegment));
 
   // Set checksum_offset such that max_cp_bitmap_size < nat_ver_bitmap_bytesize
-  const uint32_t payload_nat_size = LeToCpu(payload_block->nat_ver_bitmap_bytesize);
+  const uint32_t payload_nat_size = payload_block->nat_ver_bitmap_bytesize;
   const uint32_t payload_tight_offset = fbl::round_down(
       static_cast<uint32_t>(Checkpoint::GetHeaderByteSize() + payload_nat_size - sizeof(uint32_t)),
       static_cast<uint32_t>(sizeof(uint32_t)));
-  payload_block->checksum_offset = CpuToLe(payload_tight_offset);
+  payload_block->checksum_offset = payload_tight_offset;
   ASSERT_EQ(payload_sb_info.SetCheckpoint(payload_block), ZX_ERR_BAD_STATE);
 
   // When cp_payload > 0: sit_ver_bitmap_bytesize > cp_payload * kBlockSize
   auto sb_overflow = std::make_unique<Superblock>();
-  sb_overflow->log_blocksize = CpuToLe(12u);
-  sb_overflow->log_blocks_per_seg = CpuToLe(kDefaultLogBlocksPerSegment);
-  sb_overflow->segment_count_ckpt = CpuToLe(2u);
-  sb_overflow->segment_count_sit = CpuToLe(200u);
-  sb_overflow->segment_count_nat = CpuToLe(2u);
-  sb_overflow->segment_count_ssa = CpuToLe(1u);
-  sb_overflow->segment_count_main = CpuToLe(10u);
-  sb_overflow->segment_count = CpuToLe(300u);
-  sb_overflow->cp_payload = CpuToLe(1u);
+  sb_overflow->log_blocksize = 12u;
+  sb_overflow->log_blocks_per_seg = kDefaultLogBlocksPerSegment;
+  sb_overflow->segment_count_ckpt = 2u;
+  sb_overflow->segment_count_sit = 200u;
+  sb_overflow->segment_count_nat = 2u;
+  sb_overflow->segment_count_ssa = 1u;
+  sb_overflow->segment_count_main = 10u;
+  sb_overflow->segment_count = 300u;
+  sb_overflow->cp_payload = 1u;
   SuperblockInfo payload_overflow_sb_info(std::move(sb_overflow));
 
   BlockBuffer<Checkpoint> overflow_block;
-  overflow_block->cp_pack_total_block_count = CpuToLe(10u);
-  overflow_block->cp_pack_start_sum = CpuToLe(2u);
+  overflow_block->cp_pack_total_block_count = 10u;
+  overflow_block->cp_pack_start_sum = 2u;
   overflow_block->ckpt_flags = static_cast<uint32_t>(CpFlag::kCpCompactSumFlag);
   overflow_block->sit_ver_bitmap_bytesize =
-      CpuToLe(static_cast<uint32_t>(VersionBitmapByteSize(200u, kDefaultLogBlocksPerSegment)));
+      static_cast<uint32_t>(VersionBitmapByteSize(200u, kDefaultLogBlocksPerSegment));
   overflow_block->nat_ver_bitmap_bytesize =
-      CpuToLe(static_cast<uint32_t>(VersionBitmapByteSize(2u, kDefaultLogBlocksPerSegment)));
-  overflow_block->checksum_offset = CpuToLe(kChecksumOffset);
+      static_cast<uint32_t>(VersionBitmapByteSize(2u, kDefaultLogBlocksPerSegment));
+  overflow_block->checksum_offset = kChecksumOffset;
   ASSERT_EQ(payload_overflow_sb_info.SetCheckpoint(overflow_block), ZX_ERR_BAD_STATE);
 }
 

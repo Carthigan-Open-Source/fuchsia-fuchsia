@@ -34,27 +34,26 @@
 namespace f2fs {
 
 static zx_status_t CheckBlockSize(const Superblock& sb) {
-  if (kF2fsSuperMagic != LeToCpu(sb.magic)) {
+  if (kF2fsSuperMagic != sb.magic) {
     return ZX_ERR_INVALID_ARGS;
   }
 
   block_t blocksize =
-      safemath::CheckLsh<block_t>(1, LeToCpu(sb.log_blocksize)).ValueOrDefault(kUint32Max);
+      safemath::CheckLsh<block_t>(1, sb.log_blocksize.get()).ValueOrDefault(kUint32Max);
   if (blocksize != kBlockSize)
     return ZX_ERR_INVALID_ARGS;
   // 512/1024/2048/4096 sector sizes are supported.
-  if (LeToCpu(sb.log_sectorsize) > kMaxLogSectorSize ||
-      LeToCpu(sb.log_sectorsize) < kMinLogSectorSize)
+  if (sb.log_sectorsize > kMaxLogSectorSize || sb.log_sectorsize < kMinLogSectorSize)
     return ZX_ERR_INVALID_ARGS;
-  if ((LeToCpu(sb.log_sectors_per_block) + LeToCpu(sb.log_sectorsize)) != kMaxLogSectorSize)
+  if ((sb.log_sectors_per_block + sb.log_sectorsize) != kMaxLogSectorSize)
     return ZX_ERR_INVALID_ARGS;
-  if (LeToCpu(sb.log_blocks_per_seg) != kDefaultLogBlocksPerSegment)
+  if (sb.log_blocks_per_seg != kDefaultLogBlocksPerSegment)
     return ZX_ERR_INVALID_ARGS;
 
-  uint32_t segs_per_sec = LeToCpu(sb.segs_per_sec);
-  uint32_t secs_per_zone = LeToCpu(sb.secs_per_zone);
-  uint32_t segment_count_main = LeToCpu(sb.segment_count_main);
-  uint32_t section_count = LeToCpu(sb.section_count);
+  uint32_t segs_per_sec = sb.segs_per_sec;
+  uint32_t secs_per_zone = sb.secs_per_zone;
+  uint32_t segment_count_main = sb.segment_count_main;
+  uint32_t section_count = sb.section_count;
 
   if (segs_per_sec == 0 || secs_per_zone == 0) {
     return ZX_ERR_INVALID_ARGS;
@@ -68,11 +67,11 @@ static zx_status_t CheckBlockSize(const Superblock& sb) {
     return ZX_ERR_INVALID_ARGS;
   }
 
-  uint32_t segment_count = LeToCpu(sb.segment_count);
-  uint32_t segment_count_ckpt = LeToCpu(sb.segment_count_ckpt);
-  uint32_t segment_count_sit = LeToCpu(sb.segment_count_sit);
-  uint32_t segment_count_nat = LeToCpu(sb.segment_count_nat);
-  uint32_t segment_count_ssa = LeToCpu(sb.segment_count_ssa);
+  uint32_t segment_count = sb.segment_count;
+  uint32_t segment_count_ckpt = sb.segment_count_ckpt;
+  uint32_t segment_count_sit = sb.segment_count_sit;
+  uint32_t segment_count_nat = sb.segment_count_nat;
+  uint32_t segment_count_ssa = sb.segment_count_ssa;
 
   if (segment_count_ckpt < 2 || segment_count_sit < 2 || (segment_count_sit % 2 != 0) ||
       segment_count_nat < 2 || (segment_count_nat % 2 != 0) || segment_count_ssa == 0 ||
@@ -90,11 +89,11 @@ static zx_status_t CheckBlockSize(const Superblock& sb) {
     return ZX_ERR_INVALID_ARGS;
   }
 
-  const uint32_t cp_payload = LeToCpu(sb.cp_payload);
+  const uint32_t cp_payload = sb.cp_payload;
   const uint64_t sit_ver_bitmap_bytesize =
-      VersionBitmapByteSize(segment_count_sit, LeToCpu(sb.log_blocks_per_seg));
+      VersionBitmapByteSize(segment_count_sit, sb.log_blocks_per_seg);
   const uint64_t nat_ver_bitmap_bytesize =
-      VersionBitmapByteSize(segment_count_nat, LeToCpu(sb.log_blocks_per_seg));
+      VersionBitmapByteSize(segment_count_nat, sb.log_blocks_per_seg);
   if (cp_payload > kMaxCpPayload || sit_ver_bitmap_bytesize > kMaxSitBitmapSize ||
       nat_ver_bitmap_bytesize > kMaxBitmapBytes) {
     return ZX_ERR_INVALID_ARGS;
@@ -520,7 +519,7 @@ zx::result<fbl::RefPtr<VnodeF2fs>> F2fs::GetVnode(ino_t ino, LockedPage* inode_p
   }
 
   // Invalid vnodes are allowed only during recovery.
-  if (!IsOnRecovery() && !LeToCpu(node_page->GetAddress<Node>()->i.i_links)) {
+  if (!IsOnRecovery() && !node_page->GetAddress<Node>()->i.i_links) {
     return zx::error(ZX_ERR_NOT_FOUND);
   }
 
@@ -535,7 +534,7 @@ zx::result<fbl::RefPtr<VnodeF2fs>> F2fs::GetVnode(ino_t ino, LockedPage* inode_p
     return zx::ok(std::move(vnode));
   }
 
-  umode_t mode = LeToCpu(node_page->GetAddress<Node>()->i.i_mode);
+  umode_t mode = node_page->GetAddress<Node>()->i.i_mode;
   ZX_DEBUG_ASSERT(node_page.GetPage<NodePage>().InoOfNode() == ino);
   if (S_ISDIR(mode)) {
     vnode = fbl::MakeRefCounted<Dir>(this, ino, mode, std::move(node_page));

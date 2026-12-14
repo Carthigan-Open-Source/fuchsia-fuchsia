@@ -128,8 +128,8 @@ inline bool IsNodeSeg(const CursegType t) {
           (t == CursegType::kCursegWarmNode));
 }
 inline void SetSummary(Summary *sum, nid_t nid, size_t ofs_in_node, uint8_t version) {
-  sum->nid = CpuToLe(nid);
-  sum->ofs_in_node = CpuToLe(safemath::checked_cast<uint16_t>(ofs_in_node));
+  sum->nid = nid;
+  sum->ofs_in_node = safemath::checked_cast<uint16_t>(ofs_in_node);
   sum->version = version;
 }
 

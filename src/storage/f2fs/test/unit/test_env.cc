@@ -348,10 +348,10 @@ void TestDir::CheckChildrenInBlock(uint64_t bidx, std::unordered_set<std::string
   size_t bit_pos = 0;
   while ((bit_pos = dentry_bitmap.FindNextBit(bit_pos)) < kNrDentryInBlock) {
     DirEntry *de = &dentry_blk->dentry[bit_pos];
-    uint32_t slots = (LeToCpu(de->name_len) + kNameLen - 1) / kNameLen;
+    uint32_t slots = (de->name_len + kNameLen - 1) / kNameLen;
 
     std::string_view dir_entry_name(reinterpret_cast<char *>(dentry_blk->filename[bit_pos]),
-                                    LeToCpu(de->name_len));
+                                    de->name_len);
     auto iter = children.begin();
     for (; iter != children.end(); ++iter) {
       if (dir_entry_name == *iter) {

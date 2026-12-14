@@ -664,7 +664,7 @@ TEST(SegmentManagerExceptionTest, InvalidCheckpointSegno) TA_NO_THREAD_SAFETY_AN
 
   // Corrupt checkpoint with an invalid segment number.
   Checkpoint &ckpt = *fs->GetSuperblockInfo().GetCheckpointBlock();
-  ckpt.cur_node_segno[0] = CpuToLe(fs->GetSegmentManager().TotalSegs() + 100);
+  ckpt.cur_node_segno[0] = fs->GetSegmentManager().TotalSegs() + 100;
 
   fs->GetSegmentManager().DestroySegmentManager();
   ASSERT_EQ(fs->GetSegmentManager().BuildSegmentManager(), ZX_ERR_INVALID_ARGS);
@@ -692,11 +692,11 @@ TEST(SegmentManagerStaticTest, IsValidSegmentType) {
 
 TEST_F(SegmentManagerTest, CheckBlockCountInvalidType) {
   SitEntry sit{};
-  sit.vblocks = CpuToLe(static_cast<uint16_t>(kNrCursegType << kSitVblocksShift));
+  sit.vblocks = static_cast<uint16_t>(uint32_t{kNrCursegType} << kSitVblocksShift);
   ASSERT_DEATH(fs().GetSegmentManager().CheckBlockCount(0, sit), "");
 
   SitEntry sit_null{};
-  sit_null.vblocks = CpuToLe(static_cast<uint16_t>(kCurSegNull << kSitVblocksShift));
+  sit_null.vblocks = static_cast<uint16_t>(kCurSegNull << kSitVblocksShift);
   ASSERT_DEATH(fs().GetSegmentManager().CheckBlockCount(0, sit_null), "");
 }
 

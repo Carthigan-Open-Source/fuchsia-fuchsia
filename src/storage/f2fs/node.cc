@@ -34,8 +34,8 @@ void NodeManager::ClearNatCacheDirty(NatEntry &ne) {
 }
 
 void NodeManager::NodeInfoFromRawNat(NodeInfo &ni, RawNatEntry &raw_ne) {
-  ni.ino = LeToCpu(raw_ne.ino);
-  ni.blk_addr = LeToCpu(raw_ne.block_addr);
+  ni.ino = raw_ne.ino;
+  ni.blk_addr = raw_ne.block_addr;
   ni.version = raw_ne.version;
 }
 
@@ -199,8 +199,8 @@ void NodeManager::CacheNatEntry(nid_t nid, RawNatEntry &raw_entry) {
       if (entry = GrabNatEntry(nid); !entry) {
         continue;
       }
-      entry->SetBlockAddress(LeToCpu(raw_entry.block_addr));
-      entry->SetIno(LeToCpu(raw_entry.ino));
+      entry->SetBlockAddress(raw_entry.block_addr);
+      entry->SetIno(raw_entry.ino);
       entry->SetVersion(raw_entry.version);
       entry->SetCheckpointed();
     }
@@ -625,7 +625,7 @@ int NodeManager::ScanNatPage(Page &nat_page, nid_t start_nid) {
   }
 
   for (uint32_t i = start_nid % kNatEntryPerBlock; i < kNatEntryPerBlock; ++i, ++start_nid) {
-    blk_addr = LeToCpu(nat_blk->entries[i].block_addr);
+    blk_addr = nat_blk->entries[i].block_addr;
     ZX_ASSERT(blk_addr != kNewAddr);
     if (blk_addr == kNullAddr) {
       free_nids += AddFreeNid(start_nid);
@@ -665,8 +665,8 @@ void NodeManager::BuildFreeNids() {
     int n_nats = NatsInCursum(sum);
     ZX_DEBUG_ASSERT(n_nats <= static_cast<int>(kNatJournalEntries));
     for (int i = 0; i < n_nats; ++i) {
-      block_t addr = LeToCpu(NatInJournal(sum, i).block_addr);
-      nid_t nid = LeToCpu(NidInJournal(sum, i));
+      block_t addr = NatInJournal(sum, i).block_addr;
+      nid_t nid = NidInJournal(sum, i);
       if (addr == kNullAddr) {
         AddFreeNid(nid);
       } else {
@@ -766,7 +766,7 @@ bool NodeManager::FlushNatsInJournal() {
     for (int i = 0; i < n_nats; ++i) {
       NatEntry *cache_entry = nullptr;
       RawNatEntry raw_entry = NatInJournal(sum, i);
-      nid_t nid = LeToCpu(NidInJournal(sum, i));
+      nid_t nid = NidInJournal(sum, i);
 
       while (!cache_entry) {
         std::lock_guard nat_lock(nat_tree_lock_);
@@ -778,8 +778,8 @@ bool NodeManager::FlushNatsInJournal() {
           if (!cache_entry) {
             continue;
           }
-          cache_entry->SetBlockAddress(LeToCpu(raw_entry.block_addr));
-          cache_entry->SetIno(LeToCpu(raw_entry.ino));
+          cache_entry->SetBlockAddress(raw_entry.block_addr);
+          cache_entry->SetIno(raw_entry.ino);
           cache_entry->SetVersion(raw_entry.version);
           SetNatCacheDirty(*cache_entry);
         }
@@ -828,7 +828,7 @@ zx_status_t NodeManager::FlushNatEntries() {
 
           if (offset >= 0) {  // flush to journal
             raw_ne = NatInJournal(sum, offset);
-            old_blkaddr = LeToCpu(raw_ne.block_addr);
+            old_blkaddr = raw_ne.block_addr;
           } else {  // flush to NAT block
             if (!page || (start_nid > nid || nid > end_nid)) {
               if (page) {
@@ -850,20 +850,20 @@ zx_status_t NodeManager::FlushNatEntries() {
 
             ZX_ASSERT(nat_blk);
             raw_ne = nat_blk->entries[nid - start_nid];
-            old_blkaddr = LeToCpu(raw_ne.block_addr);
+            old_blkaddr = raw_ne.block_addr;
           }
 
           new_blkaddr = cache_entry->GetBlockAddress();
 
-          raw_ne.ino = CpuToLe(cache_entry->GetIno());
-          raw_ne.block_addr = CpuToLe(new_blkaddr);
+          raw_ne.ino = cache_entry->GetIno();
+          raw_ne.block_addr = new_blkaddr;
           raw_ne.version = cache_entry->GetVersion();
 
           if (offset < 0) {
             nat_blk->entries[nid - start_nid] = raw_ne;
           } else {
             SetNatInJournal(sum, offset, raw_ne);
-            SetNidInJournal(sum, offset, CpuToLe(nid));
+            SetNidInJournal(sum, offset, nid);
           }
 
           if (cache_entry->GetBlockAddress() == kNullAddr) {
@@ -897,13 +897,13 @@ zx_status_t NodeManager::InitNodeManager() {
   const Superblock &sb = superblock_info_.GetSuperblock();
 
   // segment_count_nat includes pair segment so divide to 2
-  uint32_t nat_segs = LeToCpu(sb.segment_count_nat) >> 1;
-  uint32_t nat_blocks = nat_segs << LeToCpu(sb.log_blocks_per_seg);
-  nat_blkaddr_ = LeToCpu(sb.nat_blkaddr);
+  uint32_t nat_segs = sb.segment_count_nat / 2;
+  uint32_t nat_blocks = nat_segs << sb.log_blocks_per_seg;
+  nat_blkaddr_ = sb.nat_blkaddr;
   max_nid_ = kNatEntryPerBlock * nat_blocks;
   {
     std::lock_guard lock(build_lock_);
-    next_scan_nid_ = LeToCpu(superblock_info_.GetCheckpoint().next_free_nid);
+    next_scan_nid_ = superblock_info_.GetCheckpoint().next_free_nid;
   }
 
   nat_bitmap_size_ = superblock_info_.GetNatBitmapSize();

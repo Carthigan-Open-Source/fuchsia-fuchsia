@@ -230,16 +230,15 @@ class FsckWorker {
   bool IsValidNid(nid_t nid);
   bool IsValidBlockAddress(uint32_t addr);
   block_t StartSummaryBlock() {
-    return superblock_info_->StartCpAddr() +
-           LeToCpu(superblock_info_->GetCheckpoint().cp_pack_start_sum);
+    return superblock_info_->StartCpAddr() + superblock_info_->GetCheckpoint().cp_pack_start_sum;
   }
   block_t SummaryBlockAddress(int base, int type) {
     return superblock_info_->StartCpAddr() +
-           LeToCpu(superblock_info_->GetCheckpoint().cp_pack_total_block_count) - (base + 1) + type;
+           superblock_info_->GetCheckpoint().cp_pack_total_block_count - (base + 1) + type;
   }
   static void NodeInfoFromRawNat(NodeInfo &ni, RawNatEntry &raw_nat) {
-    ni.ino = LeToCpu(raw_nat.ino);
-    ni.blk_addr = LeToCpu(raw_nat.block_addr);
+    ni.ino = raw_nat.ino;
+    ni.blk_addr = raw_nat.block_addr;
     ni.version = raw_nat.version;
   }
 

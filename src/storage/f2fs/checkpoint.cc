@@ -107,12 +107,12 @@ zx_status_t F2fs::PurgeOrphanInodes() {
     OrphanBlock *orphan_blk;
 
     orphan_blk = page->GetAddress<OrphanBlock>();
-    uint32_t entry_count = LeToCpu(orphan_blk->entry_count);
+    uint32_t entry_count = orphan_blk->entry_count;
     // TODO: Need to set NeedChkp flag to repair the fs when fsck repair is available.
     // For now, we trigger assertion.
     ZX_ASSERT(entry_count <= kOrphansPerBlock);
     for (block_t j = 0; j < entry_count; ++j) {
-      nid_t ino = LeToCpu(orphan_blk->ino[j]);
+      nid_t ino = orphan_blk->ino[j];
       if (PurgeOrphanInode(ino).is_error()) {
         FX_LOGS(WARNING) << "failed to purge an orphan file (ino: " << ino << ")";
       }
@@ -136,9 +136,9 @@ void F2fs::WriteOrphanInodes(block_t start_blk) {
       // an orphan block is full of 1020 entries,
       // then we need to flush current orphan blocks
       // and bring another one in memory
-      orphan_blk->blk_addr = CpuToLe(index);
-      orphan_blk->blk_count = CpuToLe(orphan_blocks);
-      orphan_blk->entry_count = CpuToLe(nentries);
+      orphan_blk->blk_addr = index;
+      orphan_blk->blk_count = orphan_blocks;
+      orphan_blk->entry_count = nentries;
       page.SetDirty();
       page.reset();
       ++index;
@@ -151,12 +151,12 @@ void F2fs::WriteOrphanInodes(block_t start_blk) {
       memset(orphan_blk, 0, sizeof(*orphan_blk));
       page.SetDirty();
     }
-    orphan_blk->ino[nentries++] = CpuToLe(ino);
+    orphan_blk->ino[nentries++] = ino;
   });
   if (page) {
-    orphan_blk->blk_addr = CpuToLe(index);
-    orphan_blk->blk_count = CpuToLe(orphan_blocks);
-    orphan_blk->entry_count = CpuToLe(nentries);
+    orphan_blk->blk_addr = index;
+    orphan_blk->blk_count = orphan_blocks;
+    orphan_blk->entry_count = nentries;
     page.SetDirty();
   }
 }
@@ -178,7 +178,7 @@ zx_status_t F2fs::ValidateCheckpoint(block_t cp_addr, uint64_t *version, LockedP
       return crc.error_value();
     }
 
-    if (!F2fsCrcValid(*crc, cp_block, LeToCpu(cp_block->checksum_offset))) {
+    if (!F2fsCrcValid(*crc, cp_block, cp_block->checksum_offset)) {
       return ZX_ERR_BAD_STATE;
     }
     // The checkpoint header and its copy are located in the first and last blocks on a checkpoint
@@ -188,11 +188,11 @@ zx_status_t F2fs::ValidateCheckpoint(block_t cp_addr, uint64_t *version, LockedP
       if (total_cp_blocks.is_error()) {
         return total_cp_blocks.error_value();
       }
-      checkpoint_version = LeToCpu(cp_block->checkpoint_ver);
+      checkpoint_version = cp_block->checkpoint_ver;
       header = std::move(cp_page);
       // Set |cp_addr| to read a copy of the header page in this checkpoint pack
       cp_addr += *total_cp_blocks - 1;
-    } else if (checkpoint_version != LeToCpu(cp_block->checkpoint_ver)) {
+    } else if (checkpoint_version != cp_block->checkpoint_ver) {
       return ZX_ERR_BAD_STATE;
     }
   }
@@ -211,7 +211,7 @@ zx_status_t F2fs::GetValidCheckpoint() {
    * Finding out valid cp block involves read both
    * sets( cp pack1 and cp pack 2)
    */
-  block_t start_addr = LeToCpu(superblock_info_->GetSuperblock().cp_blkaddr);
+  block_t start_addr = superblock_info_->GetSuperblock().cp_blkaddr;
   cp_start_blk_no = start_addr;
   ValidateCheckpoint(cp_start_blk_no, &cp1_version, &cp1);
 
@@ -351,22 +351,22 @@ zx_status_t F2fs::DoCheckpoint(bool is_umount) {
 
   auto &ckpt_block = superblock_info.GetCheckpointBlock();
   if (zx::result last_nid = GetNodeManager().GetNextFreeNid(); last_nid.is_ok()) {
-    ckpt_block->next_free_nid = CpuToLe(*last_nid);
+    ckpt_block->next_free_nid = *last_nid;
   } else {
-    ckpt_block->next_free_nid = CpuToLe(GetNodeManager().GetNextScanNid());
+    ckpt_block->next_free_nid = GetNodeManager().GetNextScanNid();
   }
 
   // modify checkpoint
   // version number is already updated
-  ckpt_block->elapsed_time = CpuToLe(GetSegmentManager().GetMtime());
-  ckpt_block->valid_block_count = CpuToLe(superblock_info.GetValidBlockCount());
-  ckpt_block->free_segment_count = CpuToLe(GetSegmentManager().FreeSegments());
+  ckpt_block->elapsed_time = GetSegmentManager().GetMtime();
+  ckpt_block->valid_block_count = superblock_info.GetValidBlockCount();
+  ckpt_block->free_segment_count = GetSegmentManager().FreeSegments();
   constexpr CursegType kNodeLogs[] = {CursegType::kCursegHotNode, CursegType::kCursegWarmNode,
                                       CursegType::kCursegColdNode};
   for (size_t i = 0; i < std::size(kNodeLogs); ++i) {
     CursegType type = kNodeLogs[i];
-    ckpt_block->cur_node_segno[i] = CpuToLe(GetSegmentManager().CursegSegno(type));
-    ckpt_block->cur_node_blkoff[i] = CpuToLe(GetSegmentManager().CursegBlkoff(type));
+    ckpt_block->cur_node_segno[i] = GetSegmentManager().CursegSegno(type);
+    ckpt_block->cur_node_blkoff[i] = GetSegmentManager().CursegBlkoff(type);
     ckpt_block->alloc_type[static_cast<size_t>(type)] =
         static_cast<uint8_t>(GetSegmentManager().CursegAllocType(type));
   }
@@ -374,14 +374,14 @@ zx_status_t F2fs::DoCheckpoint(bool is_umount) {
                                       CursegType::kCursegColdData};
   for (size_t i = 0; i < std::size(kDataLogs); ++i) {
     CursegType type = kDataLogs[i];
-    ckpt_block->cur_data_segno[i] = CpuToLe(GetSegmentManager().CursegSegno(type));
-    ckpt_block->cur_data_blkoff[i] = CpuToLe(GetSegmentManager().CursegBlkoff(type));
+    ckpt_block->cur_data_segno[i] = GetSegmentManager().CursegSegno(type);
+    ckpt_block->cur_data_blkoff[i] = GetSegmentManager().CursegBlkoff(type);
     ckpt_block->alloc_type[static_cast<size_t>(type)] =
         static_cast<uint8_t>(GetSegmentManager().CursegAllocType(type));
   }
 
-  ckpt_block->valid_node_count = CpuToLe(superblock_info.GetValidNodeCount());
-  ckpt_block->valid_inode_count = CpuToLe(superblock_info.GetValidInodeCount());
+  ckpt_block->valid_node_count = superblock_info.GetValidNodeCount();
+  ckpt_block->valid_inode_count = superblock_info.GetValidInodeCount();
 
   // 2 cp  + n data seg summary + orphan inode blocks
   uint32_t data_sum_blocks = GetSegmentManager().NpagesForSummaryFlush();
@@ -401,8 +401,8 @@ zx_status_t F2fs::DoCheckpoint(bool is_umount) {
   } else {
     superblock_info.ClearCpFlags(CpFlag::kCpUmountFlag);
   }
-  ckpt_block->cp_pack_start_sum = CpuToLe(1 + orphan_blocks + num_cp_payload);
-  ckpt_block->cp_pack_total_block_count = CpuToLe(cp_pack_total_block_count);
+  ckpt_block->cp_pack_start_sum = 1 + orphan_blocks + num_cp_payload;
+  ckpt_block->cp_pack_total_block_count = cp_pack_total_block_count;
 
   if (GetVnodeSetSize(VnodeSet::kOrphan) > 0) {
     superblock_info.SetCpFlags(CpFlag::kCpOrphanPresentFlag);
@@ -417,9 +417,8 @@ zx_status_t F2fs::DoCheckpoint(bool is_umount) {
   GetSegmentManager().GetSitBitmap(superblock_info.GetSitBitmap());
   GetNodeManager().GetNatBitmap(superblock_info.GetNatBitmap());
 
-  uint32_t crc32 = CpuToLe(F2fsCrc32(&ckpt_block, LeToCpu(ckpt_block->checksum_offset)));
-  std::memcpy(ckpt_block.get<uint8_t>() + LeToCpu(ckpt_block->checksum_offset), &crc32,
-              sizeof(uint32_t));
+  const Le32 crc32 = F2fsCrc32(&ckpt_block, ckpt_block->checksum_offset);
+  std::memcpy(ckpt_block.get<uint8_t>() + ckpt_block->checksum_offset, &crc32, sizeof(uint32_t));
 
   block_t start_blk = superblock_info.StartCpAddr();
 

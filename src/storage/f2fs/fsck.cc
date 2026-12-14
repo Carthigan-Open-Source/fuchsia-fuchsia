@@ -39,7 +39,7 @@ size_t MaxInlineDentry(const Inode &inode) {
 }
 
 const uint8_t *InlineDataPtr(const Inode &inode) {
-  uint16_t extra_isize = (inode.i_inline & kExtraAttr) ? inode.i_extra_isize : 0;
+  uint16_t extra_isize = (inode.i_inline & kExtraAttr) ? inode.i_extra_isize.get() : 0;
   return reinterpret_cast<const uint8_t *>(
       &inode.i_addr[extra_isize / sizeof(uint32_t) + kInlineStartOffset]);
 }
@@ -139,7 +139,7 @@ bool FsckWorker::IsValidSsaNodeBlock(nid_t nid, uint32_t block_address) {
     FX_LOGS(ERROR) << "\tSummary footer is not a node segment summary";
     return false;
   } else if (ret == SegType::kSegTypeNode) {
-    if (LeToCpu(summary_entry.nid) != nid) {
+    if (summary_entry.nid != nid) {
       FX_LOGS(ERROR) << "\tnid                       [0x" << std::hex << nid << "]";
       FX_LOGS(ERROR) << "\ttarget block_address           [0x" << std::hex << block_address << "]";
       FX_LOGS(ERROR) << "\tsummary block_address          [0x" << std::hex
@@ -149,8 +149,7 @@ bool FsckWorker::IsValidSsaNodeBlock(nid_t nid, uint32_t block_address) {
       FX_LOGS(ERROR) << "\tseg no / offset           [0x" << std::hex
                      << segment_manager_->GetSegmentNumber(block_address) << "/0x" << std::hex
                      << OffsetInSegment(*superblock_info_, *segment_manager_, block_address) << "]";
-      FX_LOGS(ERROR) << "\tsummary_entry.nid         [0x" << std::hex << LeToCpu(summary_entry.nid)
-                     << "]";
+      FX_LOGS(ERROR) << "\tsummary_entry.nid         [0x" << std::hex << summary_entry.nid << "]";
       FX_LOGS(ERROR) << "\t--> node block's nid      [0x" << std::hex << nid << "]";
       FX_LOGS(ERROR) << "\tInvalid node seg summary\n";
       return false;
@@ -169,13 +168,12 @@ bool FsckWorker::IsValidSsaDataBlock(uint32_t block_address, uint32_t parent_nid
   auto [ret, summary_entry] = GetSummaryEntry(block_address);
   ZX_ASSERT(ret == SegType::kSegTypeData || ret == SegType::kSegTypeCurData);
 
-  if (LeToCpu(summary_entry.nid) != parent_nid || summary_entry.version != version ||
-      LeToCpu(summary_entry.ofs_in_node) != index_in_node) {
-    FX_LOGS(ERROR) << "\tsummary_entry.nid         [0x" << std::hex << LeToCpu(summary_entry.nid)
-                   << "]";
+  if (summary_entry.nid != parent_nid || summary_entry.version != version ||
+      summary_entry.ofs_in_node != index_in_node) {
+    FX_LOGS(ERROR) << "\tsummary_entry.nid         [0x" << std::hex << summary_entry.nid << "]";
     FX_LOGS(ERROR) << "\tsummary_entry.version     [0x" << std::hex << summary_entry.version << "]";
-    FX_LOGS(ERROR) << "\tsummary_entry.ofs_in_node [0x" << std::hex
-                   << LeToCpu(summary_entry.ofs_in_node) << "]";
+    FX_LOGS(ERROR) << "\tsummary_entry.ofs_in_node [0x" << std::hex << summary_entry.ofs_in_node
+                   << "]";
 
     FX_LOGS(ERROR) << "\tparent nid                [0x" << std::hex << parent_nid << "]";
     FX_LOGS(ERROR) << "\tversion from nat          [0x" << std::hex << version << "]";
@@ -209,12 +207,10 @@ bool FsckWorker::IsValidBlockAddress(uint32_t addr) {
 
 zx_status_t FsckWorker::ValidateNodeBlock(const Node &node_block, NodeInfo node_info,
                                           FileType ftype, NodeType ntype) {
-  if (node_info.nid != LeToCpu(node_block.footer.nid) ||
-      node_info.ino != LeToCpu(node_block.footer.ino)) {
+  if (node_info.nid != node_block.footer.nid || node_info.ino != node_block.footer.ino) {
     FX_LOGS(ERROR) << "\tino[0x" << std::hex << node_info.ino << "] nid[0x" << node_info.nid
                    << "] blk_addr[0x" << node_info.blk_addr << "] footer.nid[0x"
-                   << LeToCpu(node_block.footer.nid) << "] footer.ino[0x"
-                   << LeToCpu(node_block.footer.ino) << "]";
+                   << node_block.footer.nid << "] footer.ino[0x" << node_block.footer.ino << "]";
     return ZX_ERR_INTERNAL;
   }
 
@@ -225,7 +221,7 @@ zx_status_t FsckWorker::ValidateNodeBlock(const Node &node_block, NodeInfo node_
       return ZX_ERR_INTERNAL;
     }
 
-    uint32_t i_links = LeToCpu(node_block.i.i_links);
+    uint32_t i_links = node_block.i.i_links;
 
     // Orphan node. i_links should be 0.
     if (ftype == FileType::kFtOrphan) {
@@ -253,7 +249,7 @@ zx::result<bool> FsckWorker::UpdateContext(const Node &node_block, NodeInfo node
     fsck_.main_area_bitmap.SetOne(
         ToMsbFirst(BlkoffFromMain(*segment_manager_, node_info.blk_addr)));
     if (ntype == NodeType::kTypeInode) {
-      uint32_t i_links = LeToCpu(node_block.i.i_links);
+      uint32_t i_links = node_block.i.i_links;
       if (ftype != FileType::kFtDir && ftype != FileType::kFtOrphan) {
         // First time visiting this inode.
         AddIntoInodeLinkMap(nid, i_links);
@@ -274,7 +270,7 @@ zx::result<bool> FsckWorker::UpdateContext(const Node &node_block, NodeInfo node
       return zx::error(ZX_ERR_INTERNAL);
     }
 
-    uint32_t i_links = LeToCpu(node_block.i.i_links);
+    uint32_t i_links = node_block.i.i_links;
 
     if (ftype == FileType::kFtDir) {
       FX_LOGS(INFO) << "\tDuplicated inode blk. ino[0x" << std::hex << nid << "][0x" << std::hex
@@ -384,12 +380,12 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
   uint64_t block_count = 1;
   nid_t nid = node_info.nid;
   NodeType ntype;
-  uint64_t i_blocks = LeToCpu(node_block.i.i_blocks);
+  uint64_t i_blocks = node_block.i.i_blocks;
 
   // ValidateNodeBlock ensures below.
   ZX_ASSERT(node_info.nid == node_info.ino);
-  ZX_ASSERT(LeToCpu(node_block.footer.nid) == node_info.nid);
-  ZX_ASSERT(LeToCpu(node_block.footer.ino) == node_info.ino);
+  ZX_ASSERT(node_block.footer.nid == node_info.nid);
+  ZX_ASSERT(node_block.footer.ino == node_info.ino);
 
   zx::result xattr_block = CheckXattrBlock(nid, node_block.i.i_xattr_nid);
   if (xattr_block.is_error()) {
@@ -431,11 +427,10 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
 
       // check data blocks in inode
       for (uint16_t index = base; index < AddrsPerInode(&node_block.i); ++index) {
-        if (LeToCpu(node_block.i.i_addr[index]) != 0) {
+        if (node_block.i.i_addr[index] != 0) {
           ++block_count;
-          if (auto status =
-                  CheckDataBlock(LeToCpu(node_block.i.i_addr[index]), child_count, child_files,
-                                 ftype, nid, index - base, node_info.version);
+          if (auto status = CheckDataBlock(node_block.i.i_addr[index], child_count, child_files,
+                                           ftype, nid, index - base, node_info.version);
               status != ZX_OK) {
             return zx::error(status);
           }
@@ -455,8 +450,8 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
         ZX_ASSERT(0);
       }
 
-      if (LeToCpu(node_block.i.i_nid[index]) != 0) {
-        auto ret = CheckNodeBlock(LeToCpu(node_block.i.i_nid[index]), ftype, ntype);
+      if (node_block.i.i_nid[index] != 0) {
+        auto ret = CheckNodeBlock(node_block.i.i_nid[index], ftype, ntype);
         if (ret.is_error()) {
           return ret.take_error();
         }
@@ -466,7 +461,7 @@ zx::result<TraverseResult> FsckWorker::TraverseInodeBlock(const Node &node_block
     }
   } while (false);
 
-  uint32_t i_links = LeToCpu(node_block.i.i_links);
+  uint32_t i_links = node_block.i.i_links;
   if (i_blocks != block_count) {
     FX_LOGS(WARNING) << "\tfile[0x" << std::hex << nid << "] i_blocks != block_count";
     PrintNodeInfo(node_block);
@@ -488,12 +483,12 @@ zx::result<TraverseResult> FsckWorker::TraverseDnodeBlock(const Node &node_block
   uint64_t block_count = 1;
   uint32_t child_count = 0, child_files = 0;
   for (uint16_t index = 0; index < kAddrsPerBlock; ++index) {
-    if (LeToCpu(node_block.dn.addr[index]) == 0x0) {
+    if (node_block.dn.addr[index] == 0x0) {
       continue;
     }
     ++block_count;
-    if (auto status = CheckDataBlock(LeToCpu(node_block.dn.addr[index]), child_count, child_files,
-                                     ftype, nid, index, node_info.version);
+    if (auto status = CheckDataBlock(node_block.dn.addr[index], child_count, child_files, ftype,
+                                     nid, index, node_info.version);
         status != ZX_OK) {
       return zx::error(status);
     }
@@ -506,10 +501,10 @@ zx::result<TraverseResult> FsckWorker::TraverseIndirectNodeBlock(const Node &nod
   uint64_t block_count = 1;
   uint32_t child_count = 0;
   for (uint32_t child_nid : node_block.in.nid) {
-    if (LeToCpu(child_nid) == 0x0) {
+    if (child_nid == 0x0) {
       continue;
     }
-    auto ret = CheckNodeBlock(LeToCpu(child_nid), ftype, NodeType::kTypeDirectNode);
+    auto ret = CheckNodeBlock(child_nid, ftype, NodeType::kTypeDirectNode);
     if (ret.is_error()) {
       return ret;
     }
@@ -524,10 +519,10 @@ zx::result<TraverseResult> FsckWorker::TraverseDoubleIndirectNodeBlock(const Nod
   uint64_t block_count = 1;
   uint32_t child_count = 0;
   for (uint32_t child_nid : node_block.in.nid) {
-    if (LeToCpu(child_nid) == 0x0) {
+    if (child_nid == 0x0) {
       continue;
     }
-    auto ret = CheckNodeBlock(LeToCpu(child_nid), ftype, NodeType::kTypeIndirectNode);
+    auto ret = CheckNodeBlock(child_nid, ftype, NodeType::kTypeIndirectNode);
     if (ret.is_error()) {
       return ret;
     }
@@ -555,8 +550,8 @@ zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_fil
     std::optional<Dir::DentryView> dentry =
         Dir::ReadDentry(dentries[i], std::as_bytes(std::span(filename, max_entries)), i);
     if (!dentry) {
-      FX_LOGS(ERROR) << "\tdentry[" << i << "] has an invalid name length ["
-                     << LeToCpu(dentries[i].name_len) << "]";
+      FX_LOGS(ERROR) << "\tdentry[" << i << "] has an invalid name length [" << dentries[i].name_len
+                     << "]";
       return ZX_ERR_INTERNAL;
     }
     std::string_view name = dentry->name;
@@ -574,15 +569,15 @@ zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_fil
     }
 
     // Should we check '.' and '..' entries?
-    ZX_ASSERT(LeToCpu(dentries[i].hash_code) == hash_code);
+    ZX_ASSERT(dentries[i].hash_code == hash_code);
     if (fsck_options_.verbose) {
       FX_LOGS(INFO) << "\t[" << std::setw(3) << fsck_.dentry_depth << "] - no[0x" << std::hex << i
-                    << "] name[" << name << "] len[0x" << LeToCpu(dentries[i].name_len)
-                    << "] ino[0x" << LeToCpu(dentries[i].ino) << "] type[0x"
+                    << "] name[" << name << "] len[0x" << dentries[i].name_len << "] ino[0x"
+                    << dentries[i].ino << "] type[0x"
                     << static_cast<uint32_t>(dentries[i].file_type) << "]";
     }
 
-    auto ret = CheckNodeBlock(LeToCpu(dentries[i].ino), ftype, NodeType::kTypeInode);
+    auto ret = CheckNodeBlock(dentries[i].ino, ftype, NodeType::kTypeInode);
     if (ret.is_error()) {
       return ret.error_value();
     }
@@ -667,16 +662,15 @@ zx_status_t FsckWorker::CheckOrphanNodes() {
     return ZX_OK;
   }
 
-  start_blk =
-      superblock_info_->StartCpAddr() + 1 + LeToCpu(superblock_info_->GetSuperblock().cp_payload);
+  start_blk = superblock_info_->StartCpAddr() + 1 + superblock_info_->GetSuperblock().cp_payload;
   orphan_blkaddr = superblock_info_->StartSumAddr() - 1;
 
   for (block_t i = 0; i < orphan_blkaddr; ++i) {
     BlockBuffer<OrphanBlock> orphan_block;
     ZX_ASSERT(ReadBlock(&orphan_block, start_blk + i) == ZX_OK);
 
-    for (block_t j = 0; j < LeToCpu(orphan_block->entry_count); ++j) {
-      nid_t ino = LeToCpu(orphan_block->ino[j]);
+    for (block_t j = 0; j < orphan_block->entry_count; ++j) {
+      nid_t ino = orphan_block->ino[j];
       if (fsck_options_.verbose) {
         FX_LOGS(INFO) << "\t[" << std::hex << i << "] ino [0x" << ino << "]";
       }
@@ -895,12 +889,11 @@ zx_status_t FsckWorker::RepairNat() {
       // Lookup the journal first.
       bool found = false;
       for (int i = 0; i < NatsInCursum(*summary_block); ++i) {
-        if (LeToCpu(NidInJournal(*summary_block, i)) == nid) {
+        if (NidInJournal(*summary_block, i) == nid) {
           // If found, bring in the last entry.
           summary_block->nat_j.entries[i].nid =
-              summary_block->nat_j.entries[LeToCpu(summary_block->n_nats) - 1].nid;
-          summary_block->n_nats =
-              CpuToLe(static_cast<uint16_t>(LeToCpu(summary_block->n_nats) - 1));
+              summary_block->nat_j.entries[summary_block->n_nats - 1].nid;
+          summary_block->n_nats = static_cast<uint16_t>(summary_block->n_nats - 1);
 
           need_journal_update = true;
           found = true;
@@ -973,12 +966,12 @@ zx_status_t FsckWorker::RepairSit() {
     // Lookup the journal first.
     bool found = false;
     for (int i = 0; i < SitsInCursum(*summary_block); ++i) {
-      if (LeToCpu(SegnoInJournal(*summary_block, i)) == segno) {
+      if (SegnoInJournal(*summary_block, i) == segno) {
         SitEntry &sit = summary_block->sit_j.entries[i].se;
         memcpy(sit.valid_map, raw_main_bitmap + sit_byte_offset, kSitVBlockMapSize);
         sit.vblocks = 0;
         for (uint8_t valid_bits : sit.valid_map) {
-          sit.vblocks += std::bitset<8>(valid_bits).count();
+          sit.vblocks += static_cast<uint16_t>(std::popcount(valid_bits));
         }
 
         need_journal_update = true;
@@ -1003,7 +996,7 @@ zx_status_t FsckWorker::RepairSit() {
     memcpy(sit_entry.valid_map, raw_main_bitmap + sit_byte_offset, kSitVBlockMapSize);
     sit_entry.vblocks = 0;
     for (uint8_t valid_bits : sit_entry.valid_map) {
-      sit_entry.vblocks += std::bitset<8>(valid_bits).count();
+      sit_entry.vblocks += static_cast<uint16_t>(std::popcount(valid_bits));
     }
 
     if (auto status = WriteBlock(sit_block->get(), sit_block_addr); status != ZX_OK) {
@@ -1078,10 +1071,8 @@ zx_status_t FsckWorker::RepairCheckpoint() {
 
   if (need_update_checkpoint) {
     BlockBuffer<Checkpoint> checkpoint(ckpt_block);
-    uint32_t crc =
-        F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), LeToCpu(checkpoint->checksum_offset));
-    *(reinterpret_cast<uint32_t *>(checkpoint.get<uint8_t>() +
-                                   LeToCpu(checkpoint->checksum_offset))) = crc;
+    uint32_t crc = F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), checkpoint->checksum_offset);
+    *(reinterpret_cast<Le32 *>(checkpoint.get<uint8_t>() + checkpoint->checksum_offset)) = crc;
 
     if (auto status = WriteBlock(&checkpoint, superblock_info_->StartCpAddr()); status != ZX_OK) {
       return status;
@@ -1103,7 +1094,7 @@ zx_status_t FsckWorker::RepairInodeLinks() {
       return ZX_ERR_INTERNAL;
     }
 
-    node_block->i.i_links = CpuToLe(links.actual_links);
+    node_block->i.i_links = links.actual_links;
     if (WriteBlock(&node_block, node_info->blk_addr) != ZX_OK) {
       return ZX_ERR_INTERNAL;
     }
@@ -1147,7 +1138,7 @@ zx_status_t FsckWorker::Repair() {
 }
 
 void FsckWorker::PrintInodeInfo(const Inode &inode) {
-  uint32_t namelen = LeToCpu(inode.i_namelen);
+  uint32_t namelen = inode.i_namelen;
 
   DisplayMember(sizeof(uint32_t), inode.i_mode, "i_mode");
   DisplayMember(sizeof(uint32_t), inode.i_uid, "i_uid");
@@ -1200,8 +1191,8 @@ void FsckWorker::PrintInodeInfo(const Inode &inode) {
 }
 
 void FsckWorker::PrintNodeInfo(const Node &node_block) {
-  nid_t ino = LeToCpu(node_block.footer.ino);
-  nid_t nid = LeToCpu(node_block.footer.nid);
+  nid_t ino = node_block.footer.ino;
+  nid_t nid = node_block.footer.nid;
   if (ino == nid) {
     FX_LOGS(INFO) << "\t== node [0x" << std::hex << nid << ":" << nid << "] is inode ==";
     PrintInodeInfo(node_block.i);
@@ -1331,11 +1322,11 @@ FsckWorker::ValidateCheckpoint(block_t cp_addr) {
   }
 
   if (zx::result crc = superblock_info_->GetCrcFromCheckpointBlock(&cp_block);
-      crc.is_error() || !F2fsCrcValid(*crc, cp_block.get(), LeToCpu(cp_block->checksum_offset))) {
+      crc.is_error() || !F2fsCrcValid(*crc, cp_block.get(), cp_block->checksum_offset)) {
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  pre_version = LeToCpu(cp_block->checkpoint_ver);
+  pre_version = cp_block->checkpoint_ver;
 
   // Read the 2nd cp block in this CP pack
   zx::result total_cp_blocks = superblock_info_->GetCpPackTotalBlockCount(*cp_block);
@@ -1348,11 +1339,11 @@ FsckWorker::ValidateCheckpoint(block_t cp_addr) {
   }
 
   if (zx::result crc = superblock_info_->GetCrcFromCheckpointBlock(&cp_block);
-      crc.is_error() || !F2fsCrcValid(*crc, cp_block.get(), LeToCpu(cp_block->checksum_offset))) {
+      crc.is_error() || !F2fsCrcValid(*crc, cp_block.get(), cp_block->checksum_offset)) {
     return zx::error(ZX_ERR_INTERNAL);
   }
 
-  cur_version = LeToCpu(cp_block->checkpoint_ver);
+  cur_version = cp_block->checkpoint_ver;
 
   if (cur_version == pre_version) {
     return zx::ok(std::pair<std::unique_ptr<BlockBuffer<Checkpoint>>, uint64_t>{
@@ -1368,8 +1359,7 @@ zx_status_t FsckWorker::GetValidCheckpoint() {
   block_t cp_start_blk_no = 0;
 
   for (auto checkpoint_start :
-       {LeToCpu(raw_sb.cp_blkaddr),
-        LeToCpu(raw_sb.cp_blkaddr) + (1 << LeToCpu(raw_sb.log_blocks_per_seg))}) {
+       {raw_sb.cp_blkaddr.get(), raw_sb.cp_blkaddr + (1U << raw_sb.log_blocks_per_seg)}) {
     zx::result checkpoint = ValidateCheckpoint(checkpoint_start);
     if (checkpoint.is_error()) {
       continue;
@@ -1408,13 +1398,13 @@ zx_status_t FsckWorker::InitNodeManager() {
   const Superblock &sb_raw = superblock_info_->GetSuperblock();
   uint32_t nat_segs, nat_blocks;
 
-  node_manager_->SetNatAddress(LeToCpu(sb_raw.nat_blkaddr));
+  node_manager_->SetNatAddress(sb_raw.nat_blkaddr);
 
   // segment_count_nat includes pair segment so divide to 2.
-  nat_segs = LeToCpu(sb_raw.segment_count_nat) >> 1;
-  nat_blocks = nat_segs << LeToCpu(sb_raw.log_blocks_per_seg);
+  nat_segs = sb_raw.segment_count_nat / 2;
+  nat_blocks = nat_segs << sb_raw.log_blocks_per_seg;
   node_manager_->SetMaxNid(kNatEntryPerBlock * nat_blocks);
-  node_manager_->SetNextScanNid(LeToCpu(superblock_info_->GetCheckpoint().next_free_nid));
+  node_manager_->SetNextScanNid(superblock_info_->GetCheckpoint().next_free_nid);
   if (zx_status_t status = node_manager_->AllocNatBitmap(superblock_info_->GetNatBitmapSize());
       status != ZX_OK) {
     return ZX_ERR_NO_MEMORY;
@@ -1455,17 +1445,17 @@ zx_status_t FsckWorker::BuildSitInfo() {
     sit_i->sentries[start].cur_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
     sit_i->sentries[start].ckpt_valid_map.Reset(GetBitSize(kSitVBlockMapSize));
   }
-  sit_segs = LeToCpu(raw_sb.segment_count_sit) >> 1;
+  sit_segs = raw_sb.segment_count_sit / 2;
   bitmap_size = superblock_info_->GetSitBitmapSize();
   sit_i->sit_bitmap.Reset(GetBitSize(bitmap_size));
   CloneBits(sit_i->sit_bitmap, superblock_info_->GetSitBitmap(), 0, GetBitSize(bitmap_size));
 
-  sit_i->sit_base_addr = LeToCpu(raw_sb.sit_blkaddr);
+  sit_i->sit_base_addr = raw_sb.sit_blkaddr;
   sit_i->sit_blocks = sit_segs << superblock_info_->GetLogBlocksPerSeg();
-  sit_i->written_valid_blocks = LeToCpu(safemath::checked_cast<uint32_t>(ckpt.valid_block_count));
+  sit_i->written_valid_blocks = safemath::checked_cast<uint32_t>(ckpt.valid_block_count.get());
   sit_i->bitmap_size = bitmap_size;
   sit_i->dirty_sentries = 0;
-  sit_i->elapsed_time = LeToCpu(ckpt.elapsed_time);
+  sit_i->elapsed_time = ckpt.elapsed_time;
 
   segment_manager_->SetSitInfo(std::move(sit_i));
   return ZX_OK;
@@ -1510,8 +1500,8 @@ zx_status_t FsckWorker::ReadCompactedSummaries() {
     uint32_t segno;
 
     curseg = segment_manager_->CURSEG_I(static_cast<CursegType>(i));
-    segno = LeToCpu(ckpt.cur_data_segno[i]);
-    blk_off = LeToCpu(ckpt.cur_data_blkoff[i]);
+    segno = ckpt.cur_data_segno[i];
+    blk_off = ckpt.cur_data_blkoff[i];
     if (!segment_manager_->IsValidSegmentNumber(segno) ||
         blk_off >= superblock_info_->GetBlocksPerSeg()) {
       return ZX_ERR_INVALID_ARGS;
@@ -1560,8 +1550,8 @@ zx_status_t FsckWorker::ReadNormalSummaries(CursegType type) {
   block_t block_address = 0;
 
   if (IsDataSeg(type)) {
-    segno = LeToCpu(ckpt.cur_data_segno[static_cast<int>(type)]);
-    blk_off = LeToCpu(ckpt.cur_data_blkoff[type - CursegType::kCursegHotData]);
+    segno = ckpt.cur_data_segno[std::to_underlying(type)];
+    blk_off = ckpt.cur_data_blkoff[type - CursegType::kCursegHotData];
     if (!segment_manager_->IsValidSegmentNumber(segno) ||
         blk_off >= superblock_info_->GetBlocksPerSeg()) {
       return ZX_ERR_INVALID_ARGS;
@@ -1573,8 +1563,8 @@ zx_status_t FsckWorker::ReadNormalSummaries(CursegType type) {
       block_address = SummaryBlockAddress(kNrCursegDataType, static_cast<int>(type));
     }
   } else {
-    segno = LeToCpu(ckpt.cur_node_segno[type - CursegType::kCursegHotNode]);
-    blk_off = LeToCpu(ckpt.cur_node_blkoff[type - CursegType::kCursegHotNode]);
+    segno = ckpt.cur_node_segno[type - CursegType::kCursegHotNode];
+    blk_off = ckpt.cur_node_blkoff[type - CursegType::kCursegHotNode];
     if (!segment_manager_->IsValidSegmentNumber(segno) ||
         blk_off >= superblock_info_->GetBlocksPerSeg()) {
       return ZX_ERR_INVALID_ARGS;
@@ -1693,7 +1683,7 @@ void FsckWorker::SegmentInfoFromRawSit(SegmentEntry &segment_entry, const SitEnt
   CloneBits<RawBitmapHeap>(segment_entry.ckpt_valid_map, raw_sit.valid_map, 0,
                            GetBitSize(kSitVBlockMapSize));
   segment_entry.type = GetSitType(raw_sit);
-  segment_entry.mtime = LeToCpu(raw_sit.mtime);
+  segment_entry.mtime = raw_sit.mtime;
 }
 
 SegmentEntry &FsckWorker::GetSegmentEntry(uint32_t segno) {
@@ -1811,7 +1801,7 @@ void FsckWorker::BuildSitEntries() {
     bool found = false;
 
     for (int i = 0; i < SitsInCursum(*sum); ++i) {
-      if (LeToCpu(SegnoInJournal(*sum, i)) == segno) {
+      if (SegnoInJournal(*sum, i) == segno) {
         sit = sum->sit_j.entries[i].se;
         found = true;
         break;
@@ -1836,13 +1826,13 @@ zx_status_t FsckWorker::BuildSegmentManager() {
   }
 
   // init sm info
-  segment_manager_->SetSegment0StartBlock(LeToCpu(raw_super.segment0_blkaddr));
-  segment_manager_->SetMainAreaStartBlock(LeToCpu(raw_super.main_blkaddr));
-  segment_manager_->SetSegmentsCount(LeToCpu(raw_super.segment_count));
-  segment_manager_->SetReservedSegmentsCount(LeToCpu(ckpt.rsvd_segment_count));
-  segment_manager_->SetOPSegmentsCount(LeToCpu(ckpt.overprov_segment_count));
-  segment_manager_->SetMainSegmentsCount(LeToCpu(raw_super.segment_count_main));
-  segment_manager_->SetSSAreaStartBlock(LeToCpu(raw_super.ssa_blkaddr));
+  segment_manager_->SetSegment0StartBlock(raw_super.segment0_blkaddr);
+  segment_manager_->SetMainAreaStartBlock(raw_super.main_blkaddr);
+  segment_manager_->SetSegmentsCount(raw_super.segment_count);
+  segment_manager_->SetReservedSegmentsCount(ckpt.rsvd_segment_count);
+  segment_manager_->SetOPSegmentsCount(ckpt.overprov_segment_count);
+  segment_manager_->SetMainSegmentsCount(raw_super.segment_count_main);
+  segment_manager_->SetSSAreaStartBlock(raw_super.ssa_blkaddr);
 
   if (auto status = BuildSitInfo(); status != ZX_OK) {
     return status;
@@ -1893,7 +1883,7 @@ zx::result<RawNatEntry> FsckWorker::LookupNatInJournal(nid_t nid) {
   SummaryBlock *sum = &curseg->sum_blk;
 
   for (int i = 0; i < NatsInCursum(*sum); ++i) {
-    if (LeToCpu(NidInJournal(*sum, i)) == nid) {
+    if (NidInJournal(*sum, i) == nid) {
       RawNatEntry ret = NatInJournal(*sum, i);
       if (fsck_options_.verbose) {
         FX_LOGS(INFO) << "\tnid [0x" << nid << "] in nat cache";
@@ -1914,7 +1904,7 @@ void FsckWorker::BuildNatAreaBitmap() {
   block_t seg_off;
 
   // Alloc & build nat entry bitmap
-  nr_nat_blks = (LeToCpu(raw_sb.segment_count_nat) / 2) << superblock_info_->GetLogBlocksPerSeg();
+  nr_nat_blks = (raw_sb.segment_count_nat / 2) << superblock_info_->GetLogBlocksPerSeg();
 
   fsck_.nr_nat_entries = nr_nat_blks * kNatEntryPerBlock;
   fsck_.nat_area_bitmap_size = CheckedDivRoundUp(fsck_.nr_nat_entries, kBitsPerByte);

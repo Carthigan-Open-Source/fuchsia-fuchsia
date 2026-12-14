@@ -237,7 +237,7 @@ zx_status_t SegmentManager::GcNodeSegment(const SummaryBlock &sum_blk, uint32_t 
   const Summary *entry = sum_blk.entries;
   PageList pages_to_disk;
   for (block_t off = 0; off < superblock_info_.GetBlocksPerSeg(); ++off, ++entry) {
-    nid_t nid = CpuToLe(entry->nid);
+    nid_t nid = entry->nid;
 
     if (gc_type == GcType::kBgGc && HasNotEnoughFreeSecs()) {
       return ZX_ERR_BAD_STATE;
@@ -279,8 +279,8 @@ zx_status_t SegmentManager::GcNodeSegment(const SummaryBlock &sum_blk, uint32_t 
 
 zx::result<std::pair<nid_t, block_t>> SegmentManager::CheckDnode(const Summary &sum,
                                                                  block_t blkaddr) {
-  nid_t nid = LeToCpu(sum.nid);
-  uint16_t ofs_in_node = LeToCpu(sum.ofs_in_node);
+  nid_t nid = sum.nid;
+  uint16_t ofs_in_node = sum.ofs_in_node;
 
   LockedPage locked_page;
   if (auto err = fs_->GetNodeManager().GetNodePage(nid, &locked_page); err != ZX_OK) {
@@ -334,7 +334,7 @@ zx_status_t SegmentManager::GcDataSegment(const SummaryBlock &sum_blk, unsigned 
     }
     auto [ino, start_bidx] = dnode_result.value();
 
-    uint32_t ofs_in_node = LeToCpu(entry->ofs_in_node);
+    uint32_t ofs_in_node = entry->ofs_in_node;
 
     zx::result vnode = fs_->GetVnode(ino);
     if (vnode.is_error()) {

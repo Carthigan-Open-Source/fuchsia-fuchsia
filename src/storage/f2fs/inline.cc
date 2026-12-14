@@ -68,10 +68,10 @@ zx::result<DentryInfo> Dir::FindInInlineDir(std::string_view name, fbl::RefPtr<P
         bit_pos);
     if (!dentry) {
       FX_LOGS(WARNING) << "ino[" << Ino() << "] dentry[" << bit_pos
-                       << "] has an invalid name length [" << LeToCpu(de.name_len) << "]";
+                       << "] has an invalid name length [" << de.name_len << "]";
       break;
     }
-    nid_t ino = LeToCpu(de.ino);
+    nid_t ino = de.ino;
     if (!*res_page) {
       if (EarlyMatchName(name, namehash, de) && dentry->name == name) {
         ret = {ino, kCachedInlineDirEntryPageIndex, bit_pos};
@@ -105,16 +105,16 @@ zx_status_t Dir::MakeEmptyInlineDir(ino_t parent_ino) {
     return err;
 
   DirEntry *de = &InlineDentryArray(&(*ipage), *this)[0];
-  de->name_len = CpuToLe(static_cast<uint16_t>(1));
+  de->name_len = static_cast<uint16_t>(1);
   de->hash_code = 0;
-  de->ino = CpuToLe(Ino());
+  de->ino = Ino();
   std::memcpy(InlineDentryFilenameArray(&(*ipage), *this)[0], ".", 1);
   SetDirEntryType(*de, *this);
 
   de = &InlineDentryArray(&(*ipage), *this)[1];
   de->hash_code = 0;
-  de->name_len = CpuToLe(static_cast<uint16_t>(2));
-  de->ino = CpuToLe(parent_ino);
+  de->name_len = static_cast<uint16_t>(2);
+  de->ino = parent_ino;
   std::memcpy(InlineDentryFilenameArray(&(*ipage), *this)[1], "..", 2);
   SetDirEntryType(*de, *this);
 
@@ -232,10 +232,10 @@ zx::result<bool> Dir::AddInlineEntry(std::string_view name, VnodeF2fs *vnode) {
 
       DirEntry &de = InlineDentryArray(ipage.get(), *this)[bit_pos];
       de.hash_code = name_hash;
-      de.name_len = static_cast<uint16_t>(CpuToLe(name.length()));
+      de.name_len = static_cast<uint16_t>(name.length());
       std::memcpy(InlineDentryFilenameArray(ipage.get(), *this)[bit_pos], name.data(),
                   name.length());
-      de.ino = CpuToLe(vnode->Ino());
+      de.ino = vnode->Ino();
       SetDirEntryType(de, *vnode);
       for (int i = 0; i < slots; ++i) {
         bits->Set(bit_pos + i);
@@ -272,7 +272,7 @@ void Dir::DeleteInlineEntry(std::string_view name, const DentryInfo &info, fbl::
                  info.bit_pos);
   if (!removed) {
     FX_LOGS(WARNING) << "ino[" << Ino() << "] dentry[" << info.bit_pos
-                     << "] has an invalid name length [" << LeToCpu(dentry.name_len) << "]";
+                     << "] has an invalid name length [" << dentry.name_len << "]";
   }
   auto bits = GetBitmap(lock_page.CopyRefPtr());
   ZX_DEBUG_ASSERT(bits.is_ok());
@@ -354,7 +354,7 @@ zx_status_t Dir::ReadInlineDir(fs::VdirCookie *cookie, void *dirents, size_t len
         bit_pos);
     if (!dentry) {
       FX_LOGS(WARNING) << "ino[" << Ino() << "] dentry[" << bit_pos
-                       << "] has an invalid name length [" << LeToCpu(de->name_len) << "]";
+                       << "] has an invalid name length [" << de->name_len << "]";
       *pos_cookie = bit_pos;
       *out_actual = df.BytesFilled();
       return ZX_ERR_IO_DATA_INTEGRITY;
@@ -364,7 +364,7 @@ zx_status_t Dir::ReadInlineDir(fs::VdirCookie *cookie, void *dirents, size_t len
       d_type = fuchsia_io::DirentType{types[de->file_type]};
 
     if (de->ino && dentry->name != "..") {
-      if (!df.Next(dentry->name, d_type, LeToCpu(de->ino))) {
+      if (!df.Next(dentry->name, d_type, de->ino)) {
         *pos_cookie = bit_pos;
 
         *out_actual = df.BytesFilled();

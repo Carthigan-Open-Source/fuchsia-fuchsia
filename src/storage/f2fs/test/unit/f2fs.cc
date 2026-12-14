@@ -32,85 +32,85 @@ TEST(SuperblockTest, ValidateRawSuper) {
   // Check exception cases
   BlockBuffer<Superblock> corrupted;
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->log_sectors_per_block = CpuToLe(kDefaultSectorsPerBlock);
-  corrupted->log_sectorsize = CpuToLe(kMaxLogSectorSize);
+  corrupted->log_sectors_per_block = kDefaultSectorsPerBlock;
+  corrupted->log_sectorsize = kMaxLogSectorSize;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->log_sectorsize = CpuToLe(kMaxLogSectorSize + 1);
+  corrupted->log_sectorsize = kMaxLogSectorSize + 1;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->log_blocksize = CpuToLe(kMaxLogSectorSize + 1);
+  corrupted->log_blocksize = kMaxLogSectorSize + 1;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->magic = CpuToLe(0xF2F5FFFF);
-  corrupted->log_blocksize = CpuToLe(kMaxLogSectorSize + 1);
+  corrupted->magic = 0xF2F5FFFF;
+  corrupted->log_blocksize = kMaxLogSectorSize + 1;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segs_per_sec = CpuToLe(0u);
+  corrupted->segs_per_sec = 0u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->secs_per_zone = CpuToLe(0u);
+  corrupted->secs_per_zone = 0u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segs_per_sec = CpuToLe(2u);
-  corrupted->segment_count_main = CpuToLe(5u);
+  corrupted->segs_per_sec = 2u;
+  corrupted->segment_count_main = 5u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segs_per_sec = CpuToLe(1u);
-  corrupted->segment_count_main = CpuToLe(5u);
-  corrupted->section_count = CpuToLe(4u);
+  corrupted->segs_per_sec = 1u;
+  corrupted->segment_count_main = 5u;
+  corrupted->section_count = 4u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->log_blocks_per_seg = CpuToLe(kDefaultLogBlocksPerSegment + 1);
+  corrupted->log_blocks_per_seg = kDefaultLogBlocksPerSegment + 1;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->log_blocks_per_seg = CpuToLe(kDefaultLogBlocksPerSegment - 1);
+  corrupted->log_blocks_per_seg = kDefaultLogBlocksPerSegment - 1;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check bitmap size exceeding checkpoint capacity when cp_payload == 0
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
   corrupted->cp_payload = 0;
-  corrupted->segment_count_sit = CpuToLe(2000u);
+  corrupted->segment_count_sit = 2000u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check bitmap size exceeding cp_payload capacity when cp_payload > 0
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->cp_payload = CpuToLe(1u);
-  corrupted->segment_count_sit = CpuToLe(200u);
+  corrupted->cp_payload = 1u;
+  corrupted->segment_count_sit = 200u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check bitmap size exceeding kMaxSitBitmapSize when cp_payload > 0
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->cp_payload = CpuToLe(kMaxCpPayload);
-  corrupted->segment_count_sit = CpuToLe(2000u);
+  corrupted->cp_payload = kMaxCpPayload;
+  corrupted->segment_count_sit = 2000u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check cp_payload exceeding kMaxCpPayload
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->cp_payload = CpuToLe(kMaxCpPayload + 1);
-  corrupted->segment_count_sit = CpuToLe(2u);
+  corrupted->cp_payload = kMaxCpPayload + 1;
+  corrupted->segment_count_sit = 2u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
@@ -118,61 +118,61 @@ TEST(SuperblockTest, ValidateRawSuper) {
   // (0x01000000 / 2 << 9 wraps to 0 in 32-bit math).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
   corrupted->cp_payload = 0;
-  corrupted->segment_count_sit = CpuToLe(0x01000000u);
+  corrupted->segment_count_sit = 0x01000000u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check invalid segment_count_ckpt (must be >= 2 for dual checkpoint packs).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_ckpt = CpuToLe(1u);
+  corrupted->segment_count_ckpt = 1u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check zero segment_count_sit (must be non-zero and at least 2).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_sit = CpuToLe(0u);
+  corrupted->segment_count_sit = 0u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check zero segment_count_nat (must be non-zero and at least 2).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_nat = CpuToLe(0u);
+  corrupted->segment_count_nat = 0u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check zero segment_count_ssa (must be non-zero).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_ssa = CpuToLe(0u);
+  corrupted->segment_count_ssa = 0u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check odd segment_count_sit (must have even parity for dual SIT packs).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_sit = CpuToLe(1u);
+  corrupted->segment_count_sit = 1u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check odd segment_count_nat (must have even parity for dual NAT packs).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_nat = CpuToLe(1u);
+  corrupted->segment_count_nat = 1u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check odd segment_count_sit > 1.
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_sit = CpuToLe(3u);
+  corrupted->segment_count_sit = 3u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check odd segment_count_nat > 1.
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_nat = CpuToLe(3u);
+  corrupted->segment_count_nat = 3u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Check zero segment_count_main (must be non-zero).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_main = CpuToLe(0u);
+  corrupted->segment_count_main = 0u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
@@ -185,43 +185,41 @@ TEST(SuperblockTest, ValidateRawSuper) {
   // Total segments required exceeds segment_count.
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
   corrupted->segment_count =
-      CpuToLe(LeToCpu(corrupted->segment_count_ckpt) + LeToCpu(corrupted->segment_count_sit) +
-              LeToCpu(corrupted->segment_count_nat) + LeToCpu(corrupted->segment_count_ssa) +
-              LeToCpu(corrupted->segment_count_main) - 1);
+      (corrupted->segment_count_ckpt + corrupted->segment_count_sit + corrupted->segment_count_nat +
+       corrupted->segment_count_ssa + corrupted->segment_count_main - 1);
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Exact equality between required segments and segment_count is valid.
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
   corrupted->segment_count =
-      CpuToLe(LeToCpu(corrupted->segment_count_ckpt) + LeToCpu(corrupted->segment_count_sit) +
-              LeToCpu(corrupted->segment_count_nat) + LeToCpu(corrupted->segment_count_ssa) +
-              LeToCpu(corrupted->segment_count_main));
+      (corrupted->segment_count_ckpt + corrupted->segment_count_sit + corrupted->segment_count_nat +
+       corrupted->segment_count_ssa + corrupted->segment_count_main);
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_OK);
 
   // It is valid for segment_count to be greater than the sum of meta and main segments
   // (e.g. when mkfs discards remainder segments not forming a full section).
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count = CpuToLe(LeToCpu(corrupted->segment_count) + 1);
+  corrupted->segment_count = corrupted->segment_count + 1;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_OK);
 
   // Zero segment_count is invalid.
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count = CpuToLe(0u);
+  corrupted->segment_count = 0u;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Integer overflow in metadata segments addition.
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_ssa = CpuToLe(std::numeric_limits<uint32_t>::max());
+  corrupted->segment_count_ssa = std::numeric_limits<uint32_t>::max();
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
 
   // Integer overflow in total segments addition.
   std::memcpy(&corrupted, (*superblock).get(), sizeof(Superblock));
-  corrupted->segment_count_main = CpuToLe(std::numeric_limits<uint32_t>::max() - 10);
+  corrupted->segment_count_main = std::numeric_limits<uint32_t>::max() - 10;
   corrupted->section_count = corrupted->segment_count_main;
   WriteSuperblock(*corrupted, *bc);
   ASSERT_EQ(LoadSuperblock(*bc).status_value(), ZX_ERR_INVALID_ARGS);
@@ -238,7 +236,7 @@ TEST(SuperblockTest, GetValidCheckpoint) {
 
   auto superblock = LoadSuperblock(fs->GetBc());
   ASSERT_TRUE(superblock.is_ok());
-  superblock->cp_blkaddr = LeToCpu(superblock->cp_blkaddr) + 2;
+  superblock->cp_blkaddr = superblock->cp_blkaddr + 2;
   // Check GetValidCheckpoint exception case
   ASSERT_EQ(fs->LoadSuper(std::move(*superblock)), ZX_ERR_INVALID_ARGS);
 

@@ -113,7 +113,7 @@ zx_status_t MkfsWorker::WriteToDisk(void *buf, block_t bno) { return bc_->Writeb
 
 zx::result<uint32_t> MkfsWorker::SetSpace() {
   const uint32_t segs_per_sec = params_.segs_per_sec;
-  uint32_t main_sections = LeToCpu(super_block_.segment_count_main) / segs_per_sec;
+  uint32_t main_sections = super_block_.segment_count_main / segs_per_sec;
   uint32_t reserved_sections = params_.reserved_segments / segs_per_sec;
 
   // Linux f2fs sets a large space for reserved sections by (100 / calc_op + 1) + kNrCursegType.
@@ -148,9 +148,9 @@ zx::result<uint32_t> MkfsWorker::SetSpace() {
 }
 
 zx_status_t MkfsWorker::PrepareSuperblock() {
-  super_block_.magic = CpuToLe(uint32_t{kF2fsSuperMagic});
-  super_block_.major_ver = CpuToLe(kMajorVersion);
-  super_block_.minor_ver = CpuToLe(kMinorVersion);
+  super_block_.magic = uint32_t{kF2fsSuperMagic};
+  super_block_.major_ver = kMajorVersion;
+  super_block_.minor_ver = kMinorVersion;
 
   uint32_t log_sectorsize = static_cast<uint32_t>(log2(static_cast<double>(params_.sector_size)));
   uint32_t log_sectors_per_block =
@@ -159,14 +159,14 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
   uint32_t log_blks_per_seg =
       static_cast<uint32_t>(log2(static_cast<double>(params_.blks_per_seg)));
 
-  super_block_.log_sectorsize = CpuToLe(log_sectorsize);
+  super_block_.log_sectorsize = log_sectorsize;
 
   if (log_sectorsize < kMinLogSectorSize || log_sectorsize > kMaxLogSectorSize) {
     FX_LOGS(ERROR) << params_.sector_size << " of sector size is not supported";
     return ZX_ERR_INVALID_ARGS;
   }
 
-  super_block_.log_sectors_per_block = CpuToLe(log_sectors_per_block);
+  super_block_.log_sectors_per_block = log_sectors_per_block;
 
   if (log_sectors_per_block < 0 ||
       log_sectors_per_block > (kMaxLogSectorSize - kMinLogSectorSize)) {
@@ -174,8 +174,8 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
     return ZX_ERR_INVALID_ARGS;
   }
 
-  super_block_.log_blocksize = CpuToLe(log_blocksize);
-  super_block_.log_blocks_per_seg = CpuToLe(log_blks_per_seg);
+  super_block_.log_blocksize = log_blocksize;
+  super_block_.log_blocks_per_seg = log_blks_per_seg;
 
   if (log_blks_per_seg !=
       static_cast<uint32_t>(log2(static_cast<double>(kDefaultBlocksPerSegment)))) {
@@ -183,8 +183,8 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
     return ZX_ERR_INVALID_ARGS;
   }
 
-  super_block_.segs_per_sec = CpuToLe(params_.segs_per_sec);
-  super_block_.secs_per_zone = CpuToLe(params_.secs_per_zone);
+  super_block_.segs_per_sec = params_.segs_per_sec;
+  super_block_.secs_per_zone = params_.secs_per_zone;
   uint64_t blk_size_bytes = 1 << log_blocksize;
   uint32_t segment_size_bytes = static_cast<uint32_t>(blk_size_bytes * params_.blks_per_seg);
   uint32_t zone_size_bytes = static_cast<uint32_t>(blk_size_bytes * params_.secs_per_zone *
@@ -192,8 +192,7 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
 
   super_block_.checksum_offset = 0;
 
-  super_block_.block_count =
-      CpuToLe((params_.total_sectors * params_.sector_size) / blk_size_bytes);
+  super_block_.block_count = ((params_.total_sectors * params_.sector_size) / blk_size_bytes);
 
   uint64_t zone_align_start_offset =
       CheckedDivRoundUp(params_.start_sector * params_.sector_size + 2 * kBlockSize,
@@ -208,40 +207,35 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
                      << " (sectors per page: " << params_.sectors_per_blk << ")";
   }
 
-  super_block_.segment_count = static_cast<uint32_t>(CpuToLe(
+  super_block_.segment_count = safemath::checked_cast<uint32_t>(
       (safemath::CheckSub(params_.total_sectors * params_.sector_size, zone_align_start_offset) /
        segment_size_bytes)
-          .ValueOrDie()));
+          .ValueOrDie());
 
-  super_block_.segment0_blkaddr =
-      static_cast<uint32_t>(CpuToLe(zone_align_start_offset / blk_size_bytes));
+  super_block_.segment0_blkaddr = static_cast<uint32_t>(zone_align_start_offset / blk_size_bytes);
   super_block_.cp_blkaddr = super_block_.segment0_blkaddr;
 
-  super_block_.segment_count_ckpt = CpuToLe(kNumberOfCheckpointPack);
+  super_block_.segment_count_ckpt = kNumberOfCheckpointPack;
 
-  super_block_.sit_blkaddr =
-      CpuToLe(LeToCpu(super_block_.segment0_blkaddr) +
-              (LeToCpu(super_block_.segment_count_ckpt) * (1 << log_blks_per_seg)));
+  super_block_.sit_blkaddr = (super_block_.segment0_blkaddr +
+                              (super_block_.segment_count_ckpt * (1U << log_blks_per_seg)));
 
   uint32_t blocks_for_sit =
-      (safemath::CheckSub(LeToCpu(super_block_.segment_count) + kSitEntryPerBlock, 1) /
-       kSitEntryPerBlock)
+      (safemath::CheckSub(super_block_.segment_count + kSitEntryPerBlock, 1) / kSitEntryPerBlock)
           .ValueOrDie();
 
   uint32_t sit_segments =
       (safemath::CheckSub(blocks_for_sit + params_.blks_per_seg, 1) / params_.blks_per_seg)
           .ValueOrDie();
 
-  super_block_.segment_count_sit = CpuToLe(sit_segments * 2);
+  super_block_.segment_count_sit = sit_segments * 2;
 
   super_block_.nat_blkaddr =
-      CpuToLe(LeToCpu(super_block_.sit_blkaddr) +
-              (LeToCpu(super_block_.segment_count_sit) * params_.blks_per_seg));
+      (super_block_.sit_blkaddr + (super_block_.segment_count_sit * params_.blks_per_seg));
 
   uint32_t total_valid_blks_available =
-      (safemath::CheckSub(
-           LeToCpu(super_block_.segment_count),
-           LeToCpu(super_block_.segment_count_ckpt) + LeToCpu(super_block_.segment_count_sit)) *
+      (safemath::CheckSub(super_block_.segment_count.get(),
+                          super_block_.segment_count_ckpt + super_block_.segment_count_sit) *
        params_.blks_per_seg)
           .ValueOrDie();
 
@@ -249,15 +243,14 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
       (safemath::CheckSub(total_valid_blks_available + kNatEntryPerBlock, 1) / kNatEntryPerBlock)
           .ValueOrDie();
 
-  super_block_.segment_count_nat = CpuToLe(safemath::checked_cast<uint32_t>(
+  super_block_.segment_count_nat = safemath::checked_cast<uint32_t>(
       (safemath::CheckSub(blocks_for_nat + params_.blks_per_seg, 1) / params_.blks_per_seg)
-          .ValueOrDie()));
+          .ValueOrDie());
 
   // The number of node segments should not be exceeded a "Threshold".
   // This number resizes NAT bitmap area in a CP page.
   // So the threshold is determined not to overflow one CP page
-  uint32_t sit_bitmap_size =
-      ((LeToCpu(super_block_.segment_count_sit) / 2) << log_blks_per_seg) / 8;
+  uint32_t sit_bitmap_size = ((super_block_.segment_count_sit / 2) << log_blks_per_seg) / 8;
   uint32_t max_sit_bitmap_size = std::min(sit_bitmap_size, kMaxSitBitmapSize);
 
   uint32_t max_nat_bitmap_size;
@@ -272,55 +265,48 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
 
   uint32_t max_nat_segments = (max_nat_bitmap_size * 8) >> log_blks_per_seg;
 
-  if (LeToCpu(super_block_.segment_count_nat) > max_nat_segments)
-    super_block_.segment_count_nat = CpuToLe(max_nat_segments);
+  if (super_block_.segment_count_nat > max_nat_segments)
+    super_block_.segment_count_nat = max_nat_segments;
 
-  super_block_.segment_count_nat = CpuToLe(LeToCpu(super_block_.segment_count_nat) * 2);
+  super_block_.segment_count_nat = super_block_.segment_count_nat * 2;
 
   super_block_.ssa_blkaddr =
-      CpuToLe(LeToCpu(super_block_.nat_blkaddr) +
-              LeToCpu(super_block_.segment_count_nat) * params_.blks_per_seg);
+      (super_block_.nat_blkaddr + (super_block_.segment_count_nat * params_.blks_per_seg));
 
-  total_valid_blks_available =
-      (LeToCpu(super_block_.segment_count) -
-       (LeToCpu(super_block_.segment_count_ckpt) + LeToCpu(super_block_.segment_count_sit) +
-        LeToCpu(super_block_.segment_count_nat))) *
-      params_.blks_per_seg;
+  total_valid_blks_available = (super_block_.segment_count -
+                                (super_block_.segment_count_ckpt + super_block_.segment_count_sit +
+                                 super_block_.segment_count_nat)) *
+                               params_.blks_per_seg;
 
   uint32_t blocks_for_ssa = total_valid_blks_available / params_.blks_per_seg + 1;
 
-  super_block_.segment_count_ssa = CpuToLe(safemath::checked_cast<uint32_t>(
+  super_block_.segment_count_ssa = safemath::checked_cast<uint32_t>(
       ((blocks_for_ssa + safemath::CheckSub(params_.blks_per_seg, 1)) / params_.blks_per_seg)
-          .ValueOrDie()));
+          .ValueOrDie());
 
-  uint64_t total_meta_segments =
-      LeToCpu(super_block_.segment_count_ckpt) + LeToCpu(super_block_.segment_count_sit) +
-      LeToCpu(super_block_.segment_count_nat) + LeToCpu(super_block_.segment_count_ssa);
+  uint64_t total_meta_segments = super_block_.segment_count_ckpt + super_block_.segment_count_sit +
+                                 super_block_.segment_count_nat + super_block_.segment_count_ssa;
 
   if (uint64_t diff =
           total_meta_segments % static_cast<uint64_t>(params_.segs_per_sec * params_.secs_per_zone);
       diff != 0) {
-    super_block_.segment_count_ssa = static_cast<uint32_t>(CpuToLe(
-        LeToCpu(super_block_.segment_count_ssa) +
-        (params_.segs_per_sec * params_.secs_per_zone - safemath::checked_cast<uint32_t>(diff))));
+    super_block_.segment_count_ssa = static_cast<uint32_t>(
+        super_block_.segment_count_ssa +
+        ((params_.segs_per_sec * params_.secs_per_zone) - safemath::checked_cast<uint32_t>(diff)));
   }
 
   super_block_.main_blkaddr =
-      CpuToLe(LeToCpu(super_block_.ssa_blkaddr) +
-              (LeToCpu(super_block_.segment_count_ssa) * params_.blks_per_seg));
+      (super_block_.ssa_blkaddr + (super_block_.segment_count_ssa * params_.blks_per_seg));
 
-  super_block_.segment_count_main = CpuToLe(safemath::checked_cast<uint32_t>(
-      safemath::CheckSub(
-          LeToCpu(super_block_.segment_count),
-          (LeToCpu(super_block_.segment_count_ckpt)) + LeToCpu(super_block_.segment_count_sit) +
-              LeToCpu(super_block_.segment_count_nat) + LeToCpu(super_block_.segment_count_ssa))
-          .ValueOrDie()));
+  super_block_.segment_count_main = safemath::checked_cast<uint32_t>(
+      safemath::CheckSub(super_block_.segment_count.get(),
+                         super_block_.segment_count_ckpt + super_block_.segment_count_sit +
+                             super_block_.segment_count_nat + super_block_.segment_count_ssa)
+          .ValueOrDie());
 
-  super_block_.section_count =
-      CpuToLe(LeToCpu(super_block_.segment_count_main) / params_.segs_per_sec);
+  super_block_.section_count = (super_block_.segment_count_main / params_.segs_per_sec);
 
-  super_block_.segment_count_main =
-      CpuToLe(LeToCpu(super_block_.section_count) * params_.segs_per_sec);
+  super_block_.segment_count_main = (super_block_.section_count * params_.segs_per_sec);
 
   zx::result total_zones = SetSpace();
   if (total_zones.is_error()) {
@@ -340,9 +326,9 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
   volume_name.copy(reinterpret_cast<char16_t *>(super_block_.volume_name), vol_label.size());
   super_block_.volume_name[vol_label.size()] = '\0';
 
-  super_block_.node_ino = CpuToLe(1U);
-  super_block_.meta_ino = CpuToLe(2U);
-  super_block_.root_ino = CpuToLe(3U);
+  super_block_.node_ino = 1U;
+  super_block_.meta_ino = 2U;
+  super_block_.root_ino = 3U;
 
   params_.cur_seg[static_cast<int>(CursegType::kCursegHotNode)] = 0;
   params_.cur_seg[static_cast<int>(CursegType::kCursegWarmNode)] =
@@ -368,10 +354,10 @@ zx_status_t MkfsWorker::PrepareSuperblock() {
 
 zx_status_t MkfsWorker::InitSitArea() {
   BlockBuffer sit_block;
-  uint32_t segment_count_sit_blocks = (1 << LeToCpu(super_block_.log_blocks_per_seg)) *
-                                      (LeToCpu(super_block_.segment_count_sit) / 2);
+  uint32_t segment_count_sit_blocks =
+      (1U << super_block_.log_blocks_per_seg) * (super_block_.segment_count_sit / 2);
 
-  block_t sit_segment_block_num = LeToCpu(super_block_.sit_blkaddr);
+  block_t sit_segment_block_num = super_block_.sit_blkaddr;
 
   for (block_t index = 0; index < segment_count_sit_blocks; ++index) {
     if (zx_status_t ret = WriteToDisk(sit_block.get(), sit_segment_block_num + index);
@@ -386,12 +372,12 @@ zx_status_t MkfsWorker::InitSitArea() {
 
 zx_status_t MkfsWorker::InitNatArea() {
   BlockBuffer nat_block;
-  const uint32_t blocks_per_segment = 1 << LeToCpu(super_block_.log_blocks_per_seg);
-  const uint32_t segment_count = LeToCpu(super_block_.segment_count_nat) / 2;
+  const uint32_t blocks_per_segment = 1U << super_block_.log_blocks_per_seg;
+  const uint32_t segment_count = super_block_.segment_count_nat / 2;
 
   // The NAT area keeps the NAT blocks of a segment in one of two consecutive segments. It zeroes
   // the first one, which a new filesystem uses.
-  block_t nat_segment_block_num = LeToCpu(super_block_.nat_blkaddr);
+  block_t nat_segment_block_num = super_block_.nat_blkaddr;
   for (uint32_t segment = 0; segment < segment_count; ++segment) {
     for (block_t index = 0; index < blocks_per_segment; ++index) {
       if (zx_status_t ret = WriteToDisk(nat_block.get(), nat_segment_block_num + index);
@@ -410,65 +396,55 @@ zx_status_t MkfsWorker::WriteCheckPointPack() {
   BlockBuffer<Checkpoint> checkpoint;
   // 1. cp page 1 of checkpoint pack 1
   checkpoint->checkpoint_ver = 1;
-  checkpoint->cur_node_segno[0] =
-      CpuToLe(params_.cur_seg[static_cast<int>(CursegType::kCursegHotNode)]);
-  checkpoint->cur_node_segno[1] =
-      CpuToLe(params_.cur_seg[static_cast<int>(CursegType::kCursegWarmNode)]);
-  checkpoint->cur_node_segno[2] =
-      CpuToLe(params_.cur_seg[static_cast<int>(CursegType::kCursegColdNode)]);
-  checkpoint->cur_data_segno[0] =
-      CpuToLe(params_.cur_seg[static_cast<int>(CursegType::kCursegHotData)]);
-  checkpoint->cur_data_segno[1] =
-      CpuToLe(params_.cur_seg[static_cast<int>(CursegType::kCursegWarmData)]);
-  checkpoint->cur_data_segno[2] =
-      CpuToLe(params_.cur_seg[static_cast<int>(CursegType::kCursegColdData)]);
+  checkpoint->cur_node_segno[0] = params_.cur_seg[std::to_underlying(CursegType::kCursegHotNode)];
+  checkpoint->cur_node_segno[1] = params_.cur_seg[std::to_underlying(CursegType::kCursegWarmNode)];
+  checkpoint->cur_node_segno[2] = params_.cur_seg[std::to_underlying(CursegType::kCursegColdNode)];
+  checkpoint->cur_data_segno[0] = params_.cur_seg[std::to_underlying(CursegType::kCursegHotData)];
+  checkpoint->cur_data_segno[1] = params_.cur_seg[std::to_underlying(CursegType::kCursegWarmData)];
+  checkpoint->cur_data_segno[2] = params_.cur_seg[std::to_underlying(CursegType::kCursegColdData)];
   for (int i = 3; i < kMaxActiveNodeLogs; ++i) {
     checkpoint->cur_node_segno[i] = 0xffffffff;
     checkpoint->cur_data_segno[i] = 0xffffffff;
   }
 
-  checkpoint->cur_node_blkoff[0] = CpuToLe(uint16_t{1});
-  checkpoint->cur_data_blkoff[0] = CpuToLe(uint16_t{1});
-  checkpoint->valid_block_count = CpuToLe(2UL);
-  checkpoint->rsvd_segment_count = CpuToLe(params_.reserved_segments);
-  checkpoint->overprov_segment_count = CpuToLe(params_.op_segments);
-  checkpoint->overprov_segment_count = CpuToLe(LeToCpu(checkpoint->overprov_segment_count) +
-                                               LeToCpu(checkpoint->rsvd_segment_count));
+  checkpoint->cur_node_blkoff[0] = uint16_t{1};
+  checkpoint->cur_data_blkoff[0] = uint16_t{1};
+  checkpoint->valid_block_count = 2UL;
+  checkpoint->rsvd_segment_count = params_.reserved_segments;
+  checkpoint->overprov_segment_count = params_.op_segments;
+  checkpoint->overprov_segment_count =
+      checkpoint->overprov_segment_count + checkpoint->rsvd_segment_count;
 
   // main segments - reserved segments - (node + data segments)
-  checkpoint->free_segment_count = CpuToLe(safemath::checked_cast<uint32_t>(
-      safemath::CheckSub(LeToCpu(super_block_.segment_count_main), kNrCursegType).ValueOrDie()));
+  checkpoint->free_segment_count = safemath::checked_cast<uint32_t>(
+      safemath::CheckSub(super_block_.segment_count_main.get(), kNrCursegType).ValueOrDie());
 
-  checkpoint->user_block_count = CpuToLe(safemath::checked_cast<uint64_t>(
-      (safemath::CheckSub(LeToCpu(checkpoint->free_segment_count) + kNrCursegType,
-                          LeToCpu(checkpoint->overprov_segment_count)) *
+  checkpoint->user_block_count = safemath::checked_cast<uint64_t>(
+      (safemath::CheckSub(checkpoint->free_segment_count + kNrCursegType,
+                          checkpoint->overprov_segment_count.get()) *
        params_.blks_per_seg)
-          .ValueOrDie()));
+          .ValueOrDie());
 
-  checkpoint->cp_pack_total_block_count = CpuToLe(8U + LeToCpu(super_block_.cp_payload));
-  checkpoint->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpUmountFlag));
-  checkpoint->ckpt_flags |= CpuToLe(static_cast<uint32_t>(CpFlag::kCpCrcRecoveryFlag));
-  checkpoint->cp_pack_start_sum = CpuToLe(1U + LeToCpu(super_block_.cp_payload));
-  checkpoint->valid_node_count = CpuToLe(1U);
-  checkpoint->valid_inode_count = CpuToLe(1U);
-  checkpoint->next_free_nid = CpuToLe(LeToCpu(super_block_.root_ino) + 1);
+  checkpoint->cp_pack_total_block_count = 8U + super_block_.cp_payload;
+  checkpoint->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpUmountFlag));
+  checkpoint->ckpt_flags |= static_cast<uint32_t>(std::to_underlying(CpFlag::kCpCrcRecoveryFlag));
+  checkpoint->cp_pack_start_sum = 1U + super_block_.cp_payload;
+  checkpoint->valid_node_count = 1U;
+  checkpoint->valid_inode_count = 1U;
+  checkpoint->next_free_nid = super_block_.root_ino + 1;
 
-  checkpoint->sit_ver_bitmap_bytesize = CpuToLe(
-      ((LeToCpu(super_block_.segment_count_sit) / 2) << LeToCpu(super_block_.log_blocks_per_seg)) /
-      8);
+  checkpoint->sit_ver_bitmap_bytesize =
+      ((super_block_.segment_count_sit / 2) << super_block_.log_blocks_per_seg) / 8;
 
-  checkpoint->nat_ver_bitmap_bytesize = CpuToLe(
-      ((LeToCpu(super_block_.segment_count_nat) / 2) << LeToCpu(super_block_.log_blocks_per_seg)) /
-      8);
+  checkpoint->nat_ver_bitmap_bytesize =
+      ((super_block_.segment_count_nat / 2) << super_block_.log_blocks_per_seg) / 8;
 
-  checkpoint->checksum_offset = CpuToLe(kChecksumOffset);
+  checkpoint->checksum_offset = kChecksumOffset;
 
-  uint32_t crc =
-      F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), LeToCpu(checkpoint->checksum_offset));
-  *(reinterpret_cast<uint32_t *>(checkpoint.get<uint8_t>() +
-                                 LeToCpu(checkpoint->checksum_offset))) = crc;
+  uint32_t crc = F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), checkpoint->checksum_offset);
+  *(reinterpret_cast<Le32 *>(checkpoint.get<uint8_t>() + checkpoint->checksum_offset)) = crc;
 
-  block_t cp_segment_block_num = LeToCpu(super_block_.segment0_blkaddr);
+  block_t cp_segment_block_num = super_block_.segment0_blkaddr;
 
   if (zx_status_t ret = WriteToDisk(checkpoint.get(), cp_segment_block_num); ret != ZX_OK) {
     FX_LOGS(ERROR) << "failed to write out ckeckpoint pack to disk " << zx_status_get_string(ret);
@@ -512,29 +488,23 @@ zx_status_t MkfsWorker::WriteCheckPointPack() {
   SetSumType((&summary->footer), kSumTypeData);
 
   // inode sit for root
-  summary->n_sits = CpuToLe(uint16_t{6});
+  summary->n_sits = uint16_t{6};
   summary->sit_j.entries[0].segno = checkpoint->cur_node_segno[0];
-  summary->sit_j.entries[0].se.vblocks =
-      CpuToLe(uint16_t{(static_cast<int>(CursegType::kCursegHotNode) << 10) | 1});
+  summary->sit_j.entries[0].se.vblocks = ToSitVblocks(CursegType::kCursegHotNode, 1);
   summary->sit_j.entries[0].se.valid_map[0] |= GetMask(1, ToMsbFirst(0));
   summary->sit_j.entries[1].segno = checkpoint->cur_node_segno[1];
-  summary->sit_j.entries[1].se.vblocks =
-      CpuToLe(uint16_t{(static_cast<int>(CursegType::kCursegWarmNode) << 10)});
+  summary->sit_j.entries[1].se.vblocks = ToSitVblocks(CursegType::kCursegWarmNode, 0);
   summary->sit_j.entries[2].segno = checkpoint->cur_node_segno[2];
-  summary->sit_j.entries[2].se.vblocks =
-      CpuToLe(uint16_t{(static_cast<int>(CursegType::kCursegColdNode) << 10)});
+  summary->sit_j.entries[2].se.vblocks = ToSitVblocks(CursegType::kCursegColdNode, 0);
 
   // data sit for root
   summary->sit_j.entries[3].segno = checkpoint->cur_data_segno[0];
-  summary->sit_j.entries[3].se.vblocks =
-      CpuToLe(uint16_t{(static_cast<uint16_t>(CursegType::kCursegHotData) << 10) | 1});
+  summary->sit_j.entries[3].se.vblocks = ToSitVblocks(CursegType::kCursegHotData, 1);
   summary->sit_j.entries[3].se.valid_map[0] |= GetMask(1, ToMsbFirst(0));
   summary->sit_j.entries[4].segno = checkpoint->cur_data_segno[1];
-  summary->sit_j.entries[4].se.vblocks =
-      CpuToLe(uint16_t{(static_cast<int>(CursegType::kCursegWarmData) << 10)});
+  summary->sit_j.entries[4].se.vblocks = ToSitVblocks(CursegType::kCursegWarmData, 0);
   summary->sit_j.entries[5].segno = checkpoint->cur_data_segno[2];
-  summary->sit_j.entries[5].se.vblocks =
-      CpuToLe(uint16_t{(static_cast<int>(CursegType::kCursegColdData) << 10)});
+  summary->sit_j.entries[5].se.vblocks = ToSitVblocks(CursegType::kCursegColdData, 0);
 
   ++cp_segment_block_num;
   if (zx_status_t ret = WriteToDisk(summary.get(), cp_segment_block_num); ret != ZX_OK) {
@@ -587,11 +557,10 @@ zx_status_t MkfsWorker::WriteCheckPointPack() {
   // Initiatialize other checkpoint pack with version zero
   checkpoint->checkpoint_ver = 0;
 
-  crc = F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), LeToCpu(checkpoint->checksum_offset));
-  *(reinterpret_cast<uint32_t *>(checkpoint.get<uint8_t>() +
-                                 LeToCpu(checkpoint->checksum_offset))) = crc;
+  crc = F2fsCalCrc32(kF2fsSuperMagic, checkpoint.get(), checkpoint->checksum_offset);
+  *(reinterpret_cast<Le32 *>(checkpoint.get<uint8_t>() + checkpoint->checksum_offset)) = crc;
 
-  cp_segment_block_num = (LeToCpu(super_block_.segment0_blkaddr) + params_.blks_per_seg);
+  cp_segment_block_num = super_block_.segment0_blkaddr + params_.blks_per_seg;
   if (zx_status_t ret = WriteToDisk(checkpoint.get(), cp_segment_block_num); ret != ZX_OK) {
     FX_LOGS(ERROR) << "failed to write the checkpoint to disk " << zx_status_get_string(ret);
     return ret;
@@ -607,8 +576,7 @@ zx_status_t MkfsWorker::WriteCheckPointPack() {
     }
   }
 
-  cp_segment_block_num +=
-      checkpoint->cp_pack_total_block_count - 1 - LeToCpu(super_block_.cp_payload);
+  cp_segment_block_num += checkpoint->cp_pack_total_block_count - 1 - super_block_.cp_payload;
   if (zx_status_t ret = WriteToDisk(checkpoint.get(), cp_segment_block_num); ret != ZX_OK) {
     FX_LOGS(ERROR) << "failed to write the checkpoint to disk " << zx_status_get_string(ret);
     return ret;
@@ -637,19 +605,19 @@ zx_status_t MkfsWorker::WriteRootInode() {
 
   raw_node->footer.nid = super_block_.root_ino;
   raw_node->footer.ino = super_block_.root_ino;
-  raw_node->footer.cp_ver = CpuToLe(1UL);
-  raw_node->footer.next_blkaddr = CpuToLe(
-      LeToCpu(super_block_.main_blkaddr) +
-      params_.cur_seg[static_cast<int>(CursegType::kCursegHotNode)] * params_.blks_per_seg + 1);
+  raw_node->footer.cp_ver = 1UL;
+  raw_node->footer.next_blkaddr =
+      super_block_.main_blkaddr +
+      (params_.cur_seg[std::to_underlying(CursegType::kCursegHotNode)] * params_.blks_per_seg) + 1;
 
-  raw_node->i.i_mode = CpuToLe(uint16_t{0x41ed});
-  raw_node->i.i_links = CpuToLe(2U);
-  raw_node->i.i_uid = CpuToLe(getuid());
-  raw_node->i.i_gid = CpuToLe(getgid());
+  raw_node->i.i_mode = uint16_t{0x41ed};
+  raw_node->i.i_links = 2U;
+  raw_node->i.i_uid = getuid();
+  raw_node->i.i_gid = getgid();
 
-  uint64_t blk_size_bytes = 1 << LeToCpu(super_block_.log_blocksize);
-  raw_node->i.i_size = CpuToLe(1 * blk_size_bytes);  // dentry
-  raw_node->i.i_blocks = CpuToLe(2UL);
+  uint64_t blk_size_bytes = uint64_t{1} << super_block_.log_blocksize;
+  raw_node->i.i_size = 1 * blk_size_bytes;  // dentry
+  raw_node->i.i_blocks = 2UL;
 
   timespec cur_time;
   clock_gettime(CLOCK_REALTIME, &cur_time);
@@ -662,18 +630,18 @@ zx_status_t MkfsWorker::WriteRootInode() {
   raw_node->i.i_generation = 0;
   raw_node->i.i_xattr_nid = 0;
   raw_node->i.i_flags = 0;
-  raw_node->i.i_current_depth = CpuToLe(1U);
+  raw_node->i.i_current_depth = 1U;
 
   uint64_t data_blk_nor =
-      LeToCpu(super_block_.main_blkaddr) +
+      super_block_.main_blkaddr +
       params_.cur_seg[static_cast<int>(CursegType::kCursegHotData)] * params_.blks_per_seg;
-  raw_node->i.i_addr[0] = static_cast<uint32_t>(CpuToLe(data_blk_nor));
+  raw_node->i.i_addr[0] = static_cast<uint32_t>(data_blk_nor);
 
   raw_node->i.i_ext.fofs = 0;
-  raw_node->i.i_ext.blk_addr = static_cast<uint32_t>(CpuToLe(data_blk_nor));
-  raw_node->i.i_ext.len = CpuToLe(1U);
+  raw_node->i.i_ext.blk_addr = static_cast<uint32_t>(data_blk_nor);
+  raw_node->i.i_ext.len = 1U;
 
-  block_t node_segment_block_num = LeToCpu(super_block_.main_blkaddr);
+  block_t node_segment_block_num = super_block_.main_blkaddr;
   node_segment_block_num += safemath::checked_cast<uint64_t>(
       params_.cur_seg[static_cast<int>(CursegType::kCursegHotNode)] * params_.blks_per_seg);
 
@@ -685,19 +653,19 @@ zx_status_t MkfsWorker::UpdateNatRoot() {
 
   // update root
   nat_block->entries[super_block_.root_ino].block_addr =
-      CpuToLe(LeToCpu(super_block_.main_blkaddr) +
-              params_.cur_seg[static_cast<int>(CursegType::kCursegHotNode)] * params_.blks_per_seg);
+      (super_block_.main_blkaddr +
+       (params_.cur_seg[std::to_underlying(CursegType::kCursegHotNode)] * params_.blks_per_seg));
   nat_block->entries[super_block_.root_ino].ino = super_block_.root_ino;
 
   // update node nat
-  nat_block->entries[super_block_.node_ino].block_addr = CpuToLe(1U);
+  nat_block->entries[super_block_.node_ino].block_addr = 1U;
   nat_block->entries[super_block_.node_ino].ino = super_block_.node_ino;
 
   // update meta nat
-  nat_block->entries[super_block_.meta_ino].block_addr = CpuToLe(1U);
+  nat_block->entries[super_block_.meta_ino].block_addr = 1U;
   nat_block->entries[super_block_.meta_ino].ino = super_block_.meta_ino;
 
-  block_t nat_segment_block_num = LeToCpu(super_block_.nat_blkaddr);
+  block_t nat_segment_block_num = super_block_.nat_blkaddr;
 
   return WriteToDisk(nat_block.get(), nat_segment_block_num);
 }
@@ -707,20 +675,20 @@ zx_status_t MkfsWorker::AddDefaultDentryRoot() {
 
   dent_block->dentry[0].hash_code = 0;
   dent_block->dentry[0].ino = super_block_.root_ino;
-  dent_block->dentry[0].name_len = CpuToLe(uint16_t{1});
+  dent_block->dentry[0].name_len = uint16_t{1};
   dent_block->dentry[0].file_type = static_cast<uint8_t>(FileType::kFtDir);
   memcpy(dent_block->filename[0], ".", 1);
 
   dent_block->dentry[1].hash_code = 0;
   dent_block->dentry[1].ino = super_block_.root_ino;
-  dent_block->dentry[1].name_len = CpuToLe(uint16_t{2});
+  dent_block->dentry[1].name_len = uint16_t{2};
   dent_block->dentry[1].file_type = static_cast<uint8_t>(FileType::kFtDir);
   memcpy(dent_block->filename[1], "..", 2);
 
   // bitmap for . and ..
   dent_block->dentry_bitmap[0] = (1 << 1) | (1 << 0);
   block_t data_block_num =
-      LeToCpu(super_block_.main_blkaddr) +
+      super_block_.main_blkaddr +
       params_.cur_seg[static_cast<int>(CursegType::kCursegHotData)] * params_.blks_per_seg;
 
   return WriteToDisk(dent_block.get(), data_block_num);
@@ -728,7 +696,7 @@ zx_status_t MkfsWorker::AddDefaultDentryRoot() {
 
 zx_status_t MkfsWorker::PurgeNodeChain() {
   BlockBuffer<Node> raw_node;
-  block_t node_segment_block_num = LeToCpu(super_block_.main_blkaddr);
+  block_t node_segment_block_num = super_block_.main_blkaddr;
   node_segment_block_num += safemath::checked_cast<uint64_t>(
       params_.cur_seg[static_cast<int>(CursegType::kCursegWarmNode)] * params_.blks_per_seg);
 

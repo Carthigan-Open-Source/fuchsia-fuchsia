@@ -278,8 +278,8 @@ TEST_F(NodeManagerTest, CacheNatEntryDoesNotOverwriteExistingEntry) {
   // after SetNodeAddr() has already inserted a dirty entry in nat_cache_.
   RawNatEntry stale_raw_entry = {
       .version = static_cast<uint8_t>(before_ni.version + 1),
-      .ino = CpuToLe(ino),
-      .block_addr = CpuToLe(kNullAddr),
+      .ino = ino,
+      .block_addr = kNullAddr,
   };
   MapTester::CacheNatEntry(node_manager, ino, stale_raw_entry);
 
@@ -571,8 +571,8 @@ TEST_F(NodeManagerTest, NodePageExceptionCase) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // Check MaxNid
   const Superblock &sb_raw = superblock_info.GetSuperblock();
-  uint32_t nat_segs = LeToCpu(sb_raw.segment_count_nat) >> 1;
-  uint32_t nat_blocks = nat_segs << LeToCpu(sb_raw.log_blocks_per_seg);
+  uint32_t nat_segs = sb_raw.segment_count_nat / 2;
+  uint32_t nat_blocks = nat_segs << sb_raw.log_blocks_per_seg;
   ASSERT_EQ(fs().GetNodeManager().GetMaxNid(), kNatEntryPerBlock * nat_blocks);
 }
 
@@ -1472,7 +1472,7 @@ TEST_F(NodeManagerTest, DnodeCacheKeyedOnRequestedOffset) TA_NO_THREAD_SAFETY_AN
     // report this inode as the node the level-1 path expects.
     ipage.WaitOnWriteback();
     ipage->GetAddress<Node>()->footer.flag =
-        CpuToLe(uint32_t{1} << static_cast<int>(BitShift::kOffsetBitShift));
+        (uint32_t{1} << static_cast<uint32_t>(std::to_underlying(BitShift::kOffsetBitShift)));
     ipage.SetDirty();
     ASSERT_EQ(ipage.GetPage<NodePage>().OfsOfNode(), uint32_t{1});
     ASSERT_TRUE(ipage.GetPage<NodePage>().IsInode());
@@ -1507,7 +1507,7 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
     LockedPage ipage;
     ASSERT_EQ(node_manager.GetNodePage(ino, &ipage), ZX_OK);
     ipage.WaitOnWriteback();
-    ipage->GetAddress<Node>()->footer.nid = CpuToLe(ino + 1);
+    ipage->GetAddress<Node>()->footer.nid = ino + 1;
     ipage.SetDirty();
   }
   {
@@ -1521,8 +1521,8 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
     ASSERT_EQ(fs().GetNodeVnode().GrabLockedPage(ino, &ipage), ZX_OK);
     ipage.WaitOnWriteback();
     Node &node = *ipage->GetAddress<Node>();
-    node.footer.nid = CpuToLe(ino);
-    node.footer.ino = CpuToLe(ino + 1);
+    node.footer.nid = ino;
+    node.footer.ino = ino + 1;
     ipage.SetDirty();
   }
   {
@@ -1536,8 +1536,8 @@ TEST_F(NodeManagerTest, NodeFooterMustMatchHowTheNodeWasFound) TA_NO_THREAD_SAFE
     ASSERT_EQ(fs().GetNodeVnode().GrabLockedPage(ino, &ipage), ZX_OK);
     ipage.WaitOnWriteback();
     Node &node = *ipage->GetAddress<Node>();
-    node.footer.nid = CpuToLe(ino);
-    node.footer.ino = CpuToLe(ino);
+    node.footer.nid = ino;
+    node.footer.ino = ino;
     ipage.SetDirty();
   }
   {
@@ -1569,29 +1569,29 @@ TEST_F(NodeManagerTest, BlockAddrArrayStaysWithinTheNodeBlock) TA_NO_THREAD_SAFE
   // that no bounded access can report, otherwise an unbounded one reads the zero that slot
   // holds and is indistinguishable from the hole a bounded one reports.
   constexpr block_t kPastTheArray = 0x5a5a5a5a;
-  inode.i_nid[0] = CpuToLe(kPastTheArray);
+  inode.i_nid[0] = kPastTheArray;
 
   // A start past the end of i_addr[] leaves nothing to read or write.
   inode.i_inline |= kExtraAttr;
-  inode.i_extra_isize = CpuToLe(uint16_t{kAddrsPerInode * sizeof(uint32_t)});
+  inode.i_extra_isize = uint16_t{kAddrsPerInode * sizeof(uint32_t)};
   EXPECT_EQ(node_page.GetBlockAddr(0), kNullAddr);
   node_page.SetDataBlkaddr(0, kNewAddr);
   EXPECT_EQ(node_page.GetBlockAddr(0), kNullAddr);
-  EXPECT_EQ(LeToCpu(inode.i_nid[0]), kPastTheArray);
+  EXPECT_EQ(inode.i_nid[0], kPastTheArray);
 
   // A start within the array leaves only the entries after it.
   constexpr size_t kStart = kMaxExtraAttrSize / sizeof(uint32_t);
-  inode.i_extra_isize = CpuToLe(uint16_t{kMaxExtraAttrSize});
+  inode.i_extra_isize = uint16_t{kMaxExtraAttrSize};
   const size_t remaining = kAddrsPerInode - kStart;
   EXPECT_EQ(node_page.GetBlockAddr(remaining), kNullAddr);
   node_page.SetDataBlkaddr(remaining, kNewAddr);
   EXPECT_EQ(node_page.GetBlockAddr(remaining), kNullAddr);
-  EXPECT_EQ(LeToCpu(inode.i_nid[0]), kPastTheArray);
+  EXPECT_EQ(inode.i_nid[0], kPastTheArray);
 
   // The last entry the array does hold is still reachable.
   node_page.SetDataBlkaddr(remaining - 1, kNewAddr);
   EXPECT_EQ(node_page.GetBlockAddr(remaining - 1), kNewAddr);
-  EXPECT_EQ(LeToCpu(inode.i_addr[kAddrsPerInode - 1]), kNewAddr);
+  EXPECT_EQ(inode.i_addr[kAddrsPerInode - 1], kNewAddr);
 
   inode.i_inline &= ~kExtraAttr;
   inode.i_addr[kAddrsPerInode - 1] = 0;
