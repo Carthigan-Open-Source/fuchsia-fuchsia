@@ -28,7 +28,7 @@ TEST(Intel, IcdList) {
   EXPECT_TRUE(icd_item.flags() & fuchsia_gpu_magma::wire::IcdFlags::kSupportsVulkan);
   std::string res_string(icd_item.component_url().get());
   EXPECT_EQ(res_string.length(), icd_item.component_url().size());
-  EXPECT_EQ(std::string("fuchsia-pkg://fuchsia.com/libvulkan_intel_gen_test#meta/vulkan.cm"),
+  EXPECT_EQ(std::string("fuchsia-pkg://fuchsia.com/vulkan_intel_test#meta/vulkan_intel.cm"),
             res_string);
 }
 
