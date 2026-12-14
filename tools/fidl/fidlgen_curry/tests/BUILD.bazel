@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Smoke test verifying the `fidlgen_curry` stub graph and trust boundaries."""
+"""Tests verifying `fidlgen_curry` lowering proofs and trust boundaries."""
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
@@ -28,8 +28,21 @@ lean_proof_test(
         "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
         "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
         "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema",
         "//tools/fidl/fidlgen_curry/schema:ir_conformance",
         "//tools/fidl/fidlgen_curry/schema:lower",
         "//tools/fidl/fidlgen_curry/verify",
+    ],
+)
+
+lean_proof_test(
+    name = "lower_proofs_test",
+    size = "small",
+    src = "LowerProofs.lean",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:lower",
     ],
 )

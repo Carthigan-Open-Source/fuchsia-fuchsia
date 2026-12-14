@@ -17,16 +17,17 @@ See `//tools/fidl/fidlgen_curry/README.md`.
 import sdk.vx.specs.fidl.ValidatorContract
 import sdk.vx.specs.fidl.PersistSpec
 import tools.fidl.fidlgen_curry.arch.Target
-import tools.fidl.fidlgen_curry.schema.Lower
+import tools.fidl.fidlgen_curry.ir.Ir
 
 namespace FidlgenCurry.Codegen.Proofs
 
 open FidlgenCurry.Arch
-open FidlgenCurry.Lower
+open FidlgenCurry.Ir
 
 /-- Planned per-library Lean proof emission configuration (placeholder stub). -/
 structure ProofEmitConfig where
   targetAbi : TargetAbi := .arm64
-  library : LoweredLibrary
+  library : IrLibrary
+  deriving Repr
 
 end FidlgenCurry.Codegen.Proofs

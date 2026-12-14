@@ -17,6 +17,7 @@ lean_library(
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
         "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/ir",
         "//tools/fidl/fidlgen_curry/schema:lower",
     ],
 )

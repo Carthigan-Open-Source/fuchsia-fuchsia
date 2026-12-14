@@ -24,10 +24,12 @@ namespace FidlgenCurry.Verify
 
 open FidlgenCurry.Ir
 open FidlgenCurry.Lower
+open Sdk.Vx.Tcb.Fidl.Schema
 
-/-- Placeholder determinism check over the `lowerIrToSchema` stub. -/
-theorem lowerIrToSchema_preserves_name (lib : IrLibrary) :
-    (lowerIrToSchema lib).name = lib.name :=
+/-- Placeholder determinism check over `lowerIrToSchema`. -/
+theorem lowerIrToSchema_empty (name : String) :
+    lowerIrToSchema { name := name, protocols := [], structs := [], tables := [],
+                      unions := [], enums := [], bits := [] } = .ok ([], []) :=
   rfl
 
 end FidlgenCurry.Verify

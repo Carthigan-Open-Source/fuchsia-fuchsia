@@ -2,21 +2,23 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""STUB: IR lowering, schema emission, and IR-conformance proof emission."""
+"""IR lowering, declarative Lean schema emission, and IR-conformance proof emission."""
 
+load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/vx:lean_library.bzl", "lean_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# All targets are tagged manual while `//build/prebuilt/third_party/lean` is gated
-# behind the optional `formal_verification` Jiri attribute.
+exports_files(
+    ["verify_ir_literal.py"],
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+)
 
 lean_library(
     name = "lower",
     src = "Lower.lean",
     role = "proof",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
@@ -26,15 +28,29 @@ lean_library(
 )
 
 lean_library(
-    name = "emit_schema",
-    src = "EmitSchema.lean",
+    name = "common",
+    src = "Common.lean",
     role = "proof",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
         ":lower",
         "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/codegen/rust:names",
+    ],
+)
+
+lean_library(
+    name = "schema",
+    src = "Schema.lean",
+    role = "proof",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        ":common",
+        ":lower",
+        "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/arch:target",
         "//tools/fidl/fidlgen_curry/ir",
     ],
 )
@@ -43,14 +59,23 @@ lean_library(
     name = "ir_conformance",
     src = "IrConformance.lean",
     role = "proof",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
-        ":emit_schema",
+        ":common",
         ":lower",
+        ":schema",
         "//sdk/vx/tcb/fidl:ir",
         "//sdk/vx/tcb/fidl:schema",
+        "//tools/fidl/fidlgen_curry/arch:target",
         "//tools/fidl/fidlgen_curry/ir",
     ],
+)
+
+py_binary(
+    name = "verify_ir_literal",
+    srcs = ["verify_ir_literal.py"],
+    main = "verify_ir_literal.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
 )

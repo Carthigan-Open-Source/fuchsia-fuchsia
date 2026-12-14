@@ -9,19 +9,16 @@ load("//build/vx:lean_library.bzl", "lean_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
-# `formal_verification` Jiri attribute.
 lean_library(
     name = "proofs",
     src = "Proofs.lean",
     role = "proof",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
         "//sdk/vx/specs/fidl:persist_spec",
         "//sdk/vx/specs/fidl:validator_contract",
         "//tools/fidl/fidlgen_curry/arch:target",
-        "//tools/fidl/fidlgen_curry/schema:lower",
+        "//tools/fidl/fidlgen_curry/ir",
     ],
 )

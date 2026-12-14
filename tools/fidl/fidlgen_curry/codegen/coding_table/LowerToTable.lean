@@ -11,11 +11,12 @@ coding-table word stream for `vx_fidl_walk` (`role = "proof"`, untrusted).
 See `//tools/fidl/fidlgen_curry/README.md`.
 -/
 import sdk.vx.tcb.fidl.Schema
+import tools.fidl.fidlgen_curry.ir.Ir
 import tools.fidl.fidlgen_curry.schema.Lower
 
 namespace FidlgenCurry.Codegen.CodingTable
 
-open FidlgenCurry.Lower
+open FidlgenCurry.Ir
 
 /-- Compiled coding table for a lowered FIDL library (placeholder stub). -/
 structure CompiledCodingTable where
@@ -23,7 +24,7 @@ structure CompiledCodingTable where
   deriving DecidableEq, Repr
 
 /-- Placeholder coding-table compiler. -/
-def compileLibrarySchema (lib : LoweredLibrary) : CompiledCodingTable :=
+def compileLibrarySchema (lib : IrLibrary) : CompiledCodingTable :=
   { libraryName := lib.name }
 
 end FidlgenCurry.Codegen.CodingTable
