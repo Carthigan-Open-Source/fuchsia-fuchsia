@@ -1282,6 +1282,8 @@ impl WakeupSocket for PacketSocket {
 
 const GROUP_WAKEUP_SIGNAL: zx::Signals =
     zx::Signals::from_bits(fnet_power::GROUP_WAKEUP_SIGNAL).unwrap();
+const GROUP_IDLE_SIGNAL: zx::Signals =
+    zx::Signals::from_bits(fnet_power::GROUP_IDLE_SIGNAL).unwrap();
 const WAITER_AWAKE_SIGNAL: zx::Signals =
     zx::Signals::from_bits(fnet_power::WAITER_AWAKE_SIGNAL).unwrap();
 const WAITER_ASLEEP_SIGNAL: zx::Signals =
@@ -1311,6 +1313,12 @@ async fn wake_group_sockets<S: WakeupSocket>(name: &str, _socket_type: PhantomDa
         .expect("create wake group");
     let fnet_resources::WakeGroupToken { token } =
         token.expect("netstack must provide wake group token");
+
+    // Newly created wake groups start in the idle state.
+    let initial_signals = token
+        .wait_one(GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL, zx::MonotonicInstant::INFINITE_PAST)
+        .expect("wake group token should start idle");
+    assert_eq!(initial_signals & (GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL), GROUP_IDLE_SIGNAL);
 
     // Create a client and server socket, and add the server socket to a wake group.
     let mut setup = S::setup(
@@ -1347,7 +1355,11 @@ async fn wake_group_sockets<S: WakeupSocket>(name: &str, _socket_type: PhantomDa
 
         futures::select! {
             signals = fut => {
-                assert_eq!(signals.expect("wait for data"), GROUP_WAKEUP_SIGNAL);
+                let signals = signals.expect("wait for data");
+                assert_eq!(
+                    signals & (GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL),
+                    GROUP_WAKEUP_SIGNAL
+                );
                 saw_wakeup = true;
                 break;
             }
@@ -1364,6 +1376,10 @@ async fn wake_group_sockets<S: WakeupSocket>(name: &str, _socket_type: PhantomDa
     wake_watcher_other
         .signal_peer(WAITER_ASLEEP_SIGNAL, WAITER_AWAKE_SIGNAL)
         .expect("signal resume");
+    let idle_signals = fasync::OnSignals::new(&token, GROUP_IDLE_SIGNAL)
+        .await
+        .expect("wait for idle signal after resume");
+    assert_eq!(idle_signals & (GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL), GROUP_IDLE_SIGNAL);
     setup.server_read().await;
 
     // Closing the wake watcher will unregister the wake group, but the socket
@@ -1478,9 +1494,10 @@ async fn delegated_rx_lease_held_in_wake_group(name: &str) {
     assert_eq!(sag_state.next().await, Some(fpower_system::ExecutionStateLevel::Inactive));
 
     let first_lease = send_frame_with_lease(1).await;
-    let _: zx::Signals = fasync::OnSignals::new(&wake_group_token, GROUP_WAKEUP_SIGNAL)
+    let wake_signals = fasync::OnSignals::new(&wake_group_token, GROUP_WAKEUP_SIGNAL)
         .await
         .expect("wait for wake signal");
+    assert_eq!(wake_signals & (GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL), GROUP_WAKEUP_SIGNAL);
 
     // Leases reach the wake group in order, so the second lease closing proves
     // the first lease was already processed and retained.
@@ -1501,6 +1518,10 @@ async fn delegated_rx_lease_held_in_wake_group(name: &str) {
     let _: zx::Signals = fasync::OnSignals::new(&first_lease, zx::Signals::CHANNEL_PEER_CLOSED)
         .await
         .expect("wait closed");
+    let idle_signals = fasync::OnSignals::new(&wake_group_token, GROUP_IDLE_SIGNAL)
+        .await
+        .expect("wait for idle signal");
+    assert_eq!(idle_signals & (GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL), GROUP_IDLE_SIGNAL);
     assert_matches!(
         fasync::OnSignals::new(&wake_group_token, GROUP_WAKEUP_SIGNAL)
             .on_timeout(fasync::MonotonicInstant::after(ASYNC_EVENT_NEGATIVE_CHECK_TIMEOUT), || {

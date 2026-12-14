@@ -26,6 +26,10 @@ use crate::bindings::util::{DataNotifier, DataWatcher, ResultExt as _};
 const GROUP_WAKEUP_SIGNAL: zx::Signals =
     zx::Signals::from_bits(fnet_power::GROUP_WAKEUP_SIGNAL).unwrap();
 
+/// The signal we raise whenever [`GROUP_WAKEUP_SIGNAL`] is not asserted.
+const GROUP_IDLE_SIGNAL: zx::Signals =
+    zx::Signals::from_bits(fnet_power::GROUP_IDLE_SIGNAL).unwrap();
+
 /// The signal the client raises to indicate that it's awake.
 const WAITER_AWAKE_SIGNAL: zx::Signals =
     zx::Signals::from_bits(fnet_power::WAITER_AWAKE_SIGNAL).unwrap();
@@ -244,6 +248,7 @@ impl fmt::Debug for WakeGroupId {
 impl WakeGroupId {
     fn new() -> Self {
         let token = zx::Event::create();
+        token.signal(zx::Signals::NONE, GROUP_IDLE_SIGNAL).expect("signal doesn't fail");
         let koid = token.koid().expect("get koid of wake group token");
         Self { token, koid }
     }
@@ -285,13 +290,13 @@ impl<C: CounterContext<PowerCounters>> Drop for DelegatedRxLease<C> {
     }
 }
 
-/// Asserts [`GROUP_WAKEUP_SIGNAL`] on a wake group's token for as long as it is
-/// held.
+/// Asserts [`GROUP_WAKEUP_SIGNAL`] (and clears [`GROUP_IDLE_SIGNAL`]) on a wake
+/// group's token for as long as it is held.
 struct WakeSignalGuard<'a>(&'a zx::Event);
 
 impl<'a> WakeSignalGuard<'a> {
     fn raise(token: &'a zx::Event) -> Self {
-        token.signal(zx::Signals::NONE, GROUP_WAKEUP_SIGNAL).expect("signal doesn't fail");
+        token.signal(GROUP_IDLE_SIGNAL, GROUP_WAKEUP_SIGNAL).expect("signal doesn't fail");
         Self(token)
     }
 }
@@ -299,7 +304,7 @@ impl<'a> WakeSignalGuard<'a> {
 impl Drop for WakeSignalGuard<'_> {
     fn drop(&mut self) {
         let Self(token) = self;
-        token.signal(GROUP_WAKEUP_SIGNAL, zx::Signals::NONE).expect("signal doesn't fail");
+        token.signal(GROUP_WAKEUP_SIGNAL, GROUP_IDLE_SIGNAL).expect("signal doesn't fail");
     }
 }
 
@@ -552,21 +557,21 @@ impl<C: CounterContext<PowerCounters> + Send + Sync + 'static> WakeGroup<C> {
 pub(crate) mod testutils {
     use super::*;
 
-    use assert_matches::assert_matches;
     use futures::task::Poll;
     use zx::Peered as _;
 
     pub(crate) fn assert_wake_signal_clear(token: &zx::Event) {
-        assert_matches!(
-            token.wait_one(GROUP_WAKEUP_SIGNAL, zx::MonotonicInstant::INFINITE_PAST),
-            zx::WaitResult::TimedOut(_)
-        );
+        let observed = token
+            .wait_one(GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL, zx::MonotonicInstant::INFINITE_PAST)
+            .unwrap();
+        assert_eq!(observed & (GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL), GROUP_IDLE_SIGNAL);
     }
 
     pub(crate) fn assert_wake_signal_set(token: &zx::Event) {
-        let observed =
-            token.wait_one(GROUP_WAKEUP_SIGNAL, zx::MonotonicInstant::INFINITE_PAST).unwrap();
-        assert!(observed.contains(GROUP_WAKEUP_SIGNAL));
+        let observed = token
+            .wait_one(GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL, zx::MonotonicInstant::INFINITE_PAST)
+            .unwrap();
+        assert_eq!(observed & (GROUP_WAKEUP_SIGNAL | GROUP_IDLE_SIGNAL), GROUP_WAKEUP_SIGNAL);
     }
 
     /// A wake group registered with a [`WakeGroups`], along with everything a
@@ -800,6 +805,7 @@ mod tests {
 
         let wake_groups = WakeGroups::default();
         let mut group = TestWakeGroup::new(&wake_groups, "test-group");
+        assert_wake_signal_clear(group.token());
 
         group.run_until_stalled(&mut exec);
         assert_wake_signal_clear(group.token());
