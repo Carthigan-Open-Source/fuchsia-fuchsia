@@ -4,7 +4,7 @@
 
 #![recursion_limit = "512"]
 
-use starnix_core::task::{CurrentTask, Kernel};
+use starnix_core::task::CurrentTask;
 use starnix_core::vfs::pseudo::simple_directory::{SimpleDirectory, SimpleDirectoryMutator};
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
@@ -16,7 +16,7 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::{DEBUGFS_MAGIC, statfs};
 
-struct DebugFs;
+pub struct DebugFs;
 
 impl FileSystemOps for DebugFs {
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
@@ -28,10 +28,13 @@ impl FileSystemOps for DebugFs {
 }
 
 impl DebugFs {
-    fn new_fs(kernel: &Kernel, options: FileSystemOptions) -> FileSystemHandle {
+    pub fn new_fs(
+        current_task: &CurrentTask,
+        options: FileSystemOptions,
+    ) -> Result<FileSystemHandle, Errno> {
+        let kernel = current_task.kernel();
         let fs =
-            FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), DebugFs, options)
-                .expect("debugfs constructed with valid options");
+            FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), DebugFs, options)?;
 
         let root = SimpleDirectory::new();
         fs.create_root(fs.allocate_ino(), root.clone());
@@ -76,23 +79,6 @@ impl DebugFs {
         });
         dir.subdir("tracing", 0o755, |_| ());
 
-        fs
+        Ok(fs)
     }
-}
-
-struct DebugFsHandle(FileSystemHandle);
-
-pub fn debug_fs(
-    current_task: &CurrentTask,
-    _options: FileSystemOptions,
-) -> Result<FileSystemHandle, Errno> {
-    Ok(get_debugfs(current_task.kernel()))
-}
-
-pub fn get_debugfs(kernel: &Kernel) -> FileSystemHandle {
-    kernel
-        .expando
-        .get_or_init(|| DebugFsHandle(DebugFs::new_fs(kernel, FileSystemOptions::default())))
-        .0
-        .clone()
 }

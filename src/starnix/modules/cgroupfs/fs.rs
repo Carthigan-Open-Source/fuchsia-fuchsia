@@ -146,21 +146,8 @@ pub struct CgroupV2Fs {
     _dir_nodes: Arc<DirectoryNodes>,
 }
 
-struct CgroupV2FsHandle(FileSystemHandle);
-pub fn cgroup2_fs(
-    current_task: &CurrentTask,
-    options: FileSystemOptions,
-) -> Result<FileSystemHandle, Errno> {
-    Ok(current_task
-        .kernel()
-        .expando
-        .get_or_try_init(|| Ok(CgroupV2FsHandle(CgroupV2Fs::new_fs(current_task, options)?)))?
-        .0
-        .clone())
-}
-
 impl CgroupV2Fs {
-    fn new_fs(
+    pub fn new_fs(
         current_task: &CurrentTask,
         options: FileSystemOptions,
     ) -> Result<FileSystemHandle, Errno> {
@@ -171,7 +158,7 @@ impl CgroupV2Fs {
         let fs = FileSystem::new(
             kernel,
             CacheMode::Uncached,
-            CgroupV2Fs { _dir_nodes: dir_nodes },
+            CgroupV2Fs { _dir_nodes: dir_nodes.clone() },
             options,
         )?;
         root.create_root_interface_files(&fs);
@@ -181,6 +168,7 @@ impl CgroupV2Fs {
             root,
             FsNodeInfo::new(mode!(IFDIR, 0o555), FsCred::root()),
         );
+        dir_nodes.populate_from_root(&fs, &kernel.cgroups.cgroup2, FsCred::root())?;
         Ok(fs)
     }
 }
@@ -278,6 +266,11 @@ impl DirectoryNodes {
         owner: FsCred,
     ) -> Result<(), Errno> {
         let children = root.get_children()?;
+        if !children.is_empty() {
+            fs.root().node.update_info(|info| {
+                info.link_count += children.len();
+            });
+        }
         for child in children {
             self.populate_recursive(fs, &child, owner.clone())?;
         }
@@ -290,9 +283,14 @@ impl DirectoryNodes {
         cgroup: &Arc<Cgroup>,
         owner: FsCred,
     ) -> Result<(), Errno> {
-        self.add_node(cgroup, fs, mode!(IFDIR, 0o755), owner.clone());
+        let node = self.add_node(cgroup, fs, mode!(IFDIR, 0o755), owner.clone());
 
         let children = cgroup.get_children()?;
+        if !children.is_empty() {
+            node.update_info(|info| {
+                info.link_count += children.len();
+            });
+        }
         for child in children {
             self.populate_recursive(fs, &child, owner.clone())?;
         }
@@ -315,7 +313,11 @@ mod test {
         spawn_kernel_and_run(async move |current_task| {
             let kernel = current_task.kernel();
             let registry = kernel.expando.get::<FsRegistry>();
-            registry.register(b"cgroup2".into(), FileSystemTypeFlags::empty(), cgroup2_fs);
+            registry.register_singleton(
+                b"cgroup2".into(),
+                FileSystemTypeFlags::empty(),
+                CgroupV2Fs::new_fs,
+            );
 
             let fs = current_task
                 .create_filesystem(b"cgroup2".into(), Default::default())

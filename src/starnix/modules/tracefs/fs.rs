@@ -23,20 +23,6 @@ use starnix_uapi::{TRACEFS_MAGIC, errno, error, statfs};
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
-pub fn trace_fs(
-    current_task: &CurrentTask,
-    options: FileSystemOptions,
-) -> Result<FileSystemHandle, Errno> {
-    struct TraceFsHandle(FileSystemHandle);
-
-    let handle = current_task.kernel().expando.get_or_init(|| {
-        TraceFsHandle(
-            TraceFs::new_fs(current_task, options).expect("tracefs constructed with valid options"),
-        )
-    });
-    Ok(handle.0.clone())
-}
-
 // Stub tracepoint IDs exposed under `/sys/kernel/tracing/events/<group>/<event>/id` for
 // `perf_event_open(PERF_TYPE_TRACEPOINT)` and eBPF tracepoint attachment (`bpf_attach_tracepoint()`).
 //

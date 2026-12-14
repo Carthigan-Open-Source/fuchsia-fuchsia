@@ -97,6 +97,29 @@ TEST(MountTest, WithoutSeclabel) {
   EXPECT_FALSE(cpp23::contains(mount_options, "seclabel"));
 }
 
+TEST(MountTest, SelinuxfsRejectsMountOptions) {
+  if (!test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping suite.";
+  }
+
+  test_helper::ScopedTempDir mount_dir;
+  for (const char* opt_name : kSelinuxMountOptions) {
+    std::string option = std::string(opt_name) + "=test_u:object_r:test_mount_fscontext_t:s0";
+    EXPECT_THAT(test_helper::ScopedMount::Mount("selinuxfs", mount_dir.path(), "selinuxfs",
+                                                /* mountflags = */ 0, option.c_str()),
+                SyscallResultIsErrno(EINVAL))
+        << option;
+  }
+
+  EXPECT_THAT(test_helper::ScopedMount::Mount("selinuxfs", mount_dir.path(), "selinuxfs",
+                                              /* mountflags = */ 0,
+                                              "context=test_u:object_r:invalid_context_t:s0"),
+              SyscallResultIsErrno(EINVAL));
+
+  auto mounted = test_helper::ScopedMount::Mount("selinuxfs", mount_dir.path(), "selinuxfs");
+  EXPECT_THAT(mounted, SyscallResultIsOk());
+}
+
 // Verifies that the relabelfrom and relabelto checks are applied when mounting a filesystem and
 // overriding the policy default security label for that filesystem type.
 TEST(MountTest, FsContextRequiresRelabelFromAndTo) {

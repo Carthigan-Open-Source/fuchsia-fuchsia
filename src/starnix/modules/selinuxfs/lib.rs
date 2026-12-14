@@ -1065,17 +1065,26 @@ impl<T: SeLinuxApiOps + Sync + Send + 'static> FileOps for SeLinuxApi<T> {
     }
 }
 
-/// Returns the "selinuxfs" file system, used by the system userspace to administer SELinux.
+/// Returns the kernel-pinned `selinuxfs` filesystem, used to administer SELinux.
+///
+/// Rejects non-default SELinux mount options with `EINVAL` before creating or returning the
+/// superblock, which is always constructed with default options.
 pub fn selinux_fs(
     current_task: &CurrentTask,
-    options: FileSystemOptions,
+    mut options: FileSystemOptions,
 ) -> Result<FileSystemHandle, Errno> {
     struct SeLinuxFsHandle(FileSystemHandle);
 
-    Ok(current_task
-        .kernel()
+    let kernel = current_task.kernel();
+    if security::sb_eat_lsm_opts(kernel, &mut options.params)? != Default::default() {
+        return error!(EINVAL);
+    }
+
+    Ok(kernel
         .expando
-        .get_or_try_init(|| Ok(SeLinuxFsHandle(SeLinuxFs::new_fs(current_task, options)?)))?
+        .get_or_try_init(|| {
+            Ok(SeLinuxFsHandle(SeLinuxFs::new_fs(current_task, FileSystemOptions::default())?))
+        })?
         .0
         .clone())
 }

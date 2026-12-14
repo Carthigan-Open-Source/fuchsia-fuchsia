@@ -17,20 +17,6 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::{PSTOREFS_MAGIC, statfs};
 
-struct PstoreFsHandle {
-    fs_handle: FileSystemHandle,
-}
-
-pub fn pstore_fs(
-    current_task: &CurrentTask,
-    options: FileSystemOptions,
-) -> Result<FileSystemHandle, Errno> {
-    let handle = current_task.kernel().expando.get_or_try_init(|| {
-        Ok(PstoreFsHandle { fs_handle: PstoreFs::new_fs(current_task, options)? })
-    })?;
-    Ok(handle.fs_handle.clone())
-}
-
 pub struct PstoreFs;
 
 impl FileSystemOps for PstoreFs {

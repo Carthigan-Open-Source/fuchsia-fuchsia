@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::{NetworkMessage, fuchsia_network_monitor_fs};
+use crate::{FuchsiaNetworkMonitorFs, NetworkMessage};
 use bstr::BString;
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_inspect_derive::{IValue, Inspect, Unit, WithInspect};
@@ -55,10 +55,10 @@ struct SeenSentData {
 pub fn nmfs_init(kernel: &Kernel) -> Result<(), anyhow::Error> {
     // Register the fuchsia_network_monitor_fs in the FsRegistry.
     let registry = kernel.expando.get::<FsRegistry>();
-    registry.register(
+    registry.register_singleton(
         b"fuchsia_network_monitor_fs".into(),
         FileSystemTypeFlags::empty(),
-        fuchsia_network_monitor_fs,
+        FuchsiaNetworkMonitorFs::new_fs,
     );
 
     // Register the NetworkManager.
@@ -94,6 +94,10 @@ impl NetworkManager {
 
     pub(crate) fn get_network(&self, network_id: &u32) -> Option<Option<NetworkMessage>> {
         self.lock().networks.get(network_id).cloned()
+    }
+
+    pub(crate) fn get_network_ids(&self) -> Vec<u32> {
+        self.lock().networks.keys().copied().collect()
     }
 
     pub(crate) fn get_default_id_as_bytes(&self) -> BString {

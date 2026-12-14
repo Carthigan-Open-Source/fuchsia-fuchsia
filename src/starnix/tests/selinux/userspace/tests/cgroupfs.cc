@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -121,3 +122,76 @@ INSTANTIATE_TEST_SUITE_P(CgroupFs, CgroupFsTest,
                          [](const testing::TestParamInfo<CgroupV2TestParam>& info) {
                            return info.param.name;
                          });
+
+namespace {
+
+class CgroupFsRemountTest : public IsolatedMountNamespaceTest {};
+
+// Verifies that multiple pre-existing cgroups (including nested children) retain their labels,
+// parent directory link counts, and ability to be removed after unmounting and remounting
+// `cgroup2` with SELinux mount options.
+TEST_F(CgroupFsRemountTest, RemountPreservesMultipleChildrenAndLinkCounts) {
+  constexpr std::array kChildNames = {"c0", "c1", "c2"};
+  constexpr std::array kGrandchildNames = {"g0", "g1", "g2"};
+
+  {
+    test_helper::ScopedTempDir temp_dir;
+    std::string root = temp_dir.path() + "/cgroup2_mnt";
+    auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::CreateDirAndMount("none", root, "cgroup2", 0, ""));
+
+    for (const char* name : kChildNames) {
+      ASSERT_THAT(mkdir((root + "/" + name).c_str(), 0755), SyscallSucceeds());
+    }
+    for (const char* name : kGrandchildNames) {
+      ASSERT_THAT(mkdir((root + "/c0/" + name).c_str(), 0755), SyscallSucceeds());
+    }
+  }
+
+  test_helper::ScopedTempDir temp_dir;
+  std::string root = temp_dir.path() + "/cgroup2_mnt";
+  std::string context_opt = std::string("context=") + kContextLabel;
+  auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::CreateDirAndMount("none", root, "cgroup2", 0, context_opt.c_str()));
+
+  auto cleanup = fit::defer([&] {
+    for (const char* name : kGrandchildNames) {
+      rmdir((root + "/c0/" + name).c_str());
+    }
+    for (const char* name : kChildNames) {
+      rmdir((root + "/" + name).c_str());
+    }
+  });
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  struct stat root_st{};
+  ASSERT_THAT(stat(root.c_str(), &root_st), SyscallSucceeds());
+  EXPECT_GE(root_st.st_nlink, 2u + kChildNames.size());
+
+  struct stat c0_st{};
+  ASSERT_THAT(stat((root + "/c0").c_str(), &c0_st), SyscallSucceeds());
+  EXPECT_EQ(c0_st.st_nlink, 2u + kGrandchildNames.size());
+
+  for (const char* name : kChildNames) {
+    EXPECT_THAT(GetLabel(root + "/" + name), SyscallResultIsOk(kContextLabel));
+  }
+  for (const char* name : kGrandchildNames) {
+    EXPECT_THAT(GetLabel(root + "/c0/" + name), SyscallResultIsOk(kContextLabel));
+  }
+
+  for (const char* name : kGrandchildNames) {
+    EXPECT_THAT(rmdir((root + "/c0/" + name).c_str()), SyscallSucceeds());
+  }
+  ASSERT_THAT(stat((root + "/c0").c_str(), &c0_st), SyscallSucceeds());
+  EXPECT_EQ(c0_st.st_nlink, 2u);
+
+  for (const char* name : kChildNames) {
+    EXPECT_THAT(rmdir((root + "/" + name).c_str()), SyscallSucceeds());
+  }
+  struct stat after_root_st{};
+  ASSERT_THAT(stat(root.c_str(), &after_root_st), SyscallSucceeds());
+  EXPECT_EQ(after_root_st.st_nlink, root_st.st_nlink - kChildNames.size());
+}
+
+}  // namespace

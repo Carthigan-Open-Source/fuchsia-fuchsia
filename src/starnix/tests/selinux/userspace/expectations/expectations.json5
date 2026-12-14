@@ -12,9 +12,8 @@
         {
             type: "expect_failure",
             matchers: [
-                // TODO: https://fxbug.dev/398662840 - Support SELinux context= and rootcontext=
-                // mount options on cgroupfs v2.
-                "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/Context",
+                // TODO: https://fxbug.dev/398662840 - Support SELinux rootcontext= mount option on
+                // cgroupfs v2.
                 "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/RootContext",
 
                 // TODO: https://fxbug.dev/532921178 - io_uring memory accounting is not implemented
