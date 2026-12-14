@@ -7,8 +7,12 @@ load(
     "@rules_fuchsia//fuchsia:assembly.bzl",
     "fuchsia_board_configuration",
     "fuchsia_board_input_bundle",
+    "fuchsia_board_input_bundle_set",
     "fuchsia_prebuilt_board_input_bundle",
-    "fuchsia_prebuilt_board_input_bundle_set",
+)
+load(
+    "//build/bazel/rules/assembly:board_input_bundle.bzl",
+    "board_input_bundle_from_fuchsia_platform",
 )
 
 package(
@@ -116,9 +120,33 @@ fuchsia_board_configuration(
     version = build_info_version,
 )
 
-fuchsia_prebuilt_board_input_bundle_set(
+fuchsia_board_input_bundle_set(
     name = "x64_bibs",
-    files = "@gn_targets//boards/x64:x64_bibs",
+    board_input_bundles = [
+        ":x64_common",
+        ":main_bundle",
+        "//boards/emulation/virtio",
+        ":platform_drivers",
+    ],
+    version = build_info_version,
+)
+
+fuchsia_prebuilt_board_input_bundle(
+    name = "main_bundle",
+    files = "@gn_targets//boards/x64:main_bundle",
+)
+
+fuchsia_prebuilt_board_input_bundle(
+    name = "x64_common",
+    files = "@gn_targets//boards/x64:x64_common",
+)
+
+board_input_bundle_from_fuchsia_platform(
+    name = "platform_drivers",
+    bootfs_driver_packages = [
+        "//src/connectivity/ethernet/drivers/gvnic:gvnic-package",
+    ],
+    version = build_info_version,
 )
 
 fuchsia_prebuilt_board_input_bundle(
