@@ -3,11 +3,13 @@
 // found in the LICENSE file.
 {
     name: "asix-88772b",
-    include: [ "driver/dml/usb.constants.dml" ],
+    include: [
+        "driver/dml/usb.constants.dml",
+        "driver_component/driver.shard.cml",
+    ],
     constants: { ASIX_88772B_PID: 0x772b },
     program: {
         colocate: "true",
-        compat: "driver/asix-88772b.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",

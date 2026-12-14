@@ -44,7 +44,6 @@ inline constexpr std::string_view kCreateThreadSymbolsDriversAllowlist[] = {
     "#meta/amlogic_video_decoder.cm",
     "#meta/ams-light.cm",
     "#meta/arm_mali_iv009_isp.cm",
-    "#meta/asix-88772b.cm",
     "#meta/astro.cm",
     "#meta/brcmfmac.cm",
     "#meta/bt-hci-atheros.cm",

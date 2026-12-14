@@ -5,6 +5,26 @@
 #ifndef SRC_CONNECTIVITY_ETHERNET_DRIVERS_ASIX_88772B_ASIX_88772B_H_
 #define SRC_CONNECTIVITY_ETHERNET_DRIVERS_ASIX_88772B_ASIX_88772B_H_
 
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
+#include <fuchsia/hardware/ethernet/cpp/banjo.h>
+#include <lib/driver/compat/cpp/banjo_server.h>
+#include <lib/driver/compat/cpp/device_server.h>
+#include <lib/driver/component/cpp/driver_base2.h>
+#include <lib/operation/ethernet.h>
+#include <lib/zircon-internal/thread_annotations.h>
+#include <zircon/types.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+
+#include <fbl/condition_variable.h>
+#include <fbl/mutex.h>
+#include <usb/request-cpp.h>
+#include <usb/usb.h>
+
 // clang-format off
 
 #define ASIX_VID 0x0B95
@@ -97,5 +117,125 @@
 #define ASIX_MEDIUM_MODE_JE     (1 << 10)
 #define ASIX_MEDIUM_MODE_SBP    (1 << 11)
 #define ASIX_MEDIUM_MODE_SM     (1 << 12)
+
+// clang-format on
+
+namespace asix_88772b {
+
+constexpr size_t kReadReqCount = 8;
+constexpr size_t kWriteReqCount = 4;
+constexpr size_t kIntrReqCount = 4;
+constexpr size_t kUsbBufInSize = 16384;
+constexpr size_t kUsbBufOutSize = 2048;
+constexpr size_t kIntrReqSize = 8;
+constexpr size_t kEthHeaderSize = 4;
+constexpr uint32_t kEthMtu = 1500;
+
+constexpr uint64_t kEthernetMaxTransmitDelay = 100;
+constexpr uint64_t kEthernetMaxRecvDelay = 100;
+constexpr uint64_t kEthernetTransmitDelay = 10;
+constexpr uint64_t kEthernetRecvDelay = 10;
+constexpr uint64_t kEthernetInitialTransmitDelay = 0;
+constexpr uint64_t kEthernetInitialRecvDelay = 0;
+
+class Ax88772b : public fdf::DriverBase2, public ddk::EthernetImplProtocol<Ax88772b> {
+ public:
+  static constexpr std::string_view kDriverName = "asix-88772b";
+  static constexpr std::string_view kChildNodeName = "ax88772b";
+
+  Ax88772b() : fdf::DriverBase2(kDriverName) {}
+  ~Ax88772b() override = default;
+
+  // fdf::DriverBase2 implementation.
+  zx::result<> Start(fdf::DriverContext context) override;
+  void Stop(fdf::StopCompleter completer) override;
+
+  // ZX_PROTOCOL_ETHERNET_IMPL ops.
+  [[nodiscard]] zx_status_t EthernetImplQuery(uint32_t options, ethernet_info_t* info);
+  void EthernetImplStop();
+  [[nodiscard]] zx_status_t EthernetImplStart(const ethernet_ifc_protocol_t* ifc);
+  void EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t* netbuf,
+                           ethernet_impl_queue_tx_callback completion_cb, void* cookie);
+  [[nodiscard]] zx_status_t EthernetImplSetParam(uint32_t param, int32_t value, const uint8_t* data,
+                                                 size_t data_size);
+  void EthernetImplGetBti(zx::bti* bti) { bti->reset(); }
+
+  uint64_t rx_endpoint_delay() const { return rx_endpoint_delay_.load(std::memory_order_relaxed); }
+  uint64_t tx_endpoint_delay() const { return tx_endpoint_delay_.load(std::memory_order_relaxed); }
+
+ private:
+  [[nodiscard]] zx_status_t SetValue(uint8_t request, uint16_t value);
+  [[nodiscard]] zx_status_t GetValue(uint8_t request, uint16_t* value_addr);
+  [[nodiscard]] zx_status_t MdioRead(uint8_t offset, uint16_t* value);
+  [[nodiscard]] zx_status_t WaitForPhy();
+  [[nodiscard]] zx_status_t InitHardware();
+  [[nodiscard]] zx_status_t SetPromisc(bool on) __TA_REQUIRES(control_mutex_);
+
+  [[nodiscard]] zx_status_t PrepareTxRequest(usb::Request<>& request,
+                                             const ethernet_netbuf_t* netbuf);
+  void Recv(usb::Request<>& request);
+  void QueueInterruptRequests();
+
+  void ReadComplete(usb_request_t* usb_request);
+  void WriteComplete(usb_request_t* usb_request);
+  void InterruptComplete(usb_request_t* usb_request);
+
+  enum class RequestPoolKind { kRead, kWrite, kIntr };
+
+  void SubmitAndDrainTx(usb::Request<> request, eth::BorrowedOperation<> op);
+  void FinishRequeue(size_t count);
+  void ParkRequestAndMaybeStop(RequestPoolKind pool_kind, usb::Request<> request);
+  void TakeStopCompleterIfDrainedLocked(std::optional<fdf::StopCompleter>& out)
+      __TA_REQUIRES(mutex_);
+
+  usb::UsbDevice usb_;
+  size_t parent_req_size_ = 0;
+
+  uint8_t phy_id_ = 0;
+  std::array<uint8_t, ETH_MAC_SIZE> mac_addr_ = {};
+  uint8_t bulk_in_addr_ = 0;
+  uint8_t bulk_out_addr_ = 0;
+  uint8_t intr_addr_ = 0;
+
+  // Declare banjo_server_ before device_server_ so device_server_ tears down first in reverse
+  // destruction order while banjo_server_ is still alive.
+  compat::BanjoServer banjo_server_{ZX_PROTOCOL_ETHERNET_IMPL, this, &ethernet_impl_protocol_ops_};
+  compat::DeviceServer device_server_;
+  fidl::ClientEnd<fuchsia_driver_framework::NodeController> child_;
+
+  // Serializes blocking USB control transfers (such as SetPromisc) outside the data-path mutex.
+  fbl::Mutex control_mutex_;
+
+  // Intentionally held across ethernet_ifc_recv/ethernet_ifc_status upcalls so EthernetImplStop
+  // synchronizes with active upcalls; EthernetImplQueueTx and EthernetImplSetParam never acquire
+  // ethernet_mutex_, allowing re-entrant TX from RX callbacks without deadlock.
+  // Lock ordering: ethernet_mutex_ must be acquired before mutex_ when both are held.
+  fbl::Mutex ethernet_mutex_;
+  ethernet_ifc_protocol_t ethernet_ifc_ __TA_GUARDED(ethernet_mutex_) = {};
+
+  fbl::Mutex mutex_;
+  std::array<uint8_t, kIntrReqSize> status_ __TA_GUARDED(mutex_) = {};
+  bool online_ __TA_GUARDED(mutex_) = false;
+  bool started_ __TA_GUARDED(mutex_) = false;
+  bool unbound_ __TA_GUARDED(mutex_) = false;
+  bool tx_submitting_ __TA_GUARDED(mutex_) = false;
+
+  usb::RequestPool<> free_read_reqs_ __TA_GUARDED(mutex_);
+  usb::RequestPool<> free_write_reqs_ __TA_GUARDED(mutex_);
+  usb::RequestPool<> free_intr_reqs_ __TA_GUARDED(mutex_);
+  eth::BorrowedOperationQueue<> pending_tx_queue_ __TA_GUARDED(mutex_);
+
+  size_t in_flight_requests_ __TA_GUARDED(mutex_) = 0;
+  size_t requeues_in_progress_ __TA_GUARDED(mutex_) = 0;
+  fbl::ConditionVariable requeues_done_;
+  size_t tx_completions_in_progress_ __TA_GUARDED(mutex_) = 0;
+  fbl::ConditionVariable tx_completions_done_;
+  std::optional<fdf::StopCompleter> stop_completer_ __TA_GUARDED(mutex_);
+
+  std::atomic<uint64_t> rx_endpoint_delay_{kEthernetInitialRecvDelay};
+  std::atomic<uint64_t> tx_endpoint_delay_{kEthernetInitialTransmitDelay};
+};
+
+}  // namespace asix_88772b
 
 #endif  // SRC_CONNECTIVITY_ETHERNET_DRIVERS_ASIX_88772B_ASIX_88772B_H_
