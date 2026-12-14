@@ -10,8 +10,8 @@ mod powercap;
 mod thermal_zone;
 
 use crate::thermal_zone::{SensorProps, ThermalZone};
-use anyhow::{Error, anyhow, bail};
-use cooling::cooling_device_init;
+use anyhow::{Error, anyhow, bail, ensure};
+use cooling::{CoolingDeviceSpec, cooling_device_init};
 use family::ThermalFamily;
 use fidl_fuchsia_hardware_temperature as ftemperature;
 use fidl_fuchsia_hardware_trippoint as ftrippoint;
@@ -30,6 +30,7 @@ use starnix_uapi::errors::{Errno, errno, error};
 use starnix_uapi::file_mode::mode;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::mem::discriminant;
 use std::sync::Arc;
 use thermal_netlink::{celsius_to_millicelsius, millicelsius_to_celsius};
 use zx::MonotonicInstant;
@@ -562,12 +563,19 @@ fn thermal_device_init(kernel: &Kernel) -> Result<(), Error> {
     Ok(())
 }
 
-fn parse_args(args: &[&str]) -> Result<Vec<String>, Error> {
+fn parse_args(args: &[&str]) -> Result<Vec<CoolingDeviceSpec>, Error> {
     let mut cooling_devices = Vec::new();
     for &arg in args {
         match ArgNameAndValue::from(arg) {
             ArgNameAndValue { name: "cooling", value: Some(cooling) } if !cooling.is_empty() => {
-                cooling_devices = cooling.split(',').map(String::from).collect();
+                for spec in cooling.split(',') {
+                    let parsed = CoolingDeviceSpec::parse(spec)?;
+                    ensure!(
+                        !cooling_devices.iter().any(|s| discriminant(s) == discriminant(&parsed)),
+                        "Duplicate cooling device: {spec:?}"
+                    );
+                    cooling_devices.push(parsed);
+                }
             }
             _ => bail!("invalid thermal argument: {arg}"),
         }
@@ -586,12 +594,13 @@ pub fn module_init(kernel: &Kernel, args: &[&str]) -> Result<(), Error> {
     let cooling_devices = parse_args(args)?;
     powercap_device_init(kernel);
     thermal_device_init(kernel)?;
-    cooling_device_init(kernel, cooling_devices)
+    cooling_device_init(kernel, &cooling_devices)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use fuchsia_async as fasync;
     use futures::TryStreamExt;
     use std::sync::Mutex;
@@ -964,5 +973,68 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[fuchsia::test]
+    fn test_validate_args() -> anyhow::Result<()> {
+        for (args, expected_specs) in [
+            (&[][..], vec![]),
+            (&["cooling=cpu"][..], vec![CoolingDeviceSpec::Cpu]),
+            (
+                &["cooling=cpu,fcc=8"][..],
+                vec![CoolingDeviceSpec::Cpu, CoolingDeviceSpec::Fcc { max_charge_level: 8 }],
+            ),
+            (
+                &["cooling=fcc=8,cpu"][..],
+                vec![CoolingDeviceSpec::Fcc { max_charge_level: 8 }, CoolingDeviceSpec::Cpu],
+            ),
+            (
+                &["cooling=cpu", "cooling=fcc=8"][..],
+                vec![CoolingDeviceSpec::Cpu, CoolingDeviceSpec::Fcc { max_charge_level: 8 }],
+            ),
+            (
+                &["cooling=fcc=8", "cooling=cpu"][..],
+                vec![CoolingDeviceSpec::Fcc { max_charge_level: 8 }, CoolingDeviceSpec::Cpu],
+            ),
+            (&["cooling=fcc=1"][..], vec![CoolingDeviceSpec::Fcc { max_charge_level: 1 }]),
+            (&["cooling=fcc=1024"][..], vec![CoolingDeviceSpec::Fcc { max_charge_level: 1024 }]),
+        ] {
+            let specs = parse_args(args).with_context(|| format!("args={args:?}"))?;
+            assert_eq!(specs, expected_specs, "args={args:?}");
+            validate_args(args).with_context(|| format!("validate args={args:?}"))?;
+        }
+
+        for (args, expected_err) in [
+            (&["invalid_arg"][..], "invalid thermal argument: invalid_arg"),
+            (&["cooling"][..], "invalid thermal argument: cooling"),
+            (&["cooling="][..], "invalid thermal argument: cooling="),
+            (&["fcc=8"][..], "invalid thermal argument: fcc=8"),
+            (&["cooling=cpu,"][..], "Unknown cooling device: \"\""),
+            (&["cooling=cpu,,fcc=8"][..], "Unknown cooling device: \"\""),
+            (&["cooling=fcc"][..], "Missing parameter for 'fcc' cooling device"),
+            (&["cooling=fcc="][..], "Invalid max_charge_level"),
+            (&["cooling=fcc=-1"][..], "Invalid max_charge_level"),
+            (&["cooling=fcc=invalid"][..], "Invalid max_charge_level"),
+            (&["cooling=fcc=4294967296"][..], "Invalid max_charge_level"),
+            (&["cooling=fcc=0"][..], "must be in 1..=1024"),
+            (&["cooling=fcc=1025"][..], "must be in 1..=1024"),
+            (&["cooling=cpu="][..], "Unexpected parameter for 'cpu' cooling device: \"cpu=\""),
+            (&["cooling=cpu=1"][..], "Unexpected parameter for 'cpu' cooling device: \"cpu=1\""),
+            (&["cooling=cpu,cpu"][..], "Duplicate cooling device: \"cpu\""),
+            (&["cooling=cpu", "cooling=cpu"][..], "Duplicate cooling device: \"cpu\""),
+            (&["cooling=fcc=8,fcc=4"][..], "Duplicate cooling device: \"fcc=4\""),
+            (&["cooling=unknown"][..], "Unknown cooling device: \"unknown\""),
+        ] {
+            let Err(err) = validate_args(args) else {
+                panic!("expected error for {args:?}");
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected_err),
+                "expected error for {args:?} to contain {expected_err:?}, got: {msg}"
+            );
+        }
+
+        Ok(())
     }
 }
