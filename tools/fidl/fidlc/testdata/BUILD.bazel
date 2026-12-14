@@ -165,6 +165,12 @@ fidl_golden_library(
 )
 
 fidl_golden_library(
+    name = "test.keywords",
+    srcs = ["keywords.test.fidl"],
+    deps = ["//zircon/vdso/zx"],
+)
+
+fidl_golden_library(
     name = "test.newtype",
     srcs = ["new_type.test.fidl"],
     experimental_flags = ["allow_new_types"],

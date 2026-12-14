@@ -1,0 +1,194 @@
+{
+  "name": "test.diamonddependencies",
+  "lib_declarations": [
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+      "data": "test.diamonddependencies",
+      "start_offset": 173,
+      "end_offset": 197
+    }
+  ],
+  "using_declarations": [
+    {
+      "library_name": "test.diamonddependencies.bottom",
+      "referenced_at": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+        "data": "test.diamonddependencies.bottom",
+        "start_offset": 206,
+        "end_offset": 237
+      }
+    },
+    {
+      "library_name": "test.diamonddependencies.left",
+      "referenced_at": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+        "data": "test.diamonddependencies.left",
+        "start_offset": 245,
+        "end_offset": 274
+      }
+    },
+    {
+      "library_name": "test.diamonddependencies.right",
+      "referenced_at": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+        "data": "test.diamonddependencies.right",
+        "start_offset": 282,
+        "end_offset": 312
+      }
+    }
+  ],
+  "dependencies": [
+    {
+      "library_name": "test.diamonddependencies.bottom",
+      "library_location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/bottom.test.fidl",
+        "data": "test.diamonddependencies.bottom",
+        "start_offset": 173,
+        "end_offset": 204
+      }
+    },
+    {
+      "library_name": "test.diamonddependencies.left",
+      "library_location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/left.test.fidl",
+        "data": "test.diamonddependencies.left",
+        "start_offset": 173,
+        "end_offset": 202
+      }
+    },
+    {
+      "library_name": "test.diamonddependencies.right",
+      "library_location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/right.test.fidl",
+        "data": "test.diamonddependencies.right",
+        "start_offset": 173,
+        "end_offset": 203
+      }
+    }
+  ],
+  "dependency_identifiers": [
+    {
+      "identifier": "test.diamonddependencies.bottom/Bottom",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/bottom.test.fidl",
+        "data": "Bottom",
+        "start_offset": 212,
+        "end_offset": 218
+      }
+    },
+    {
+      "identifier": "test.diamonddependencies.left/Left",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/left.test.fidl",
+        "data": "Left",
+        "start_offset": 250,
+        "end_offset": 254
+      }
+    },
+    {
+      "identifier": "test.diamonddependencies.right/Right",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/right.test.fidl",
+        "data": "Right",
+        "start_offset": 251,
+        "end_offset": 256
+      }
+    }
+  ],
+  "consts": [],
+  "enums": [],
+  "unions": [],
+  "tables": [],
+  "structs": [
+    {
+      "is_anonymous": false,
+      "identifier": "test.diamonddependencies/Top",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+        "data": "Top",
+        "start_offset": 320,
+        "end_offset": 323
+      },
+      "members": [
+        {
+          "name": "left",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+            "data": "left",
+            "start_offset": 339,
+            "end_offset": 343
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.diamonddependencies.left/Left",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+              "data": "test.diamonddependencies.left.Left",
+              "start_offset": 344,
+              "end_offset": 378
+            }
+          }
+        },
+        {
+          "name": "right",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+            "data": "right",
+            "start_offset": 384,
+            "end_offset": 389
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.diamonddependencies.right/Right",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+              "data": "test.diamonddependencies.right.Right",
+              "start_offset": 390,
+              "end_offset": 426
+            }
+          }
+        },
+        {
+          "name": "bottom",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+            "data": "bottom",
+            "start_offset": 432,
+            "end_offset": 438
+          },
+          "type": {
+            "kind": "identifier",
+            "is_anonymous": false,
+            "type_identifier": "test.diamonddependencies.bottom/Bottom",
+            "type_referenced_at": {
+              "is_virtual": false,
+              "file": "tools/fidl/fidlc/testdata/diamond_dependencies/top.test.fidl",
+              "data": "test.diamonddependencies.bottom.Bottom",
+              "start_offset": 439,
+              "end_offset": 477
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "protocols": []
+}

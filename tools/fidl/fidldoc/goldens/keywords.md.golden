@@ -1,0 +1,389 @@
+<link rel="stylesheet" href="../style.css" />
+
+[TOC]
+# test.keywords
+
+
+
+## **PROTOCOLS**
+
+## Boost {#Boost}
+*Defined in [test.keywords/keywords.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=62)*
+
+
+### Boost {#Boost.Boost}
+
+
+
+
+#### Request {#Boost.Boost_Request}
+
+&lt;EMPTY&gt;
+
+
+## KeywordMethods {#KeywordMethods}
+*Defined in [test.keywords/keywords.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=66)*
+
+
+### AddTileFromURL {#KeywordMethods.AddTileFromURL}
+
+
+
+
+#### Request {#KeywordMethods.AddTileFromURL_Request}
+
+<table>
+    <tr><th>Name</th><th>Type</th></tr>
+        <tr>
+            <td><code>url</code></td>
+            <td>
+                <code>string</code>
+            </td>
+        </tr>
+</table>
+
+
+### Delete {#KeywordMethods.Delete}
+
+
+
+
+#### Request {#KeywordMethods.Delete_Request}
+
+&lt;EMPTY&gt;
+
+
+
+## **STRUCTS**
+
+### Ipv4Address  {#Ipv4Address data-text="Ipv4Address"}
+*Defined in [test.keywords/keywords.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=51)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="Ipv4Address.octets">
+            <td><code>octets</code></td>
+            <td>
+                <code>array&lt;uint8,&nbsp;4&gt;</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### KeywordFields  {#KeywordFields data-text="KeywordFields"}
+*Defined in [test.keywords/keywords.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=10)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="KeywordFields.type">
+            <td><code>type</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.match">
+            <td><code>match</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.in">
+            <td><code>in</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.self">
+            <td><code>self</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.super">
+            <td><code>super</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.ref">
+            <td><code>ref</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.move">
+            <td><code>move</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.fn">
+            <td><code>fn</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.default">
+            <td><code>default</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.class">
+            <td><code>class</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.namespace">
+            <td><code>namespace</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.delete">
+            <td><code>delete</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.new">
+            <td><code>new</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.static">
+            <td><code>static</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.package">
+            <td><code>package</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.chan">
+            <td><code>chan</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.map">
+            <td><code>map</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.range">
+            <td><code>range</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.from">
+            <td><code>from</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.drop">
+            <td><code>drop</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.clone">
+            <td><code>clone</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.read">
+            <td><code>read</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="KeywordFields.write">
+            <td><code>write</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+### Usb3Payload  {#Usb3Payload data-text="Usb3Payload"}
+*Defined in [test.keywords/keywords.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=55)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="Usb3Payload.video_stream_v2">
+            <td><code>video_stream_v2</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="Usb3Payload.audio_3d_control">
+            <td><code>audio_3d_control</code></td>
+            <td>
+                <code>bool</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
+
+## **ENUMS**
+
+### KeywordEnum [strict](/fuchsia-src/reference/fidl/language/language.md#strict-vs-flexible){:.fidl-attribute} {#KeywordEnum data-text="KeywordEnum"}
+Type: <code>uint32</code>
+
+*Defined in [test.keywords/keywords.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=42)*
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Description</th></tr>
+        <tr id="KeywordEnum.DEFAULT">
+<td><h3 id="KeywordEnum.DEFAULT" class="add-link hide-from-toc">DEFAULT</h3></td>
+            <td><code>1</code></td>
+            <td></td>
+        </tr>
+        <tr id="KeywordEnum.UNION">
+<td><h3 id="KeywordEnum.UNION" class="add-link hide-from-toc">UNION</h3></td>
+            <td><code>2</code></td>
+            <td></td>
+        </tr>
+        <tr id="KeywordEnum.IN">
+<td><h3 id="KeywordEnum.IN" class="add-link hide-from-toc">IN</h3></td>
+            <td><code>3</code></td>
+            <td></td>
+        </tr>
+        <tr id="KeywordEnum.FN">
+<td><h3 id="KeywordEnum.FN" class="add-link hide-from-toc">FN</h3></td>
+            <td><code>4</code></td>
+            <td></td>
+        </tr>
+        <tr id="KeywordEnum.IPV4">
+<td><h3 id="KeywordEnum.IPV4" class="add-link hide-from-toc">IPV4</h3></td>
+            <td><code>5</code></td>
+            <td></td>
+        </tr>
+        <tr id="KeywordEnum.IPV6">
+<td><h3 id="KeywordEnum.IPV6" class="add-link hide-from-toc">IPV6</h3></td>
+            <td><code>6</code></td>
+            <td></td>
+        </tr>
+</table>
+
+
+## **TABLES**
+
+### KeywordTable  {#KeywordTable data-text="KeywordTable"}
+
+
+*Defined in [test.keywords/keywords.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=36)*
+
+<table>
+    <tr><th>Ordinal</th><th>Field</th><th>Type</th><th>Description</th></tr>
+        <tr id="KeywordTable.reserved">
+<td><h3 id="KeywordTable.reserved" class="add-link hide-from-toc">1</h3></td>
+            <td><code>reserved</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="KeywordTable.default">
+<td><h3 id="KeywordTable.default" class="add-link hide-from-toc">2</h3></td>
+            <td><code>default</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="KeywordTable.type">
+<td><h3 id="KeywordTable.type" class="add-link hide-from-toc">3</h3></td>
+            <td><code>type</code></td>
+            <td>
+                <code>uint32</code>
+            </td>
+            <td></td>
+        </tr>
+</table>
+
+
+
+
+## **CONSTANTS**
+
+<table>
+    <tr><th>Name</th><th>Value</th><th>Type</th><th>Description</th></tr>
+        <tr id="HZ_44100">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=8">HZ_44100</a></td>
+                <td>
+                    <code>44100</code>
+                </td>
+                <td><code>uint32</code></td>
+            <td></td>
+        </tr>
+        <tr id="MAX_IPV6_ADDRS">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/keywords.test.fidl;l=7">MAX_IPV6_ADDRS</a></td>
+                <td>
+                    <code>16</code>
+                </td>
+                <td><code>uint32</code></td>
+            <td></td>
+        </tr>
+</table>

@@ -38,6 +38,9 @@ toc:
   - title: test.consts
     path: /test.consts
     version_added: ""
+  - title: test.diamonddependencies
+    path: /test.diamonddependencies
+    version_added: ""
   - title: test.doccomments
     path: /test.doccomments
     version_added: ""
@@ -91,6 +94,12 @@ toc:
     version_added: ""
   - title: test.inheritancewithrecursivedecl
     path: /test.inheritancewithrecursivedecl
+    version_added: ""
+  - title: test.keywords
+    path: /test.keywords
+    version_added: ""
+  - title: test.multifile
+    path: /test.multifile
     version_added: ""
   - title: test.nonzero
     path: /test.nonzero

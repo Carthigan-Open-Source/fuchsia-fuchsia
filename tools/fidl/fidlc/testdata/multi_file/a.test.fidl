@@ -1,0 +1,12 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+library test.multifile;
+
+const MAX_ITEMS uint32 = 4;
+
+type StructA = struct {
+    id uint32;
+    b box<StructB>;
+};
