@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/bazel/bazel_test_suite.gni")
 import("//build/drivers.gni")
 
@@ -33,12 +34,17 @@ fuchsia_driver_package("ufs-pdev-package") {
   export_to_bazel = true
 }
 
-fuchsia_driver_package("ufs-rust-pci-package") {
+bazel_fuchsia_package("ufs-rust-pci-package") {
+  bazel_config = "fuchsia_platform"
   package_name = "ufs-rust-pci"
-  driver_components = [ ":ufs-rust-pci" ]
-  export_to_bazel = true
+  visibility = [ ":*" ]
 }
 
+# Keep as a GN fuchsia_driver_package until downstream board input bundles
+# consume //src/devices/block/drivers/ufs:ufs-rust-pdev-package directly via
+# board_input_bundle_from_fuchsia_platform(); wrapping bazel_fuchsia_package
+# with export_fuchsia_package_to_bazel drops third-party Rust crate SPDX
+# licenses on non-stub builds (generate_licenses_spdx_stubs = false).
 fuchsia_driver_package("ufs-rust-pdev-package") {
   package_name = "ufs-rust-pdev"
   driver_components = [ ":ufs-rust-pdev" ]

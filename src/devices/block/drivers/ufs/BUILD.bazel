@@ -266,7 +266,26 @@ fuchsia_prebuilt_package(
     visibility = ["//vendor/google:__subpackages__"],
 )
 
-# Existing prebuilt package wrapper kept for board_input_bundles; GN builds the package.
+fx_package(
+    name = "ufs-rust-pci-package",
+    package_name = "ufs-rust-pci",
+    components = [":ufs-rust-pci"],
+    package_repository_name = "fuchsia.com",
+)
+
+fx_package(
+    name = "ufs-rust-pdev-package",
+    package_name = "ufs-rust-pdev",
+    components = [":ufs-rust-pdev"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//vendor/google:__subpackages__"],
+)
+
+# Transitional prebuilt package wrapper backed by GN
+# fuchsia_driver_package("ufs-rust-pdev-package") (export_to_bazel = true) to
+# preserve third-party Rust crate SPDX licenses until downstream board input
+# bundles consume :ufs-rust-pdev-package directly via
+# board_input_bundle_from_fuchsia_platform().
 # @bazel2gn:skip
 fuchsia_prebuilt_package(
     name = "ufs_rust_pdev_package",
