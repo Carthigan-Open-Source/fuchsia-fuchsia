@@ -8,6 +8,11 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
 load("//build/vx:lean_binary.bzl", "lean_binary", "lean_test")
 load("//build/vx:lean_library.bzl", "lean_library")
+load(
+    "//build/vx/tests:lean_binary_analysis_test.bzl",
+    "lean_binary_analysis_failure_test",
+    "lean_binary_audit_wiring_test",
+)
 load("//build/vx/tests:lean_roles_test.bzl", "lean_roles_test")
 load("//build/vx/tests:lean_soundness_test.bzl", "lean_soundness_test")
 
@@ -26,19 +31,15 @@ host_test(
     binary = ":lean_roles_unit_test",
 )
 
-# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
-# `formal_verification` Jiri attribute.
 lean_soundness_test(
     name = "lean_soundness_test",
     size = "small",
-    tags = ["manual"],
 )
 
 lean_library(
     name = "lean_binary_base",
     testonly = True,
     src = "LeanBinaryBase.lean",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -46,9 +47,17 @@ lean_library(
     name = "lean_binary_helper",
     testonly = True,
     src = "LeanBinaryHelper.lean",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":lean_binary_base"],
+)
+
+lean_library(
+    name = "lean_binary_module_helper",
+    testonly = True,
+    src = "LeanBinaryModuleHelper.lean",
+    is_module = True,
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//third_party/arm64-semantics:arm64_trusted_pure_bytes"],
 )
 
 genrule(
@@ -56,7 +65,6 @@ genrule(
     testonly = True,
     outs = ["lean_runfile_payload.txt"],
     cmd = "printf 'transitive-runfile-ok' > $@",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -66,7 +74,6 @@ genrule(
     srcs = ["LeanBinaryTest.lean"],
     outs = ["LeanLeafTool.lean"],
     cmd = "cp $< $@",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -76,7 +83,6 @@ genrule(
     srcs = ["LeanBinaryTest.lean"],
     outs = ["LeanMidTool.lean"],
     cmd = "cp $< $@",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
@@ -85,8 +91,11 @@ lean_binary(
     testonly = True,
     src = ":LeanLeafTool.lean",
     data = [":lean_runfile_payload.txt"],
-    tags = ["manual"],
-    deps = [":lean_binary_helper"],
+    deps = [
+        ":lean_binary_helper",
+        ":lean_binary_module_helper",
+        "//third_party/arm64-semantics:arm64_trusted_pure_bytes",
+    ],
 )
 
 lean_binary(
@@ -94,8 +103,11 @@ lean_binary(
     testonly = True,
     src = ":LeanMidTool.lean",
     data = [":lean_binary_leaf_tool"],
-    tags = ["manual"],
-    deps = [":lean_binary_helper"],
+    deps = [
+        ":lean_binary_helper",
+        ":lean_binary_module_helper",
+        "//third_party/arm64-semantics:arm64_trusted_pure_bytes",
+    ],
 )
 
 lean_test(
@@ -103,12 +115,93 @@ lean_test(
     size = "small",
     src = "LeanBinaryTest.lean",
     data = [":lean_binary_mid_tool"],
-    tags = ["manual"],
     test_args = [
         "--check-arg",
         "ok",
         "--check-runfile",
         "build/vx/tests/lean_runfile_payload.txt",
     ],
-    deps = [":lean_binary_helper"],
+    deps = [
+        ":lean_binary_helper",
+        ":lean_binary_module_helper",
+        "//third_party/arm64-semantics:arm64_trusted_pure_bytes",
+    ],
+)
+
+genrule(
+    name = "lean_no_audit_fixture_src_gen",
+    testonly = True,
+    srcs = ["LeanBinaryTest.lean"],
+    outs = ["LeanNoAuditFixture.lean"],
+    cmd = "cp $< $@",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+# Intentional analysis-failure fixture tested by
+# `lean_binary_test_role_requires_audit_test`; must stay manual so wildcard
+# builds do not try to analyze it directly.
+lean_binary(
+    name = "lean_binary_no_audit_fixture",
+    testonly = True,
+    src = ":LeanNoAuditFixture.lean",
+    audit_env = False,
+    role = "test",
+    tags = ["manual"],
+)
+
+lean_binary_audit_wiring_test(
+    name = "lean_test_audit_wiring_unit_test",
+    size = "small",
+    expected_modules = [
+        "Arm64.Trusted.Pure.Bytes:trusted",
+        "build.vx.tests.LeanBinaryBase:test",
+        "build.vx.tests.LeanBinaryHelper:test",
+        "build.vx.tests.LeanBinaryModuleHelper:test",
+        "build.vx.tests.LeanBinaryTest:test",
+    ],
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":lean_binary_test",
+)
+
+host_test(
+    name = "lean_test_audit_wiring_test",
+    size = "small",
+    binary = ":lean_test_audit_wiring_unit_test",
+)
+
+lean_binary_audit_wiring_test(
+    name = "lean_binary_default_audit_wiring_unit_test",
+    size = "small",
+    expected_modules = [
+        "Arm64.Trusted.Pure.Bytes:trusted",
+        "build.vx.tests.LeanBinaryBase:test",
+        "build.vx.tests.LeanBinaryHelper:test",
+        "build.vx.tests.LeanBinaryModuleHelper:test",
+        "build.vx.tests.LeanMidTool:test",
+    ],
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":lean_binary_mid_tool",
+)
+
+host_test(
+    name = "lean_binary_default_audit_wiring_test",
+    size = "small",
+    binary = ":lean_binary_default_audit_wiring_unit_test",
+)
+
+lean_binary_analysis_failure_test(
+    name = "lean_binary_test_role_requires_audit_unit_test",
+    size = "small",
+    expected_message = "`audit_env = False` is forbidden for `role = \"test\"` targets.",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    target_under_test = ":lean_binary_no_audit_fixture",
+)
+
+host_test(
+    name = "lean_binary_test_role_requires_audit_test",
+    size = "small",
+    binary = ":lean_binary_test_role_requires_audit_unit_test",
 )

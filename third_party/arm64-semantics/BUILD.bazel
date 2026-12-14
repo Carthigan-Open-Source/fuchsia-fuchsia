@@ -341,7 +341,10 @@ lean_library(
     strip_import_prefix = "src",
     tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//sdk/vx/tcb:__subpackages__"],
+    visibility = [
+        "//build/vx/tests:__pkg__",
+        "//sdk/vx/tcb:__subpackages__",
+    ],
 )
 
 lean_library(

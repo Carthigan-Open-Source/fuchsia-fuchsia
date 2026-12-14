@@ -8,23 +8,27 @@ Executes the exact `LEAN_COMPILE_AND_CHECK_SH` and `//build/vx:lean_env_audit.le
 drivers against adversarial `.lean` fixtures to verify that:
   1. Undeclared imports of `.olean`s present on `LEAN_PATH` are rejected by
      `lean --deps` (even without sandboxing).
-  2. `Lean` / `Lake` metaprogramming imports and non-`trusted` / non-`spec`
-     imports in `md.imports` of `trusted` or `spec` modules are rejected.
-  3. `is_module` mismatches (a `module` file with `is_module = False` or a
+  2. `is_module` mismatches (a `module` file with `is_module = False` or a
      non-`module` file with `is_module = True`) are rejected even without
      sandboxing.
+  3. `Lean` / `Lake` metaprogramming imports and non-`trusted` / non-`spec`
+     imports in `md.imports` of `trusted` or `spec` modules are rejected.
   4. `set_option debug.skipKernelTC true` ill-typed declarations are rejected
      by `leanchecker`.
   5. `sorry` in a `role = "proof"` dependency compiled with
-     `warnings_as_errors = False`, `set_option warningAsError false` + `sorry`,
-     and `private` `sorry` inside a Lean 4 `module` file are rejected.
-  6. Macro hijacking (`macro_rules | `(command| run_meta $_) => ...`) and
+     `warnings_as_errors = False` is rejected.
+  6. `set_option warningAsError false` + `sorry` and `private` `sorry` inside
+     a Lean 4 `module` file are rejected.
+  7. Macro hijacking (`macro_rules | `(command| run_meta $_) => ...`) and
      `initialize IO.Process.exit 0` hooks cannot bypass `lean_env_audit.lean`.
-  7. `axiom` declarations (even unused), `native_decide`, `@[extern]`, and
+  8. `axiom` declarations (even unused), `native_decide`, `@[extern]`, and
      `@[implemented_by]` are rejected across all roles.
-  8. `unsafe`, `opaque`, and `partial` declarations are rejected in `spec` /
+  9. `unsafe`, `opaque`, and `partial` declarations are rejected in `spec` /
      `trusted` modules, while `inductive`s in `trusted` and `partial` helpers
      in `proof` modules succeed.
+  10. Executable `lean_test` drivers (`def main : IO UInt32`, compiled with
+      `-c`) pass `lean_env_audit` when clean and fail when a theorem uses
+      `native_decide`.
 """
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
@@ -290,6 +294,26 @@ EOF
 compile_mod "neg/ProofPartialOk.lean" "neg.ProofPartialOk" "proof" "0" "" -DwarningAsError=true
 run_audit --module=neg.Base:trusted --module=neg.RealMod:proof --module=neg.ProofPartialOk:proof
 
+# 10. Executable `lean_test` (`def main : IO UInt32`, compiled with `-c` like `_lean_binary`)
+#     passes `lean_env_audit` when clean, and fails when a theorem uses `native_decide`.
+cat > "$work/src/neg/CleanExecTest.lean" <<'EOF'
+theorem execCleanThm : 2 + 3 = 5 := by decide
+def main (_args : List String) : IO UInt32 := return 0
+EOF
+compile_mod "neg/CleanExecTest.lean" "neg.CleanExecTest" "test" "0" "" \
+  -DwarningAsError=true -c "$work/out/neg/CleanExecTest.c"
+test -s "$work/out/neg/CleanExecTest.c"
+run_audit --module=neg.CleanExecTest:test
+
+cat > "$work/src/neg/NativeExecTest.lean" <<'EOF'
+theorem execSneakNative : 2 + 3 = 5 := by native_decide
+def main (_args : List String) : IO UInt32 := return 0
+EOF
+compile_mod "neg/NativeExecTest.lean" "neg.NativeExecTest" "test" "0" "" \
+  -DwarningAsError=true -c "$work/out/neg/NativeExecTest.c"
+expect_fail "lean_test native_decide" "._native.native_decide." \
+  run_audit --module=neg.NativeExecTest:test
+
 echo "ok" > "$stamp"
 """,
         arguments = [
@@ -339,9 +363,9 @@ def lean_soundness_test(*, name, size = "small", tags = None):
     Args:
       name: Name of the `host_test` target.
       size: Bazel test size (default `"small"`).
-      tags: Optional list of Bazel tags (defaults to `["manual"]`).
+      tags: Optional list of Bazel tags (defaults to `[]`).
     """
-    effective_tags = ["manual"] if tags == None else tags
+    effective_tags = [] if tags == None else tags
     runner_name = name + ".runner"
     _lean_soundness_runner(
         name = runner_name,

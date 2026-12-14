@@ -51,6 +51,8 @@ def _lean_library_impl(ctx):
         ctx.bin_dir.path + "/" + mod_paths.olean_root_rel if mod_paths.olean_root_rel else ctx.bin_dir.path
     )
     out_olean = ctx.actions.declare_file(stem + ".olean")
+    c_stem = ctx.label.name + "_leanc/" + mod_paths.stage_rel.removesuffix(".lean").replace("/", "_")
+    out_c = ctx.actions.declare_file(c_stem + ".c")
     extra_outputs = [
         ctx.actions.declare_file(stem + suffix)
         for suffix in LEAN_MODULE_EXTRA_SUFFIXES
@@ -73,10 +75,12 @@ def _lean_library_impl(ctx):
         is_module = ctx.attr.is_module,
         stage_rel = mod_paths.stage_rel,
         extra_outputs = extra_outputs,
+        out_c = out_c,
     )
 
     return [
         DefaultInfo(files = depset(direct_outputs)),
+        OutputGroupInfo(c_src = depset([out_c])),
         LeanInfo(
             role = role,
             oleans = depset(direct = direct_outputs, transitive = [deps.oleans]),
@@ -86,11 +90,7 @@ def _lean_library_impl(ctx):
                 transitive = [deps.module_roles],
             ),
             direct_olean = out_olean,
-            src = src,
-            stage_rel = mod_paths.stage_rel,
-            dep_oleans = deps.oleans,
-            dep_olean_roots = deps.olean_roots,
-            warnings_as_errors = ctx.attr.warnings_as_errors,
+            c_src = out_c,
         ),
     ]
 

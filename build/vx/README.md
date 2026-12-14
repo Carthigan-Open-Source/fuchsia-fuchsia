@@ -62,19 +62,26 @@ Rather than scanning `.lean` text with regular expressions, the rules enforce
 soundness directly through Lean's parser, kernel replay tool, and compiled
 `.olean` `Environment`:
 
-1. **Strict direct imports (`lean --deps`):** Every `lean_library` and
-   `lean_proof_test` checks `lean --deps` against its direct `deps` `.olean`s
-   so undeclared `.olean`s on `LEAN_PATH` cannot be imported (even under
-   `--spawn_strategy=local`). `trusted` and `spec` targets are also blocked
-   from importing `Lean` or `Lake` metaprogramming/build modules.
-2. **Independent kernel replay (`leanchecker`):** Every compiled `.olean` is
-   replayed through `leanchecker`, catching any declaration that bypassed
-   kernel checking during elaboration (for example via
-   `set_option debug.skipKernelTC true`).
+1. **Strict direct imports (`lean --deps`):** Every `lean_library`,
+   `lean_binary`, `lean_test`, and `lean_proof_test` checks `lean --deps`
+   against its direct `deps` `.olean`s so undeclared `.olean`s on `LEAN_PATH`
+   cannot be imported (even under `--spawn_strategy=local`). `trusted` and
+   `spec` targets are also blocked from importing `Lean` or `Lake`
+   metaprogramming/build modules.
+2. **Independent kernel replay (`leanchecker`) and single-pass C emission:**
+   Every compiled `.olean` is replayed through `leanchecker`, catching any
+   declaration that bypassed kernel checking during elaboration (for example via
+   `set_option debug.skipKernelTC true`). `lean_library` emits its `.c` file in
+   that same single `lean` invocation (exposed via `OutputGroupInfo.c_src`), and
+   `lean_binary` compiles `.c` to `.o` via `leanc` on demand through an aspect so
+   libraries never elaborate twice and pure proof libraries not linked into a
+   binary skip C compilation.
 3. **Runtime `Lean.Environment` audit (`lean --run lean_env_audit.lean`):**
-   Each `lean_proof_test` runs `//build/vx:lean_env_audit.lean`, which imports
-   only `Lean` at parse time and loads the test and transitive repository
-   `.olean`s at runtime via `Lean.importModules (importAll := true, loadExts := false)`
+   `lean_proof_test`, `lean_test`, and `lean_binary` (enabled by default and
+   mandatory for `role = "test"`) run `//build/vx:lean_env_audit.lean`, which
+   imports only `Lean` at parse time and loads the target and transitive
+   repository `.olean`s at runtime via
+   `Lean.importModules (importAll := true, loadExts := false)`
    (so macros, `set_option`, and `initialize` hooks in audited modules cannot
    interfere with the audit):
    * All roles reject `axiom` declarations, `@[extern]`, `@[implemented_by]`,
@@ -87,3 +94,17 @@ soundness directly through Lean's parser, kernel replay tool, and compiled
      not `trusted` (for `trusted`) or `trusted`/`spec` (for `spec`, acting as an
      `.olean`-level backstop behind `lean_roles.bzl` and `lean --deps`), and
      `unsafe`, `opaque`, and `partial` declarations.
+
+### Choosing Between `lean_proof_test` and `lean_test`
+
+Both test macros enforce `role = "test"`, `leanchecker` replay, and the full
+`lean_env_audit` check over the test source and all transitive `lean_library`
+dependencies:
+
+* **`lean_proof_test`:** Preferred for pure kernel-checked theorem and
+  specification tests with no `def main` entry point, runtime `IO`, or `data`
+  runfiles. Avoids `leanc` C compilation and native linking.
+* **`lean_test`:** Compiles and links an executable Lean 4 test binary (`def
+  main`) and runs it under `host_test()` with `test_args`, `data`, and `env`
+  support, while still auditing any theorems in the test source or transitive
+  dependencies.
