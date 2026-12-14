@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
 group("rust") {
   testonly = true
   public_deps = [
@@ -15,37 +13,6 @@ group("rust") {
 group("tests") {
   testonly = true
   public_deps = [ ":intl-lookup-rust-tests" ]
-}
-
-# Partial migration: :lib, :lib_test, :lib_headers, and :l10n are migrated to
-# Bazel; GN test asset resources preserve runtime data/assets paths for
-# :intl-lookup-rust-tests.
-resource("l10n_en_asset") {
-  deps = [ ":l10n" ]
-  sources = [ "$target_gen_dir/en/l10n.json" ]
-  outputs = [ "data/assets/locales/en/l10n.json" ]
-}
-
-resource("l10n_fr_asset") {
-  deps = [ ":l10n" ]
-  sources = [ "$target_gen_dir/fr/l10n.json" ]
-  outputs = [ "data/assets/locales/fr/l10n.json" ]
-}
-
-resource("l10n_es_asset") {
-  deps = [ ":l10n" ]
-  sources = [ "$target_gen_dir/es/l10n.json" ]
-  outputs = [ "data/assets/locales/es/l10n.json" ]
-}
-
-fuchsia_unittest_package("intl-lookup-rust-tests") {
-  deps = [
-    ":l10n_en_asset",
-    ":l10n_es_asset",
-    ":l10n_fr_asset",
-    ":lib_test",
-    "//src/intl:icudtl",
-  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -130,4 +97,34 @@ intl_strings("l10n") {
   same_dir_locales = true
   source = "strings.xml"
   source_locale = "en"
+}
+
+resource("l10n_en_asset") {
+  sources = [ "$target_gen_dir/en/l10n.json" ]
+  outputs = [ "data/assets/locales/en/l10n.json" ]
+  deps = [ ":l10n" ]
+}
+
+resource("l10n_fr_asset") {
+  sources = [ "$target_gen_dir/fr/l10n.json" ]
+  outputs = [ "data/assets/locales/fr/l10n.json" ]
+  deps = [ ":l10n" ]
+}
+
+resource("l10n_es_asset") {
+  sources = [ "$target_gen_dir/es/l10n.json" ]
+  outputs = [ "data/assets/locales/es/l10n.json" ]
+  deps = [ ":l10n" ]
+}
+
+fuchsia_unittest_package("intl-lookup-rust-tests") {
+  package_name = "intl-lookup-rust-tests-gn"
+  component_name = "intl-lookup-rust-tests"
+  deps = [
+    ":l10n_en_asset",
+    ":l10n_es_asset",
+    ":l10n_fr_asset",
+    ":lib_test",
+    "//src/intl:icudtl",
+  ]
 }
