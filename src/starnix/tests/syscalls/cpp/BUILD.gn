@@ -711,6 +711,7 @@ source_set("test_utils") {
     "binder/provider.h",
     "binder_helper.h",
     "capabilities_helper.h",
+    "cgroup_test_base.h",
     "fault_test.h",
     "fault_test_suite.h",
     "io_uring_helper.h",
