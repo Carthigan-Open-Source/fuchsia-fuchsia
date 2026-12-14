@@ -347,7 +347,7 @@ fn default_tcp_settings(config: &GlobalConfig) -> TcpSettings {
         sampled_stats_enabled: _,
         multi_vmo: _,
         max_rolling_capture_buffer_size: _,
-        tcp_gro_enabled: _,
+        tcp_gro_enabled,
         tcp_gso_enabled,
     } = config;
     static ZIRCON_SOCKET_BUFFER_SIZE: Lazy<NonZeroUsize> = Lazy::new(|| {
@@ -367,7 +367,12 @@ fn default_tcp_settings(config: &GlobalConfig) -> TcpSettings {
     let send_buffer =
         BufferSizeSettings::new(SNDBUF_MIN, *ZIRCON_SOCKET_BUFFER_SIZE, MAX_BUFFER_SIZE).unwrap();
 
-    TcpSettings { receive_buffer, send_buffer, gso_enabled: *tcp_gso_enabled }
+    TcpSettings {
+        receive_buffer,
+        send_buffer,
+        gro_enabled: *tcp_gro_enabled,
+        gso_enabled: *tcp_gso_enabled,
+    }
 }
 
 fn default_dgram_rcvbuf_sizes() -> BufferSizeSettings<NonZeroUsize> {
@@ -537,6 +542,16 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[test_case(false)]
+    #[test_case(true)]
+    fn default_tcp_settings_gro_enabled(tcp_gro_enabled: bool) {
+        let settings = Settings::new(
+            &InterfaceConfigDefaults { opaque_iids: false },
+            &GlobalConfig { tcp_gro_enabled, ..Default::default() },
+        );
+        assert_eq!(settings.tcp.read().gro_enabled, tcp_gro_enabled);
+    }
 
     #[test_case(false)]
     #[test_case(true)]

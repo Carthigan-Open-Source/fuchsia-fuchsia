@@ -13,6 +13,11 @@ pub struct TcpSettings {
     pub receive_buffer: BufferSizeSettings<NonZeroUsize>,
     /// Send buffer settings.
     pub send_buffer: BufferSizeSettings<NonZeroUsize>,
+    /// Whether TCP Generic Receive Offload (GRO) is enabled.
+    ///
+    /// When enabled, incoming TCP segments belonging to the same flow may be
+    /// coalesced into a single larger packet before delivery to the IP layer.
+    pub gro_enabled: bool,
     /// Whether TCP Generic Segmentation Offload (GSO) is enabled.
     ///
     /// When enabled, TCP may emit segments carrying more than one MSS worth
@@ -32,6 +37,6 @@ impl Default for TcpSettings {
         let default = NonZeroUsize::new(netstack3_base::WindowSize::DEFAULT.into()).unwrap();
         let sizes = BufferSizeSettings::new(min, default, max).unwrap();
         // TODO(https://fxbug.dev/596163487): Default `gso_enabled` to true.
-        Self { receive_buffer: sizes, send_buffer: sizes, gso_enabled: false }
+        Self { receive_buffer: sizes, send_buffer: sizes, gro_enabled: false, gso_enabled: false }
     }
 }
