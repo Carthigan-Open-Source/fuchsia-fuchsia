@@ -9,6 +9,11 @@ load(
     "prepare_clang_repository",
 )
 load(
+    "//fuchsia/workspace:check_bazel_version.bzl",
+    "MIN_BAZEL_VERSION",
+    "assert_bazel_version",
+)
+load(
     "//fuchsia/workspace:utils.bzl",
     "abspath_from_full_label_or_repo_relpath",
     "fetch_cipd_contents",
@@ -85,6 +90,8 @@ def _instantiate_from_local_fuchsia_tree(ctx):
     _instantiate_from_local_dir(ctx, local_clang_arch)
 
 def _fuchsia_clang_repository_impl(ctx):
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
+
     # Pre-evaluate paths of templated output files so that the repository does
     # not need to be re-fetched after potentially talking to the network
     ctx.path("BUILD.bazel")
@@ -289,6 +296,7 @@ archive file.
 )
 
 def _fuchsia_clang_repository_ext(ctx):
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
     cipd_bin = None
     cipd_ensure_file = None
     cipd_tag = None

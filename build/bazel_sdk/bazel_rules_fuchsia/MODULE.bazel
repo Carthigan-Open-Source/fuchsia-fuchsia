@@ -8,7 +8,7 @@
 module(
     name = "rules_fuchsia",
     version = "0.0.1",
-    #TODO(https://fxbug.dev/42059530) add bazel_compatibility when it is ready
+    bazel_compatibility = [">=8.9.0"],
 )
 
 # Required Dependencies

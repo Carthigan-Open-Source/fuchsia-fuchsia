@@ -9,12 +9,13 @@ load("@bazel_tools//tools/build_defs/repo:utils.bzl", "maybe")
 load("@platforms//host:extension.bzl", "host_platform_repo")
 load(
     "//fuchsia/workspace:check_bazel_version.bzl",
+    "MIN_BAZEL_VERSION",
     "assert_bazel_version",
 )
 
 # buildifier: disable=function-docstring
 def rules_fuchsia_deps():
-    assert_bazel_version(min = "6.0.0")
+    assert_bazel_version(min = MIN_BAZEL_VERSION)
 
     maybe(
         name = "rules_python",
