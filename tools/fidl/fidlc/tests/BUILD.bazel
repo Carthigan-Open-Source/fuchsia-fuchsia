@@ -506,7 +506,12 @@ host_test_data_files(
     target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
+# Transitively #includes headers from dependencies without direct deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
 # @bazel2gn:raw_attribute:deps += [ ":errcat_fidl_bad", ":errcat_fidl_good", ":errcat_md", ":errcat_other" ]
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_test_binary(
     name = "fidlc-test_bin",
     srcs = [

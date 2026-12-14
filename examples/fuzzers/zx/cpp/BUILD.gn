@@ -30,7 +30,10 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 executable("bin") {
   sources = [ "zx.cc" ]
   output_name = "hello_fuzzy_world"
-  deps = [ "//zircon/system/ulib/zx" ]
+  deps = [
+    "//src/zircon/lib/zircon",
+    "//zircon/system/ulib/zx",
+  ]
 }
 
 fuchsia_component_manifest("hello-fuzzy-world-manifest") {

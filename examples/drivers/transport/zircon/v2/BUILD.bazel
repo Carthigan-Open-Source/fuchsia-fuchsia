@@ -40,6 +40,7 @@ driver_bind_bytecode(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "parent_driver",
     srcs = [
@@ -71,6 +72,7 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "child_driver",
     srcs = [

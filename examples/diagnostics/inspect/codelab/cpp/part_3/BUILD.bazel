@@ -28,6 +28,7 @@ fx_cc_library(
     deps = [
         "//examples/diagnostics/inspect/codelab/fidl:fuchsia.examples.inspect_hlcpp",
         "//sdk/lib/inspect/component/cpp",
+        "//zircon/system/ulib/inspect",
     ],
     alwayslink = True,
 )
@@ -40,8 +41,10 @@ fx_cc_binary(
         ":lib",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/inspect/component/cpp",
         "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
+        "//src/zircon/lib/zircon",
     ],
 )
 
@@ -80,7 +83,8 @@ fx_cc_binary(
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
 
-        # CODELAB: Add the testing library.
+        # CODELAB: Add the testing library.,
+        "//zircon/system/ulib/inspect",
     ],
 )
 

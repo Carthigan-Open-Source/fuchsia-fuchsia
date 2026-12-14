@@ -124,6 +124,7 @@ cc_library(
     ],
     deps = [
         "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
         "//src/lib/cmdline",
         "//src/lib/fxl",
         "//third_party/re2",
@@ -170,6 +171,7 @@ idk_cc_binary_host_tool(
     deps = [":lib"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_binary_host_tool(
     name = "fidl-lint",
     srcs = [
@@ -179,7 +181,11 @@ cc_binary_host_tool(
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//visibility:public"],
-    deps = [":lib"],
+    deps = [
+        ":lib",
+        "//sdk/lib/zircon-assert",
+        "//src/lib/cmdline",
+    ],
 )
 
 idk_cc_binary_host_tool(

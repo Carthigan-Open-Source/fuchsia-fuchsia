@@ -36,7 +36,9 @@ fx_cc_library(
         "//sdk/lib/inspect/component/cpp",
         "//sdk/lib/sys/cpp",
 
-        # [END inspect_libs]
+        # [END inspect_libs],
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//zircon/system/ulib/inspect",
     ],
     alwayslink = True,
 )

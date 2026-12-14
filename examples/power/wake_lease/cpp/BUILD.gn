@@ -13,7 +13,9 @@ static_library("wake_lease_cpp") {
   public = [ "wake_lease.h" ]
   public_deps = [
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+    "//sdk/lib/fidl/cpp",
     "//sdk/lib/fit",
+    "//sdk/lib/fit-promise",
   ]
 }
 
@@ -23,10 +25,15 @@ executable("wake_lease_cpp_integration_test") {
   deps = [
     ":wake_lease_cpp",
     "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+    "//sdk/lib/async",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/driver/power/cpp/testing",
+    "//sdk/lib/fidl/cpp",
     "//sdk/lib/fit",
+    "//sdk/lib/fit-promise",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture:gtest",
     "//src/lib/testing/predicates",
@@ -38,8 +45,11 @@ executable("wake_lease_cpp_unittest") {
   sources = [ "wake_lease_unittest.cc" ]
   deps = [
     ":wake_lease_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/lib/driver/power/cpp/testing",
+    "//sdk/lib/fidl/cpp",
     "//sdk/lib/fit",
+    "//sdk/lib/fit-promise",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture:gtest",
   ]

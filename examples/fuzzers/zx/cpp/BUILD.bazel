@@ -20,7 +20,10 @@ fx_cc_binary(
     srcs = ["zx.cc"],
     gn_output_name = "hello_fuzzy_world",
     tags = ["manual"],
-    deps = ["//zircon/system/ulib/zx"],
+    deps = [
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/zx",
+    ],
 )
 
 fx_packaged_binary(

@@ -49,8 +49,12 @@ _LZ4_DEFINES = [
 # equivalents yet, and bazel2gn does not translate local_defines to GN defines.
 # TODO(https://fxbug.dev/570694755): Replace raw_attribute directives once
 # build_flags() equivalents exist and bazel2gn supports local_defines.
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
 # @bazel2gn:raw_attribute:configs += [ "//build/config:Wno-implicit-fallthrough", "//build/config:Wno-missing-declarations", "//build/config:Wno-missing-prototypes" ]
 # @bazel2gn:raw_attribute:defines = _LZ4_DEFINES
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_library(
     name = "lz4",
     srcs = [

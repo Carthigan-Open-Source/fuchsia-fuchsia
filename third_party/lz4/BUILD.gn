@@ -83,4 +83,5 @@ static_library("lz4") {
     "//build/config:Wno-missing-prototypes",
   ]
   defines = _LZ4_DEFINES
+  check_includes_strict = false
 }

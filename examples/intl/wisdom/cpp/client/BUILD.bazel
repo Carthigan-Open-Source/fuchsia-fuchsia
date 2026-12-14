@@ -42,6 +42,7 @@ fx_cc_binary(
     srcs = ["main.cc"],
     visibility = ["//examples/intl/wisdom/cpp:__pkg__"],
     deps = [
+        ":icu_headers",
         ":lib",
         "//examples/intl/wisdom/fidl:wisdom_hlcpp",
         "//sdk/lib/async-default",

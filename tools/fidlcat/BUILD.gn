@@ -42,12 +42,12 @@ if (is_host) {
     deps = [
       "//sdk/lib/syslog/cpp",
       "//src/lib/cmdline",
-      "//src/lib/fidl_codec",
       "//src/lib/fxl",
     ]
 
     public_deps = [
       "//src/lib/analytics/cpp/core_dev_tools",
+      "//src/lib/fidl_codec",
       "//src/lib/fxl:cli",
       "//third_party/re2",
     ]
