@@ -849,6 +849,7 @@ group("tests") {
 group("experimental-libc-opt-in-tests") {
   testonly = true
   deps = [
+    "//src/cobalt/bin:cobalt_tests",
     "//src/lib/ffl:ffl-rust-test-pkg",
     "//src/lib/trivial-allocator:stub-delete-tests",
     "//src/memory/attribution/monitor:memory-monitor2-tests",
