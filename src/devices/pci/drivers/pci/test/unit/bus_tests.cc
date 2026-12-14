@@ -1431,8 +1431,8 @@ TEST_F(PciBusTests, BridgeWindowsSurviveBusRestart) {
   ASSERT_NE(bridge, nullptr);
   EXPECT_EQ(bridge->io_base(), 0x1000u);
   EXPECT_EQ(bridge->io_limit(), 0xFFFFu);
-  EXPECT_EQ(bridge->mem_base(), 0x10000000u);
-  EXPECT_EQ(bridge->mem_limit(), 0xBFFFFFFFu);
+  EXPECT_EQ(bridge->mmio32_base(), 0x10000000u);
+  EXPECT_EQ(bridge->mmio32_limit(), 0xBFFFFFFFu);
 }
 
 TEST_F(PciBusTests, ReadBar) {

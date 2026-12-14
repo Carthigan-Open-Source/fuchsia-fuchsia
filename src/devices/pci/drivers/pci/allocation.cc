@@ -55,7 +55,8 @@ zx::result<zx::resource> PciAllocation::CreateResource() const {
 zx::result<std::unique_ptr<PciAllocation>> PciRootAllocator::Allocate(
     std::optional<zx_paddr_t> base, size_t size) {
   zx_paddr_t in_base = (base) ? *base : 0;
-  fidl::WireResult result = root_->GetAddressSpace(in_base, size, type(), low_);
+  const bool low = window_type_ == WindowType::kMmio32;
+  fidl::WireResult result = root_->GetAddressSpace(in_base, size, type(), low);
   zx_status_t status = ZX_OK;
   if (!result.ok()) {
     status = result.status();
@@ -63,14 +64,21 @@ zx::result<std::unique_ptr<PciAllocation>> PciRootAllocator::Allocate(
     status = result->error_value();
   }
   if (status != ZX_OK) {
-    bool mmio = type() == fuchsia_hardware_pci_root::AddressSpace::kMemory;
-    std::string_view range_suffix;
-    if (mmio) {
-      range_suffix = low_ ? "<4GB" : ">4GB";
+    std::string_view window_name;
+    switch (window_type_) {
+      case WindowType::kIo:
+        window_name = "io";
+        break;
+      case WindowType::kMmio32:
+        window_name = "mmio32";
+        break;
+      case WindowType::kMmio64:
+        window_name = "mmio64";
+        break;
     }
     // This error may not be fatal, the Device probe/allocation methods will know for sure.
-    fdf::debug("failed to allocate {} {} [{:#8x}, {:#8x}) from root: {}", mmio ? "mmio" : "io",
-               range_suffix, in_base, in_base + size, zx_status_get_string(status));
+    fdf::debug("failed to allocate {} [{:#8x}, {:#8x}) from root: {}", window_name, in_base,
+               in_base + size, zx_status_get_string(status));
     return zx::error(status);
   }
 

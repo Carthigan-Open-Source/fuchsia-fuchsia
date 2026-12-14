@@ -34,7 +34,7 @@ struct Mmio32BaseAddress {
   DEF_SUBBIT(value, 0, is_io_space);
   // bit 1 is reserved.
   DEF_SUBBIT(value, 2, is_64bit);
-  DEF_SUBBIT(value, 3, is_prefetchable);
+  // bit 3 is Undefined (PCIe Base Spec r7.0, Section 7.5.1.2.1).
   DEF_SUBFIELD(value, 31, 4, address);
 };
 static_assert(sizeof(Mmio32BaseAddress) == 4, "Bad size for Mmio32BaseAddress");

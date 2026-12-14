@@ -22,7 +22,7 @@ zx::result<> FakeBusDriver::Start(fdf::DriverContext context) {
   if (ioport_client_end.is_ok()) {
     auto ioport_res = fidl::WireCall(ioport_client_end.value())->Get();
     if (ioport_res.ok() && ioport_res->resource.is_valid()) {
-      upstream_.fake_pio_regions().SetResource(std::move(ioport_res->resource));
+      upstream_.fake_io_regions().SetResource(std::move(ioport_res->resource));
     }
   }
 

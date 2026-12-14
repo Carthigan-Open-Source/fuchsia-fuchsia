@@ -101,7 +101,7 @@ struct BistReg : public hwreg::RegisterBase<BistReg, uint8_t> {
 inline const hwreg::RegisterAddr<BistReg> Bist(pci::kConfigBist);
 
 // The layout of a Base Address Register changes based on its type.
-// PCI Local Bus Spec section 6.2.5.1.
+// PCIe Base Spec r7.0, Section 7.5.1.2.1.
 struct IoBaseAddressReg : public hwreg::RegisterBase<IoBaseAddressReg, uint32_t> {
   DEF_UNSHIFTED_FIELD(31, 2, base_address);
   DEF_BIT(0, is_io_space);
@@ -112,7 +112,7 @@ struct MmioBaseAddressReg : public hwreg::RegisterBase<MmioBaseAddressReg, uint3
   static constexpr uint32_t kType64Bit = 0b10;
 
   DEF_UNSHIFTED_FIELD(31, 4, base_address);
-  DEF_BIT(3, is_prefetchable);
+  // Bit 3 is Undefined (PCIe Base Spec r7.0, Section 7.5.1.2.1).
   DEF_FIELD(2, 1, type);
   DEF_BIT(0, is_io_space);
 };

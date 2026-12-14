@@ -280,12 +280,10 @@ void ConfigReadWriteIntegrationImpl(pci::Config* cfg, FakePciType0Config* dev) {
       .FromValue(0)
       .mmio()
       .set_base_address(0xABCD0000)
-      .set_is_prefetchable(1)
       .set_type(config::MmioBaseAddressReg::kType64Bit)
       .WriteTo(cfg);
   auto read_bar = config::BaseAddress(0).ReadFrom(cfg);
   EXPECT_FALSE(read_bar.is_io_space());
-  EXPECT_TRUE(read_bar.mmio().is_prefetchable());
   EXPECT_EQ(read_bar.mmio().type(), config::MmioBaseAddressReg::kType64Bit);
   EXPECT_EQ(0xABCD0000u, read_bar.mmio().base_address());
   EXPECT_EQ(read_bar.reg_value(), dev->base_address[0].mmio64);

@@ -123,8 +123,8 @@ TEST_F(PciDeviceTestsExtendedCam, CreationTest) {
   ASSERT_OK(Device::Create(std::move(fake_cfg), &upstream(), &bus(), /*has_acpi=*/false,
                            /*has_devicetree=*/false));
 
-  upstream().fake_mmio_regions().FailNextAllocation(true);
-  upstream().fake_pf_mmio_regions().FailNextAllocation(true);
+  upstream().fake_mmio32_regions().FailNextAllocation(true);
+  upstream().fake_mmio64_regions().FailNextAllocation(true);
   ConfigureDownstreamDevices();
 
   // Verify the created device's BDF.
@@ -145,32 +145,36 @@ TEST_F(PciDeviceTestsExtendedCam, BarAllocationSizeDescendingOrder) {
   ASSERT_EQ(false, HasNonfatalFailure());
   ConfigureDownstreamDevices();
 
-  const auto& allocation_log = upstream().fake_mmio_regions().allocation_log();
+  const auto& mmio32_log = upstream().fake_mmio32_regions().allocation_log();
+  const auto& mmio64_log = upstream().fake_mmio64_regions().allocation_log();
 
-  // BAR 0 is pre-assigned so it is allocated first, and the remaining MMIO BARs of
-  // |kFakeQuadroDeviceConfig| follow in size-descending order (BAR 1, 3, 2).
-  const std::vector<AllocationLogEntry> expected = {
+  // BAR 0 is pre-assigned so it is allocated first, and the remaining 32-bit MMIO BARs of
+  // |kFakeQuadroDeviceConfig| follow in size-descending order (BAR 1, 2). BAR 3 is 64-bit
+  // and allocates from mmio64.
+  const std::vector<AllocationLogEntry> expected_mmio32 = {
       {.size = kTestDeviceBars[0].size, .succeeded = true},
       {.size = kTestDeviceBars[1].size, .succeeded = true},
-      {.size = kTestDeviceBars[3].size, .succeeded = true},
       {.size = kTestDeviceBars[2].size, .succeeded = true},
   };
-  EXPECT_EQ(allocation_log, expected);
+  const std::vector<AllocationLogEntry> expected_mmio64 = {
+      {.size = kTestDeviceBars[3].size, .succeeded = true},
+  };
+  EXPECT_EQ(mmio32_log, expected_mmio32);
+  EXPECT_EQ(mmio64_log, expected_mmio64);
 }
 TEST_F(PciDeviceTestsExtendedCam, PreassignedBars) {
   auto& ecam = bus().ecam();
   ecam.get_config_view(bdf()).WriteBuffer(0, kFakeQuadroDeviceConfig.data(),
                                           kFakeQuadroDeviceConfig.max_size());
   auto mmio_cfg = ecam.CreateMmioConfig(bdf());
-  // Configure BAR 3 (64-bit prefetchable MMIO, size 32M) with a preassigned 64-bit address
-  // (0x1E0000000) while BAR 0 (32-bit MMIO @ 0x800000) and BAR 5 (I/O @ 0x2000) are already
-  // preassigned in kFakeQuadroDeviceConfig with I/O and memory decoding enabled.
+  // Configure BAR 3 (64-bit MMIO, size 32M) with a preassigned 64-bit address (0x1E0000000)
+  // while BAR 0 (32-bit MMIO @ 0x800000) and BAR 5 (I/O @ 0x2000) are already preassigned
+  // in kFakeQuadroDeviceConfig with I/O and memory decoding enabled.
   config::BaseAddress(3)
       .FromValue(0)
       .mmio()
       .set_base_address(0xE0000000)
       .set_type(config::MmioBaseAddressReg::kType64Bit)
-      .set_is_prefetchable(1)
       .WriteTo(mmio_cfg.get());
   config::BaseAddress(4).FromValue(0x00000001).WriteTo(mmio_cfg.get());
 
@@ -183,7 +187,6 @@ TEST_F(PciDeviceTestsExtendedCam, PreassignedBars) {
   ASSERT_TRUE(bar0_info.has_value());
   EXPECT_TRUE(bar0_info->is_mmio);
   EXPECT_FALSE(bar0_info->is_64bit);
-  EXPECT_FALSE(bar0_info->is_prefetchable);
   EXPECT_EQ(bar0_info->address, 0x00800000u);
   EXPECT_EQ(bar0_info->size, kTestDeviceBars[0].size);
 
@@ -192,7 +195,6 @@ TEST_F(PciDeviceTestsExtendedCam, PreassignedBars) {
   EXPECT_FALSE(dev.bars()[4].has_value());
   EXPECT_TRUE(bar3_info->is_mmio);
   EXPECT_TRUE(bar3_info->is_64bit);
-  EXPECT_TRUE(bar3_info->is_prefetchable);
   EXPECT_EQ(bar3_info->address, 0x00000001E0000000ULL);
   EXPECT_EQ(bar3_info->size, kTestDeviceBars[3].size);
 
@@ -200,7 +202,6 @@ TEST_F(PciDeviceTestsExtendedCam, PreassignedBars) {
   ASSERT_TRUE(bar5_info.has_value());
   EXPECT_FALSE(bar5_info->is_mmio);
   EXPECT_FALSE(bar5_info->is_64bit);
-  EXPECT_FALSE(bar5_info->is_prefetchable);
   EXPECT_EQ(bar5_info->address, 0x2000u);
   EXPECT_EQ(bar5_info->size, kTestDeviceBars[5].size);
 
@@ -211,7 +212,6 @@ TEST_F(PciDeviceTestsExtendedCam, PreassignedBars) {
   auto bar3 = config::BaseAddress(3).ReadFrom(dev.config().get());
   EXPECT_FALSE(bar3.is_io_space());
   EXPECT_EQ(bar3.mmio().type(), config::MmioBaseAddressReg::kType64Bit);
-  EXPECT_TRUE(bar3.mmio().is_prefetchable());
   EXPECT_EQ(bar3.mmio().base_address(), 0xE0000000u);
   EXPECT_EQ(config::BaseAddress(4).ReadFrom(dev.config().get()).reg_value(), 0x00000001u);
 
@@ -605,33 +605,75 @@ TEST_F(PciDeviceTestsExtendedCam, PowerStatePreservesPmeStatus) {
   EXPECT_EQ(pmcsr.pme_status(), 0u);
 }
 
-// Verify that a prefetchable BAR behind a bridge falls back to the non-prefetchable
-// MMIO window when PF-MMIO allocation fails.
-TEST_F(PciDeviceTestExtendedCamBridge, PrefetchableBridgeBarMmioFallback) {
+// Verify that a 64-bit MMIO BAR behind a bridge falls back to mmio32 when
+// mmio64 allocation fails.
+TEST_F(PciDeviceTestExtendedCamBridge, Mmio64BridgeBarFallbackToMmio32) {
   [[maybe_unused]] auto& dev =
       CreateTestDevice(kFakeQuadroDeviceConfig.data(), kFakeQuadroDeviceConfig.max_size());
 
-  // BAR 0 of |kFakeQuadroDeviceConfig| is non-prefetchable and allocates from the regular MMIO
-  // window. BAR 1 of |kFakeQuadroDeviceConfig| is the first prefetchable BAR, so it will be the
-  // first to attempt allocation from the PF-MMIO window.
-
-  // Fail the next prefetchable allocation (BAR 1) in order to trigger the fallback to the
-  // non-prefetchable MMIO window of the bridge.
-  auto& pf_alloc = upstream().fake_pf_mmio_regions();
-  auto& mmio_alloc = upstream().fake_mmio_regions();
-  pf_alloc.FailNextAllocation(/*assigned_only=*/false);
+  // BAR 3 of |kFakeQuadroDeviceConfig| is the 64-bit MMIO BAR. Fail the next
+  // mmio64 allocation to trigger fallback to the bridge's mmio32 window.
+  auto& mmio64_alloc = upstream().fake_mmio64_regions();
+  auto& mmio32_alloc = upstream().fake_mmio32_regions();
+  mmio64_alloc.FailNextAllocation(/*assigned_only=*/false);
   ConfigureDownstreamDevices();
 
-  // BAR 1 fails the prefetchable allocation.
-  const auto& pf_log = pf_alloc.allocation_log();
-  EXPECT_TRUE(std::ranges::any_of(pf_log, [](const AllocationLogEntry& e) {
-    return e.size == kTestDeviceBars[1].size && !e.succeeded;
+  const auto& mmio64_log = mmio64_alloc.allocation_log();
+  EXPECT_TRUE(std::ranges::any_of(mmio64_log, [](const AllocationLogEntry& e) {
+    return e.size == kTestDeviceBars[3].size && !e.succeeded;
   }));
-  // BAR 1 successfully falls back to the non-prefetchable allocation.
-  const auto& mmio_log = mmio_alloc.allocation_log();
-  EXPECT_TRUE(std::ranges::any_of(mmio_log, [](const AllocationLogEntry& e) {
-    return e.size == kTestDeviceBars[1].size && e.succeeded;
+  const auto& mmio32_log = mmio32_alloc.allocation_log();
+  EXPECT_TRUE(std::ranges::any_of(mmio32_log, [](const AllocationLogEntry& e) {
+    return e.size == kTestDeviceBars[3].size && e.succeeded;
   }));
+}
+
+// Verify that a 64-bit MMIO BAR allocates from mmio64 even when Undefined bit 3
+// (formerly Prefetchable) is cleared.
+TEST_F(PciDeviceTestExtendedCamBridge, Mmio64BarIgnoresUndefinedBit3) {
+  auto& ecam = bus().ecam();
+  ecam.get_config_view(bdf()).WriteBuffer(0, kFakeQuadroDeviceConfig.data(),
+                                          kFakeQuadroDeviceConfig.max_size());
+  auto mmio_cfg = ecam.CreateMmioConfig(bdf());
+  // Clear Undefined bit 3 on 64-bit BAR 3 while preserving its 64-bit type.
+  config::BaseAddress(3)
+      .FromValue(0)
+      .mmio()
+      .set_type(config::MmioBaseAddressReg::kType64Bit)
+      .WriteTo(mmio_cfg.get());
+
+  [[maybe_unused]] auto& dev = CreateTestDevice();
+  ConfigureDownstreamDevices();
+
+  const auto& mmio64_log = upstream().fake_mmio64_regions().allocation_log();
+  EXPECT_TRUE(std::ranges::any_of(mmio64_log, [](const AllocationLogEntry& e) {
+    return e.size == kTestDeviceBars[3].size && e.succeeded;
+  }));
+  const auto& mmio32_log = upstream().fake_mmio32_regions().allocation_log();
+  EXPECT_FALSE(std::ranges::any_of(
+      mmio32_log, [](const AllocationLogEntry& e) { return e.size == kTestDeviceBars[3].size; }));
+}
+
+// Verify that a 32-bit MMIO BAR does not fall back to mmio64 when mmio32
+// allocation fails (preventing >= 4 GiB address truncation).
+TEST_F(PciDeviceTestsExtendedCam, Mmio32BarDoesNotFallbackToMmio64) {
+  auto& ecam = bus().ecam();
+  ecam.get_config_view(bdf()).WriteBuffer(0, kFakeQuadroDeviceConfig.data(),
+                                          kFakeQuadroDeviceConfig.max_size());
+  // Disable memory decoding so BAR 0 is not preassigned; BAR 1 (largest 32-bit
+  // MMIO BAR) is then the first unallocated BAR and has no preassigned address.
+  auto mmio_cfg = ecam.CreateMmioConfig(bdf());
+  config::Command.ReadFrom(mmio_cfg.get()).set_memory_space(false).WriteTo(mmio_cfg.get());
+
+  auto& dev = CreateTestDevice();
+  upstream().fake_mmio32_regions().FailNextAllocation(/*assigned_only=*/false);
+  ConfigureDownstreamDevices();
+
+  const auto& mmio64_log = upstream().fake_mmio64_regions().allocation_log();
+  EXPECT_FALSE(std::ranges::any_of(
+      mmio64_log, [](const AllocationLogEntry& e) { return e.size == kTestDeviceBars[1].size; }));
+  fbl::AutoLock dev_lock(dev.dev_lock());
+  EXPECT_TRUE(dev.disabled());
 }
 
 TEST_F(PciDeviceTestsExtendedCam, MsixInvalidBir) {
@@ -803,10 +845,10 @@ TEST_F(PciDeviceTestsExtendedCam, BridgeWindowDecode) {
 
   EXPECT_EQ(bridge->io_base(), 0x00021000u);
   EXPECT_EQ(bridge->io_limit(), 0x0004FFFFu);
-  EXPECT_EQ(bridge->mem_base(), 0x10000000u);
-  EXPECT_EQ(bridge->mem_limit(), 0xBFFFFFFFu);
-  EXPECT_EQ(bridge->pf_mem_base(), 0x0000000120000000ULL);
-  EXPECT_EQ(bridge->pf_mem_limit(), 0x000000023FFFFFFFULL);
+  EXPECT_EQ(bridge->mmio32_base(), 0x10000000u);
+  EXPECT_EQ(bridge->mmio32_limit(), 0xBFFFFFFFu);
+  EXPECT_EQ(bridge->mmio64_base(), 0x0000000120000000ULL);
+  EXPECT_EQ(bridge->mmio64_limit(), 0x000000023FFFFFFFULL);
 
   ConfigureDownstreamDevices();
   EXPECT_TRUE(config::Command.ReadFrom(bridge->config().get()).io_space());

@@ -40,22 +40,23 @@ class PciAllocationTests : public ::testing::Test {
     return root_client_;
   }
 
-  void AllocationTypeHelper(fuchsia_hardware_pci_root::AddressSpace type) {
-    PciRootAllocator root_allocator(root_client(), type, false);
-    EXPECT_EQ(root_allocator.type(), type);
+  void AllocationTypeHelper(PciRootAllocator::WindowType window_type,
+                            fuchsia_hardware_pci_root::AddressSpace expected_type) {
+    PciRootAllocator root_allocator(root_client(), window_type);
+    EXPECT_EQ(root_allocator.type(), expected_type);
 
     size_t page_size = zx_system_get_page_size();
     auto root_result = root_allocator.Allocate(std::nullopt, page_size * 4);
     ASSERT_OK(root_result.status_value());
-    ASSERT_EQ(root_result->type(), type);
+    ASSERT_EQ(root_result->type(), expected_type);
 
     PciRegionAllocator region_allocator;
     ASSERT_OK(region_allocator.SetParentAllocation(std::move(root_result.value())));
-    ASSERT_EQ(region_allocator.type(), type);
+    ASSERT_EQ(region_allocator.type(), expected_type);
 
     auto region_allocator_result = region_allocator.Allocate(std::nullopt, page_size);
     ASSERT_OK(region_allocator_result.status_value());
-    ASSERT_EQ(region_allocator_result->type(), type);
+    ASSERT_EQ(region_allocator_result->type(), expected_type);
   }
 
  private:
@@ -68,8 +69,7 @@ class PciAllocationTests : public ::testing::Test {
 // Tests that GetAddressSpace allocations are tracked through
 // PciRootAllocation and PciRegionAllocation dtors.
 TEST_F(PciAllocationTests, BalancedAllocation) {
-  PciRootAllocator root_alloc(root_client(), fuchsia_hardware_pci_root::AddressSpace::kMemory,
-                              false);
+  PciRootAllocator root_alloc(root_client(), PciRootAllocator::WindowType::kMmio64);
   {
     auto alloc1 = root_alloc.Allocate(std::nullopt, zx_system_get_page_size());
     EXPECT_TRUE(alloc1.is_ok());
@@ -81,8 +81,7 @@ TEST_F(PciAllocationTests, BalancedAllocation) {
 }
 
 TEST_F(PciAllocationTests, RootNaturalAlignment) {
-  PciRootAllocator root_alloc(root_client(), fuchsia_hardware_pci_root::AddressSpace::kMemory,
-                              false);
+  PciRootAllocator root_alloc(root_client(), PciRootAllocator::WindowType::kMmio64);
 
   // Allocate the front 1024 bytes.
   auto alloc1 = root_alloc.Allocate(std::nullopt, 0x400);
@@ -98,8 +97,7 @@ TEST_F(PciAllocationTests, RootNaturalAlignment) {
 }
 
 TEST_F(PciAllocationTests, RegionNaturalAlignment) {
-  PciRootAllocator root_alloc(root_client(), fuchsia_hardware_pci_root::AddressSpace::kMemory,
-                              false);
+  PciRootAllocator root_alloc(root_client(), PciRootAllocator::WindowType::kMmio64);
 
   auto result = root_alloc.Allocate(std::nullopt, 0x1000000);
   std::unique_ptr<PciAllocation> root_allocation = std::move(result.value());
@@ -120,8 +118,7 @@ TEST_F(PciAllocationTests, RegionNaturalAlignment) {
 }
 
 TEST_F(PciAllocationTests, ZeroSize) {
-  PciRootAllocator root_alloc(root_client(), fuchsia_hardware_pci_root::AddressSpace::kMemory,
-                              false);
+  PciRootAllocator root_alloc(root_client(), PciRootAllocator::WindowType::kMmio64);
 
   ASSERT_TRUE(root_alloc.Allocate(0, 0).is_error());
 }
@@ -130,7 +127,7 @@ TEST_F(PciAllocationTests, ZeroSize) {
 // CreateVMObject is called
 TEST_F(PciAllocationTests, VmoCreationFailure) {
   zx::vmo vmo;
-  PciRootAllocator root(root_client(), fuchsia_hardware_pci_root::AddressSpace::kMemory, false);
+  PciRootAllocator root(root_client(), PciRootAllocator::WindowType::kMmio64);
   PciAllocator* root_ptr = &root;
   auto alloc = root_ptr->Allocate(std::nullopt, zx_system_get_page_size());
   EXPECT_TRUE(alloc.is_ok());
@@ -139,7 +136,7 @@ TEST_F(PciAllocationTests, VmoCreationFailure) {
 
 TEST_F(PciAllocationTests, CreateVmoPrefix) {
   const size_t page_size = zx_system_get_page_size();
-  PciRootAllocator root(root_client(), fuchsia_hardware_pci_root::AddressSpace::kMemory, false);
+  PciRootAllocator root(root_client(), PciRootAllocator::WindowType::kMmio64);
   auto alloc = root.Allocate(std::nullopt, 4 * page_size);
   ASSERT_OK(alloc);
 
@@ -177,18 +174,31 @@ TEST_F(PciAllocationTests, CreateVmoPrefix) {
 // Ensure that all allocator and allocation types report the correct address
 // space type even as they're passed to downstream allocators.
 TEST_F(PciAllocationTests, IoType) {
-  EXPECT_NO_FATAL_FAILURE(AllocationTypeHelper(fuchsia_hardware_pci_root::AddressSpace::kIo));
+  EXPECT_NO_FATAL_FAILURE(AllocationTypeHelper(PciRootAllocator::WindowType::kIo,
+                                               fuchsia_hardware_pci_root::AddressSpace::kIo));
 }
 
 TEST_F(PciAllocationTests, MmioType) {
-  EXPECT_NO_FATAL_FAILURE(AllocationTypeHelper(fuchsia_hardware_pci_root::AddressSpace::kMemory));
+  EXPECT_NO_FATAL_FAILURE(AllocationTypeHelper(PciRootAllocator::WindowType::kMmio64,
+                                               fuchsia_hardware_pci_root::AddressSpace::kMemory));
+}
+
+TEST_F(PciAllocationTests, Mmio32RequestsLowMemory) {
+  PciRootAllocator mmio32(root_client(), PciRootAllocator::WindowType::kMmio32);
+  auto low_alloc = mmio32.Allocate(std::nullopt, zx_system_get_page_size());
+  ASSERT_OK(low_alloc);
+  EXPECT_EQ(low_alloc->base(), FakeRootServer::kDefaultLowMemoryAddress);
+
+  PciRootAllocator mmio64(root_client(), PciRootAllocator::WindowType::kMmio64);
+  auto high_alloc = mmio64.Allocate(std::nullopt, zx_system_get_page_size());
+  ASSERT_OK(high_alloc);
+  EXPECT_EQ(high_alloc->base(), FakeRootServer::kDefaultHighMemoryAddress);
 }
 
 TEST_F(PciAllocationTests, MmioBackedIoType) {
   root_server().set_io_type(fuchsia_hardware_pci_root::AddressSpace::kMemory);
 
-  PciRootAllocator root_allocator(root_client(), fuchsia_hardware_pci_root::AddressSpace::kIo,
-                                  false);
+  PciRootAllocator root_allocator(root_client(), PciRootAllocator::WindowType::kIo);
   EXPECT_EQ(root_allocator.type(), fuchsia_hardware_pci_root::AddressSpace::kIo);
 
   size_t page_size = zx_system_get_page_size();
