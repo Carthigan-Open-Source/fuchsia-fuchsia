@@ -96,38 +96,45 @@ impl FxtStreamer {
     }
 }
 
+/// Read buffer size, matching FDomain's per-read cap (`ASYNC_READ_BUFSIZE`) so each socket read
+/// can drain a full chunk without extra round trips.
+const READ_BUFFER_SIZE: usize = 256 * 1024;
+
 struct SocketReader {
     socket: flex_client::AsyncSocket,
     buffer: Vec<u8>,
     head: usize,
+    tail: usize,
 }
 
 impl SocketReader {
     fn new(socket: flex_client::AsyncSocket) -> Self {
-        Self { socket, buffer: Vec::new(), head: 0 }
+        Self { socket, buffer: Vec::new(), head: 0, tail: 0 }
     }
 
     /// Ensures that `count` bytes are present in the buffer and returns them.  Returns
     /// None, if the socket is closed and there is no partial data.
     async fn fill(&mut self, count: usize) -> Result<Option<&[u8]>, LogError> {
-        let remaining = self.buffer.len() - self.head;
+        let remaining = self.tail - self.head;
         if remaining < count {
             if self.head > 0 {
-                self.buffer.copy_within(self.head.., 0);
-                self.buffer.truncate(remaining);
+                self.buffer.copy_within(self.head..self.tail, 0);
+                self.tail = remaining;
                 self.head = 0;
             }
-            while self.buffer.len() < count {
-                let start_len = self.buffer.len();
-                self.buffer.resize(std::cmp::max(start_len + 4096, count), 0);
+            let min_len = std::cmp::max(READ_BUFFER_SIZE, count);
+            if self.buffer.len() < min_len {
+                self.buffer.resize(min_len, 0);
+            }
+            while self.tail < count {
                 let n = self
                     .socket
-                    .read(&mut self.buffer[start_len..])
+                    .read(&mut self.buffer[self.tail..])
                     .await
                     .map_err(LogError::IOError)?;
-                self.buffer.truncate(start_len + n);
+                self.tail += n;
                 if n == 0 {
-                    if !self.buffer.is_empty() {
+                    if self.tail > 0 {
                         return Err(LogError::UnknownError(anyhow::anyhow!(
                             "Truncated record at end of stream"
                         )));
@@ -142,9 +149,9 @@ impl SocketReader {
     /// Consumes `count` bytes from the buffer.
     fn consume(&mut self, count: usize) {
         self.head += count;
-        if self.head == self.buffer.len() {
-            self.buffer.clear();
+        if self.head == self.tail {
             self.head = 0;
+            self.tail = 0;
         }
     }
 }
