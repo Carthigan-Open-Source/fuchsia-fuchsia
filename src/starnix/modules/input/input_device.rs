@@ -4,8 +4,7 @@
 
 use crate::InputFile;
 use crate::input_event_relay::{
-    FUCHSIA_KEYBOARD_PRODUCT_ID, FUCHSIA_MOUSE_PRODUCT_ID, FUCHSIA_TOUCH_PRODUCT_ID,
-    FUCHSIA_VENDOR_ID, OpenedFiles,
+    KEYBOARD_INPUT_ID, MOUSE_INPUT_ID, OpenedFiles, TOUCH_INPUT_ID, resolve_input_id_fields,
 };
 use futures::FutureExt;
 use starnix_core::device::kobject::{Device, DeviceMetadata};
@@ -248,74 +247,56 @@ pub fn parse_device_info(
     device_info: Option<DeviceInfo>,
 ) -> InputDeviceInfoHandle {
     let desc_info = descriptor.device_information.as_ref();
-    let mut resolved_vendor = desc_info.and_then(|i| i.vendor_id).unwrap_or(0);
-    let mut resolved_product = desc_info.and_then(|i| i.product_id).unwrap_or(0);
-    let mut resolved_version = desc_info.and_then(|i| i.version).unwrap_or(0);
+    // Track descriptor IDs as Option<u16> so explicit Some(0) (valid for virtual devices)
+    // stays distinct from omitted fields (None) that need Fuchsia defaults.
+    let mut resolved_vendor = desc_info.and_then(|i| i.vendor_id).map(|v| v as u16);
+    let mut resolved_product = desc_info.and_then(|i| i.product_id).map(|p| p as u16);
+    let mut resolved_version = desc_info.and_then(|i| i.version).map(|v| v as u16);
     let mut resolved_bus_type = 0;
 
     if let Some(info) = device_info {
         if (info.vendor_id as u16) != 0 {
-            resolved_vendor = info.vendor_id;
+            resolved_vendor = Some(info.vendor_id as u16);
         }
         if (info.product_id as u16) != 0 {
-            resolved_product = info.product_id;
+            resolved_product = Some(info.product_id as u16);
         }
         if (info.version as u16) != 0 {
-            resolved_version = info.version;
+            resolved_version = Some(info.version as u16);
         }
         if info.bus_type != 0 {
             resolved_bus_type = info.bus_type;
         }
     }
 
-    let mut vendor_16 = (resolved_vendor & 0xFFFF) as u16;
-    let mut product_16 = (resolved_product & 0xFFFF) as u16;
-    let mut version_16 = (resolved_version & 0xFFFF) as u16;
-
+    // Infer bus_type before applying synthetic Fuchsia vendor/product defaults so
+    // fallback IDs alone do not turn an otherwise virtual device into BUS_USB.
     if resolved_bus_type == 0 {
-        resolved_bus_type = if vendor_16 != 0 || product_16 != 0 {
-            uapi::BUS_USB as u16
-        } else {
-            uapi::BUS_VIRTUAL as u16
-        };
+        resolved_bus_type =
+            if resolved_vendor.unwrap_or(0) != 0 || resolved_product.unwrap_or(0) != 0 {
+                uapi::BUS_USB as u16
+            } else {
+                uapi::BUS_VIRTUAL as u16
+            };
     }
 
-    if vendor_16 == 0 && product_16 == 0 {
-        if descriptor.touch.is_some() {
-            vendor_16 = FUCHSIA_VENDOR_ID;
-            product_16 = FUCHSIA_TOUCH_PRODUCT_ID;
-        } else if descriptor.keyboard.is_some() {
-            vendor_16 = FUCHSIA_VENDOR_ID;
-            product_16 = FUCHSIA_KEYBOARD_PRODUCT_ID;
-            if version_16 == 0 {
-                version_16 = 1;
-            }
-        } else if descriptor.mouse.is_some() {
-            vendor_16 = FUCHSIA_VENDOR_ID;
-            product_16 = FUCHSIA_MOUSE_PRODUCT_ID;
-            if version_16 == 0 {
-                version_16 = 1;
-            }
-        } else if descriptor.consumer_control.is_some() {
-            vendor_16 = FUCHSIA_VENDOR_ID;
-            product_16 = FUCHSIA_KEYBOARD_PRODUCT_ID;
-            if version_16 == 0 {
-                version_16 = 1;
-            }
-        }
-    }
-
-    let default_name = if descriptor.touch.is_some() {
-        "starnix_touch"
+    let (fallback_input_id, default_name) = if descriptor.touch.is_some() {
+        (TOUCH_INPUT_ID, "starnix_touch")
     } else if descriptor.keyboard.is_some() {
-        "starnix_keyboard"
+        (KEYBOARD_INPUT_ID, "starnix_keyboard")
     } else if descriptor.mouse.is_some() {
-        "starnix_mouse"
+        (MOUSE_INPUT_ID, "starnix_mouse")
     } else if descriptor.consumer_control.is_some() {
-        "starnix_buttons"
+        (KEYBOARD_INPUT_ID, "starnix_buttons")
     } else {
-        "starnix_input"
+        (uapi::input_id::default(), "starnix_input")
     };
+    let (vendor_16, product_16, version_16) = resolve_input_id_fields(
+        resolved_vendor,
+        resolved_product,
+        resolved_version,
+        fallback_input_id,
+    );
 
     let name = desc_info
         .and_then(|i| i.product_name.as_ref())
@@ -616,7 +597,9 @@ mod test {
 
     use super::*;
     use crate::input_event_relay::{
-        self, EventProxyMode, KEYBOARD_INPUT_ID, MOUSE_INPUT_ID, StartRelaysArgs, TOUCH_INPUT_ID,
+        self, EventProxyMode, FUCHSIA_KEYBOARD_PRODUCT_ID, FUCHSIA_MOUSE_PRODUCT_ID,
+        FUCHSIA_TOUCH_PRODUCT_ID, FUCHSIA_VENDOR_ID, KEYBOARD_INPUT_ID, MOUSE_INPUT_ID,
+        StartRelaysArgs, TOUCH_INPUT_ID,
     };
     use anyhow::anyhow;
     use assert_matches::assert_matches;
@@ -4135,6 +4118,7 @@ mod test {
         assert_eq!(handle.lock().input_id.bustype, uapi::BUS_VIRTUAL as u16);
         assert_eq!(handle.lock().input_id.vendor, 0);
         assert_eq!(handle.lock().input_id.product, 0);
+        assert_eq!(handle.lock().input_id.version, 0);
         assert_eq!(handle.lock().name, "starnix_input");
 
         // 2. Default naming and ID precedence by descriptor type:
@@ -4147,6 +4131,7 @@ mod test {
         assert_eq!(handle.lock().input_id.bustype, uapi::BUS_VIRTUAL as u16);
         assert_eq!(handle.lock().input_id.vendor, FUCHSIA_VENDOR_ID);
         assert_eq!(handle.lock().input_id.product, FUCHSIA_TOUCH_PRODUCT_ID);
+        assert_eq!(handle.lock().input_id.version, 0);
 
         let kbd_desc = fidl_fuchsia_input_report::DeviceDescriptor {
             keyboard: Some(fidl_fuchsia_input_report::KeyboardDescriptor::default()),
@@ -4156,6 +4141,7 @@ mod test {
         assert_eq!(handle.lock().name, "starnix_keyboard");
         assert_eq!(handle.lock().input_id.vendor, FUCHSIA_VENDOR_ID);
         assert_eq!(handle.lock().input_id.product, FUCHSIA_KEYBOARD_PRODUCT_ID);
+        assert_eq!(handle.lock().input_id.version, 1);
 
         let mouse_desc = fidl_fuchsia_input_report::DeviceDescriptor {
             mouse: Some(fidl_fuchsia_input_report::MouseDescriptor::default()),
@@ -4165,6 +4151,7 @@ mod test {
         assert_eq!(handle.lock().name, "starnix_mouse");
         assert_eq!(handle.lock().input_id.vendor, FUCHSIA_VENDOR_ID);
         assert_eq!(handle.lock().input_id.product, FUCHSIA_MOUSE_PRODUCT_ID);
+        assert_eq!(handle.lock().input_id.version, 1);
 
         let buttons_desc = fidl_fuchsia_input_report::DeviceDescriptor {
             consumer_control: Some(fidl_fuchsia_input_report::ConsumerControlDescriptor::default()),
@@ -4174,6 +4161,7 @@ mod test {
         assert_eq!(handle.lock().name, "starnix_buttons");
         assert_eq!(handle.lock().input_id.vendor, FUCHSIA_VENDOR_ID);
         assert_eq!(handle.lock().input_id.product, FUCHSIA_KEYBOARD_PRODUCT_ID);
+        assert_eq!(handle.lock().input_id.version, 1);
 
         // 3. Mouse before consumer control precedence:
         let mouse_buttons_desc = fidl_fuchsia_input_report::DeviceDescriptor {
@@ -4185,6 +4173,7 @@ mod test {
         assert_eq!(handle.lock().name, "starnix_mouse");
         assert_eq!(handle.lock().input_id.vendor, FUCHSIA_VENDOR_ID);
         assert_eq!(handle.lock().input_id.product, FUCHSIA_MOUSE_PRODUCT_ID);
+        assert_eq!(handle.lock().input_id.version, 1);
 
         // 4. Fallback bus_type when vendor/product come from device_info with bus_type == 0:
         let dev_info_vendor = DeviceInfo::new(0, 0x1234, 0, 0);
@@ -4235,6 +4224,193 @@ mod test {
         assert_eq!(handle.lock().input_id.vendor, 0x1234);
         assert_eq!(handle.lock().input_id.product, 0x5678);
         assert_eq!(handle.lock().input_id.version, 0x0001);
+    }
+
+    #[::fuchsia::test]
+    fn test_parse_device_info_preserves_explicit_zero_ids() {
+        let make_kbd_desc = |device_information| fidl_fuchsia_input_report::DeviceDescriptor {
+            device_information: Some(device_information),
+            keyboard: Some(fidl_fuchsia_input_report::KeyboardDescriptor::default()),
+            ..Default::default()
+        };
+
+        // 1. Explicit vendor_id = Some(0), product_id = Some(0), version = Some(1) preserves 0:0:1,
+        // both without DeviceInfo and with bus_type-only DeviceInfo.
+        let explicit_zero_kbd = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: Some(0),
+            product_id: Some(0),
+            version: Some(1),
+            ..Default::default()
+        });
+        let handle = parse_device_info(&explicit_zero_kbd, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id { bustype: uapi::BUS_VIRTUAL as u16, vendor: 0, product: 0, version: 1 }
+        );
+        let handle = parse_device_info(
+            &explicit_zero_kbd,
+            Some(DeviceInfo { bus_type: uapi::BUS_VIRTUAL as u16, ..Default::default() }),
+        );
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id { bustype: uapi::BUS_VIRTUAL as u16, vendor: 0, product: 0, version: 1 }
+        );
+
+        // 2. Explicit version = Some(0) is preserved rather than promoted to 1.
+        let explicit_all_zero_kbd = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: Some(0),
+            product_id: Some(0),
+            version: Some(0),
+            ..Default::default()
+        });
+        let handle = parse_device_info(&explicit_all_zero_kbd, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id { bustype: uapi::BUS_VIRTUAL as u16, vendor: 0, product: 0, version: 0 }
+        );
+
+        // 3. Partial vendor/product defaults remaining omitted fields to 0 without Fuchsia IDs.
+        let vendor_zero_only = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: Some(0),
+            product_id: None,
+            version: None,
+            ..Default::default()
+        });
+        let handle = parse_device_info(&vendor_zero_only, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id { bustype: uapi::BUS_VIRTUAL as u16, vendor: 0, product: 0, version: 0 }
+        );
+
+        let product_zero_only = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: None,
+            product_id: Some(0),
+            version: Some(0),
+            ..Default::default()
+        });
+        let handle = parse_device_info(&product_zero_only, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id { bustype: uapi::BUS_VIRTUAL as u16, vendor: 0, product: 0, version: 0 }
+        );
+
+        // 4. Omitted vendor_id / product_id / version (None) still fall back to Fuchsia defaults.
+        let omitted_ids = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation::default());
+        let handle = parse_device_info(&omitted_ids, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id {
+                bustype: uapi::BUS_VIRTUAL as u16,
+                vendor: FUCHSIA_VENDOR_ID,
+                product: FUCHSIA_KEYBOARD_PRODUCT_ID,
+                version: 1,
+            }
+        );
+
+        // 5. Hardware descriptor with non-zero vendor/product and omitted version preserves 0.
+        let hardware_no_version = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: Some(0x1234),
+            product_id: Some(0x5678),
+            version: None,
+            ..Default::default()
+        });
+        let handle = parse_device_info(&hardware_no_version, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id {
+                bustype: uapi::BUS_USB as u16,
+                vendor: 0x1234,
+                product: 0x5678,
+                version: 0,
+            }
+        );
+
+        // 6. Mixed non-zero + explicit zero and partial non-zero + None preserve 0 without
+        // Fuchsia fallback IDs.
+        let hardware_product_zero = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: Some(0x1234),
+            product_id: Some(0),
+            version: Some(0),
+            ..Default::default()
+        });
+        let handle = parse_device_info(&hardware_product_zero, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id {
+                bustype: uapi::BUS_USB as u16,
+                vendor: 0x1234,
+                product: 0,
+                version: 0
+            }
+        );
+
+        let hardware_vendor_only = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: Some(0x1234),
+            product_id: None,
+            version: None,
+            ..Default::default()
+        });
+        let handle = parse_device_info(&hardware_vendor_only, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id {
+                bustype: uapi::BUS_USB as u16,
+                vendor: 0x1234,
+                product: 0,
+                version: 0
+            }
+        );
+
+        // 7. Omitted vendor/product with explicit version = Some(0) preserves version 0.
+        let omitted_ids_version_zero =
+            make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+                vendor_id: None,
+                product_id: None,
+                version: Some(0),
+                ..Default::default()
+            });
+        let handle = parse_device_info(&omitted_ids_version_zero, None);
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id {
+                bustype: uapi::BUS_VIRTUAL as u16,
+                vendor: FUCHSIA_VENDOR_ID,
+                product: FUCHSIA_KEYBOARD_PRODUCT_ID,
+                version: 0,
+            }
+        );
+
+        // 8. Non-zero DeviceInfo.version overrides descriptor version and fallback version.
+        let hardware_version_zero = make_kbd_desc(fidl_fuchsia_input_report::DeviceInformation {
+            vendor_id: Some(0x1234),
+            product_id: Some(0x5678),
+            version: Some(0),
+            ..Default::default()
+        });
+        let handle = parse_device_info(
+            &hardware_version_zero,
+            Some(DeviceInfo::new(uapi::BUS_I2C as u16, 0x1234, 0x5678, 7)),
+        );
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id {
+                bustype: uapi::BUS_I2C as u16,
+                vendor: 0x1234,
+                product: 0x5678,
+                version: 7,
+            }
+        );
+
+        let handle = parse_device_info(&omitted_ids, Some(DeviceInfo::new(0, 0, 0, 7)));
+        assert_eq!(
+            handle.lock().input_id,
+            uapi::input_id {
+                bustype: uapi::BUS_VIRTUAL as u16,
+                vendor: FUCHSIA_VENDOR_ID,
+                product: FUCHSIA_KEYBOARD_PRODUCT_ID,
+                version: 7,
+            }
+        );
     }
 
     #[::fuchsia::test]
