@@ -5,17 +5,14 @@
 use crate::device::kobject::DeviceMetadata;
 use crate::device::{DeviceMode, simple_device_ops};
 use crate::mm::{DesiredAddress, MappingName, MappingOptions, MemoryAccessorExt, ProtectionFlags};
-use crate::task::syslog::{self, KmsgLevel};
-use crate::task::{
-    CurrentTask, EventHandler, Kernel, LogSubscription, Syslog, SyslogAccess, WaitCanceler, Waiter,
-};
+use crate::task::syslog::{self, KmsgLevel, LogSubscription};
+use crate::task::{CurrentTask, EventHandler, Kernel, Syslog, SyslogAccess, WaitCanceler, Waiter};
 use crate::vfs::buffers::{InputBuffer, InputBufferExt as _, OutputBuffer};
 use crate::vfs::{
     Anon, FileHandle, FileObject, FileOps, NamespaceNode, SeekTarget, fileops_impl_noop_sync,
     fileops_impl_seekless,
 };
-use starnix_logging::{Level, track_stub};
-use starnix_sync::{DevKmsgLock, LockDepMutex};
+use starnix_logging::Level;
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
@@ -240,18 +237,16 @@ pub fn open_kmsg(
     _node: &NamespaceNode,
     flags: OpenFlags,
 ) -> Result<Box<dyn FileOps>, Errno> {
-    if flags.can_read() {
-        Syslog::validate_access(current_task, SyslogAccess::DevKmsgRead)?;
-    }
     let subscription = if flags.can_read() {
-        Some(Syslog::snapshot_then_subscribe(current_task.kernel())?.into())
+        Syslog::validate_access(current_task, SyslogAccess::DevKmsgRead)?;
+        Some(LogSubscription::new_async_snapshot_then_subscribe(current_task.kernel())?)
     } else {
         None
     };
     Ok(Box::new(DevKmsg(subscription)))
 }
 
-struct DevKmsg(Option<LockDepMutex<LogSubscription, DevKmsgLock>>);
+struct DevKmsg(Option<LogSubscription>);
 
 impl FileOps for DevKmsg {
     fileops_impl_noop_sync!();
@@ -271,39 +266,32 @@ impl FileOps for DevKmsg {
         _current_offset: starnix_uapi::off_t,
         target: crate::vfs::SeekTarget,
     ) -> Result<starnix_uapi::off_t, starnix_uapi::errors::Errno> {
-        match target {
-            SeekTarget::Set(0) => {
-                let Some(ref subscription) = self.0 else {
-                    return Ok(0);
-                };
-                let mut guard = subscription.lock();
-                *guard = Syslog::snapshot_then_subscribe(current_task.kernel())?;
-                Ok(0)
-            }
-            SeekTarget::End(0) => {
-                let Some(ref subscription) = self.0 else {
-                    return Ok(0);
-                };
-                let mut guard = subscription.lock();
-                *guard = Syslog::subscribe(current_task.kernel())?;
-                Ok(0)
-            }
-            SeekTarget::Data(0) => {
-                track_stub!(TODO("https://fxbug.dev/322874315"), "/dev/kmsg: SEEK_DATA");
-                Ok(0)
-            }
+        let seek_to_end = match target {
+            // `SEEK_DATA,0` rewinds to start because `SYSLOG_ACTION_CLEAR` is currently a no-op
+            // stub (https://fxbug.dev/322893673).
+            SeekTarget::Set(0) | SeekTarget::Data(0) => false,
+            SeekTarget::End(0) => true,
             // The following are implemented as documented on:
             // https://www.kernel.org/doc/Documentation/ABI/testing/dev-kmsg
-            // The only accepted seek targets are "SEEK_END,0", "SEEK_SET,0" and "SEEK_DATA,0"
+            // The only accepted seek targets are "SEEK_END,0", "SEEK_SET,0" and "SEEK_DATA,0".
             // When given an invalid offset, ESPIPE is expected.
             SeekTarget::End(_) | SeekTarget::Set(_) | SeekTarget::Data(_) => {
-                error!(ESPIPE, "Unsupported offset")
+                return error!(ESPIPE, "Unsupported offset");
             }
             // According to the docs above and observations, this should be EINVAL, but dprintf
             // fails if we make it EINVAL.
-            SeekTarget::Cur(_) => error!(ESPIPE),
-            SeekTarget::Hole(_) => error!(EINVAL, "Unsupported seek target"),
+            SeekTarget::Cur(_) => return error!(ESPIPE),
+            SeekTarget::Hole(_) => return error!(EINVAL, "Unsupported seek target"),
+        };
+        let Some(subscription) = self.0.as_ref() else {
+            return Ok(0);
+        };
+        if seek_to_end {
+            subscription.replace_subscribe(current_task.kernel())?;
+        } else {
+            subscription.replace_async_snapshot_then_subscribe(current_task.kernel())?;
         }
+        Ok(0)
     }
 
     fn wait_async(
@@ -314,7 +302,7 @@ impl FileOps for DevKmsg {
         events: FdEvents,
         handler: EventHandler,
     ) -> Option<WaitCanceler> {
-        self.0.as_ref().map(|subscription| subscription.lock().wait(waiter, events, handler))
+        self.0.as_ref().map(|subscription| subscription.wait(waiter, events, handler))
     }
 
     fn query_events(
@@ -322,10 +310,7 @@ impl FileOps for DevKmsg {
         _file: &FileObject,
         _current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
-        Ok(self
-            .0
-            .as_ref()
-            .map_or(FdEvents::empty(), |subscription| subscription.lock().peek_events()))
+        Ok(self.0.as_ref().map_or(FdEvents::empty(), LogSubscription::peek_events))
     }
 
     fn read(
@@ -335,9 +320,9 @@ impl FileOps for DevKmsg {
         _offset: usize,
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
+        let subscription = self.0.as_ref().expect("readable /dev/kmsg must have subscription");
         file.blocking_op(current_task, FdEvents::POLLIN | FdEvents::POLLHUP, None, || {
-            let record = self.0.as_ref().unwrap().lock().try_next()?;
-            match record {
+            match subscription.try_next()? {
                 Some(record) => data.write(&record.format_syslog_line()),
                 None => Ok(0),
             }
@@ -520,10 +505,11 @@ mod tests {
                     .collect(),
             );
             let subscription =
-                Syslog::snapshot_then_subscribe(current_task.kernel()).expect("subscribe");
+                LogSubscription::new_async_snapshot_then_subscribe(current_task.kernel())
+                    .expect("subscribe");
             let file = Anon::new_private_file(
                 current_task,
-                Box::new(DevKmsg(Some(subscription.into()))),
+                Box::new(DevKmsg(Some(subscription))),
                 OpenFlags::RDONLY | OpenFlags::NONBLOCK,
                 "[fuchsia:kmsg]",
             );
@@ -545,6 +531,186 @@ mod tests {
 
             let mut buf = VecOutputBuffer::new(1024);
             assert_eq!(file.read(current_task, &mut buf), error!(EIO));
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod kmsg_tests {
+    use super::open_kmsg;
+    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use crate::task::syslog::test_support::{MockArchiveAccessor, MockFxtRecord};
+    use crate::task::{CurrentTask, EventHandler, Waiter};
+    use crate::testing::{anon_test_file, spawn_kernel_and_run};
+    use crate::vfs::SeekTarget;
+    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use diagnostics_data::Severity;
+    use fidl_fuchsia_diagnostics as fdiagnostics;
+    use futures::{FutureExt as _, StreamExt as _};
+    use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::error;
+    use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::vfs::FdEvents;
+
+    #[::fuchsia::test]
+    async fn test_kmsg_wronly_does_not_connect_to_archivist() {
+        spawn_kernel_and_run(async |current_task| {
+            let mock = MockArchiveAccessor::install(
+                &current_task.kernel().syslog,
+                vec![MockFxtRecord::kmsg(Severity::Info, "boot")],
+            );
+            let root = current_task.fs().root();
+            let ops =
+                open_kmsg(&current_task, DeviceId::KMSG, &root, OpenFlags::WRONLY).expect("open");
+            let file = anon_test_file(&current_task, ops, OpenFlags::WRONLY);
+            assert_eq!(file.query_events(&current_task), Ok(FdEvents::empty()));
+            assert!(
+                file.wait_async(
+                    &current_task,
+                    &Waiter::new(),
+                    FdEvents::POLLIN,
+                    EventHandler::None
+                )
+                .is_none()
+            );
+            assert_eq!(file.seek(&current_task, SeekTarget::Set(0)), Ok(0));
+            assert_eq!(file.seek(&current_task, SeekTarget::Data(0)), Ok(0));
+            assert_eq!(file.seek(&current_task, SeekTarget::End(0)), Ok(0));
+            let payload = b"<6>init: starting test\n";
+            assert_eq!(
+                file.write(&current_task, &mut VecInputBuffer::new(payload)),
+                Ok(payload.len())
+            );
+            assert!(mock.stream_modes().is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_kmsg_stale_seek_does_not_overwrite_newer_seek() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let mock = MockArchiveAccessor::install(&kernel.syslog, Vec::new());
+            let root = current_task.fs().root();
+            let flags = OpenFlags::RDWR | OpenFlags::NONBLOCK;
+            let ops = open_kmsg(&current_task, DeviceId::KMSG, &root, flags).expect("open_kmsg");
+            let file = anon_test_file(&current_task, ops, flags);
+
+            let poll_waiter = Waiter::new();
+            let _poll_canceler = file
+                .wait_async(&current_task, &poll_waiter, FdEvents::POLLIN, EventHandler::None)
+                .expect("wait_async");
+
+            // Pause an older `SEEK_END,0` inside `WaitForReady` so a newer concurrent `SEEK_END,0`
+            // finishes first and fences the stale stream.
+            let (ready_seen_tx, ready_seen_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = futures::channel::oneshot::channel::<()>();
+            let (stale_closed_tx, stale_closed_rx) = std::sync::mpsc::channel();
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Subscribe, move |server_end| {
+                async move {
+                    let mut batch_stream = server_end.into_stream();
+                    let Some(Ok(fdiagnostics::BatchIteratorRequest::WaitForReady { responder })) =
+                        batch_stream.next().await
+                    else {
+                        return;
+                    };
+                    let _ = ready_seen_tx.send(());
+                    let _ = release_rx.await;
+                    let _ = responder.send();
+                    let saw_get_next = batch_stream.next().await.is_some();
+                    let _ = stale_closed_tx.send(saw_get_next);
+                }
+                .boxed()
+            });
+
+            let stale_file = file.clone();
+            let (stale_join, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |worker_task: &CurrentTask| {
+                    stale_file.seek(worker_task, SeekTarget::End(0))
+                })
+                .build_with_sync_result();
+            kernel.kthreads.spawner().spawn_from_request(req);
+            ready_seen_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("stale seek must reach WaitForReady");
+
+            // Concurrent seek completes without blocking on the stalled older seek.
+            assert_eq!(file.seek(&current_task, SeekTarget::End(0)), Ok(0));
+
+            // Releasing the stale seek must discard its stream without calling `GetNext` or
+            // waking waiters registered on the newer stream.
+            let _ = release_tx.send(());
+            assert_eq!(stale_join().expect("stale seek worker"), Ok(0));
+            assert_eq!(
+                stale_closed_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("stale BatchIterator must close"),
+                false,
+                "stale seek stream must be discarded without issuing GetNext"
+            );
+            assert_eq!(
+                poll_waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO),
+                error!(ETIMEDOUT)
+            );
+            assert_eq!(file.read(&current_task, &mut VecOutputBuffer::new(128)), error!(EAGAIN));
+
+            mock.push_live(MockFxtRecord::kmsg(Severity::Info, "after_seek"));
+            assert_eq!(
+                poll_waiter.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            let mut out = VecOutputBuffer::new(128);
+            let n = file.read(&current_task, &mut out).expect("read live record");
+            assert!(out.data()[..n].ends_with(b"after_seek\n"));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_kmsg_failed_seek_preserves_existing_subscription() {
+        spawn_kernel_and_run(async |current_task| {
+            // Seed and read one initial record so the initial stream's `live_senders` entry is
+            // guaranteed registered before the failed seek and subsequent `push_live`.
+            let mock = MockArchiveAccessor::install(
+                &current_task.kernel().syslog,
+                vec![MockFxtRecord::kmsg(Severity::Info, "initial")],
+            );
+            let root = current_task.fs().root();
+            let flags = OpenFlags::RDWR;
+            let ops = open_kmsg(&current_task, DeviceId::KMSG, &root, flags).expect("open_kmsg");
+            let file = anon_test_file(&current_task, ops, flags);
+
+            let mut initial = VecOutputBuffer::new(128);
+            let n = file.read(&current_task, &mut initial).expect("read initial snapshot");
+            assert!(initial.data()[..n].ends_with(b"initial\n"));
+
+            let waiter = Waiter::new();
+            let _canceler = file
+                .wait_async(&current_task, &waiter, FdEvents::POLLIN, EventHandler::None)
+                .expect("wait_async");
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Subscribe, |server_end| {
+                async move {
+                    drop(server_end);
+                }
+                .boxed()
+            });
+            assert_eq!(file.seek(&current_task, SeekTarget::End(0)), error!(EIO));
+
+            mock.push_live(MockFxtRecord::kmsg(Severity::Info, "after_failed_seek"));
+            assert_eq!(
+                waiter.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            let mut out = VecOutputBuffer::new(128);
+            let n = file.read(&current_task, &mut out).expect("read after failed seek");
+            assert!(out.data()[..n].ends_with(b"after_failed_seek\n"));
         })
         .await;
     }

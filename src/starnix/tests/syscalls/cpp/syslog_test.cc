@@ -97,10 +97,37 @@ void WaitForSyslogReadAll(std::chrono::steady_clock::time_point deadline, Predic
   FAIL() << "Timed out waiting for SYSLOG_ACTION_READ_ALL condition";
 }
 
+// Longer than Starnix's 10-second synchronous Archivist timeout (`ARCHIVIST_SYNC_TIMEOUT`) so
+// slow emulator or sanitizer runs do not spuriously exhaust test deadlines.
+constexpr auto kLogWaitTimeout = std::chrono::seconds(15);
+
 int RemainingTimeoutMs(std::chrono::steady_clock::time_point deadline) {
   auto now = std::chrono::steady_clock::now();
   auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
   return static_cast<int>(std::max<int64_t>(1, remaining_ms));
+}
+
+// Drains non-blocking `/dev/kmsg` records until `EAGAIN` or until `on_record` returns `false`.
+// Fails the test if `deadline` expires first.
+template <typename Callback>
+void DrainDevKmsgNonBlocking(int fd, std::chrono::steady_clock::time_point deadline,
+                             Callback &&on_record) {
+  char buf[8192];
+  while (std::chrono::steady_clock::now() < deadline) {
+    ssize_t n = HANDLE_EINTR(read(fd, buf, sizeof(buf)));
+    if (n < 0) {
+      if (errno == EPIPE) {
+        continue;
+      }
+      ASSERT_THAT(n, SyscallFailsWithErrno(EAGAIN));
+      return;
+    }
+    ASSERT_GT(n, 0);
+    if (!on_record(std::string_view(buf, static_cast<size_t>(n)))) {
+      return;
+    }
+  }
+  FAIL() << "Timed out draining /dev/kmsg";
 }
 
 class SyslogTest : public ::testing::Test {
@@ -553,6 +580,129 @@ TEST_F(SyslogTest, DevKmsgSeekEnd) {
   } while (strstr(buf, "DevKmsgSeekEnd: bye") == nullptr);
 
   close(fd);
+}
+
+TEST_F(SyslogTest, DevKmsgSeekErrorsAndWriteOnly) {
+  fbl::unique_fd rdwr_fd(open("/dev/kmsg", O_RDWR | O_NONBLOCK));
+  ASSERT_TRUE(rdwr_fd.is_valid()) << strerror(errno);
+
+  ASSERT_THAT(lseek(rdwr_fd.get(), 1, SEEK_SET), SyscallFailsWithErrno(ESPIPE));
+  ASSERT_THAT(lseek(rdwr_fd.get(), 1, SEEK_END), SyscallFailsWithErrno(ESPIPE));
+  ASSERT_THAT(lseek(rdwr_fd.get(), 1, SEEK_DATA), SyscallFailsWithErrno(ESPIPE));
+  ASSERT_THAT(lseek(rdwr_fd.get(), 0, SEEK_HOLE), SyscallFailsWithErrno(EINVAL));
+
+  fbl::unique_fd wronly_fd(open("/dev/kmsg", O_WRONLY));
+  ASSERT_TRUE(wronly_fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(lseek(wronly_fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(lseek(wronly_fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(lseek(wronly_fd.get(), 0, SEEK_DATA), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(lseek(wronly_fd.get(), 1, SEEK_SET), SyscallFailsWithErrno(ESPIPE));
+  ASSERT_THAT(lseek(wronly_fd.get(), 1, SEEK_END), SyscallFailsWithErrno(ESPIPE));
+  ASSERT_THAT(lseek(wronly_fd.get(), 1, SEEK_DATA), SyscallFailsWithErrno(ESPIPE));
+  ASSERT_THAT(lseek(wronly_fd.get(), 0, SEEK_HOLE), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(SyslogTest, DevKmsgEpollAcrossSeek) {
+  fbl::unique_fd fd(open("/dev/kmsg", O_RDWR | O_NONBLOCK));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  fbl::unique_fd epfd(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_TRUE(epfd.is_valid()) << strerror(errno);
+
+  // Seek to the end and drain until epoll reports no ready events so epoll holds an armed waiter
+  // on `fd` before the tested `lseek()` calls run.
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  struct epoll_event ev = {
+      .events = EPOLLIN,
+      .data = {.u64 = 123},
+  };
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, fd.get(), &ev), SyscallSucceeds());
+
+  auto drain_until_epoll_armed = [&](std::chrono::steady_clock::time_point deadline) {
+    bool armed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+      struct epoll_event out_ev = {};
+      int ready = HANDLE_EINTR(epoll_wait(epfd.get(), &out_ev, 1, 0));
+      ASSERT_THAT(ready, SyscallSucceedsWithValue(::testing::Ge(0)));
+      if (ready == 0) {
+        armed = true;
+        break;
+      }
+      ASSERT_NO_FATAL_FAILURE(
+          DrainDevKmsgNonBlocking(fd.get(), deadline, [](std::string_view) { return true; }));
+    }
+    ASSERT_TRUE(armed);
+  };
+
+  auto wait_epoll_for_marker = [&](std::string_view needle,
+                                   std::chrono::steady_clock::time_point deadline) {
+    bool saw_marker = false;
+    while (!saw_marker && std::chrono::steady_clock::now() < deadline) {
+      struct epoll_event out_ev = {};
+      int ready = epoll_wait(epfd.get(), &out_ev, 1, RemainingTimeoutMs(deadline));
+      if (ready < 0 && errno == EINTR) {
+        continue;
+      }
+      ASSERT_THAT(ready, SyscallSucceedsWithValue(::testing::Gt(0)));
+      EXPECT_EQ(out_ev.data.u64, 123u);
+      EXPECT_NE(out_ev.events & EPOLLIN, 0u);
+      EXPECT_EQ(out_ev.events & EPOLLHUP, 0u);
+      ASSERT_NO_FATAL_FAILURE(
+          DrainDevKmsgNonBlocking(fd.get(), deadline, [&](std::string_view record) {
+            if (cpp23::contains(record, needle)) {
+              saw_marker = true;
+              return false;
+            }
+            return true;
+          }));
+    }
+    ASSERT_TRUE(saw_marker);
+  };
+
+  // (1) Epoll remains armed across `lseek(SEEK_END, 0)`.
+  ASSERT_NO_FATAL_FAILURE(
+      drain_until_epoll_armed(std::chrono::steady_clock::now() + kLogWaitTimeout));
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  const auto end_deadline = std::chrono::steady_clock::now() + kLogWaitTimeout;
+  const std::string after_end = MakeUniqueTag("DevKmsgEpollEnd");
+  ASSERT_NO_FATAL_FAILURE(WriteKmsg(fd.get(), "<6>" + after_end + "\n"));
+  ASSERT_NO_FATAL_FAILURE(wait_epoll_for_marker(after_end, end_deadline));
+
+  auto verify_rewind_and_epoll = [&](int whence, std::string_view replay_marker,
+                                     std::string_view new_marker) {
+    ASSERT_NO_FATAL_FAILURE(
+        drain_until_epoll_armed(std::chrono::steady_clock::now() + kLogWaitTimeout));
+    ASSERT_THAT(lseek(fd.get(), 0, whence), SyscallSucceedsWithValue(0));
+    const auto deadline = std::chrono::steady_clock::now() + kLogWaitTimeout;
+    bool saw_replay = false;
+    struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
+    while (!saw_replay && std::chrono::steady_clock::now() < deadline) {
+      int ready = poll(&pfd, 1, RemainingTimeoutMs(deadline));
+      if (ready < 0 && errno == EINTR) {
+        continue;
+      }
+      ASSERT_THAT(ready, SyscallSucceedsWithValue(::testing::Gt(0)));
+      ASSERT_NO_FATAL_FAILURE(
+          DrainDevKmsgNonBlocking(fd.get(), deadline, [&](std::string_view record) {
+            if (cpp23::contains(record, replay_marker)) {
+              saw_replay = true;
+              return false;
+            }
+            return true;
+          }));
+    }
+    ASSERT_TRUE(saw_replay);
+    ASSERT_NO_FATAL_FAILURE(drain_until_epoll_armed(deadline));
+    ASSERT_NO_FATAL_FAILURE(WriteKmsg(fd.get(), "<6>" + std::string(new_marker) + "\n"));
+    ASSERT_NO_FATAL_FAILURE(wait_epoll_for_marker(new_marker, deadline));
+  };
+
+  // (2) Rewinding with `lseek(SEEK_SET, 0)` replays buffered records and keeps epoll armed.
+  const std::string after_set = MakeUniqueTag("DevKmsgEpollSet");
+  ASSERT_NO_FATAL_FAILURE(verify_rewind_and_epoll(SEEK_SET, after_end, after_set));
+
+  // (3) Rewinding with `lseek(SEEK_DATA, 0)` replays buffered records and keeps epoll armed.
+  const std::string after_data = MakeUniqueTag("DevKmsgEpollData");
+  ASSERT_NO_FATAL_FAILURE(verify_rewind_and_epoll(SEEK_DATA, after_set, after_data));
 }
 
 class SyslogAccessTest : public ::testing::TestWithParam<std::tuple<bool, bool, bool, bool, bool>> {

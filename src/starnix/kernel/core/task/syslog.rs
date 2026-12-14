@@ -26,7 +26,7 @@ use starnix_uapi::vfs::FdEvents;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::ops::ControlFlow;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Poll, Waker};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
@@ -121,14 +121,6 @@ impl Syslog {
 
         security::check_syslog_access(current_task, action)?;
         Ok(())
-    }
-
-    pub fn snapshot_then_subscribe(kernel: &Kernel) -> Result<LogSubscription, Errno> {
-        LogSubscription::new_async_snapshot_then_subscribe(kernel)
-    }
-
-    pub fn subscribe(kernel: &Kernel) -> Result<LogSubscription, Errno> {
-        LogSubscription::subscribe(kernel)
     }
 
     fn connect_archive_accessor(
@@ -275,24 +267,62 @@ struct SubscriptionState {
 }
 
 impl SubscriptionState {
-    /// Bumps generation to fence any in-flight listener and detaches active stream resources so
-    /// the caller can abort and drop them outside `SyslogSubscriptionLock`.
+    /// Sets `generation` to `next_generation` to fence any in-flight listener and detaches active
+    /// stream resources so the caller can abort and drop them outside `SyslogSubscriptionLock`.
     fn detach(
         &mut self,
+        next_generation: u64,
     ) -> (Option<AbortHandle>, Option<Waker>, Option<Result<SyslogRecord, Errno>>) {
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = next_generation;
         (self.abort_handle.take(), self.producer_waker.take(), self.live.take())
     }
 }
 
+/// Archivist log stream opened outside FD locks and ready to activate on a [`LogSubscription`].
+///
+/// Dropping a `PreparedSubscription` before activation closes its `BatchIterator` channel without
+/// spawning or aborting a listener task.
+struct PreparedSubscription {
+    channel: zx::Channel,
+}
+
+impl PreparedSubscription {
+    /// Opens a live `Subscribe` stream with a finite `WaitForReady` deadline.
+    fn subscribe(kernel: &Kernel) -> Result<Self, Errno> {
+        let accessor = kernel.syslog.connect_archive_accessor()?;
+        let channel = open_subscribe_iterator_on(
+            &accessor,
+            zx::MonotonicInstant::after(ARCHIVIST_SYNC_TIMEOUT),
+        )?;
+        Ok(Self { channel })
+    }
+
+    /// Opens an asynchronous `SnapshotThenSubscribe` stream without blocking on `WaitForReady`.
+    fn async_snapshot_then_subscribe(kernel: &Kernel) -> Result<Self, Errno> {
+        let accessor = kernel.syslog.connect_archive_accessor()?;
+        let channel =
+            open_batch_iterator_on(&accessor, fdiagnostics::StreamMode::SnapshotThenSubscribe)?;
+        Ok(Self { channel })
+    }
+}
+
+/// Live Archivist log stream shared by readers and poll/epoll waiters.
+///
+/// Dropping a `LogSubscription` immediately aborts its background async listener task and closes
+/// the underlying `BatchIterator` channel.
 #[derive(Debug)]
-pub struct LogSubscription {
+pub(crate) struct LogSubscription {
     state: Arc<LockDepMutex<SubscriptionState, SyslogSubscriptionLock>>,
+    next_generation: AtomicU64,
 }
 
 impl Drop for LogSubscription {
     fn drop(&mut self) {
-        let (abort_handle, producer_waker, live) = self.state.lock().detach();
+        let (abort_handle, producer_waker, live) = {
+            let mut guard = self.state.lock();
+            let next_generation = guard.generation.wrapping_add(1);
+            guard.detach(next_generation)
+        };
         if let Some(handle) = abort_handle {
             handle.abort();
         }
@@ -302,11 +332,16 @@ impl Drop for LogSubscription {
 }
 
 impl LogSubscription {
-    pub fn wait(&self, waiter: &Waiter, events: FdEvents, handler: EventHandler) -> WaitCanceler {
+    pub(crate) fn wait(
+        &self,
+        waiter: &Waiter,
+        events: FdEvents,
+        handler: EventHandler,
+    ) -> WaitCanceler {
         self.state.lock().waiters.wait_async_fd_events(waiter, events, handler)
     }
 
-    pub fn available(&self) -> Result<usize, Errno> {
+    fn available(&self) -> Result<usize, Errno> {
         let guard = self.state.lock();
         match &guard.live {
             Some(Ok(record)) => Ok(record.syslog_line_len()),
@@ -316,28 +351,25 @@ impl LogSubscription {
     }
 
     /// Returns currently ready `FdEvents` without consuming queued records or errors.
-    pub fn peek_events(&self) -> FdEvents {
+    pub(crate) fn peek_events(&self) -> FdEvents {
         let guard = self.state.lock();
         if guard.live.is_some() { FdEvents::POLLIN } else { FdEvents::empty() }
     }
 
+    #[cfg(test)]
     fn subscribe(kernel: &Kernel) -> Result<Self, Errno> {
-        let accessor = kernel.syslog.connect_archive_accessor()?;
-        let channel = open_subscribe_iterator_on(
-            &accessor,
-            zx::MonotonicInstant::after(ARCHIVIST_SYNC_TIMEOUT),
-        )?;
-        Ok(Self::from_channel(kernel, channel))
+        Ok(Self::from_prepared(kernel, PreparedSubscription::subscribe(kernel)?))
     }
 
-    fn new_async_snapshot_then_subscribe(kernel: &Kernel) -> Result<Self, Errno> {
-        let accessor = kernel.syslog.connect_archive_accessor()?;
-        let channel =
-            open_batch_iterator_on(&accessor, fdiagnostics::StreamMode::SnapshotThenSubscribe)?;
-        Ok(Self::from_channel(kernel, channel))
+    pub(crate) fn new_async_snapshot_then_subscribe(kernel: &Kernel) -> Result<Self, Errno> {
+        Ok(Self::from_prepared(
+            kernel,
+            PreparedSubscription::async_snapshot_then_subscribe(kernel)?,
+        ))
     }
 
-    fn from_channel(kernel: &Kernel, channel: zx::Channel) -> Self {
+    /// Creates a [`LogSubscription`] and starts its async listener from `prepared`.
+    fn from_prepared(kernel: &Kernel, prepared: PreparedSubscription) -> Self {
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         let generation = 0;
         let state = Arc::new(LockDepMutex::new(SubscriptionState {
@@ -345,8 +377,67 @@ impl LogSubscription {
             abort_handle: Some(abort_handle),
             ..SubscriptionState::default()
         }));
-        Self::spawn_listener(kernel, channel, state.clone(), generation, abort_registration);
-        Self { state }
+        Self::spawn_listener(
+            kernel,
+            prepared.channel,
+            state.clone(),
+            generation,
+            abort_registration,
+        );
+        Self { state, next_generation: AtomicU64::new(1) }
+    }
+
+    /// Replaces the active stream with a new live subscription starting from the current point.
+    pub(crate) fn replace_subscribe(&self, kernel: &Kernel) -> Result<(), Errno> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let prepared = PreparedSubscription::subscribe(kernel)?;
+        self.replace(kernel, generation, prepared);
+        Ok(())
+    }
+
+    /// Replaces the active stream with a new snapshot-then-subscribe stream starting from the
+    /// beginning of the available log buffer.
+    pub(crate) fn replace_async_snapshot_then_subscribe(
+        &self,
+        kernel: &Kernel,
+    ) -> Result<(), Errno> {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let prepared = PreparedSubscription::async_snapshot_then_subscribe(kernel)?;
+        self.replace(kernel, generation, prepared);
+        Ok(())
+    }
+
+    /// Replaces the active stream while preserving registered waiters, discarding any previously
+    /// queued record or error and cancelling the superseded listener.
+    ///
+    /// If a newer generation has already been installed, drops `prepared` without disturbing the
+    /// active stream.
+    fn replace(&self, kernel: &Kernel, generation: u64, prepared: PreparedSubscription) {
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
+        let (old_abort, old_waker, old_live) = {
+            let mut guard = self.state.lock();
+            if generation <= guard.generation {
+                // Drop `guard` before returning so stale `prepared` closes outside the lock.
+                drop(guard);
+                return;
+            }
+            let detached = guard.detach(generation);
+            guard.abort_handle = Some(abort_handle);
+            guard.stream_closed = false;
+            detached
+        };
+        if let Some(handle) = old_abort {
+            handle.abort();
+        }
+        drop(old_waker);
+        drop(old_live);
+        Self::spawn_listener(
+            kernel,
+            prepared.channel,
+            self.state.clone(),
+            generation,
+            abort_registration,
+        );
     }
 
     async fn run_subscription_listener(
@@ -987,6 +1078,10 @@ pub(crate) mod test_support {
     impl MockFxtRecord {
         pub(crate) fn plain(message: impl Into<String>) -> Self {
             Self { severity: Severity::Info, kmsg: false, message: message.into() }
+        }
+
+        pub(crate) fn kmsg(severity: Severity, message: impl Into<String>) -> Self {
+            Self { severity, kmsg: true, message: message.into() }
         }
 
         pub(crate) fn encode_fxt_vmo(&self) -> fdiagnostics::FormattedContent {
@@ -2113,6 +2208,107 @@ mod tests {
             .expect("create expired snapshot iterator");
             assert_eq!(expired_iter.next(), Some(Err(errno!(EIO))));
             assert_eq!(expired_iter.next(), None);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_log_subscription_replace_discards_stale_and_closed_state() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let mock = MockArchiveAccessor::install(&kernel.syslog, Vec::new());
+            let (stale_closed_tx, stale_closed_rx) = std::sync::mpsc::channel();
+            mock.intercept_next_stream(
+                fdiagnostics::StreamMode::SnapshotThenSubscribe,
+                move |server_end| {
+                    async move {
+                        let mut batch_stream = server_end.into_stream();
+                        if let Some(Ok(fdiagnostics::BatchIteratorRequest::GetNext { responder })) =
+                            batch_stream.next().await
+                        {
+                            let _ = responder.send(Ok(vec![
+                                MockFxtRecord::kmsg(Severity::Info, "stale_queued")
+                                    .encode_fxt_vmo(),
+                                MockFxtRecord::kmsg(Severity::Info, "stale_backpressured")
+                                    .encode_fxt_vmo(),
+                            ]));
+                        }
+                        let _ = batch_stream.control_handle().on_closed().await;
+                        let _ = stale_closed_tx.send(());
+                    }
+                    .boxed()
+                },
+            );
+            let sub =
+                LogSubscription::new_async_snapshot_then_subscribe(kernel).expect("subscribe");
+
+            // Wait until the first record is buffered and the listener is parked on backpressure,
+            // then register a waiter to verify it stays attached across `replace_subscribe`.
+            wait_for_condition(std::time::Duration::from_secs(5), || {
+                sub.state.lock().producer_waker.is_some()
+            });
+            let waiter = Waiter::new();
+            let _canceler = sub.wait(&waiter, FdEvents::POLLIN, EventHandler::None);
+
+            // Replacing discards the stale queued record, cancels and closes the backpressured
+            // listener, and keeps the registered waiter attached.
+            sub.replace_subscribe(kernel).expect("replace_subscribe");
+            stale_closed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("superseded BatchIterator must close");
+            assert!(sub.state.lock().live.is_none());
+            assert!(!sub.state.lock().stream_closed);
+            assert_eq!(sub.try_next(), error!(EAGAIN));
+
+            mock.push_live(MockFxtRecord::kmsg(Severity::Info, "fresh_after_backpressure"));
+            assert_eq!(
+                waiter.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            let rec = sub.try_next().expect("try_next").expect("fresh record");
+            assert!(rec.message.ends_with(b"fresh_after_backpressure"));
+
+            // Trigger a terminal `EIO` via an error epitaph on a replacement stream, wait for the
+            // listener to exit, then replace again and verify `EIO` and `stream_closed` clear.
+            mock.intercept_next_stream(fdiagnostics::StreamMode::Subscribe, |server_end| {
+                async move {
+                    let mut batch_stream = server_end.into_stream();
+                    if handle_wait_for_ready(&mut batch_stream).await {
+                        batch_stream
+                            .control_handle()
+                            .shutdown_with_epitaph(zx::Status::INVALID_ARGS);
+                    }
+                }
+                .boxed()
+            });
+            sub.replace_subscribe(kernel).expect("replace with failing stream");
+            wait_for_condition(std::time::Duration::from_secs(5), || {
+                let guard = sub.state.lock();
+                guard.stream_closed && guard.abort_handle.is_none()
+            });
+            assert_eq!(sub.available(), error!(EIO));
+
+            let waiter2 = Waiter::new();
+            let _canceler2 = sub.wait(&waiter2, FdEvents::POLLIN, EventHandler::None);
+            sub.replace_subscribe(kernel).expect("replace after terminal error");
+            {
+                let guard = sub.state.lock();
+                assert!(guard.live.is_none());
+                assert!(!guard.stream_closed);
+            }
+            mock.push_live(MockFxtRecord::kmsg(Severity::Info, "fresh_after_error"));
+            assert_eq!(
+                waiter2.wait_until(
+                    &current_task,
+                    zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5))
+                ),
+                Ok(())
+            );
+            let rec = sub.try_next().expect("try_next").expect("fresh record after error");
+            assert!(rec.message.ends_with(b"fresh_after_error"));
         })
         .await;
     }
