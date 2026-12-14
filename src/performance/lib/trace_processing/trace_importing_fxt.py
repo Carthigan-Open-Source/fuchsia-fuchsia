@@ -505,6 +505,9 @@ class _FxtImporter:
             END
             """
 
+        # Order by `slice.id` so `get_events()`'s stable sort preserves
+        # Perfetto's slice emission order when multiple slices share the same
+        # start timestamp.
         sql = f"""
         SELECT
           slice.id AS id,
@@ -526,6 +529,7 @@ class _FxtImporter:
         LEFT JOIN args ON track.source_arg_set_id = args.arg_set_id AND args.key = 'upid'
         LEFT JOIN process async_process ON args.int_value = async_process.upid
         {where_sql}
+        ORDER BY slice.id ASC
         """
         slice_events: list[trace_model.Event] = []
         slice_id_to_event: dict[int, trace_model.Event] = {}
@@ -1040,24 +1044,18 @@ class _FxtImporter:
             slices.parent_map,
         )
 
-        result_events: list[trace_model.Event] = (
-            slices.events + counters.events + flows.events
-        )
+        # Extend `slices.events` in-place with flows then counters so Python's
+        # stable sort preserves Perfetto's `slice.id` emission order across all
+        # slice types (DurationEvent, InstantEvent, AsyncEvent) on timestamp
+        # ties, keeps all slices ahead of same-timestamp FlowEvents and
+        # CounterEvents, and avoids intermediate list copies.
+        result_events: list[trace_model.Event] = slices.events
+        result_events.extend(flows.events)
+        result_events.extend(counters.events)
 
         self._restore_slice_hierarchy(slices.parent_map, slices.id_to_event)
 
-        result_events.sort(
-            key=lambda e: (
-                e.start.to_epoch_nanoseconds(),
-                0
-                if isinstance(e, trace_model.DurationEvent)
-                and e.duration is not None
-                else (
-                    1
-                    if isinstance(e, trace_model.FlowEvent)
-                    else (2 if isinstance(e, trace_model.DurationEvent) else 3)
-                ),
-            )
-        )
+        del slices, flows, counters
+        result_events.sort(key=lambda e: e.start.to_epoch_nanoseconds())
 
         return self._Events(result_events)
