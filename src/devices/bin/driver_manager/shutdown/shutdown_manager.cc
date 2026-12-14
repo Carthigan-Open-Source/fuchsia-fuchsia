@@ -8,8 +8,11 @@
 #include <fidl/fuchsia.kernel/cpp/wire.h>
 #include <fidl/fuchsia.system.state/cpp/common_types_format.h>
 #include <lib/fidl/cpp/wire/channel.h>
+#include <lib/zx/event.h>
 #include <zircon/processargs.h>  // PA_LIFECYCLE
 #include <zircon/syscalls/system.h>
+
+#include <thread>
 
 #include "src/devices/lib/log/log.h"
 
@@ -36,6 +39,9 @@ zx::result<zx::resource> get_power_resource() {
   }
   return zx::ok(std::move(result.value().resource));
 }
+
+// How long to wait for the LogFlusher to flush logs before continuing with shutdown.
+constexpr zx::duration kLogFlushTimeout = zx::sec(10);
 
 }  // anonymous namespace
 
@@ -234,9 +240,7 @@ void ShutdownManager::ExecuteShutdownStrategy() {
   }
 
   fdf_log::info("Flushing logs.");
-  if (log_flush_.is_valid()) {
-    std::ignore = fidl::WireCall(log_flush_)->WaitUntilFlushed();
-  }
+  FlushLogs();
 
   fdf_log::info("Executing powerctl.");
   switch (shutdown_system_state) {
@@ -294,5 +298,34 @@ zx_status_t ShutdownManager::SystemPowerctl(uint32_t cmd) {
 }
 
 void ShutdownManager::Exit(int status) { exit(status); }
+
+zx::duration ShutdownManager::LogFlushTimeout() const { return kLogFlushTimeout; }
+
+void ShutdownManager::FlushLogs() {
+  if (!log_flush_.is_valid()) {
+    return;
+  }
+
+  zx::event done;
+  ZX_ASSERT(zx::event::create(0, &done) == ZX_OK);
+  zx::event signal_done;
+  ZX_ASSERT(done.duplicate(ZX_RIGHT_SIGNAL, &signal_done) == ZX_OK);
+
+  // The LogFlusher server may never reply, and synchronous FIDL calls have no deadline. Make the
+  // call from a separate thread and wait for it for a bounded amount of time, so that an
+  // unresponsive server cannot prevent us from executing the shutdown strategy. If the wait times
+  // out, the thread remains blocked until the server replies or closes the channel; the system is
+  // about to reboot or power off at that point.
+  std::thread([client = std::move(log_flush_), signal_done = std::move(signal_done)]() {
+    std::ignore = fidl::WireCall(client)->WaitUntilFlushed();
+    signal_done.signal(0, ZX_USER_SIGNAL_0);
+  }).detach();
+
+  if (zx_status_t status =
+          done.wait_one(ZX_USER_SIGNAL_0, zx::deadline_after(LogFlushTimeout()), nullptr);
+      status != ZX_OK) {
+    fdf_log::warn("Failed to wait for logs to be flushed: {}", zx_status_get_string(status));
+  }
+}
 
 }  // namespace driver_manager
