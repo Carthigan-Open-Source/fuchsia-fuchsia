@@ -60,6 +60,7 @@ _TEST_SCRIPTS = [
     "tests/subcommands/fx_remote_test",
     "tests/subcommands/fx_serve_test",
     "tests/subcommands/fx_set_device_test",
+    "tests/subcommands/fx_set_main_pb_test",
     "tests/subcommands/fx_set_test",
     "tests/subcommands/fx_setup_go_test",
     "tests/subcommands/fx_ssh_test",
@@ -100,6 +101,7 @@ _DEVSHELL_FILES = [
     "serve-remote",
     "set",
     "set-device",
+    "set-main-pb",
     "shell",
     "sync",
     "test",
@@ -194,7 +196,7 @@ write_file(
 
 host_test(
     name = "fx_script_tests",
-    # Runs all 45 devshell bash test scripts.
+    # Runs all 46 devshell bash test scripts.
     timeout = "long",
     binary = ":run_fx_bash_tests_driver",
     data = _TEST_SCRIPTS + _DEVSHELL_FILES + [
