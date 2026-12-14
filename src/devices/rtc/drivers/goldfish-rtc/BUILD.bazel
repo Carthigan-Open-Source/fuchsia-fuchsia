@@ -6,6 +6,7 @@ load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode"
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
@@ -51,11 +52,17 @@ rust_driver(
 driver_component(
     name = "goldfish-rtc",
     dml = ":goldfish-rtc-dml",
-    visibility = ["//src/devices/rtc:__pkg__"],
     deps = [
         ":goldfish-rtc-driver",
         ":goldfish_rtc_bind",
     ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "goldfish-rtc",
+    components = [":goldfish-rtc"],
+    visibility = ["//boards/riscv64:__pkg__"],
 )
 
 rustc_test(
