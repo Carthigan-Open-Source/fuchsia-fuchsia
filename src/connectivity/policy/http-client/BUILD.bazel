@@ -135,6 +135,7 @@ fx_package(
     visibility = [
         "//bundles/assembly:__subpackages__",
         "//src/connectivity/policy/http-client/integration:__pkg__",
+        "//src/lib/http-sse:__pkg__",
     ],
 )
 

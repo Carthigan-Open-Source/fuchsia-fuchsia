@@ -38,7 +38,10 @@ cml_shard(
     name = "meta/isolated-network.shard",
     includes = [":meta/isolated-network-offers.shard"],
     shard = "meta/isolated-network.shard.cml",
-    visibility = ["//src/developer/adb/bin/adb-sideload:__pkg__"],
+    visibility = [
+        "//src/developer/adb/bin/adb-sideload:__pkg__",
+        "//src/lib/http-sse:__pkg__",
+    ],
 )
 
 cml_shard(
