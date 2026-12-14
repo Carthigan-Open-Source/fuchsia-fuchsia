@@ -307,7 +307,7 @@ async fn test_queued_cc_change_waits_for_attach_callback() {
     let src_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
     let tcpc = FakeTcpc::new(&scope, open);
 
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     let (attach_hold, attach_started_rx) = tcpc.attach_gate().arm().await;
     tcpc.set_vsafe0v(true);
     tcpc.set_cc(src_cc2);
@@ -322,7 +322,13 @@ async fn test_queued_cc_change_waits_for_attach_callback() {
     disconnect_cc_fut.await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.hw().events, vec!["attached:Source:lease=false", "detached:lease=false"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![
+            CallbackEvent::Attached { role: PowerRole::Source, lease: false },
+            CallbackEvent::Detached { lease: false }
+        ]
+    );
 }
 
 /// Verifies that `CC_STATUS` and VBUS commands queued while a callback is in flight execute
@@ -393,7 +399,13 @@ async fn test_fifo_queued_commands_and_wake_leases() {
             .to_result()
             .is_ok()
     );
-    assert_eq!(tcpc.hw().events, vec!["attached:Sink:lease=false", "sink_rp:Rp3_0A:lease=true"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![
+            CallbackEvent::Attached { role: PowerRole::Sink, lease: false },
+            CallbackEvent::SinkRp { rp: RpValue::Rp3_0A, lease: true }
+        ]
+    );
 
     // Queued callers each run their own hardware read and observe their own `Result`.
     let (cc_hold, cc_started_rx) = tcpc.cc_read_gate().arm().await;
@@ -611,34 +623,24 @@ async fn test_randomized_state_machine_invariants() {
                         "{state:?}"
                     );
                     assert!(!tcpc.is_vbus_discharge_armed());
-                    assert!(!tcpc.port.state.lock().runner.hw.vbus_sink.is_enabled());
+                    assert!(!tcpc.cached_sink().is_enabled());
                 }
                 if state == TypecState::AttachedSrc {
                     assert!(sourcing);
                 }
                 if matches!(state, TypecState::AttachedSnk | TypecState::DebugAccessorySnk) {
-                    let state = tcpc.port.state.lock();
-                    assert_eq!(
-                        state.runner.hw.vbus_sink,
-                        PowerPathState::Enabled { confirmed: true }
-                    );
+                    assert_eq!(tcpc.cached_sink(), PowerPathState::Enabled { confirmed: true });
                     assert_ne!(
-                        state.runner.hw.vbus_discharge,
+                        tcpc.cached_discharge(),
                         PowerPathState::Enabled { confirmed: true }
                     );
                 }
                 if state == TypecState::AttachedSrc {
-                    assert_eq!(
-                        tcpc.port.state.lock().runner.hw.vbus_sink,
-                        PowerPathState::Disabled
-                    );
+                    assert_eq!(tcpc.cached_sink(), PowerPathState::Disabled);
                     assert!(!tcpc.is_vbus_discharge_armed());
                 }
                 if state == TypecState::Disabled {
-                    assert_ne!(
-                        tcpc.port.state.lock().runner.hw.vbus_sink,
-                        PowerPathState::Enabled { confirmed: true }
-                    );
+                    assert_ne!(tcpc.cached_sink(), PowerPathState::Enabled { confirmed: true });
                 }
             };
             if !tcpc.is_busy() {
@@ -681,7 +683,7 @@ async fn test_scope_cancel_mid_attach_callback_resets_uncommitted_attach() {
     let mut attach_fut = pin!(tcpc.sync_initial_state(None));
     poll_until_oneshot(attach_fut.as_mut(), attach_started_rx).await;
     assert!(tcpc.is_connected());
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.attach_count, 0);
+    assert_eq!(tcpc.telemetry().attach_count, 0);
 
     scope.cancel().await;
     drop(attach_hold);
@@ -691,5 +693,5 @@ async fn test_scope_cancel_mid_attach_callback_resets_uncommitted_attach() {
     assert!(!tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(tcpc.active_debounce_direction(), None);
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.attach_count, 0);
+    assert_eq!(tcpc.telemetry().attach_count, 0);
 }

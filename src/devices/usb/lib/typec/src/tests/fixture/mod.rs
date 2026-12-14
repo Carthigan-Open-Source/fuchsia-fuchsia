@@ -74,6 +74,67 @@ impl FakeTcpc {
         self.hw().writes.clear_hw_writes();
     }
 
+    pub(in crate::tests) fn events(&self) -> Vec<CallbackEvent> {
+        self.hw().events.clone()
+    }
+
+    pub(in crate::tests) fn clear_events(&self) {
+        self.hw().events.clear();
+    }
+
+    #[track_caller]
+    pub(in crate::tests) fn assert_has_event(&self, pred: impl Fn(&CallbackEvent) -> bool) {
+        let events = self.events();
+        assert!(events.iter().any(pred), "expected matching event in {events:?}");
+    }
+
+    #[track_caller]
+    pub(in crate::tests) fn assert_event_count(
+        &self,
+        pred: impl Fn(&CallbackEvent) -> bool,
+        expected: usize,
+    ) {
+        let events = self.events();
+        let actual = events.iter().filter(|e| pred(e)).count();
+        assert_eq!(actual, expected, "unexpected matching event count in {events:?}");
+    }
+
+    pub(in crate::tests) fn pending_timer(&self) -> &'static str {
+        self.port.state.lock().pending_timer()
+    }
+
+    pub(in crate::tests) fn telemetry(&self) -> Telemetry {
+        self.port.state.lock().machine.telemetry
+    }
+
+    pub(in crate::tests) fn hold_reason(&self) -> Option<HoldReason> {
+        self.port.state.lock().machine.hold_reason()
+    }
+
+    pub(in crate::tests) fn try_deadline(&self) -> Option<zx::BootInstant> {
+        self.port.state.lock().machine.try_deadline()
+    }
+
+    pub(in crate::tests) fn cached_sink(&self) -> PowerPathState {
+        self.port.state.lock().runner.hw.vbus_sink
+    }
+
+    pub(in crate::tests) fn cached_discharge(&self) -> PowerPathState {
+        self.port.state.lock().runner.hw.vbus_discharge
+    }
+
+    pub(in crate::tests) fn vbus_seen_below_present(&self) -> bool {
+        self.port.state.lock().runner.hw.vbus_seen_below_present
+    }
+
+    pub(in crate::tests) fn is_discharge_timer_active(&self) -> bool {
+        self.port.state.lock().runner.discharge_timer.is_active()
+    }
+
+    pub(in crate::tests) fn is_vsafe0v_timer_active(&self) -> bool {
+        self.port.state.lock().runner.vsafe0v_timer.is_active()
+    }
+
     /// Installs an override for `read_cc_status`. Runs with `hooks` and `state` locked (calling
     /// `FakeTcpc` methods inside the hook deadlocks); returning `Some(res)` returns `res` instead
     /// of reading masked `raw_cc`.
@@ -213,7 +274,7 @@ impl FakeTcpc {
         let expected_sink = |open| (sink_mode != PowerRailMode::Unsupported).then_some(open);
         if self.is_vbus_source_enabled() {
             assert!(matches!(state, TypecState::AttachedSrc | TypecState::Disabled), "{state:?}");
-            assert!(!self.port.state.lock().runner.hw.vbus_sink.is_enabled());
+            assert!(!self.cached_sink().is_enabled());
             assert_ne!(hw_discharge, Some(true));
             assert!(!self.is_vbus_discharge_armed());
             if state == TypecState::AttachedSrc {
@@ -236,13 +297,10 @@ impl FakeTcpc {
             }
             TypecState::AttachedSnk | TypecState::DebugAccessorySnk => {
                 assert_eq!(hw_sink, expected_sink(true));
-                assert_ne!(
-                    self.port.state.lock().runner.hw.vbus_discharge,
-                    PowerPathState::Enabled { confirmed: true }
-                );
+                assert_ne!(self.cached_discharge(), PowerPathState::Enabled { confirmed: true });
             }
             TypecState::Disabled => {
-                let cached_sink = self.port.state.lock().runner.hw.vbus_sink;
+                let cached_sink = self.cached_sink();
                 assert_ne!(cached_sink, PowerPathState::Enabled { confirmed: true });
                 match cached_sink {
                     PowerPathState::Disabled => assert_eq!(hw_sink, expected_sink(false)),
@@ -447,7 +505,7 @@ impl Typec for FakeTcpc {
         if should_yield {
             fasync::yield_now().await;
         }
-        self.hw().events.push(format!("sink_rp:{rp:?}:lease={}", wake_lease.is_some()));
+        self.hw().events.push(CallbackEvent::SinkRp { rp, lease: wake_lease.is_some() });
     }
 
     async fn on_unattached(&self) {
@@ -505,7 +563,7 @@ impl Typec for FakeTcpc {
         let mut hw = self.hw();
         hw.source_enabled_at_attach = Some(source_enabled);
         hw.faults.attach.check("simulated attach failure")?;
-        hw.events.push(format!("attached:{role:?}:lease={}", wake_lease.is_some()));
+        hw.events.push(CallbackEvent::Attached { role, lease: wake_lease.is_some() });
         Ok(())
     }
 
@@ -526,24 +584,24 @@ impl Typec for FakeTcpc {
         let source_enabled = self.is_vbus_source_enabled();
         let mut hw = self.hw();
         hw.source_enabled_at_detach = Some(source_enabled);
-        hw.events.push(format!("detached:lease={}", wake_lease.is_some()));
+        hw.events.push(CallbackEvent::Detached { lease: wake_lease.is_some() });
     }
 
     async fn on_vsafe0v(&self, wake_lease: Option<&zx::EventPair>) {
         let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
-        self.hw().events.push(format!("vsafe0v:lease={}", wake_lease.is_some()));
+        self.hw().events.push(CallbackEvent::Vsafe0v { lease: wake_lease.is_some() });
     }
 
     async fn on_port_disabled(&self, reason: DisableReason, wake_lease: Option<&zx::EventPair>) {
         let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
         let mut hw = self.hw();
         let role = hw.writes.role_writes().last().copied();
-        hw.events.push(format!("port_disabled:{reason:?}:{role:?}:lease={}", wake_lease.is_some()));
+        hw.events.push(CallbackEvent::PortDisabled { reason, role, lease: wake_lease.is_some() });
     }
 
     async fn on_port_enabling(&self, wake_lease: Option<&zx::EventPair>) {
         let _guard = ActiveCallbackGuard::enter(&self.shared.active_callbacks);
-        self.hw().events.push(format!("port_enabling:lease={}", wake_lease.is_some()));
+        self.hw().events.push(CallbackEvent::PortEnabling { lease: wake_lease.is_some() });
     }
 
     async fn on_port_reset(&self, wake_lease: Option<&zx::EventPair>) {
@@ -559,10 +617,11 @@ impl Typec for FakeTcpc {
         hw.hw_role = None;
         hw.presented_role = presented;
         let role_writes = hw.writes.role_writes().len();
-        hw.events.push(format!(
-            "port_reset:source={source}:role_writes={role_writes}:lease={}",
-            wake_lease.is_some()
-        ));
+        hw.events.push(CallbackEvent::PortReset {
+            source,
+            role_writes,
+            lease: wake_lease.is_some(),
+        });
     }
 }
 

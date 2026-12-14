@@ -24,6 +24,7 @@ pub(in crate::tests) use crate::port::{
     DEFAULT_TRY_WAIT_SRC_DEBOUNCE, DEFAULT_VSAFE0V_DEBOUNCE,
 };
 pub(in crate::tests) use crate::power::PowerPathState;
+pub(in crate::tests) use crate::state::{HoldReason, Telemetry};
 pub(in crate::tests) use crate::*;
 pub(in crate::tests) use anyhow::Result;
 pub(in crate::tests) use assert_matches::assert_matches;

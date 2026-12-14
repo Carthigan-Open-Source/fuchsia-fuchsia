@@ -313,7 +313,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert!(!tcpc.is_busy());
     assert!(!tcpc.is_detection_pending());
     assert_eq!(tcpc.active_debounce_direction(), None);
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.last_updated_time, zx::BootInstant::ZERO);
+    assert_eq!(tcpc.telemetry().last_updated_time, zx::BootInstant::ZERO);
     assert_eq!(tcpc.sample_attachable_role().await.unwrap(), Some(PowerRole::Sink));
     assert_eq!(tcpc.cc_status(), CcStatus::default());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);

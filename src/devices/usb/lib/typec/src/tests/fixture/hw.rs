@@ -218,7 +218,43 @@ impl HwHooks {
     }
 }
 
-/// Mutable hardware registers, fault schedule, and telemetry recorded by [`super::FakeTcpc`].
+/// Callback invocation recorded by [`super::FakeTcpc`] in execution order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tests) enum CallbackEvent {
+    Attached {
+        role: PowerRole,
+        lease: bool,
+    },
+    Detached {
+        lease: bool,
+    },
+    SinkRp {
+        rp: RpValue,
+        lease: bool,
+    },
+    Vsafe0v {
+        lease: bool,
+    },
+    PortDisabled {
+        reason: DisableReason,
+        /// Last `ROLE_CONTROL` value written before this callback ran.
+        role: Option<RoleControl>,
+        lease: bool,
+    },
+    PortEnabling {
+        lease: bool,
+    },
+    PortReset {
+        /// Whether VBUS sourcing was enabled when this callback ran.
+        source: bool,
+        /// `ROLE_CONTROL` write count recorded since the last `clear_role_writes()`.
+        role_writes: usize,
+        lease: bool,
+    },
+}
+
+/// Mutable hardware registers, fault schedule, callback events, and telemetry recorded by
+/// [`super::FakeTcpc`].
 pub(in crate::tests) struct HwState {
     pub(in crate::tests) raw_cc: CcStatus,
     pub(in crate::tests) presented_role: RoleControl,
@@ -232,7 +268,7 @@ pub(in crate::tests) struct HwState {
     pub(in crate::tests) hw_discharge: Option<bool>,
     pub(in crate::tests) hw_discharge_bleeding: bool,
     pub(super) writes: WriteLog,
-    pub(in crate::tests) events: Vec<String>,
+    pub(super) events: Vec<CallbackEvent>,
     pub(in crate::tests) cc_read_count: usize,
     pub(in crate::tests) vbus_present_read_count: usize,
     pub(in crate::tests) unattached_count: usize,

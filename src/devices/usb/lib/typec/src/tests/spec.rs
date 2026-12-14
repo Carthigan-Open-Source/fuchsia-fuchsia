@@ -41,11 +41,11 @@ async fn test_debug_accessory_exits_only_on_vbus_loss() {
     let tcpc = unattached(&scope).await;
     settle(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
 
     settle(&tcpc, OPEN).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert!(tcpc.hw().events.is_empty());
+    assert!(tcpc.events().is_empty());
     tcpc.set_vbus_present(false);
     tcpc.handle_vbus_change(None).await.unwrap();
     tcpc.wait_for_debounce().await;
@@ -54,13 +54,13 @@ async fn test_debug_accessory_exits_only_on_vbus_loss() {
 
     settle(&tcpc, DTS_DEFAULT).await;
     assert_eq!(tcpc.typec_state(), TypecState::DebugAccessorySnk);
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
 
     settle(&tcpc, OPEN).await;
     assert_eq!(tcpc.typec_state(), TypecState::DebugAccessorySnk);
     settle(&tcpc, CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open)).await;
     assert_eq!(tcpc.typec_state(), TypecState::DebugAccessorySnk);
-    assert!(tcpc.hw().events.is_empty());
+    assert!(tcpc.events().is_empty());
 
     // VBUS loss detaches to `Unattached.SNK`; the `Rp` still on CC1 then re-enters
     // `AttachWait.SNK`.
@@ -68,7 +68,7 @@ async fn test_debug_accessory_exits_only_on_vbus_loss() {
     tcpc.handle_vbus_change(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert_eq!(tcpc.hw().events.iter().filter(|e| e.starts_with("detached")).count(), 1);
+    tcpc.assert_event_count(|e| matches!(e, CallbackEvent::Detached { .. }), 1);
 }
 
 /// Verifies that a failed Sink attach holds the partner in `AttachWait.SNK` (R2.5 §4.5.2.2.4.2)
@@ -85,13 +85,11 @@ async fn test_failed_sink_attach_holds_partner_without_discharge() {
     settle(&tcpc, SNK_CC1).await;
 
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert!(tcpc.port.state.lock().machine.is_partner_held());
+    assert!(tcpc.hold_reason().is_some());
     assert!(!tcpc.discharge_writes().contains(&true));
     assert_eq!(tcpc.sink_writes(), vec![true]);
-    {
-        let telemetry = &tcpc.port.state.lock().machine.telemetry;
-        assert_eq!((telemetry.sink_attach_failure_count, telemetry.attach_count), (1, 0));
-    }
+    let telemetry = tcpc.telemetry();
+    assert_eq!((telemetry.sink_attach_failure_count, telemetry.attach_count), (1, 0));
 
     // Unplugging releases the held partner and closes the sink path.
     tcpc.hw().faults.attach = Fault::Ok;
@@ -107,7 +105,7 @@ async fn test_failed_sink_attach_holds_partner_without_discharge() {
 async fn test_failed_sink_vbus_write_holds_partner() {
     let scope = fasync::Scope::new();
     let tcpc = unattached(&scope).await;
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     tcpc.clear_sink_writes();
     tcpc.hw().faults.sink = Fault::Always;
 
@@ -115,13 +113,10 @@ async fn test_failed_sink_vbus_write_holds_partner() {
 
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
     assert!(tcpc.sink_writes().is_empty());
-    assert!(!tcpc.hw().events.iter().any(|e| e.starts_with("attached:")));
-    let state = tcpc.port.state.lock();
-    assert!(state.machine.is_partner_held());
-    assert_eq!(
-        (state.machine.telemetry.sink_attach_failure_count, state.machine.telemetry.attach_count),
-        (1, 0)
-    );
+    tcpc.assert_event_count(|e| matches!(e, CallbackEvent::Attached { .. }), 0);
+    assert!(tcpc.hold_reason().is_some());
+    let telemetry = tcpc.telemetry();
+    assert_eq!((telemetry.sink_attach_failure_count, telemetry.attach_count), (1, 0));
 }
 
 /// Verifies that an `Rp` level rise during `tCCDebounce` is reported only after it has been
@@ -151,7 +146,7 @@ fn test_rp_change_during_cc_debounce_honors_rp_value_change() {
         let mut init = pin!(tcpc.sync_initial_state(None));
         assert_matches!(exec.run_until_stalled(&mut init), Poll::Ready(Ok(())));
     }
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
 
     let (lease, observer) = zx::EventPair::create();
     tcpc.set_cc(SNK_CC1);
@@ -178,7 +173,7 @@ fn test_rp_change_during_cc_debounce_honors_rp_value_change() {
     }
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
-    assert_eq!(tcpc.hw().events, vec!["attached:Sink:lease=true"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: true }]);
     assert_eq!(
         observer
             .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
@@ -207,7 +202,13 @@ fn test_rp_change_during_cc_debounce_honors_rp_value_change() {
         assert_matches!(exec.run_until_stalled(&mut idle), Poll::Ready(()));
     }
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
-    assert_eq!(tcpc.hw().events, vec!["attached:Sink:lease=true", "sink_rp:Rp3_0A:lease=true"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![
+            CallbackEvent::Attached { role: PowerRole::Sink, lease: true },
+            CallbackEvent::SinkRp { rp: RpValue::Rp3_0A, lease: true }
+        ]
+    );
     assert!(
         observer
             .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
@@ -222,7 +223,7 @@ fn test_rp_change_during_cc_debounce_honors_rp_value_change() {
 async fn test_rp_drop_during_cc_debounce_attaches_at_lower_level() {
     let scope = fasync::Scope::new();
     let tcpc = unattached(&scope).await;
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1_3A0);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -232,7 +233,10 @@ async fn test_rp_drop_during_cc_debounce_attaches_at_lower_level() {
     tcpc.wait_for_debounce().await;
 
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.hw().events, vec!["attached:Sink:lease=false"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
+    );
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
     assert_eq!(tcpc.port.state.lock().machine.debounce_timer(), None);
     assert!(!tcpc.is_busy());
@@ -311,7 +315,7 @@ fn test_rp_fall_chatter_and_vbus_loss_cancellation() {
         assert_matches!(exec.run_until_stalled(&mut init), Poll::Ready(Ok(())));
     }
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
 
     // 1. Chatter across a `tRpValueChange` window (`Default -> Open -> 1.5A -> Default -> Open`)
     // still commits `Default` at `rp_window` even when CC reads `Open` at expiry.
@@ -332,18 +336,18 @@ fn test_rp_fall_chatter_and_vbus_loss_cancellation() {
         assert_matches!(exec.run_until_stalled(&mut idle), Poll::Ready(()));
     }
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
-    assert_eq!(tcpc.hw().events, vec!["sink_rp:Default:lease=false"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::SinkRp { rp: RpValue::Default, lease: false }]);
 
     // 2. VBUS loss while `tRpValueChange` (`Default -> 3.0A`) is in flight detaches immediately
     // and cancels the `Rp` timer so `on_sink_rp_changed` never fires after `on_partner_detached`.
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     tcpc.set_cc(SNK_CC1_3A0);
     {
         let mut fut = pin!(tcpc.handle_cc_status(None));
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
     }
     let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "rp_value_change");
+    assert_eq!(tcpc.pending_timer(), "rp_value_change");
 
     tcpc.set_cc(OPEN);
     tcpc.set_vbus_level(VbusLevel::Safe0V);
@@ -358,8 +362,8 @@ fn test_rp_fall_chatter_and_vbus_loss_cancellation() {
         assert_matches!(exec.run_until_stalled(&mut idle), Poll::Ready(()));
     }
     assert!(tcpc.typec_state().is_unattached());
-    assert_eq!(tcpc.hw().events, vec!["detached:lease=false"]);
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.rp_change_count, 1);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::Detached { lease: false }]);
+    assert_eq!(tcpc.telemetry().rp_change_count, 1);
 }
 
 /// Verifies that a new `Attached.SNK` `Rp` level is reported exactly when the default
@@ -384,7 +388,7 @@ fn test_default_rp_value_change() {
         assert_matches!(exec.run_until_stalled(&mut boot), Poll::Ready(Ok(())));
     }
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
 
     tcpc.set_cc(SNK_CC1_3A0);
     {
@@ -397,12 +401,12 @@ fn test_default_rp_value_change() {
     exec.set_fake_time(exec.now() + rp_debounce - ONE_MS);
     assert!(!exec.wake_expired_timers());
     assert!(exec.run_until_stalled(&mut wait_fut).is_pending());
-    assert!(tcpc.hw().events.is_empty());
+    assert!(tcpc.events().is_empty());
 
     exec.set_fake_time(exec.now() + ONE_MS);
     assert!(exec.wake_expired_timers());
     assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
-    assert_eq!(tcpc.hw().events, vec!["sink_rp:Rp3_0A:lease=false"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::SinkRp { rp: RpValue::Rp3_0A, lease: false }]);
 }
 
 /// Verifies that a `read_cc_status` error when `tRpValueChange` expires retries once and still
@@ -427,14 +431,14 @@ fn test_rp_fall_commits_on_expiry_read_error() {
     }
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
 
     tcpc.set_cc(SNK_CC1);
     {
         let mut fut = pin!(tcpc.handle_cc_status(None));
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
     }
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "rp_value_change");
+    assert_eq!(tcpc.pending_timer(), "rp_value_change");
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
 
     let reads_before = tcpc.hw().cc_read_count;
@@ -448,7 +452,7 @@ fn test_rp_fall_commits_on_expiry_read_error() {
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert_eq!(tcpc.cc_status(), SNK_CC1);
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
-    assert_eq!(tcpc.hw().events, vec!["sink_rp:Default:lease=false"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::SinkRp { rp: RpValue::Default, lease: false }]);
 }
 
 /// Verifies that a transient `read_cc_status` error when `tRpValueChange` expires on an `Rp` rise
@@ -471,7 +475,7 @@ fn test_rp_rise_expiry_read_error_retries_once() {
         let mut boot = pin!(tcpc.sync_initial_state(None));
         assert_matches!(exec.run_until_stalled(&mut boot), Poll::Ready(Ok(())));
     }
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
 
     // 1. Transient expiry read error retries immediately once and commits `Rp3_0A` with the wake
     // lease open.
@@ -491,7 +495,7 @@ fn test_rp_rise_expiry_read_error_retries_once() {
     assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
     assert_eq!(tcpc.hw().cc_read_count, reads_before + 2);
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Rp3_0A));
-    assert_eq!(tcpc.hw().events, vec!["sink_rp:Rp3_0A:lease=true"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::SinkRp { rp: RpValue::Rp3_0A, lease: true }]);
 
     // 2. Persistent expiry read error fails both reads and keeps `Default`.
     tcpc.set_cc(SNK_CC1);
@@ -507,7 +511,7 @@ fn test_rp_rise_expiry_read_error_retries_once() {
         assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
     }
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
 
     tcpc.set_cc(SNK_CC1_3A0);
     {
@@ -525,8 +529,8 @@ fn test_rp_rise_expiry_read_error_retries_once() {
     assert_eq!(tcpc.hw().cc_read_count, reads_before + 2);
     assert_eq!(tcpc.sink_rp_level(), Some(RpValue::Default));
     assert_eq!(tcpc.cc_status(), SNK_CC1_3A0);
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "none");
-    assert!(tcpc.hw().events.is_empty());
+    assert_eq!(tcpc.pending_timer(), "none");
+    assert!(tcpc.events().is_empty());
 }
 
 /// Verifies that `RpValue::typec_current_ua` reports USB Type-C Current @ 1.5 A and 3.0 A, and
@@ -579,7 +583,7 @@ fn test_attach_wait_src_loads_residual_vbus_per_4_5_2_2_8_1() {
     });
     h.sync(None).unwrap();
     h.tcpc.clear_discharge_writes();
-    h.tcpc.hw().events.clear();
+    h.tcpc.clear_events();
 
     // Residual VBUS above `vSafe0V` on entering `AttachWait.SRC` arms discharge, never sources
     // VBUS across `tCCDebounce`, holds the wake lease until `tVsafe0V`, and clears `vbus_sink`.
@@ -606,9 +610,9 @@ fn test_attach_wait_src_loads_residual_vbus_per_4_5_2_2_8_1() {
     h.advance_to_expiry(remaining_to_vsafe0v);
     assert!(!h.tcpc.is_vbus_discharge_armed());
     assert_eq!(h.tcpc.hw().hw_discharge, Some(false));
-    assert_eq!(h.tcpc.port.state.lock().machine.telemetry.discharge_timeout_count, 1);
+    assert_eq!(h.tcpc.telemetry().discharge_timeout_count, 1);
     assert!(h.tcpc.typec_state().is_unattached());
-    assert!(h.tcpc.hw().events.is_empty());
+    assert!(h.tcpc.events().is_empty());
     assert!(is_lease_closed(&observer));
 
     // Re-entering `AttachWait.SRC` above `vSafe0V`, waiting `tCCDebounce`, and reaching `vSafe0V`
@@ -812,7 +816,7 @@ async fn test_sink_port_ignores_sink_partners() {
     assert_eq!(sink.sample_attachable_role().await.unwrap(), None);
     settle(&sink, SRC_CC1).await;
     assert_eq!(sink.typec_state(), TypecState::UnattachedSnk);
-    assert!(sink.hw().events.is_empty());
+    assert!(sink.events().is_empty());
 }
 
 /// Verifies that a DRP leaves `DRP_RD` untouched in `AttachWait` and commits the resolved

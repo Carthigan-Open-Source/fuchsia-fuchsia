@@ -39,7 +39,7 @@ async fn test_source_vsafe0v_qualification_and_cc_recheck() {
     tcpc.set_cc(src_cc2_ra);
     tcpc.handle_cc_status(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
-    assert!(tcpc.hw().events.is_empty());
+    assert!(tcpc.events().is_empty());
 
     // Spurious `handle_vbus_change` while `is_vbus_safe0v() == Ok(false)` remains in
     // `AttachWait.SRC`, then `vSafe0V == true` commits `Attached.SRC` with its wake lease.
@@ -51,7 +51,10 @@ async fn test_source_vsafe0v_qualification_and_cc_recheck() {
     assert!(tcpc.is_connected());
     assert!(tcpc.typec_state().is_sourcing_vbus());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
-    assert_eq!(tcpc.hw().events, vec!["attached:Source:lease=true"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::Attached { role: PowerRole::Source, lease: true }]
+    );
     tcpc.reset_to_disconnected();
 
     // 2. If CC drops to `Open` while waiting for `vSafe0V`, `handle_vbus_change` re-reads
@@ -89,7 +92,7 @@ async fn test_source_vsafe0v_qualification_and_cc_recheck() {
     // `0 V` recovers via `on_unattached` + a one-shot recovery `CC_STATUS` recheck to
     // `Attached.SRC` without waiting for a non-existent `vSafe0V` edge; a persistent error
     // terminates cleanly in `Unattached`.
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     tcpc.set_vsafe0v(true);
     tcpc.set_cc(src_cc1);
     let before_unattached = tcpc.hw().unattached_count;
@@ -174,14 +177,17 @@ async fn test_handle_vbus_change_read_errors_and_stale_discards() {
 
     // 2. Transient `is_vbus_safe0v` and `read_cc_status` errors return `Err` to the caller,
     // and subsequent `handle_vbus_change` calls commit `Attached.SRC`.
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     tcpc.hw().faults.vsafe0v = Fault::Once;
     let (lease, _peer) = zx::EventPair::create();
     assert!(tcpc.handle_vbus_change(Some(lease)).await.is_err());
     let (lease, _peer) = zx::EventPair::create();
     tcpc.handle_vbus_change(Some(lease)).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
-    assert_eq!(tcpc.hw().events, vec!["attached:Source:lease=true"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::Attached { role: PowerRole::Source, lease: true }]
+    );
 
     tcpc.reset_to_disconnected();
     tcpc.set_vsafe0v(false);
@@ -189,7 +195,7 @@ async fn test_handle_vbus_change_read_errors_and_stale_discards() {
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
 
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     tcpc.set_vsafe0v(true);
     tcpc.hw().faults.cc_read = Fault::Once;
     let (lease, _peer) = zx::EventPair::create();
@@ -197,7 +203,10 @@ async fn test_handle_vbus_change_read_errors_and_stale_discards() {
     let (lease, _peer) = zx::EventPair::create();
     tcpc.handle_vbus_change(Some(lease)).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
-    assert_eq!(tcpc.hw().events, vec!["attached:Source:lease=true"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::Attached { role: PowerRole::Source, lease: true }]
+    );
 }
 
 /// Verifies that `on_partner_attached` errors roll back the attach and hold the partner in
@@ -225,7 +234,7 @@ async fn test_on_partner_attached_error_rollback() {
     tcpc.set_vsafe0v(true);
     assert!(tcpc.handle_vbus_change(None).await.is_err());
     assert!(!tcpc.is_connected());
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.source_attach_failure_count, 1);
+    assert_eq!(tcpc.telemetry().source_attach_failure_count, 1);
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
     assert_eq!(tcpc.hw().unattached_count, before_unattached);
     tcpc.hw().faults.attach = Fault::Ok;
@@ -245,9 +254,9 @@ async fn test_on_partner_attached_error_rollback() {
     assert!(!tcpc.is_busy());
     assert!(!tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert!(tcpc.port.state.lock().machine.is_partner_held());
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.attach_count, 0);
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.sink_attach_failure_count, 1);
+    assert!(tcpc.hold_reason().is_some());
+    assert_eq!(tcpc.telemetry().attach_count, 0);
+    assert_eq!(tcpc.telemetry().sink_attach_failure_count, 1);
     assert_eq!(tcpc.hw().unattached_count, before_unattached + 1);
     tcpc.hw().faults.attach = Fault::Ok;
     tcpc.reset_to_disconnected();
@@ -260,7 +269,7 @@ async fn test_on_partner_attached_error_rollback() {
     tcpc.handle_cc_status(None).await.unwrap();
     attach_started_rx.await.unwrap();
     assert!(tcpc.is_connected());
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.attach_count, 0);
+    assert_eq!(tcpc.telemetry().attach_count, 0);
 
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(snk_cc1_3a0);
@@ -270,8 +279,8 @@ async fn test_on_partner_attached_error_rollback() {
     rp_fut.await.unwrap();
     assert!(!tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert!(tcpc.port.state.lock().machine.is_partner_held());
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.attach_count, 0);
+    assert!(tcpc.hold_reason().is_some());
+    assert_eq!(tcpc.telemetry().attach_count, 0);
 
     tcpc.hw().faults.attach = Fault::Ok;
     drop(gate);
@@ -287,7 +296,7 @@ async fn test_on_partner_attached_error_rollback() {
 
     // 4. A failed attach after an `Rp` rise during `tCCDebounce` holds the partner without arming
     // the `tRpValueChange` timer, so the attach is neither retried nor reported as an `Rp` change.
-    let failures_before = tcpc.port.state.lock().machine.telemetry.sink_attach_failure_count;
+    let failures_before = tcpc.telemetry().sink_attach_failure_count;
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -296,13 +305,10 @@ async fn test_on_partner_attached_error_rollback() {
     tcpc.hw().faults.attach = Fault::Always;
     drop(gate);
     tcpc.wait_for_debounce().await;
-    assert!(tcpc.port.state.lock().machine.is_partner_held());
+    assert!(tcpc.hold_reason().is_some());
     assert!(!tcpc.is_busy());
-    assert_eq!(
-        tcpc.port.state.lock().machine.telemetry.sink_attach_failure_count,
-        failures_before + 1
-    );
-    assert!(tcpc.hw().events.is_empty());
+    assert_eq!(tcpc.telemetry().sink_attach_failure_count, failures_before + 1);
+    assert!(tcpc.events().is_empty());
     tcpc.hw().faults.attach = Fault::Ok;
     tcpc.reset_to_disconnected();
 }
@@ -339,7 +345,7 @@ async fn test_debounce_bus_error_abort_and_disconnect() {
     tcpc.handle_cc_status(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert!(tcpc.typec_state().is_sourcing_vbus());
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     let src_gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -349,7 +355,7 @@ async fn test_debounce_bus_error_abort_and_disconnect() {
     assert!(!tcpc.is_connected());
     assert!(!tcpc.typec_state().is_sourcing_vbus());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.hw().events, vec!["detached:lease=false"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::Detached { lease: false }]);
 }
 
 /// Verifies that `allow_recovery = false` bounds attach-debounce read-error recovery to a single
@@ -369,7 +375,7 @@ fn test_attach_debounce_recovery_stops_after_one_retry() {
     assert_matches!(exec.run_until_stalled(&mut start_fut), Poll::Ready(Ok(())));
     let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "cc_attach");
+    assert_eq!(tcpc.pending_timer(), "cc_attach");
 
     // 1st `tCCDebounce` expiry fails `read_cc_status`, runs `on_unattached`, resamples `snk_cc1`,
     // and re-arms `tCCDebounce` with `allow_recovery = false`.
@@ -379,7 +385,7 @@ fn test_attach_debounce_recovery_stops_after_one_retry() {
     let _ = exec.run_until_stalled(&mut pin!(futures::future::pending::<()>()));
     assert_eq!(tcpc.hw().unattached_count, 1);
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "cc_attach");
+    assert_eq!(tcpc.pending_timer(), "cc_attach");
 
     // 2nd `tCCDebounce` expiry fails `read_cc_status` while `snk_cc1` is still on the wire;
     // `allow_recovery = false` stops recovery in `Unattached.SNK` with no third resample.
@@ -391,7 +397,7 @@ fn test_attach_debounce_recovery_stops_after_one_retry() {
     assert!(!tcpc.is_busy());
     assert!(!tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "none");
+    assert_eq!(tcpc.pending_timer(), "none");
     assert_eq!(tcpc.hw().unattached_count, 2);
 }
 
@@ -410,7 +416,7 @@ async fn test_committed_callback_serialization() {
 
     // 1. Holding `on_partner_attached` after `commit_attached` commits `Attached.SNK` serializes
     // redundant `handle_cc_status` calls behind the callback.
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     let (attach_hold, attach_started_rx) = tcpc.attach_gate().arm().await;
     tcpc.set_cc(snk_cc1);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -423,7 +429,10 @@ async fn test_committed_callback_serialization() {
     same_fut.await.unwrap();
     tcpc.wait_for_debounce().await;
     assert!(tcpc.is_connected());
-    assert_eq!(tcpc.hw().events, vec!["attached:Sink:lease=false"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: false }]
+    );
 
     // Switch to `Attached.SRC` so `CC_STATUS` `Open` triggers a background `tSRCDisconnect` detach.
     tcpc.set_cc(src_cc1);
@@ -436,7 +445,7 @@ async fn test_committed_callback_serialization() {
 
     // 2. Holding `on_partner_detached` after the detach commits queues concurrent `Open` and
     // replug `handle_cc_status` calls behind the detach callback.
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     let (detach_hold, detach_started_rx) = tcpc.detach_gate().arm().await;
     tcpc.set_cc(open);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -454,11 +463,17 @@ async fn test_committed_callback_serialization() {
     tcpc.wait_for_debounce().await;
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
-    assert_eq!(tcpc.hw().events, vec!["detached:lease=false", "attached:Source:lease=false"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![
+            CallbackEvent::Detached { lease: false },
+            CallbackEvent::Attached { role: PowerRole::Source, lease: false }
+        ]
+    );
 
     // 3. Disabling the port while `on_partner_detached` is running transitions to `Disabled` and
     // suppresses post-detach `on_unattached()`.
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     let before = tcpc.hw().unattached_count;
     let (detach_hold, detach_started_rx) = tcpc.detach_gate().arm().await;
     let gate = tcpc.port.debounce_gate().lock().await;
@@ -476,7 +491,7 @@ async fn test_committed_callback_serialization() {
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
     assert!(!tcpc.hw().toggling);
     assert_eq!(tcpc.hw().unattached_count, before);
-    assert_eq!(tcpc.hw().events, vec!["detached:lease=false"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::Detached { lease: false }]);
 
     // 4. `set_enabled(false)` while `on_partner_attached(PowerRole::Source)` is in flight queues
     // behind the committed callback, then detaches the partner before reporting `Disabled`.
@@ -496,9 +511,13 @@ async fn test_committed_callback_serialization() {
     // Disabling also cut the VBUS that the Source attach enabled.
     assert!(!tcpc.is_vbus_source_enabled());
     assert_eq!(tcpc.source_writes().last(), Some(&false));
-    let events = tcpc.hw().events.clone();
-    let attached = events.iter().position(|e| e == "attached:Source:lease=false").unwrap();
-    let detached = events.iter().position(|e| e == "detached:lease=false").unwrap();
+    let events = tcpc.events();
+    let attached = events
+        .iter()
+        .position(|e| *e == CallbackEvent::Attached { role: PowerRole::Source, lease: false })
+        .unwrap();
+    let detached =
+        events.iter().position(|e| *e == CallbackEvent::Detached { lease: false }).unwrap();
     assert!(attached < detached, "{events:?}");
 }
 
@@ -515,7 +534,7 @@ async fn test_role_switch_detach_serialization() {
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
 
-    tcpc.hw().events.clear();
+    tcpc.clear_events();
     let (detach_hold, detach_started_rx) = tcpc.detach_gate().arm().await;
     tcpc.set_cc(src_cc2);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -531,7 +550,13 @@ async fn test_role_switch_detach_serialization() {
     assert_eq!(tcpc.active_debounce_direction(), None);
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
-    assert_eq!(tcpc.hw().events, vec!["detached:lease=false", "attached:Source:lease=false"]);
+    assert_eq!(
+        tcpc.events(),
+        vec![
+            CallbackEvent::Detached { lease: false },
+            CallbackEvent::Attached { role: PowerRole::Source, lease: false }
+        ]
+    );
 }
 
 /// Verifies that Sink attach requires VBUS presence qualification (`AttachWait.SNK ->
@@ -572,7 +597,7 @@ async fn test_sink_vbus_attach_qualification_and_vbus_loss_disconnect() {
     tcpc.handle_vbus_change(Some(vbus_lease)).await.unwrap();
     assert!(tcpc.is_connected());
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    assert_eq!(tcpc.hw().events, vec!["attached:Sink:lease=true"]);
+    assert_eq!(tcpc.events(), vec![CallbackEvent::Attached { role: PowerRole::Sink, lease: true }]);
     tcpc.reset_to_disconnected();
 
     // 2. Cold-boot attach with `is_vbus_present() == false` debounces `tCCDebounce` first
@@ -582,12 +607,12 @@ async fn test_sink_vbus_attach_qualification_and_vbus_loss_disconnect() {
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.sync_initial_state(None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "cc_attach");
+    assert_eq!(tcpc.pending_timer(), "cc_attach");
     assert!(!tcpc.is_connected());
     drop(gate);
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    assert_eq!(tcpc.port.state.lock().pending_timer(), "none");
+    assert_eq!(tcpc.pending_timer(), "none");
     tcpc.set_vbus_present(true);
     tcpc.handle_vbus_change(None).await.unwrap();
     assert!(tcpc.is_connected());
@@ -702,7 +727,7 @@ async fn test_vbus_present_during_attach_debounce_keeps_debounce() {
     drop(gate);
     tcpc.wait_for_debounce().await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
-    let telemetry = &tcpc.port.state.lock().machine.telemetry;
+    let telemetry = tcpc.telemetry();
     assert_eq!(telemetry.attach_count, 1);
     assert_eq!(telemetry.debounce_cancelled_count, 0);
 }
@@ -724,8 +749,8 @@ async fn test_sink_vbus_loss_detaches_despite_cc_read_error() {
     assert!(tcpc.handle_vbus_change(None).await.is_err());
     tcpc.wait_for_debounce().await;
     assert!(!tcpc.is_connected());
-    assert!(tcpc.hw().events.iter().any(|e| e.starts_with("detached")));
-    assert_eq!(tcpc.port.state.lock().machine.telemetry.disconnect_count, 1);
+    tcpc.assert_has_event(|e| matches!(e, CallbackEvent::Detached { .. }));
+    assert_eq!(tcpc.telemetry().disconnect_count, 1);
 }
 
 /// Verifies that when VBUS drops below `vSinkDisconnect` before CC opens during a physical unplug,
