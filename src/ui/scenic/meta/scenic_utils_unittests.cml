@@ -9,4 +9,10 @@
     program: {
         binary: "bin/scenic_utils_unittests",
     },
+    use: [
+        {
+            // Support for EXPECT_DEATH_IF_SUPPORTED().
+            protocol: "fuchsia.process.Launcher",
+        },
+    ],
 }

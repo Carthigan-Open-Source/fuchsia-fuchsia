@@ -54,6 +54,7 @@ fx_cc_library(
     build_flags = [":pmr_stack_arena_config"],
     defines = ["SCENIC_ENABLE_VULKAN_VALIDATION"] if is_debug else [],
     implementation_deps = [
+        "//sdk/lib/async-default",
         "//sdk/lib/fdio",
         "//src/lib/fsl",
         "//src/ui/scenic/lib/flatland:image_formats",
@@ -78,6 +79,7 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
         "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
         "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/component/incoming/cpp",

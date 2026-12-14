@@ -5,9 +5,10 @@
 #include "src/ui/scenic/lib/utils/object_linker.h"
 
 #include <lib/async/cpp/task.h>
-#include <lib/async/cpp/wait.h>
 #include <lib/async/default.h>
+#include <lib/async/wait.h>
 #include <lib/syslog/cpp/macros.h>
+#include <zircon/status.h>
 
 #include <algorithm>
 #include <functional>
@@ -35,6 +36,88 @@ void ObjectLinkerBase::Link::LinkUnresolvedLocked() {
     auto link_invalidated = link_invalidated_;
     link_invalidated(false);
   }
+}
+
+ObjectLinkerBase::PeerDeathWaiter::PeerDeathWaiter(zx_handle_t object, zx_signals_t trigger,
+                                                   fxl::WeakPtr<ObjectLinkerBase> weak_linker,
+                                                   zx_koid_t endpoint_id, bool is_import)
+    : async_wait_t{{ASYNC_STATE_INIT}, &PeerDeathWaiter::HandleSignal, object, trigger, 0},
+      weak_linker_(std::move(weak_linker)),
+      endpoint_id_(endpoint_id),
+      is_import_(is_import) {}
+
+zx_status_t ObjectLinkerBase::PeerDeathWaiter::Begin(async_dispatcher_t* dispatcher) {
+  return async_begin_wait(dispatcher, static_cast<async_wait_t*>(this));
+}
+
+zx_status_t ObjectLinkerBase::PeerDeathWaiter::Cancel(async_dispatcher_t* dispatcher) {
+  return async_cancel_wait(dispatcher, static_cast<async_wait_t*>(this));
+}
+
+void ObjectLinkerBase::PeerDeathWaiter::HandleSignal(async_dispatcher_t* dispatcher,
+                                                     async_wait_t* wait, zx_status_t status,
+                                                     const zx_packet_signal_t* signal) {
+  auto* self = static_cast<PeerDeathWaiter*>(wait);
+  // Copy fields onto the stack before acquiring `ObjectLinkerBase::mutex_` or destroying `self`
+  // via `Invalidate()` or `peer_death_waiter.reset()`.
+  const fxl::WeakPtr<ObjectLinkerBase> weak_linker = self->weak_linker_;
+  const zx_koid_t endpoint_id = self->endpoint_id_;
+  const bool is_import = self->is_import_;
+
+  // If `ObjectLinkerBase` has been destroyed, there isn't really anything we can do here, so skip
+  // entirely.
+  if (!weak_linker.get()) {
+    FX_LOGS(ERROR) << "ObjectLinkerBase destroyed; skipping Endpoint cleanup";
+    return;
+  }
+
+  auto access = weak_linker->GetScopedAccess();
+  auto& endpoints = is_import ? weak_linker->imports_ : weak_linker->exports_;
+  auto endpoint_iter = endpoints.find(endpoint_id);
+  if (endpoint_iter == endpoints.end()) {
+    return;
+  }
+  Endpoint& endpoint = endpoint_iter->second;
+
+  if (status == ZX_ERR_CANCELED) {
+    // The dispatcher is shutting down. The wait is done, so drop it; otherwise a later
+    // cross-thread `CancelPeerDeathWaiterLocked()` would abort although freeing it is safe.
+    // Calling `reset()` destroys `self`, so do not access `self` afterwards.
+    if (endpoint.peer_death_waiter.get() == self) {
+      endpoint.peer_death_waiter.reset();
+    }
+    return;
+  }
+
+  // Invalidate the endpoint. If `Initialize()` has already been called on the endpoint, then close
+  // its connection (which will destroy it). Otherwise, clear `peer_death_waiter` now so a later
+  // cross-thread teardown does not attempt to cancel a completed wait; any future `Initialize()`
+  // will immediately invalidate because `peer_endpoint_id` is invalid.
+  endpoint.peer_endpoint_id = ZX_KOID_INVALID;
+  if (endpoint.link) {
+    endpoint.link->Invalidate(/*on_destruction=*/false, /*invalidate_peer=*/true);
+  } else if (endpoint.peer_death_waiter.get() == self) {
+    // Calling `reset()` destroys `self`, so do not access `self` afterwards.
+    endpoint.peer_death_waiter.reset();
+  }
+}
+
+void ObjectLinkerBase::Endpoint::CancelPeerDeathWaiterLocked() {
+  if (!peer_death_waiter) {
+    return;
+  }
+
+  // Cancelling `peer_death_waiter` on `dispatcher`'s thread is safe because the handler cannot run
+  // concurrently (and if called from inside `PeerDeathWaiter::HandleSignal()`, `Cancel()` returns
+  // `ZX_ERR_NOT_FOUND` cleanly). On any other thread, a failed `Cancel()` means the handler may
+  // already be running on `dispatcher`; abort before freeing `peer_death_waiter` to prevent a
+  // use-after-free.
+  const zx_status_t res = peer_death_waiter->Cancel(dispatcher);
+  if (dispatcher != async_get_default_dispatcher()) {
+    FX_CHECK(res == ZX_OK) << "Failed to cancel peer_death_waiter from another thread: "
+                           << zx_status_get_string(res);
+  }
+  peer_death_waiter.reset();
 }
 
 size_t ObjectLinkerBase::UnresolvedExportCount() {
@@ -118,28 +201,27 @@ void ObjectLinkerBase::DestroyEndpoint(zx_koid_t endpoint_id, bool is_import, bo
       // called on it yet (so no callbacks exist).
       peer_endpoint.peer_endpoint_id = ZX_KOID_INVALID;
 
+      // Both tokens must remain open before cancelling waiters and invalidating `peer_endpoint`:
+      // - `endpoint_iter->second.token` keeps `peer_endpoint.peer_death_waiter` from firing on
+      //   `peer_endpoint.dispatcher` before `peer_endpoint.link->Invalidate()` or
+      //   `peer_endpoint.CancelPeerDeathWaiterLocked()` cancels it.
+      // - `peer_endpoint.token` keeps `endpoint_iter->second.peer_death_waiter` from firing on
+      //   `endpoint_iter->second.dispatcher`, so cancel the acting endpoint's waiter before
+      //   `peer_endpoint.link->Invalidate()` closes `peer_endpoint.token`.
+      FX_CHECK(endpoint_iter->second.token.is_valid())
+          << "DestroyEndpoint() called with an already-closed acting token before invalidating "
+             "peer.";
+      FX_CHECK(peer_endpoint.token.is_valid())
+          << "DestroyEndpoint() called with an already-closed peer token before invalidating peer.";
+      endpoint_iter->second.CancelPeerDeathWaiterLocked();
+
       if (peer_endpoint.link) {
-        if (peer_endpoint.peer_death_waiter) {
-          // `peer_endpoint` is still waiting for a link to `endpoint`. This is a problem,
-          // because, when `endpoint` is destroyed:
-          // 1. `endpoint.token` will be destroyed
-          // 2. `endpoint.token` is a `zx::handle` to the channel that
-          // `peer_endpoint.peer_death_waiter`
-          //    uses to detect the disappearance of `endpoint`.
-          // 3. The kernel will then send a `PEER_CLOSED` signal to the peer's end of the channel,
-          //    causing `peer_endpoint.peer_death_waiter` to execute.
-          // 4. There is a race between the execution of `peer_endpoint.peer_death_waiter`, and the
-          //    call to `Invalidate()` below. (The latter will free the memory that the former
-          //    references.)
-          FX_LOGS(ERROR)
-              << "DestroyEndpoint() with |peer_endpoint.link && peer_endpoint.peer_death_waiter|";
-        }
         peer_endpoint.link->Invalidate(/*on_destruction=*/false, /*invalidate_peer=*/true);
       } else {
-        // It is safe to skip Invalidate. The peer_endpoint is in the map but its .link field is
-        // nullptr, which means the peer link had called CreateEndpoint but did not reach
-        // Initialize. Also, the .peer_endpoint_id field is set to ZX_KOID_INVALID just above, which
-        // lets a belated call to Initialize to avoid a CHECK fail.
+        // The peer endpoint called `CreateEndpoint()` but not yet `Initialize()`. Cancel its waiter
+        // while `endpoint_iter->second.token` is still open; `peer_endpoint.peer_endpoint_id` is
+        // already `ZX_KOID_INVALID`, so a belated `Initialize()` will immediately invalidate it.
+        peer_endpoint.CancelPeerDeathWaiterLocked();
       }
     }
   }
@@ -202,9 +284,18 @@ void ObjectLinkerBase::AttemptLinking(zx_koid_t endpoint_id, zx_koid_t peer_endp
     return;  // Peer endpoint isn't connected yet, bail.
   }
 
-  // Delete the peer waiters now that the endpoints are resolved.
-  endpoint.peer_death_waiter = nullptr;
-  peer_endpoint.peer_death_waiter = nullptr;
+  // Both tokens must remain open while cancelling the peer death waiters, so neither endpoint can
+  // receive `PEER_CLOSED` and dispatch its waiter concurrently on its dispatcher thread.
+  FX_CHECK(endpoint.token.is_valid())
+      << "AttemptLinking() called with an already-closed acting token.";
+  FX_CHECK(peer_endpoint.token.is_valid())
+      << "AttemptLinking() called with an already-closed peer token.";
+
+  // Cancel and delete the peer waiters now that the endpoints are resolved.
+  endpoint.CancelPeerDeathWaiterLocked();
+  peer_endpoint.CancelPeerDeathWaiterLocked();
+  endpoint.is_unresolved = false;
+  peer_endpoint.is_unresolved = false;
 
   // Do linking last, so clients see a consistent view of the Linker.
   // Always fire the callback for the Export first, so clients can rely on
@@ -218,10 +309,9 @@ void ObjectLinkerBase::AttemptLinking(zx_koid_t endpoint_id, zx_koid_t peer_endp
   }
 }
 
-std::unique_ptr<async::Wait> ObjectLinkerBase::WaitForPeerDeath(async_dispatcher_t* dispatcher,
-                                                                zx_handle_t endpoint_handle,
-                                                                zx_koid_t endpoint_id,
-                                                                bool is_import) {
+std::unique_ptr<ObjectLinkerBase::PeerDeathWaiter> ObjectLinkerBase::WaitForPeerDeath(
+    async_dispatcher_t* dispatcher, zx_handle_t endpoint_handle, zx_koid_t endpoint_id,
+    bool is_import) {
   FX_DCHECK(dispatcher);
   auto access = GetScopedAccess();
   // Each endpoint must be removed from being considered for linking if its
@@ -235,51 +325,14 @@ std::unique_ptr<async::Wait> ObjectLinkerBase::WaitForPeerDeath(async_dispatcher
   static_assert(ZX_EVENTPAIR_PEER_CLOSED == __ZX_OBJECT_PEER_CLOSED, "enum mismatch");
   static_assert(ZX_FIFO_PEER_CLOSED == __ZX_OBJECT_PEER_CLOSED, "enum mismatch");
   static_assert(ZX_SOCKET_PEER_CLOSED == __ZX_OBJECT_PEER_CLOSED, "enum mismatch");
-  auto waiter = std::make_unique<async::Wait>(
-      endpoint_handle, __ZX_OBJECT_PEER_CLOSED, 0,
-      [weak_this = weak_ptr_factory_.GetWeakPtr(), endpoint_id, is_import](
-          async_dispatcher_t*, async::Wait*, zx_status_t status, const zx_packet_signal_t*) {
-        if (status == ZX_ERR_CANCELED) {
-          // (1) Can happen if this callback's dispatcher is shutting down.
-          //     GFX runs these callbacks on the main (render) thread, and Flatland runs it on the
-          //     instance thread, so it is okay to exit early.
-          // (2) Can happen if the async::Wait object was itself destroyed as part of
-          //     DestroyEndpoint. That path invalidates the peer eagerly, so it is okay
-          //     to exit early.
-          return;
-        }
+  auto waiter =
+      std::make_unique<PeerDeathWaiter>(endpoint_handle, __ZX_OBJECT_PEER_CLOSED,
+                                        weak_ptr_factory_.GetWeakPtr(), endpoint_id, is_import);
 
-        // If `this` has been destroyed, there isn't really anything we can do here, so skip
-        // entirely.
-        if (!weak_this.get()) {
-          FX_LOGS(ERROR) << "ObjectLinkerBase destroyed; skipping Endpoint cleanup";
-          return;
-        }
-
-        auto access = weak_this->GetScopedAccess();
-        auto& endpoints = is_import ? weak_this->imports_ : weak_this->exports_;
-        auto endpoint_iter = endpoints.find(endpoint_id);
-        if (endpoint_iter == endpoints.end()) {
-          // Can happen if this callback executes after the async::Wait object
-          // gets destroyed on another (Flatland) thread, and the cancel was lost.
-          return;
-        }
-        Endpoint& endpoint = endpoint_iter->second;
-
-        // Invalidate the endpoint.  If Initialize() has
-        // already been called on the endpoint, then close
-        // its connection (which will cause it to be
-        // destroyed).  Any future connection attempts will
-        // fail immediately with a link_failed call, due to
-        // peer_endpoint_id being marked as invalid.
-        endpoint.peer_endpoint_id = ZX_KOID_INVALID;
-        if (endpoint.link) {
-          endpoint.link->Invalidate(/*on_destruction=*/false, /*invalidate_peer=*/true);
-        }
-      });
-
-  zx_status_t status = waiter->Begin(dispatcher);
-  FX_DCHECK(status == ZX_OK);
+  if (const zx_status_t status = waiter->Begin(dispatcher); status != ZX_OK) {
+    FX_LOGS(WARNING) << "Failed to begin peer_death_waiter: " << zx_status_get_string(status);
+    return nullptr;
+  }
 
   return waiter;
 }
@@ -300,15 +353,28 @@ zx::handle ObjectLinkerBase::ReleaseToken(zx_koid_t endpoint_id, bool is_import)
     return std::move(endpoint_iter->second.token);
   }
 
-  // Signal that the link is now unresolved, then re-create the peer death waiter to flag the
-  // endpoint as unresolved.
+  // Both tokens must remain open before notifying `peer_endpoint` and replacing its waiter:
+  // - `endpoint_iter->second.token` keeps `peer_endpoint.token` from receiving `PEER_CLOSED` and
+  //   dispatching `peer_endpoint.peer_death_waiter` concurrently on `peer_endpoint.dispatcher`
+  //   before `peer_endpoint.CancelPeerDeathWaiterLocked()` cancels and re-arms it.
+  // - `peer_endpoint.token` is needed to re-arm `peer_endpoint.peer_death_waiter` and keeps
+  //   `endpoint_iter->second.token` from receiving `PEER_CLOSED` before `Link::ReleaseToken()`
+  //   destroys the acting endpoint.
   auto& peer_endpoint = peer_endpoint_iter->second;
+  FX_CHECK(endpoint_iter->second.token.is_valid())
+      << "ReleaseToken() called with an already-closed acting token before re-arming peer waiter.";
+  FX_CHECK(peer_endpoint.token.is_valid())
+      << "ReleaseToken() called with an already-closed peer token before re-arming peer waiter.";
+
+  // Signal that the link is now unresolved, then re-create the peer death waiter.
   if (peer_endpoint.link) {
     peer_endpoint.link->LinkUnresolvedLocked();
   }
 
+  peer_endpoint.CancelPeerDeathWaiterLocked();
   peer_endpoint.peer_death_waiter = WaitForPeerDeath(
       peer_endpoint.dispatcher, peer_endpoint.token.get(), peer_endpoint_id, !is_import);
+  peer_endpoint.is_unresolved = true;
 
   return std::move(endpoint_iter->second.token);
 }
