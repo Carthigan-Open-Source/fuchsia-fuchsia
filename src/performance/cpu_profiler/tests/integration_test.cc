@@ -77,6 +77,11 @@ class SocketReader {
     });
   }
 
+  void WaitForClosed() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [this]() { return closed_; });
+  }
+
   std::set<zx_koid_t> pids() {
     std::lock_guard<std::mutex> lock(mutex_);
     return pids_;
@@ -92,9 +97,14 @@ class SocketReader {
     return record_count_;
   }
 
-  size_t kernel_object_count() {
+  size_t process_kernel_object_count() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return kernel_object_count_;
+    return process_kernel_object_count_;
+  }
+
+  size_t thread_kernel_object_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return thread_kernel_object_count_;
   }
 
   size_t kernel_objects_missing_timestamp() {
@@ -112,8 +122,12 @@ class SocketReader {
     auto record_consumer = [this](trace::Record record) {
       std::lock_guard<std::mutex> lock(mutex_);
       if (record.type() == trace::RecordType::kKernelObject) {
-        kernel_object_count_++;
         const auto& kobj = record.GetKernelObject();
+        if (kobj.object_type == ZX_OBJ_TYPE_PROCESS) {
+          process_kernel_object_count_++;
+        } else if (kobj.object_type == ZX_OBJ_TYPE_THREAD) {
+          thread_kernel_object_count_++;
+        }
         if (!kobj.timestamp.has_value() || *kobj.timestamp == 0) {
           kernel_objects_missing_timestamp_++;
         }
@@ -154,6 +168,7 @@ class SocketReader {
     });
     std::vector<uint8_t> buffer;
     size_t buffer_end = 0;
+    bool peer_closed = false;
 
     while (true) {
       if (buffer.size() - buffer_end < 65536) {
@@ -168,10 +183,12 @@ class SocketReader {
                                 &pending);
         if (status == ZX_OK && (pending & ZX_SOCKET_PEER_CLOSED) &&
             !(pending & ZX_SOCKET_READABLE)) {
+          peer_closed = true;
           break;
         }
         continue;
       } else if (status == ZX_ERR_PEER_CLOSED) {
+        peer_closed = true;
         break;
       } else if (status != ZX_OK) {
         break;
@@ -182,8 +199,8 @@ class SocketReader {
         size_t words_in_chunk = buffer_end / sizeof(uint64_t);
         trace::Chunk chunk(reinterpret_cast<const uint64_t*>(buffer.data()), words_in_chunk);
         if (!reader.ReadRecords(chunk)) {
-          std::lock_guard<std::mutex> lock(mutex_);
-          parse_error_count_++;
+          // Fatal error already counted via the error callback; stop parsing.
+          break;
         }
         size_t words_consumed = words_in_chunk - chunk.remaining_words();
         size_t bytes_consumed = words_consumed * sizeof(uint64_t);
@@ -195,6 +212,9 @@ class SocketReader {
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (peer_closed && buffer_end != 0) {
+        parse_error_count_++;
+      }
       closed_ = true;
     }
     cv_.notify_all();
@@ -207,7 +227,8 @@ class SocketReader {
   std::set<zx_koid_t> pids_;
   std::set<zx_koid_t> tids_;
   size_t record_count_ = 0;
-  size_t kernel_object_count_ = 0;
+  size_t process_kernel_object_count_ = 0;
+  size_t thread_kernel_object_count_ = 0;
   size_t kernel_objects_missing_timestamp_ = 0;
   size_t parse_error_count_ = 0;
   bool closed_ = false;
@@ -215,7 +236,8 @@ class SocketReader {
 
 void ExpectKernelObjectsTimestamped(SocketReader& reader) {
   EXPECT_EQ(reader.parse_error_count(), size_t{0});
-  EXPECT_GT(reader.kernel_object_count(), size_t{0});
+  EXPECT_GT(reader.process_kernel_object_count(), size_t{0});
+  EXPECT_GT(reader.thread_kernel_object_count(), size_t{0});
   EXPECT_EQ(reader.kernel_objects_missing_timestamp(), size_t{0});
 }
 
@@ -370,9 +392,10 @@ TEST(ProfilerIntegrationTest, EndToEnd) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 }
 
 // Monitor ourself and check that if we start new threads after the profiling session starts, that
@@ -424,9 +447,10 @@ TEST(ProfilerIntegrationTest, NewThreads) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 
   // We should only have one pid
   EXPECT_EQ(size_t{1}, reader.pids().size());
@@ -716,9 +740,10 @@ TEST(ProfilerIntegrationTest, LaunchedComponent) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 }
 
 TEST(ProfilerIntegrationTest, ChildComponents) {
@@ -755,9 +780,10 @@ TEST(ProfilerIntegrationTest, ChildComponents) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 
   // We should see 4 different pids and tids
   EXPECT_EQ(reader.tids().size(), size_t{4});
@@ -914,9 +940,10 @@ TEST(ProfilerIntegrationTest, ChildComponentsByMoniker) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 
   // We should see 4 different pids and tids
   EXPECT_EQ(reader.tids().size(), size_t{4});
@@ -967,9 +994,10 @@ TEST(ProfilerIntegrationTest, DelayedConnectByMoniker) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 
   // We should see 1 pid and tid from the demo target
   EXPECT_EQ(reader.tids().size(), size_t{1});
@@ -1020,9 +1048,10 @@ TEST(ProfilerIntegrationTest, DelayedConnectByUrl) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 
   // We should see 1 pid and tid from the demo target
   EXPECT_EQ(reader.tids().size(), size_t{1});
@@ -1073,9 +1102,10 @@ TEST(ProfilerIntegrationTest, DelayedConnectByUrlWithChildren) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 
   // We should see 4 different pids and tids: the parent and its 3 children
   EXPECT_EQ(reader.tids().size(), size_t{4});
@@ -1283,9 +1313,10 @@ TEST(ProfilerIntegrationTest, StackSampling) {
 
   EXPECT_EQ(reader.tids().size(), size_t{1});
   EXPECT_EQ(reader.pids().size(), size_t{1});
-  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
+  reader.WaitForClosed();
+  ExpectKernelObjectsTimestamped(reader);
 }
 
 // A subjob and process created between Configure and Start, as well as a process created in that
