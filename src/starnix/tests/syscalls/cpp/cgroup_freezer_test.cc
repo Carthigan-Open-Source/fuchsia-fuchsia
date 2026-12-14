@@ -3,18 +3,17 @@
 // found in the LICENSE file.
 
 #include <signal.h>
-#include <sys/mount.h>
 #include <sys/wait.h>
 
 #include <cstdlib>
-#include <deque>
-#include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "src/lib/files/file.h"
+#include "src/starnix/tests/syscalls/cpp/cgroup_test_base.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -94,62 +93,31 @@ void ChildWaitSignal(int signal, int times, pid_t parent_pid) {
   }
 }
 
-}  // namespace
-class CgroupFreezerTest : public ::testing::Test {
- public:
-  void SetUp() override {
-    if (!test_helper::HasSysAdmin()) {
-      // From https://docs.kernel.org/admin-guide/cgroup-v2.html#interaction-with-other-namespaces
-      // mounting cgroup requires CAP_SYS_ADMIN.
-      GTEST_SKIP() << "requires CAP_SYS_ADMIN to mount cgroup";
-    }
-    CreateTestCgroup();
-  }
-
-  void TearDown() override { RemoveTestCgroup(); }
-
+class CgroupFreezerTest : public CgroupTestBase {
  protected:
-  std::vector<int> test_pids_;
-
-  void CreateChildCgroup(const std::string& child_path) {
-    ASSERT_TRUE(std::filesystem::create_directories(child_path));
-    cgroups_.push_front(child_path);
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(CgroupTestBase::SetUp());
+    if (IsSkipped()) {
+      return;
+    }
+    ASSERT_TRUE(CreateCgroup(test_cgroup_path()));
   }
 
-  std::string root_cgroup_path() { return temp_dir_.path() + "/cgroup"; }
-  std::string test_cgroup_path() { return root_cgroup_path() + "/test"; }
-
- private:
-  void CreateTestCgroup() {
-    ASSERT_FALSE(std::filesystem::exists(root_cgroup_path()));
-    ASSERT_TRUE(std::filesystem::create_directories(root_cgroup_path()));
-    ASSERT_THAT(mount(nullptr, root_cgroup_path().c_str(), "cgroup2", 0, nullptr),
-                SyscallSucceeds());
-    ASSERT_TRUE(std::filesystem::create_directories(test_cgroup_path()));
-    cgroups_.push_front(test_cgroup_path());
-  }
-
-  void RemoveTestCgroup() {
-    // Kill the child processes
+  void TearDown() override {
+    // Kill any remaining child processes before removing their cgroups.
     for (int pid : test_pids_) {
       kill(pid, SIGKILL);
       waitpid(pid, nullptr, 0);
     }
-    for (const auto& cgroup : cgroups_) {
-      if (std::filesystem::exists(cgroup)) {
-        ASSERT_TRUE(std::filesystem::remove(cgroup));
-      }
-    }
-    if (std::filesystem::exists(root_cgroup_path())) {
-      if (test_helper::HasSysAdmin()) {
-        ASSERT_THAT(umount(root_cgroup_path().c_str()), SyscallSucceeds());
-      }
-      ASSERT_TRUE(std::filesystem::remove(root_cgroup_path()));
-    }
+    CgroupTestBase::TearDown();
   }
 
-  test_helper::ScopedTempDir temp_dir_;
-  std::deque<std::string> cgroups_;
+  std::string test_cgroup_path() const { return root_path() + "/test"; }
+
+  void AddTestPid(int pid) { test_pids_.push_back(pid); }
+
+ private:
+  std::vector<int> test_pids_;
 };
 
 TEST_F(CgroupFreezerTest, FreezeFileAccess) {
@@ -170,7 +138,7 @@ TEST_F(CgroupFreezerTest, FreezeSingleProcess) {
 
   pid_t child_pid =
       fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 2, parent_pid); });
-  test_pids_.push_back(child_pid);
+  AddTestPid(child_pid);
 
   AddProcToCgroup(child_pid, test_cgroup_path());
 
@@ -203,7 +171,7 @@ TEST_F(CgroupFreezerTest, SIGKILLAfterFrozen) {
 
   pid_t child_pid =
       fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 2, parent_pid); });
-  test_pids_.push_back(child_pid);
+  AddTestPid(child_pid);
 
   // Make sure the child starts running.
   kill(child_pid, SIGUSR1);
@@ -233,7 +201,7 @@ TEST_F(CgroupFreezerTest, AddProcAfterFrozen) {
 
   pid_t child_pid =
       fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 2, parent_pid); });
-  test_pids_.push_back(child_pid);
+  AddTestPid(child_pid);
 
   // Make sure the child starts running.
   kill(child_pid, SIGUSR1);
@@ -267,7 +235,7 @@ TEST_F(CgroupFreezerTest, AddProcAfterThawed) {
 
   pid_t child_pid =
       fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 1, parent_pid); });
-  test_pids_.push_back(child_pid);
+  AddTestPid(child_pid);
 
   AddProcToCgroup(child_pid, test_cgroup_path());
 
@@ -295,18 +263,18 @@ TEST_F(CgroupFreezerTest, FreezeNestedCgroups) {
 
   pid_t child_pid =
       fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 1, parent_pid); });
-  test_pids_.push_back(child_pid);
+  AddTestPid(child_pid);
 
   std::string child_cgroup = test_cgroup_path() + "/child";
-  CreateChildCgroup(child_cgroup);
+  ASSERT_TRUE(CreateCgroup(child_cgroup));
   AddProcToCgroup(child_pid, child_cgroup);
 
   pid_t grand_child_pid =
       fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR2, 1, parent_pid); });
-  test_pids_.push_back(grand_child_pid);
+  AddTestPid(grand_child_pid);
 
   std::string grand_child_cgroup = child_cgroup + "/grandchild";
-  CreateChildCgroup(grand_child_cgroup);
+  ASSERT_TRUE(CreateCgroup(grand_child_cgroup));
   AddProcToCgroup(grand_child_pid, grand_child_cgroup);
 
   // Send signal; frozen child should *not* receive it.
@@ -368,7 +336,7 @@ TEST_F(CgroupFreezerTest, FrozenTimeInheritedFromParent) {
   }
   std::string parent_cgroup = test_cgroup_path();
   std::string child_cgroup = parent_cgroup + "/child";
-  CreateChildCgroup(child_cgroup);
+  ASSERT_TRUE(CreateCgroup(child_cgroup));
   EXPECT_EQ(GetFrozenUsec(child_cgroup), 0);
 
   // Freezing only the parent starts the child's clock.
@@ -405,8 +373,8 @@ TEST_F(CgroupFreezerTest, FreezerState) {
   std::string parent_cgroup = test_cgroup_path();
   std::string child_cgroup = parent_cgroup + "/child";
   std::string grand_child_cgroup = child_cgroup + "/grandchild";
-  CreateChildCgroup(child_cgroup);
-  CreateChildCgroup(grand_child_cgroup);
+  ASSERT_TRUE(CreateCgroup(child_cgroup));
+  ASSERT_TRUE(CreateCgroup(grand_child_cgroup));
 
   FreezeCgroup(parent_cgroup);
 
@@ -455,22 +423,22 @@ TEST_F(CgroupFreezerTest, MoveProcess) {
   mask_helper.blockSignal(SIGUSR1);
 
   std::string frozen_child1_cgroup = test_cgroup_path() + "/frozen_child_1";
-  CreateChildCgroup(frozen_child1_cgroup);
+  ASSERT_TRUE(CreateCgroup(frozen_child1_cgroup));
   FreezeCgroup(frozen_child1_cgroup);
   std::string frozen_child2_cgroup = test_cgroup_path() + "/frozen_child_2";
-  CreateChildCgroup(frozen_child2_cgroup);
+  ASSERT_TRUE(CreateCgroup(frozen_child2_cgroup));
   FreezeCgroup(frozen_child2_cgroup);
 
   pid_t child_pid =
       fork_helper.RunInForkedProcess([parent_pid] { ChildWaitSignal(SIGUSR1, 2, parent_pid); });
-  test_pids_.push_back(child_pid);
+  AddTestPid(child_pid);
 
   AddProcToCgroup(child_pid, frozen_child1_cgroup);
   kill(child_pid, SIGUSR1);
   EXPECT_THAT(mask_helper.timedWaitForSignal(SIGUSR1, 100), SyscallFailsWithErrno(EAGAIN));
 
   // Put the child proc into the root cgroup
-  AddProcToCgroup(child_pid, root_cgroup_path());
+  AddProcToCgroup(child_pid, root_path());
   mask_helper.waitForSignal(SIGUSR1);
 
   AddProcToCgroup(child_pid, frozen_child2_cgroup);
@@ -482,3 +450,5 @@ TEST_F(CgroupFreezerTest, MoveProcess) {
 
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
+
+}  // namespace
