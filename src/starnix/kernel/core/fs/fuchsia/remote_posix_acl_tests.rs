@@ -15,8 +15,10 @@ use crate::vfs::{
 use bstr::ByteSlice;
 use fidl_fuchsia_fs::VfsType;
 use fidl_fuchsia_io as fio;
+use flyweights::FlyByteStr;
 use fuchsia_runtime::UtcInstant;
 use fuchsia_sync::Mutex;
+use fxfs_testing::TestFixture;
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::error;
@@ -26,11 +28,14 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use storage_device::DeviceHolder;
 use sync_io_client::{SyncIo, SyncIoDirectory};
 use syncio::zxio_fsverity_descriptor_t;
 
 const ACL_NONE: Access = Access::EXIST;
 const ACL_RW: Access = Access::READ.union(Access::WRITE);
+const ACL_RX: Access = Access::READ.union(Access::EXEC);
+const ACL_RWX: Access = Access::READ.union(Access::WRITE).union(Access::EXEC);
 
 fn make_remote_test_acl(
     user_obj: Access,
@@ -80,15 +85,16 @@ fn assert_posix_acl(
     );
 }
 
-fn set_access_acl(
+fn set_posix_acl(
     current_task: &CurrentTask,
     node: &NamespaceNode,
+    kind: PosixAclKind,
     acl: &PosixAcl,
 ) -> Result<(), Errno> {
     node.entry.node.set_xattr(
         current_task,
         &node.mount,
-        PosixAclKind::Access.xattr_name(),
+        kind.xattr_name(),
         &acl.to_xattr(),
         XattrOp::Set,
     )
@@ -103,6 +109,548 @@ fn backing_access_acl(state: &AclTrackingFsState, id: u64) -> Option<Vec<u8>> {
         .xattrs
         .get(PosixAclKind::Access.xattr_name().as_bytes())
         .cloned()
+}
+
+const WORK_PROFILE_OWNER_UID: u32 = 100000;
+const WORK_PROFILE_WORK_UID: u32 = 100010;
+const WORK_PROFILE_DENIED_UID: u32 = 100020;
+
+fn work_profile_dir_access_acl() -> PosixAcl {
+    make_remote_test_acl(ACL_RWX, WORK_PROFILE_WORK_UID, ACL_RWX, ACL_RX, ACL_RWX, ACL_NONE)
+}
+
+fn work_profile_dir_default_acl() -> PosixAcl {
+    make_remote_test_acl(ACL_RWX, WORK_PROFILE_WORK_UID, ACL_RW, ACL_RX, ACL_RWX, ACL_NONE)
+}
+
+fn work_profile_file_acl() -> PosixAcl {
+    make_remote_test_acl(ACL_RW, WORK_PROFILE_WORK_UID, ACL_RW, ACL_RX, ACL_RW, ACL_NONE)
+}
+
+fn work_profile_sub_access_acl() -> PosixAcl {
+    make_remote_test_acl(ACL_RWX, WORK_PROFILE_WORK_UID, ACL_RW, ACL_RX, ACL_RWX, ACL_NONE)
+}
+
+fn work_profile_masked_file_acl(mask: Access) -> PosixAcl {
+    make_remote_test_acl(ACL_RW, WORK_PROFILE_WORK_UID, ACL_RW, ACL_RX, mask, ACL_NONE)
+}
+
+async fn run_in_fxfs_mount<F>(device: Option<DeviceHolder>, f: F) -> DeviceHolder
+where
+    F: FnOnce(&CurrentTask, &NamespaceNode) + Send + Sync + 'static,
+{
+    let fixture = match device {
+        Some(device) => TestFixture::new_with_device(device).await,
+        None => TestFixture::new().await,
+    };
+    let (server, client) = zx::Channel::create();
+    fixture.root().clone(server.into()).expect("clone fixture root failed");
+
+    spawn_kernel_and_run(async move |current_task| {
+        let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
+        let fs = RemoteFs::new_fs(
+            current_task.kernel(),
+            client,
+            FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+            rights,
+        )
+        .expect("RemoteFs::new_fs failed");
+        assert!(fs.supports_posix_acl(), "Fxfs RemoteFs must support POSIX ACLs");
+        let root = Namespace::new(fs).root();
+        f(current_task, &root);
+    })
+    .await;
+
+    fixture.close().await
+}
+
+/// Creates `/Downloads` owned by `WORK_PROFILE_OWNER_UID` with the Work Profile access and default
+/// ACLs, then switches `current_task` to `WORK_PROFILE_OWNER_UID` with restrictive umask `0o077`.
+fn setup_work_profile_downloads(current_task: &CurrentTask, root: &NamespaceNode) -> NamespaceNode {
+    let downloads = root
+        .create_node(current_task, "Downloads".into(), mode!(IFDIR, 0o700), DeviceId::NONE)
+        .expect("mkdir Downloads");
+    downloads
+        .entry
+        .node
+        .chown(
+            current_task,
+            &downloads.mount,
+            Some(WORK_PROFILE_OWNER_UID),
+            Some(WORK_PROFILE_OWNER_UID),
+        )
+        .expect("chown Downloads");
+    set_posix_acl(current_task, &downloads, PosixAclKind::Access, &work_profile_dir_access_acl())
+        .expect("set Downloads access ACL");
+    set_posix_acl(current_task, &downloads, PosixAclKind::Default, &work_profile_dir_default_acl())
+        .expect("set Downloads default ACL");
+    current_task.fs().set_umask(FileMode::from_bits(0o077));
+    current_task.set_creds(Credentials::with_ids(WORK_PROFILE_OWNER_UID, WORK_PROFILE_OWNER_UID));
+    downloads
+}
+
+#[::fuchsia::test]
+async fn test_posix_acl_fxfs_work_profile_inheritance_and_cold_enforcement() {
+    let device = run_in_fxfs_mount(None, |current_task, root| {
+        let downloads = setup_work_profile_downloads(current_task, root);
+
+        // Create regular file, subdirectory, and FIFO owned by `WORK_PROFILE_OWNER_UID` under
+        // restrictive umask `0o077` so `WORK_PROFILE_WORK_UID` is a non-owner granted access
+        // solely via the inherited ACL.
+        let file = downloads
+            .create_node(
+                current_task,
+                "pre_remount.bin".into(),
+                mode!(IFREG, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("create pre_remount.bin");
+        assert_eq!(file.entry.node.info().mode, mode!(IFREG, 0o660));
+        let sub = downloads
+            .create_node(
+                current_task,
+                "pre_remount_sub".into(),
+                mode!(IFDIR, 0o777),
+                DeviceId::NONE,
+            )
+            .expect("mkdir pre_remount_sub");
+        assert_eq!(sub.entry.node.info().mode, mode!(IFDIR, 0o770));
+        let fifo = downloads
+            .create_node(
+                current_task,
+                "pre_remount_fifo".into(),
+                mode!(IFIFO, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("mkfifo pre_remount_fifo");
+        assert_eq!(fifo.entry.node.info().mode, mode!(IFIFO, 0o660));
+    })
+    .await;
+
+    // Cold VFS cache remount: verify cold non-owner ACL enforcement BEFORE calling `get_posix_acl`,
+    // persisted ACL contents, and cold-cache `Default` ACL inheritance on child creation.
+    let _device = run_in_fxfs_mount(Some(device), |current_task, root| {
+        let downloads = root
+            .lookup_child(current_task, &mut LookupContext::default(), "Downloads".into())
+            .expect("lookup Downloads");
+        assert_eq!(downloads.entry.node.info().mode, mode!(IFDIR, 0o770));
+        assert_eq!(downloads.entry.node.info().uid, WORK_PROFILE_OWNER_UID);
+        assert_eq!(downloads.entry.node.info().gid, WORK_PROFILE_OWNER_UID);
+
+        // Cold enforcement on `Downloads` BEFORE any child lookup or `get_posix_acl`.
+        let rw = PermissionFlags::READ | PermissionFlags::WRITE;
+        let rwx = rw | PermissionFlags::EXEC;
+        current_task.set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+        assert_check_access(current_task, &downloads, rwx, Ok(()));
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_DENIED_UID, WORK_PROFILE_DENIED_UID));
+        assert_check_access(current_task, &downloads, PermissionFlags::READ, error!(EACCES));
+        assert_check_access(current_task, &downloads, PermissionFlags::EXEC, error!(EACCES));
+
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        let file = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "pre_remount.bin".into())
+            .expect("lookup pre_remount.bin");
+        let fifo = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "pre_remount_fifo".into())
+            .expect("lookup pre_remount_fifo");
+        let sub = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "pre_remount_sub".into())
+            .expect("lookup pre_remount_sub");
+        assert_eq!(file.entry.node.info().mode, mode!(IFREG, 0o660));
+        assert_eq!(fifo.entry.node.info().mode, mode!(IFIFO, 0o660));
+        assert_eq!(sub.entry.node.info().mode, mode!(IFDIR, 0o770));
+
+        // Cold enforcement BEFORE any `get_posix_acl`: non-owner `WORK_PROFILE_WORK_UID` is
+        // granted RW on regular file, FIFO, and subdir (while denied EXEC on `sub`), and
+        // `WORK_PROFILE_DENIED_UID` gets EACCES across all of them.
+        current_task.set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+        assert_check_access(current_task, &file, rw, Ok(()));
+        assert_check_access(current_task, &fifo, rw, Ok(()));
+        assert_check_access(current_task, &sub, rw, Ok(()));
+        assert_check_access(current_task, &sub, PermissionFlags::EXEC, error!(EACCES));
+
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_DENIED_UID, WORK_PROFILE_DENIED_UID));
+        assert_check_access(current_task, &file, PermissionFlags::READ, error!(EACCES));
+        assert_check_access(current_task, &fifo, PermissionFlags::READ, error!(EACCES));
+        assert_check_access(current_task, &sub, PermissionFlags::READ, error!(EACCES));
+        assert_check_access(current_task, &sub, PermissionFlags::EXEC, error!(EACCES));
+
+        let expected_file_acl = work_profile_file_acl();
+        let expected_default_acl = work_profile_dir_default_acl();
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(
+            current_task,
+            &downloads,
+            PosixAclKind::Access,
+            Some(&work_profile_dir_access_acl()),
+        );
+        assert_posix_acl(
+            current_task,
+            &downloads,
+            PosixAclKind::Default,
+            Some(&expected_default_acl),
+        );
+        assert_posix_acl(current_task, &file, PosixAclKind::Access, Some(&expected_file_acl));
+        assert_posix_acl(current_task, &fifo, PosixAclKind::Access, Some(&expected_file_acl));
+        assert_posix_acl(
+            current_task,
+            &sub,
+            PosixAclKind::Access,
+            Some(&work_profile_sub_access_acl()),
+        );
+
+        // Post-remount child creation exercises cold-cache `Default` ACL loading from Fxfs on
+        // `sub` BEFORE `get_posix_acl(..., Default)` warms that slot.
+        current_task.fs().set_umask(FileMode::from_bits(0o077));
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_OWNER_UID, WORK_PROFILE_OWNER_UID));
+        let post_child = sub
+            .create_node(
+                current_task,
+                "post_remount.bin".into(),
+                mode!(IFREG, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("create post_remount.bin");
+        assert_eq!(post_child.entry.node.info().mode, mode!(IFREG, 0o660));
+        current_task.set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+        assert_check_access(current_task, &post_child, rw, Ok(()));
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_DENIED_UID, WORK_PROFILE_DENIED_UID));
+        assert_check_access(current_task, &post_child, PermissionFlags::READ, error!(EACCES));
+
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(current_task, &sub, PosixAclKind::Default, Some(&expected_default_acl));
+        assert_posix_acl(current_task, &post_child, PosixAclKind::Access, Some(&expected_file_acl));
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn test_posix_acl_fxfs_chmod_mask_persistence_including_cold_chmod() {
+    let device = run_in_fxfs_mount(None, |current_task, root| {
+        let downloads = setup_work_profile_downloads(current_task, root);
+
+        // Warm-cache `chmod` targets (`0o600` clears mask on regular file & FIFO; `0o640` narrows
+        // mask to read-only) plus cold-cache `chmod` targets (`cold_narrow.bin` stays `0o660`,
+        // `cold_unmask.bin` is masked to `0o600` before unmount).
+        let warm_file = downloads
+            .create_node(
+                current_task,
+                "warm_masked.bin".into(),
+                mode!(IFREG, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("create warm_masked.bin");
+        let warm_fifo = downloads
+            .create_node(
+                current_task,
+                "warm_masked_fifo".into(),
+                mode!(IFIFO, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("mkfifo warm_masked_fifo");
+        let warm_ro = downloads
+            .create_node(current_task, "warm_ro.bin".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+            .expect("create warm_ro.bin");
+        let cold_narrow = downloads
+            .create_node(
+                current_task,
+                "cold_narrow.bin".into(),
+                mode!(IFREG, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("create cold_narrow.bin");
+        let cold_unmask = downloads
+            .create_node(
+                current_task,
+                "cold_unmask.bin".into(),
+                mode!(IFREG, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("create cold_unmask.bin");
+        assert_eq!(cold_narrow.entry.node.info().mode, mode!(IFREG, 0o660));
+
+        warm_file
+            .entry
+            .node
+            .chmod(current_task, &warm_file.mount, mode!(IFREG, 0o600))
+            .expect("chmod warm_masked.bin");
+        warm_fifo
+            .entry
+            .node
+            .chmod(current_task, &warm_fifo.mount, mode!(IFIFO, 0o600))
+            .expect("chmod warm_masked_fifo");
+        warm_ro
+            .entry
+            .node
+            .chmod(current_task, &warm_ro.mount, mode!(IFREG, 0o640))
+            .expect("chmod warm_ro.bin");
+        cold_unmask
+            .entry
+            .node
+            .chmod(current_task, &cold_unmask.mount, mode!(IFREG, 0o600))
+            .expect("chmod cold_unmask.bin");
+
+        let masked_none = work_profile_masked_file_acl(ACL_NONE);
+        let masked_ro = work_profile_masked_file_acl(Access::READ);
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(current_task, &warm_file, PosixAclKind::Access, Some(&masked_none));
+        assert_posix_acl(current_task, &warm_fifo, PosixAclKind::Access, Some(&masked_none));
+        assert_posix_acl(current_task, &warm_ro, PosixAclKind::Access, Some(&masked_ro));
+        assert_posix_acl(current_task, &cold_unmask, PosixAclKind::Access, Some(&masked_none));
+    })
+    .await;
+
+    // First remount (cold cache): verify warm `chmod` persistence cold, then exercise `chmod` on
+    // nodes whose `Access` ACL caches are still completely cold (before `check_access`,
+    // `get_posix_acl`, or `set_posix_acl`).
+    let device = run_in_fxfs_mount(Some(device), |current_task, root| {
+        let downloads = root
+            .lookup_child(current_task, &mut LookupContext::default(), "Downloads".into())
+            .expect("lookup Downloads");
+
+        let masked_none = work_profile_masked_file_acl(ACL_NONE);
+        let masked_ro = work_profile_masked_file_acl(Access::READ);
+        let expected_file_acl = work_profile_file_acl();
+        let rw = PermissionFlags::READ | PermissionFlags::WRITE;
+
+        for (name, expected_mode) in
+            [("warm_masked.bin", mode!(IFREG, 0o600)), ("warm_masked_fifo", mode!(IFIFO, 0o600))]
+        {
+            let node = downloads
+                .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                .expect("lookup warm masked node");
+            assert_eq!(node.entry.node.info().mode, expected_mode);
+            current_task
+                .set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+            assert_check_access(current_task, &node, PermissionFlags::READ, error!(EACCES));
+            current_task.set_creds(Credentials::clone(&Credentials::root()));
+            assert_posix_acl(current_task, &node, PosixAclKind::Access, Some(&masked_none));
+        }
+
+        // With `0o640` group bits non-zero, cold-cache `check_access` must load the persisted
+        // `chmod`-masked ACL from Fxfs.
+        let warm_ro = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "warm_ro.bin".into())
+            .expect("lookup warm_ro.bin");
+        assert_eq!(warm_ro.entry.node.info().mode, mode!(IFREG, 0o640));
+        current_task.set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+        assert_check_access(current_task, &warm_ro, PermissionFlags::READ, Ok(()));
+        assert_check_access(current_task, &warm_ro, PermissionFlags::WRITE, error!(EACCES));
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_DENIED_UID, WORK_PROFILE_DENIED_UID));
+        assert_check_access(current_task, &warm_ro, PermissionFlags::READ, error!(EACCES));
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(current_task, &warm_ro, PosixAclKind::Access, Some(&masked_ro));
+
+        // Cold-cache `chmod`: run as persisted non-root owner `WORK_PROFILE_OWNER_UID` BEFORE any
+        // `check_access` or `get_posix_acl` warms either node's `Access` ACL cache.
+        let cold_narrow = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "cold_narrow.bin".into())
+            .expect("lookup cold_narrow.bin");
+        let cold_unmask = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "cold_unmask.bin".into())
+            .expect("lookup cold_unmask.bin");
+        assert_eq!(cold_narrow.entry.node.info().mode, mode!(IFREG, 0o660));
+        assert_eq!(cold_unmask.entry.node.info().mode, mode!(IFREG, 0o600));
+        assert!(!cold_narrow.entry.node.has_no_access_acl());
+        assert!(!cold_unmask.entry.node.has_no_access_acl());
+
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_OWNER_UID, WORK_PROFILE_OWNER_UID));
+        cold_narrow
+            .entry
+            .node
+            .chmod(current_task, &cold_narrow.mount, mode!(IFREG, 0o640))
+            .expect("cold chmod narrow 0o660 -> 0o640");
+        cold_unmask
+            .entry
+            .node
+            .chmod(current_task, &cold_unmask.mount, mode!(IFREG, 0o660))
+            .expect("cold chmod unmask 0o600 -> 0o660");
+        assert_eq!(cold_narrow.entry.node.info().mode, mode!(IFREG, 0o640));
+        assert_eq!(cold_unmask.entry.node.info().mode, mode!(IFREG, 0o660));
+
+        // Immediate enforcement reflects both cold-cache `chmod` mask updates before `get_posix_acl`.
+        current_task.set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+        assert_check_access(current_task, &cold_narrow, PermissionFlags::READ, Ok(()));
+        assert_check_access(current_task, &cold_narrow, PermissionFlags::WRITE, error!(EACCES));
+        assert_check_access(current_task, &cold_unmask, rw, Ok(()));
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_DENIED_UID, WORK_PROFILE_DENIED_UID));
+        assert_check_access(current_task, &cold_narrow, PermissionFlags::READ, error!(EACCES));
+        assert_check_access(current_task, &cold_unmask, PermissionFlags::READ, error!(EACCES));
+
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(current_task, &cold_narrow, PosixAclKind::Access, Some(&masked_ro));
+        assert_posix_acl(
+            current_task,
+            &cold_unmask,
+            PosixAclKind::Access,
+            Some(&expected_file_acl),
+        );
+    })
+    .await;
+
+    // Second remount (cold cache): confirm both cold-`chmod`-ed nodes persisted their updated
+    // modes and ACL masks to Fxfs.
+    let _device = run_in_fxfs_mount(Some(device), |current_task, root| {
+        let downloads = root
+            .lookup_child(current_task, &mut LookupContext::default(), "Downloads".into())
+            .expect("lookup Downloads after second remount");
+        let cold_narrow = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "cold_narrow.bin".into())
+            .expect("lookup cold_narrow.bin after second remount");
+        let cold_unmask = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "cold_unmask.bin".into())
+            .expect("lookup cold_unmask.bin after second remount");
+        assert_eq!(cold_narrow.entry.node.info().mode, mode!(IFREG, 0o640));
+        assert_eq!(cold_unmask.entry.node.info().mode, mode!(IFREG, 0o660));
+
+        let rw = PermissionFlags::READ | PermissionFlags::WRITE;
+        current_task.set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+        assert_check_access(current_task, &cold_narrow, PermissionFlags::READ, Ok(()));
+        assert_check_access(current_task, &cold_narrow, PermissionFlags::WRITE, error!(EACCES));
+        assert_check_access(current_task, &cold_unmask, rw, Ok(()));
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_DENIED_UID, WORK_PROFILE_DENIED_UID));
+        assert_check_access(current_task, &cold_narrow, PermissionFlags::READ, error!(EACCES));
+        assert_check_access(current_task, &cold_unmask, PermissionFlags::READ, error!(EACCES));
+
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(
+            current_task,
+            &cold_narrow,
+            PosixAclKind::Access,
+            Some(&work_profile_masked_file_acl(Access::READ)),
+        );
+        assert_posix_acl(
+            current_task,
+            &cold_unmask,
+            PosixAclKind::Access,
+            Some(&work_profile_file_acl()),
+        );
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn test_posix_acl_fxfs_remove_xattr_persistence() {
+    let device = run_in_fxfs_mount(None, |current_task, root| {
+        let downloads = setup_work_profile_downloads(current_task, root);
+
+        let sub = downloads
+            .create_node(current_task, "sub".into(), mode!(IFDIR, 0o777), DeviceId::NONE)
+            .expect("mkdir sub");
+        assert_eq!(sub.entry.node.info().mode, mode!(IFDIR, 0o770));
+        let removed_access = downloads
+            .create_node(
+                current_task,
+                "removed_access.bin".into(),
+                mode!(IFREG, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("create removed_access.bin");
+        assert_eq!(removed_access.entry.node.info().mode, mode!(IFREG, 0o660));
+
+        // Remove `Default` ACL on `sub` and `Access` ACL on `removed_access.bin` as non-root
+        // owner `WORK_PROFILE_OWNER_UID` so the remount verifies both removals persisted to Fxfs
+        // (not just in-memory `NO_*_ACL` flags).
+        sub.entry
+            .node
+            .remove_xattr(current_task, &sub.mount, PosixAclKind::Default.xattr_name())
+            .expect("remove sub default ACL");
+        assert!(sub.entry.node.has_no_default_acl());
+        removed_access
+            .entry
+            .node
+            .remove_xattr(current_task, &removed_access.mount, PosixAclKind::Access.xattr_name())
+            .expect("remove removed_access.bin access ACL");
+        assert!(removed_access.entry.node.has_no_access_acl());
+        assert_eq!(removed_access.entry.node.info().mode, mode!(IFREG, 0o660));
+
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(current_task, &sub, PosixAclKind::Default, None);
+        assert_posix_acl(
+            current_task,
+            &sub,
+            PosixAclKind::Access,
+            Some(&work_profile_sub_access_acl()),
+        );
+        assert_posix_acl(current_task, &removed_access, PosixAclKind::Access, None);
+    })
+    .await;
+
+    // Cold-cache remount: verify persisted `Access` and `Default` ACL removals latch `NO_*_ACL`
+    // from Fxfs `ENODATA` on cold `check_access` / `create_node` BEFORE calling `get_posix_acl`.
+    let _device = run_in_fxfs_mount(Some(device), |current_task, root| {
+        let downloads = root
+            .lookup_child(current_task, &mut LookupContext::default(), "Downloads".into())
+            .expect("lookup Downloads");
+
+        // `removed_access.bin` kept mode `0o660` (non-zero group bits), so cold-cache
+        // `check_access` must read Fxfs, observe `ENODATA`, set `NO_ACCESS_ACL`, and deny
+        // `WORK_PROFILE_WORK_UID`.
+        let removed_access = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "removed_access.bin".into())
+            .expect("lookup removed_access.bin");
+        assert_eq!(removed_access.entry.node.info().mode, mode!(IFREG, 0o660));
+        assert!(!removed_access.entry.node.has_no_access_acl());
+        current_task.set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+        assert_check_access(current_task, &removed_access, PermissionFlags::READ, error!(EACCES));
+        assert!(removed_access.entry.node.has_no_access_acl());
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(current_task, &removed_access, PosixAclKind::Access, None);
+
+        let sub = downloads
+            .lookup_child(current_task, &mut LookupContext::default(), "sub".into())
+            .expect("lookup sub");
+        assert_eq!(sub.entry.node.info().mode, mode!(IFDIR, 0o770));
+        assert!(!sub.entry.node.has_no_default_acl());
+
+        // Cold-cache `create_node` in `sub` BEFORE `get_posix_acl(..., Default)` observes the
+        // persisted `Default` ACL removal on Fxfs, latches `NO_DEFAULT_ACL`, and falls back to
+        // `umask` (`0o666 & !0o027 == 0o640`) with no inherited ACL.
+        current_task.fs().set_umask(FileMode::from_bits(0o027));
+        current_task
+            .set_creds(Credentials::with_ids(WORK_PROFILE_OWNER_UID, WORK_PROFILE_OWNER_UID));
+        let post_remove_default = sub
+            .create_node(
+                current_task,
+                "post_remove_default.bin".into(),
+                mode!(IFREG, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("create post_remove_default.bin");
+        assert!(sub.entry.node.has_no_default_acl());
+        assert_eq!(post_remove_default.entry.node.info().mode, mode!(IFREG, 0o640));
+
+        let rw = PermissionFlags::READ | PermissionFlags::WRITE;
+        current_task.set_creds(Credentials::with_ids(WORK_PROFILE_WORK_UID, WORK_PROFILE_WORK_UID));
+        assert_check_access(
+            current_task,
+            &post_remove_default,
+            PermissionFlags::READ,
+            error!(EACCES),
+        );
+        // `sub` still retains its `Access` ACL even after its `Default` ACL was removed.
+        assert_check_access(current_task, &sub, rw, Ok(()));
+        assert_check_access(current_task, &sub, PermissionFlags::EXEC, error!(EACCES));
+
+        current_task.set_creds(Credentials::clone(&Credentials::root()));
+        assert_posix_acl(current_task, &post_remove_default, PosixAclKind::Access, None);
+        assert_posix_acl(current_task, &sub, PosixAclKind::Default, None);
+        assert_posix_acl(
+            current_task,
+            &sub,
+            PosixAclKind::Access,
+            Some(&work_profile_sub_access_acl()),
+        );
+    })
+    .await;
 }
 
 #[derive(Clone, Default)]
@@ -609,7 +1157,10 @@ async fn test_posix_acl_remote_zero_extra_ipcs_and_erofs() {
                 .lookup_child(&current_task, &mut LookupContext::default(), "cold_file".into())
                 .expect("lookup non-fxfs file");
             assert!(non_fxfs_file.entry.node.has_no_access_acl());
-            assert_eq!(set_access_acl(&current_task, &non_fxfs_file, &acl), error!(ENOTSUP));
+            assert_eq!(
+                set_posix_acl(&current_task, &non_fxfs_file, PosixAclKind::Access, &acl),
+                error!(ENOTSUP)
+            );
             assert_eq!(non_fxfs_state.xattr_get_count.load(Ordering::SeqCst), 0);
             assert_eq!(non_fxfs_state.xattr_set_count.load(Ordering::SeqCst), 0);
         }
@@ -642,7 +1193,8 @@ async fn test_posix_acl_remote_rollback_wiring() {
 
             // Seed initial ACL (`0o600` -> `0o660`, mode-changing) and verify cached
             // `time_status_change` advances immediately without a separate stat refresh.
-            set_access_acl(&current_task, &node, &acl_v1).expect("seed acl_v1");
+            set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v1)
+                .expect("seed acl_v1");
             assert_eq!(node.entry.node.info().mode, file_type | FileMode::from_bits(0o660));
             let ctime_after_mode_change = node.entry.node.info().time_status_change;
             let backing_ctime_after_mode_change = state.nodes.lock().get(&id).unwrap().change_time;
@@ -650,7 +1202,7 @@ async fn test_posix_acl_remote_rollback_wiring() {
 
             // Mode-preserving ACL update (`0o660` -> `0o660`) also advances both backing
             // `change_time` and cached `time_status_change` immediately.
-            set_access_acl(&current_task, &node, &acl_v1_same_mode)
+            set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v1_same_mode)
                 .expect("set mode-preserving acl");
             assert_eq!(node.entry.node.info().mode, file_type | FileMode::from_bits(0o660));
             let ctime_after_same_mode = node.entry.node.info().time_status_change;
@@ -659,7 +1211,8 @@ async fn test_posix_acl_remote_rollback_wiring() {
             assert!(ctime_after_same_mode > ctime_after_mode_change);
 
             // Restore `acl_v1` before testing rollback paths.
-            set_access_acl(&current_task, &node, &acl_v1).expect("restore acl_v1");
+            set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v1)
+                .expect("restore acl_v1");
             let ctime_before_failures = node.entry.node.info().time_status_change;
 
             let fail_next_attr_set = |status: zx::Status| {
@@ -678,7 +1231,10 @@ async fn test_posix_acl_remote_rollback_wiring() {
             // `ENOSPC`, rolls back backing xattr to `acl_v1`, and leaves cached ACL + `ctime`
             // unchanged.
             fail_next_attr_set(zx::Status::NO_SPACE);
-            assert_eq!(set_access_acl(&current_task, &node, &acl_v1_same_mode), error!(ENOSPC));
+            assert_eq!(
+                set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v1_same_mode),
+                error!(ENOSPC)
+            );
             assert_rolled_back(&acl_v1);
 
             // Mode-preserving `remove_xattr` failure (`ENOSPC` on `attr_set(MODE)`): aborts
@@ -698,7 +1254,10 @@ async fn test_posix_acl_remote_rollback_wiring() {
             // `attr_set(0o640)` fails after `xattr_set(v2)` succeeds, `xattr_set_posix_acl` rolls
             // back backing xattr to `acl_v1` and keeps cache/mode consistent.
             fail_next_attr_set(zx::Status::IO);
-            assert_eq!(set_access_acl(&current_task, &node, &acl_v2), error!(EIO));
+            assert_eq!(
+                set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v2),
+                error!(EIO)
+            );
             assert_rolled_back(&acl_v1);
 
             // `BaseNode::update_attributes_with_posix_acl` wiring: when `attr_set(0o600)` fails
@@ -750,13 +1309,13 @@ async fn test_posix_acl_remote_ctime_floor_prevents_regression_on_refresh() {
 
         // Two back-to-back ACL writes while backing `change_time` stays frozen advance cached
         // `time_status_change` strictly monotonically without colliding.
-        set_access_acl(&current_task, &node, &acl_v1).expect("set acl_v1");
+        set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v1).expect("set acl_v1");
         assert_eq!(
             node.entry.node.info().time_status_change,
             UtcInstant::from_nanos(frozen_ctime_ns as i64 + 1)
         );
 
-        set_access_acl(&current_task, &node, &acl_v2).expect("set acl_v2");
+        set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v2).expect("set acl_v2");
         assert_eq!(
             node.entry.node.info().time_status_change,
             UtcInstant::from_nanos(frozen_ctime_ns as i64 + 2)
@@ -825,7 +1384,7 @@ async fn test_posix_acl_remote_ctime_floor_prevents_regression_on_refresh() {
             node.entry.node.info().time_status_change,
             UtcInstant::from_nanos(frozen_ctime_ns as i64 + 4)
         );
-        set_access_acl(&current_task, &node, &acl_v1)
+        set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v1)
             .expect("set acl_v1 after chmod/utimens while change_time frozen");
         assert_eq!(
             node.entry.node.info().time_status_change,
@@ -851,7 +1410,8 @@ async fn test_posix_acl_remote_ctime_floor_prevents_regression_on_refresh() {
 
         // Once backing `change_time` advances past the floor, refresh observes the real timestamp.
         state.nodes.lock().get_mut(&104).unwrap().change_time = frozen_ctime_ns + 5_000;
-        set_access_acl(&current_task, &node, &acl_v2).expect("set acl_v2 after backing clock tick");
+        set_posix_acl(&current_task, &node, PosixAclKind::Access, &acl_v2)
+            .expect("set acl_v2 after backing clock tick");
         assert_eq!(
             node.entry.node.info().time_status_change,
             UtcInstant::from_nanos(frozen_ctime_ns as i64 + 5_000)
@@ -877,7 +1437,8 @@ async fn test_posix_acl_remote_ctime_floor_prevents_regression_on_refresh() {
         let backstop_node = backstop_root
             .lookup_child(&current_task, &mut LookupContext::default(), "rollback_file".into())
             .expect("lookup backstop file");
-        set_access_acl(&current_task, &backstop_node, &acl_v1).expect("set acl on backstop file");
+        set_posix_acl(&current_task, &backstop_node, PosixAclKind::Access, &acl_v1)
+            .expect("set acl on backstop file");
         assert_eq!(
             backstop_node.entry.node.info().time_status_change,
             UtcInstant::from_nanos(backstop_ctime_ns as i64 + 1)
