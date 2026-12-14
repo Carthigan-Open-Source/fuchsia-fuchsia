@@ -62,22 +62,6 @@ class AdbTests(unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
 
-        # TODO(b/584076049): Scope verify_supported and check_connection patches
-        # to self.adb_obj initialization so tests do not need to stop/restart them.
-        self._verify_supported_patcher = mock.patch.object(
-            adb.Adb,
-            "verify_supported",
-            return_value=None,
-        )
-        self._verify_supported_patcher.start()
-
-        self._check_connection_patcher = mock.patch.object(
-            adb.Adb,
-            "check_connection",
-            return_value=None,
-        )
-        self._check_connection_patcher.start()
-
         self._env_patcher = mock.patch.dict(
             os.environ,
             {
@@ -89,7 +73,11 @@ class AdbTests(unittest.TestCase):
 
         self.mock_ffx = mock.Mock()
         self.mock_usb = mock.MagicMock(spec=usb_affordance.USB)
-        with mock.patch.object(adb.Adb, "_cache_adbd_pid"):
+        with (
+            mock.patch.object(adb.Adb, "verify_supported", autospec=True),
+            mock.patch.object(adb.Adb, "check_connection", autospec=True),
+            mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True),
+        ):
             self.adb_obj = adb.Adb(
                 device_name=_DEVICE_NAME,
                 serial_number=_SERIAL_NUMBER,
@@ -101,8 +89,6 @@ class AdbTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.adb_obj.close()
         self._env_patcher.stop()
-        self._check_connection_patcher.stop()
-        self._verify_supported_patcher.stop()
         super().tearDown()
 
     @mock.patch("glob.glob", autospec=True)
@@ -179,25 +165,17 @@ class AdbTests(unittest.TestCase):
     @mock.patch.object(adb, "_check_adb_sysfs", return_value=True)
     def test_verify_supported(self, mock_check: mock.Mock) -> None:
         """Test verify_supported calls _check_adb_sysfs with serial number."""
-        self._verify_supported_patcher.stop()
-        try:
-            self.adb_obj.verify_supported()
-            mock_check.assert_called_once_with(_SERIAL_NUMBER)
-        finally:
-            self._verify_supported_patcher.start()
+        self.adb_obj.verify_supported()
+        mock_check.assert_called_once_with(_SERIAL_NUMBER)
 
     @mock.patch.object(adb, "_check_adb_sysfs", return_value=False)
     def test_verify_supported_not_supported(
         self, mock_check: mock.Mock
     ) -> None:
         """Test verify_supported raises NotSupportedError when ADB is not supported."""
-        self._verify_supported_patcher.stop()
-        try:
-            with self.assertRaises(errors.NotSupportedError):
-                self.adb_obj.verify_supported()
-            mock_check.assert_called_once_with(_SERIAL_NUMBER)
-        finally:
-            self._verify_supported_patcher.start()
+        with self.assertRaises(errors.NotSupportedError):
+            self.adb_obj.verify_supported()
+        mock_check.assert_called_once_with(_SERIAL_NUMBER)
 
     def test_is_tcp_serial(self) -> None:
         """Test is_tcp_serial identifies TCP host:port serials."""
@@ -227,20 +205,16 @@ class AdbTests(unittest.TestCase):
         self, mock_check: mock.Mock
     ) -> None:
         """Test verify_supported skips sysfs check when serial is a TCP address."""
-        self._verify_supported_patcher.stop()
-        try:
-            self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
-            with self.assertLogs(level="INFO") as log:
-                self.adb_obj.verify_supported()
-            mock_check.assert_not_called()
-            self.assertTrue(
-                any(
-                    f"TCP ADB serial '{_TCP_SERIAL_NUMBER}' detected" in msg
-                    for msg in log.output
-                )
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
+        with self.assertLogs(level="INFO") as log:
+            self.adb_obj.verify_supported()
+        mock_check.assert_not_called()
+        self.assertTrue(
+            any(
+                f"TCP ADB serial '{_TCP_SERIAL_NUMBER}' detected" in msg
+                for msg in log.output
             )
-        finally:
-            self._verify_supported_patcher.start()
+        )
 
     @mock.patch(
         "socket.getaddrinfo",
@@ -254,19 +228,15 @@ class AdbTests(unittest.TestCase):
         self, mock_check: mock.Mock, mock_getaddrinfo: mock.Mock
     ) -> None:
         """Test verify_supported raises NotSupportedError on unresolvable TCP host."""
-        self._verify_supported_patcher.stop()
-        try:
-            self.adb_obj._serial_number = "[fe80::1%qemu]:5555"
-            with self.assertRaisesRegex(
-                errors.NotSupportedError, "could not be resolved"
-            ):
-                self.adb_obj.verify_supported()
-            mock_getaddrinfo.assert_called_once_with(
-                "fe80::1", 5555, type=socket.SOCK_STREAM
-            )
-            mock_check.assert_not_called()
-        finally:
-            self._verify_supported_patcher.start()
+        self.adb_obj._serial_number = "[fe80::1%qemu]:5555"
+        with self.assertRaisesRegex(
+            errors.NotSupportedError, "could not be resolved"
+        ):
+            self.adb_obj.verify_supported()
+        mock_getaddrinfo.assert_called_once_with(
+            "fe80::1", 5555, type=socket.SOCK_STREAM
+        )
+        mock_check.assert_not_called()
 
     def test_public_properties(self) -> None:
         """Test serial_number, binary_path, and server_host_port properties."""
@@ -306,60 +276,52 @@ class AdbTests(unittest.TestCase):
         mid-transfer makes usb-adb-function reset the USB stack.
         """
         mock_time.monotonic.return_value = 100.0
-        self._check_connection_patcher.stop()
-        try:
-            cases: tuple[
-                tuple[str, dict[str, float | None], float | None], ...
-            ] = (
-                ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
-                ("custom", {"timeout": 15.0}, 15.0),
-                ("none", {"timeout": None}, None),
-            )
-            for case, kwargs, expected_timeout in cases:
-                with self.subTest(case=case):
-                    mock_server = mock.create_autospec(
-                        adb_server.AdbServer, instance=True
+        cases: tuple[tuple[str, dict[str, float | None], float | None], ...] = (
+            ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
+            ("custom", {"timeout": 15.0}, 15.0),
+            ("none", {"timeout": None}, None),
+        )
+        for case, kwargs, expected_timeout in cases:
+            with self.subTest(case=case):
+                mock_server = mock.create_autospec(
+                    adb_server.AdbServer, instance=True
+                )
+                self.adb_obj._adb_server = mock_server
+                self.mock_usb.reset_mock()
+                manager = mock.Mock()
+                manager.attach_mock(mock_server, "server")
+                manager.attach_mock(self.mock_usb, "usb")
+                with (
+                    mock.patch.object(
+                        self.adb_obj, "_restart_adbd", autospec=True
+                    ) as mock_restart_adbd,
+                    mock.patch.object(
+                        self.adb_obj, "check_connection", autospec=True
+                    ) as mock_check_connection,
+                    mock.patch.object(
+                        self.adb_obj, "_cache_adbd_pid", autospec=True
+                    ) as mock_cache_adbd_pid,
+                ):
+                    manager.attach_mock(
+                        mock_check_connection, "check_connection"
                     )
-                    self.adb_obj._adb_server = mock_server
-                    self.mock_usb.reset_mock()
-                    manager = mock.Mock()
-                    manager.attach_mock(mock_server, "server")
-                    manager.attach_mock(self.mock_usb, "usb")
-                    with (
-                        mock.patch.object(
-                            self.adb_obj, "_restart_adbd", autospec=True
-                        ) as mock_restart_adbd,
-                        mock.patch.object(
-                            self.adb_obj, "check_connection", autospec=True
-                        ) as mock_check_connection,
-                        mock.patch.object(
-                            self.adb_obj, "_cache_adbd_pid", autospec=True
-                        ) as mock_cache_adbd_pid,
-                    ):
-                        manager.attach_mock(
-                            mock_check_connection, "check_connection"
-                        )
-                        manager.attach_mock(
-                            mock_cache_adbd_pid, "cache_adbd_pid"
-                        )
-                        self.adb_obj.restart_server(**kwargs)
-                    self.assertEqual(
-                        manager.mock_calls,
-                        [
-                            mock.call.usb.before_disconnect(),
-                            mock.call.server.reset_restart_count(),
-                            mock.call.server.restart(),
-                            mock.call.check_connection(
-                                timeout=expected_timeout,
-                                attempts=1,
-                            ),
-                            mock.call.cache_adbd_pid(timeout=expected_timeout),
-                            mock.call.usb.after_connect(),
-                        ],
-                    )
-                    mock_restart_adbd.assert_not_called()
-        finally:
-            self._check_connection_patcher.start()
+                    manager.attach_mock(mock_cache_adbd_pid, "cache_adbd_pid")
+                    self.adb_obj.restart_server(**kwargs)
+                self.assertEqual(
+                    manager.mock_calls,
+                    [
+                        mock.call.usb.before_disconnect(),
+                        mock.call.server.reset_restart_count(),
+                        mock.call.server.restart(),
+                        mock.call.check_connection(
+                            timeout=expected_timeout,
+                            attempts=1,
+                        ),
+                        mock.call.cache_adbd_pid(timeout=expected_timeout),
+                        mock.call.usb.after_connect(),
+                    ],
+                )
+                mock_restart_adbd.assert_not_called()
 
     @mock.patch.object(adb, "time", autospec=True)
     def test_restart_server_without_usb(self, mock_time: mock.Mock) -> None:
@@ -370,7 +332,7 @@ class AdbTests(unittest.TestCase):
         self.adb_obj._usb = None
         with (
             mock.patch.object(
-                self.adb_obj, "check_connection"
+                self.adb_obj, "check_connection", autospec=True
             ) as mock_check_connection,
             mock.patch.object(
                 self.adb_obj, "_cache_adbd_pid", autospec=True
@@ -390,20 +352,16 @@ class AdbTests(unittest.TestCase):
     def test_restart_server_without_isolated_server(self) -> None:
         """Test restart_server is a no-op without an isolated ADB server."""
         self.assertIsNone(self.adb_obj._adb_server)
-        self._check_connection_patcher.stop()
-        try:
-            with mock.patch.object(
-                self.adb_obj, "check_connection", autospec=True
-            ) as mock_check_connection:
-                self.adb_obj.restart_server()
-                self.adb_obj.restart_server(timeout=None)
-                with self.assertRaises(adb_errors.AdbTimeoutError):
-                    self.adb_obj.restart_server(timeout=0.0)
-            mock_check_connection.assert_not_called()
-            self.mock_usb.before_disconnect.assert_not_called()
-            self.mock_usb.after_connect.assert_not_called()
-        finally:
-            self._check_connection_patcher.start()
+        with mock.patch.object(
+            self.adb_obj, "check_connection", autospec=True
+        ) as mock_check_connection:
+            self.adb_obj.restart_server()
+            self.adb_obj.restart_server(timeout=None)
+            with self.assertRaises(adb_errors.AdbTimeoutError):
+                self.adb_obj.restart_server(timeout=0.0)
+        mock_check_connection.assert_not_called()
+        self.mock_usb.before_disconnect.assert_not_called()
+        self.mock_usb.after_connect.assert_not_called()
 
     @mock.patch.object(adb, "time", autospec=True)
     @mock.patch.object(host_shell, "run", autospec=True)
@@ -413,94 +371,80 @@ class AdbTests(unittest.TestCase):
         mock_time: mock.Mock,
     ) -> None:
         """Test restart_server budgets remaining time across restart, check_connection, and PID cache."""
-        self._check_connection_patcher.stop()
-        try:
-            # Case 1: server.restart() takes 5s and check_connection() takes 7s
-            # out of a 15s budget -> check_connection gets 10s, PID cache gets 3s.
-            mock_server = mock.create_autospec(
-                adb_server.AdbServer, instance=True
-            )
-            self.adb_obj._adb_server = mock_server
-            mock_time.monotonic.side_effect = [100.0, 105.0, 112.0]
-            with (
-                mock.patch.object(
-                    self.adb_obj, "check_connection", autospec=True
-                ) as mock_check_connection,
-                mock.patch.object(
-                    self.adb_obj, "_cache_adbd_pid", autospec=True
-                ) as mock_cache_adbd_pid,
-            ):
-                self.adb_obj.restart_server(timeout=15.0)
-            mock_check_connection.assert_called_once_with(
-                timeout=10.0, attempts=1
-            )
-            mock_cache_adbd_pid.assert_called_once_with(timeout=3.0)
-            self.mock_usb.after_connect.assert_called_once_with()
-
-            # Case 2: server.restart() exhausts the budget -> fails immediately
-            # without running check_connection, _cache_adbd_pid, or after_connect.
-            self.mock_usb.reset_mock()
-            mock_time.monotonic.side_effect = [100.0, 120.0]
-            with (
-                mock.patch.object(
-                    self.adb_obj, "check_connection", autospec=True
-                ) as mock_check_connection,
-                mock.patch.object(
-                    self.adb_obj, "_cache_adbd_pid", autospec=True
-                ) as mock_cache_adbd_pid,
-            ):
-                with self.assertRaisesRegex(
-                    adb_errors.AdbTimeoutError,
-                    f"15\\.0s.*{_DEVICE_NAME}",
-                ):
-                    self.adb_obj.restart_server(timeout=15.0)
-            mock_check_connection.assert_not_called()
-            mock_cache_adbd_pid.assert_not_called()
-            self.mock_usb.after_connect.assert_not_called()
-
-            # Case 3: budget expires during check_connection() -> best-effort
-            # PID caching skips cleanly without spawning adb, and after_connect()
-            # still runs.
-            self.mock_usb.reset_mock()
-            mock_host_shell_run.reset_mock()
-            mock_time.monotonic.side_effect = [100.0, 105.0, 115.0]
-            with mock.patch.object(
+        # Case 1: server.restart() takes 5s and check_connection() takes 7s
+        # out of a 15s budget -> check_connection gets 10s, PID cache gets 3s.
+        mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
+        self.adb_obj._adb_server = mock_server
+        mock_time.monotonic.side_effect = [100.0, 105.0, 112.0]
+        with (
+            mock.patch.object(
                 self.adb_obj, "check_connection", autospec=True
-            ) as mock_check_connection:
+            ) as mock_check_connection,
+            mock.patch.object(
+                self.adb_obj, "_cache_adbd_pid", autospec=True
+            ) as mock_cache_adbd_pid,
+        ):
+            self.adb_obj.restart_server(timeout=15.0)
+        mock_check_connection.assert_called_once_with(timeout=10.0, attempts=1)
+        mock_cache_adbd_pid.assert_called_once_with(timeout=3.0)
+        self.mock_usb.after_connect.assert_called_once_with()
+
+        # Case 2: server.restart() exhausts the budget -> fails immediately
+        # without running check_connection, _cache_adbd_pid, or after_connect.
+        self.mock_usb.reset_mock()
+        mock_time.monotonic.side_effect = [100.0, 120.0]
+        with (
+            mock.patch.object(
+                self.adb_obj, "check_connection", autospec=True
+            ) as mock_check_connection,
+            mock.patch.object(
+                self.adb_obj, "_cache_adbd_pid", autospec=True
+            ) as mock_cache_adbd_pid,
+        ):
+            with self.assertRaisesRegex(
+                adb_errors.AdbTimeoutError,
+                f"15\\.0s.*{_DEVICE_NAME}",
+            ):
                 self.adb_obj.restart_server(timeout=15.0)
-            mock_check_connection.assert_called_once_with(
-                timeout=10.0, attempts=1
-            )
-            mock_host_shell_run.assert_not_called()
-            self.mock_usb.after_connect.assert_called_once_with()
-        finally:
-            self._check_connection_patcher.start()
+        mock_check_connection.assert_not_called()
+        mock_cache_adbd_pid.assert_not_called()
+        self.mock_usb.after_connect.assert_not_called()
+
+        # Case 3: budget expires during check_connection() -> best-effort
+        # PID caching skips cleanly without spawning adb, and after_connect()
+        # still runs.
+        self.mock_usb.reset_mock()
+        mock_host_shell_run.reset_mock()
+        mock_time.monotonic.side_effect = [100.0, 105.0, 115.0]
+        with mock.patch.object(
+            self.adb_obj, "check_connection", autospec=True
+        ) as mock_check_connection:
+            self.adb_obj.restart_server(timeout=15.0)
+        mock_check_connection.assert_called_once_with(timeout=10.0, attempts=1)
+        mock_host_shell_run.assert_not_called()
+        self.mock_usb.after_connect.assert_called_once_with()
 
     def test_restart_server_non_positive_timeout_fails_fast(self) -> None:
         """Test restart_server fails fast on non-positive timeout before disrupting server or USB."""
         mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
         self.adb_obj._adb_server = mock_server
         with self.assertNoLogs(adb._LOGGER, level="INFO"):
-            self._check_connection_patcher.stop()
-            try:
-                with (
-                    mock.patch.object(
-                        self.adb_obj, "check_connection", autospec=True
-                    ) as mock_check_connection,
-                    mock.patch.object(
-                        self.adb_obj, "_cache_adbd_pid", autospec=True
-                    ) as mock_cache_adbd_pid,
-                ):
-                    with self.assertRaises(adb_errors.AdbTimeoutError):
-                        self.adb_obj.restart_server(timeout=0.0)
-                self.mock_usb.before_disconnect.assert_not_called()
-                mock_server.reset_restart_count.assert_not_called()
-                mock_server.restart.assert_not_called()
-                mock_check_connection.assert_not_called()
-                mock_cache_adbd_pid.assert_not_called()
-                self.mock_usb.after_connect.assert_not_called()
-            finally:
-                self._check_connection_patcher.start()
+            with (
+                mock.patch.object(
+                    self.adb_obj, "check_connection", autospec=True
+                ) as mock_check_connection,
+                mock.patch.object(
+                    self.adb_obj, "_cache_adbd_pid", autospec=True
+                ) as mock_cache_adbd_pid,
+            ):
+                with self.assertRaises(adb_errors.AdbTimeoutError):
+                    self.adb_obj.restart_server(timeout=0.0)
+            self.mock_usb.before_disconnect.assert_not_called()
+            mock_server.reset_restart_count.assert_not_called()
+            mock_server.restart.assert_not_called()
+            mock_check_connection.assert_not_called()
+            mock_cache_adbd_pid.assert_not_called()
+            self.mock_usb.after_connect.assert_not_called()
 
     @mock.patch.object(adb, "time", autospec=True)
     @mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True)
@@ -511,59 +455,55 @@ class AdbTests(unittest.TestCase):
     ) -> None:
         """Test restart_server propagates connection/auth errors and skips post-reconnect hooks."""
         mock_time.monotonic.return_value = 100.0
-        self._check_connection_patcher.stop()
-        try:
-            for err_cls in (
-                adb_errors.AdbConnectionError,
-                adb_errors.AdbUnauthorizedError,
-            ):
-                with self.subTest(err_cls=err_cls):
-                    mock_server = mock.create_autospec(
-                        adb_server.AdbServer, instance=True
-                    )
-                    self.adb_obj._adb_server = mock_server
-                    self.mock_usb.reset_mock()
-                    mock_cache_adbd_pid.reset_mock()
-                    with mock.patch.object(
-                        self.adb_obj,
-                        "check_connection",
-                        side_effect=err_cls("boom"),
-                        autospec=True,
-                    ) as mock_check_connection:
-                        with self.assertRaises(err_cls):
-                            self.adb_obj.restart_server(timeout=5.0)
-                    self.mock_usb.before_disconnect.assert_called_once_with()
-                    mock_server.reset_restart_count.assert_called_once_with()
-                    mock_server.restart.assert_called_once_with()
-                    mock_check_connection.assert_called_once_with(
-                        timeout=5.0, attempts=1
-                    )
-                    mock_cache_adbd_pid.assert_not_called()
-                    self.mock_usb.after_connect.assert_not_called()
-
-            with self.subTest(err_cls=adb_errors.AdbServerError):
+        for err_cls in (
+            adb_errors.AdbConnectionError,
+            adb_errors.AdbUnauthorizedError,
+        ):
+            with self.subTest(err_cls=err_cls):
                 mock_server = mock.create_autospec(
                     adb_server.AdbServer, instance=True
-                )
-                mock_server.restart.side_effect = adb_errors.AdbServerError(
-                    "restart failed"
                 )
                 self.adb_obj._adb_server = mock_server
                 self.mock_usb.reset_mock()
                 mock_cache_adbd_pid.reset_mock()
                 with mock.patch.object(
-                    self.adb_obj, "check_connection", autospec=True
+                    self.adb_obj,
+                    "check_connection",
+                    side_effect=err_cls("boom"),
+                    autospec=True,
                 ) as mock_check_connection:
-                    with self.assertRaises(adb_errors.AdbServerError):
+                    with self.assertRaises(err_cls):
                         self.adb_obj.restart_server(timeout=5.0)
                 self.mock_usb.before_disconnect.assert_called_once_with()
                 mock_server.reset_restart_count.assert_called_once_with()
                 mock_server.restart.assert_called_once_with()
-                mock_check_connection.assert_not_called()
+                mock_check_connection.assert_called_once_with(
+                    timeout=5.0, attempts=1
+                )
                 mock_cache_adbd_pid.assert_not_called()
                 self.mock_usb.after_connect.assert_not_called()
-        finally:
-            self._check_connection_patcher.start()
+
+        with self.subTest(err_cls=adb_errors.AdbServerError):
+            mock_server = mock.create_autospec(
+                adb_server.AdbServer, instance=True
+            )
+            mock_server.restart.side_effect = adb_errors.AdbServerError(
+                "restart failed"
+            )
+            self.adb_obj._adb_server = mock_server
+            self.mock_usb.reset_mock()
+            mock_cache_adbd_pid.reset_mock()
+            with mock.patch.object(
+                self.adb_obj, "check_connection", autospec=True
+            ) as mock_check_connection:
+                with self.assertRaises(adb_errors.AdbServerError):
+                    self.adb_obj.restart_server(timeout=5.0)
+            self.mock_usb.before_disconnect.assert_called_once_with()
+            mock_server.reset_restart_count.assert_called_once_with()
+            mock_server.restart.assert_called_once_with()
+            mock_check_connection.assert_not_called()
+            mock_cache_adbd_pid.assert_not_called()
+            self.mock_usb.after_connect.assert_not_called()
 
     @mock.patch.object(resources, "files", autospec=True)
     def test_get_adb_binary_with_env_override(
@@ -690,6 +630,8 @@ class AdbTests(unittest.TestCase):
                 adb._get_adb_binary()
             mock_which.assert_called_once_with("adb")
 
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    @mock.patch.object(adb.Adb, "check_connection", autospec=True)
     @mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True)
     @mock.patch("shutil.which", return_value="/usr/bin/adb", autospec=True)
     @mock.patch.object(
@@ -700,6 +642,8 @@ class AdbTests(unittest.TestCase):
         mock_as_file: mock.Mock,
         mock_which: mock.Mock,
         mock_cache_pid: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_verify_supported: mock.Mock,
     ) -> None:
         """Test init sets adb binary and serial number."""
         with (
@@ -712,18 +656,23 @@ class AdbTests(unittest.TestCase):
                 ffx_transport=self.mock_ffx,
                 run_isolated_server=False,
             )
+            self.addCleanup(obj.close)
             mock_log_warning.assert_not_called()
             self.assertEqual(obj._adb_binary, "/usr/bin/adb")
             self.assertEqual(obj._serial_number, _SERIAL_NUMBER)
             mock_which.assert_called_once_with("adb")
             mock_cache_pid.assert_called_once_with(obj)
 
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
     @mock.patch("shutil.which", return_value=None, autospec=True)
     @mock.patch.object(
         resources, "as_file", side_effect=FileNotFoundError, autospec=True
     )
     def test_init_binary_not_found(
-        self, mock_as_file: mock.Mock, mock_which: mock.Mock
+        self,
+        mock_as_file: mock.Mock,
+        mock_which: mock.Mock,
+        mock_verify_supported: mock.Mock,
     ) -> None:
         """Test init raises InitializationError when adb binary is not found anywhere."""
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -738,18 +687,16 @@ class AdbTests(unittest.TestCase):
     @mock.patch.object(adb, "_check_adb_sysfs", return_value=False)
     def test_init_not_supported(self, mock_check: mock.Mock) -> None:
         """Test init raises NotSupportedError when ADB is not supported."""
-        self._verify_supported_patcher.stop()
-        try:
-            with self.assertRaises(errors.NotSupportedError):
-                adb.Adb(
-                    device_name=_DEVICE_NAME,
-                    serial_number=_SERIAL_NUMBER,
-                    ffx_transport=self.mock_ffx,
-                    run_isolated_server=False,
-                )
-        finally:
-            self._verify_supported_patcher.start()
+        with self.assertRaises(errors.NotSupportedError):
+            adb.Adb(
+                device_name=_DEVICE_NAME,
+                serial_number=_SERIAL_NUMBER,
+                ffx_transport=self.mock_ffx,
+                run_isolated_server=False,
+            )
 
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    @mock.patch.object(adb.Adb, "check_connection", autospec=True)
     @mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True)
     @mock.patch("os.path.exists", return_value=True)
     @mock.patch.object(adb, "AdbServer")
@@ -758,6 +705,8 @@ class AdbTests(unittest.TestCase):
         mock_adb_server_cls: mock.Mock,
         mock_exists: mock.Mock,
         mock_cache_pid: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_verify_supported: mock.Mock,
     ) -> None:
         """Test init starts isolated server by default and warns when output_dir is None."""
         mock_server = mock.Mock()
@@ -786,6 +735,8 @@ class AdbTests(unittest.TestCase):
         self.assertIs(obj._adb_server, mock_server)
         obj.close()
 
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    @mock.patch.object(adb.Adb, "check_connection", autospec=True)
     @mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True)
     @mock.patch("os.path.exists", return_value=True)
     @mock.patch.object(adb, "AdbServer")
@@ -794,6 +745,8 @@ class AdbTests(unittest.TestCase):
         mock_adb_server_cls: mock.Mock,
         mock_exists: mock.Mock,
         mock_cache_pid: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_verify_supported: mock.Mock,
     ) -> None:
         """Test init forwards custom adb_trace to AdbServer."""
         mock_server = mock.Mock()
@@ -817,6 +770,8 @@ class AdbTests(unittest.TestCase):
         mock_cache_pid.assert_called_once_with(obj)
         obj.close()
 
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    @mock.patch.object(adb.Adb, "check_connection", autospec=True)
     @mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True)
     @mock.patch("os.path.exists", return_value=True)
     @mock.patch.object(adb, "AdbServer")
@@ -825,6 +780,8 @@ class AdbTests(unittest.TestCase):
         mock_adb_server_cls: mock.Mock,
         mock_exists: mock.Mock,
         mock_cache_pid: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_verify_supported: mock.Mock,
     ) -> None:
         """Test init passes specified output_dir to AdbServer without warning."""
         mock_server = mock.Mock()
@@ -853,6 +810,8 @@ class AdbTests(unittest.TestCase):
         self.assertIs(obj._adb_server, mock_server)
         obj.close()
 
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    @mock.patch.object(adb.Adb, "check_connection", autospec=True)
     @mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True)
     @mock.patch("os.path.exists", return_value=True)
     @mock.patch.object(adb, "AdbServer")
@@ -861,6 +820,8 @@ class AdbTests(unittest.TestCase):
         mock_adb_server_cls: mock.Mock,
         mock_exists: mock.Mock,
         mock_cache_pid: mock.Mock,
+        mock_check_connection: mock.Mock,
+        mock_verify_supported: mock.Mock,
     ) -> None:
         """Test init treats empty output_dir as unspecified and logs a warning."""
         mock_server = mock.Mock()
@@ -887,9 +848,12 @@ class AdbTests(unittest.TestCase):
         self.assertIsNone(obj._output_dir)
         obj.close()
 
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
     @mock.patch.object(adb, "AdbServer")
     def test_init_isolated_server_error(
-        self, mock_adb_server_cls: mock.Mock
+        self,
+        mock_adb_server_cls: mock.Mock,
+        mock_verify_supported: mock.Mock,
     ) -> None:
         """Test init raises InitializationError when isolated server fails to start."""
         mock_server = mock.Mock()
@@ -905,65 +869,63 @@ class AdbTests(unittest.TestCase):
                 ffx_transport=self.mock_ffx,
             )
 
-    def test_init_calls_check_connection(self) -> None:
+    @mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True)
+    @mock.patch.object(adb.Adb, "check_connection", autospec=True)
+    @mock.patch.object(adb.Adb, "verify_supported", autospec=True)
+    def test_init_calls_check_connection(
+        self,
+        mock_verify: mock.Mock,
+        mock_check: mock.Mock,
+        mock_cache: mock.Mock,
+    ) -> None:
         """Test init calls check_connection and _cache_adbd_pid."""
-        mock_check = mock.Mock()
-        mock_cache = mock.Mock()
-        with (
-            mock.patch.object(adb.Adb, "check_connection", mock_check),
-            mock.patch.object(adb.Adb, "_cache_adbd_pid", mock_cache),
-        ):
-            adb.Adb(
-                device_name=_DEVICE_NAME,
-                serial_number=_SERIAL_NUMBER,
-                ffx_transport=self.mock_ffx,
-                run_isolated_server=False,
-            )
-        mock_check.assert_called_once_with(
-            timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        obj = adb.Adb(
+            device_name=_DEVICE_NAME,
+            serial_number=_SERIAL_NUMBER,
+            ffx_transport=self.mock_ffx,
+            run_isolated_server=False,
         )
-        mock_cache.assert_called_once()
+        self.addCleanup(obj.close)
+        mock_verify.assert_called_once_with(obj)
+        mock_check.assert_called_once_with(
+            obj, timeout=adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS
+        )
+        mock_cache.assert_called_once_with(obj)
 
     def test_on_device_boot(self) -> None:
         """Test on_device_boot resets root state, checks connection, and caches adbd PID."""
-        self._check_connection_patcher.stop()
-        try:
-            cases: tuple[
-                tuple[str, dict[str, float | None], float | None], ...
-            ] = (
-                ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
-                ("custom", {"timeout": 15.0}, 15.0),
-                ("none", {"timeout": None}, None),
-            )
-            for case, kwargs, expected_timeout in cases:
-                with self.subTest(case=case):
-                    self.adb_obj._is_root = True
-                    self.adb_obj._rooted_by_context = True
-                    self.adb_obj._root_ref_count = 2
-                    self.adb_obj._cached_adbd_pid = "1111"
-                    with (
-                        mock.patch.object(
-                            adb.Adb, "check_connection", autospec=True
-                        ) as mock_check,
-                        mock.patch.object(
-                            adb.Adb, "_cache_adbd_pid", autospec=True
-                        ) as mock_cache,
-                    ):
-                        self.adb_obj.on_device_boot(**kwargs)
-                        mock_check.assert_called_once_with(
-                            self.adb_obj,
-                            timeout=expected_timeout,
-                        )
-                        mock_cache.assert_called_once_with(
-                            self.adb_obj,
-                            timeout=expected_timeout,
-                        )
-                    self.assertFalse(self.adb_obj._is_root)
-                    self.assertFalse(self.adb_obj._rooted_by_context)
-                    self.assertEqual(self.adb_obj._root_ref_count, 0)
-                    self.assertIsNone(self.adb_obj._cached_adbd_pid)
-        finally:
-            self._check_connection_patcher.start()
+        cases: tuple[tuple[str, dict[str, float | None], float | None], ...] = (
+            ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
+            ("custom", {"timeout": 15.0}, 15.0),
+            ("none", {"timeout": None}, None),
+        )
+        for case, kwargs, expected_timeout in cases:
+            with self.subTest(case=case):
+                self.adb_obj._is_root = True
+                self.adb_obj._rooted_by_context = True
+                self.adb_obj._root_ref_count = 2
+                self.adb_obj._cached_adbd_pid = "1111"
+                with (
+                    mock.patch.object(
+                        adb.Adb, "check_connection", autospec=True
+                    ) as mock_check,
+                    mock.patch.object(
+                        adb.Adb, "_cache_adbd_pid", autospec=True
+                    ) as mock_cache,
+                ):
+                    self.adb_obj.on_device_boot(**kwargs)
+                    mock_check.assert_called_once_with(
+                        self.adb_obj,
+                        timeout=expected_timeout,
+                    )
+                    mock_cache.assert_called_once_with(
+                        self.adb_obj,
+                        timeout=expected_timeout,
+                    )
+                self.assertFalse(self.adb_obj._is_root)
+                self.assertFalse(self.adb_obj._rooted_by_context)
+                self.assertEqual(self.adb_obj._root_ref_count, 0)
+                self.assertIsNone(self.adb_obj._cached_adbd_pid)
 
     @mock.patch.object(host_shell, "run", return_value="1234\n", autospec=True)
     def test_cache_adbd_pid_timeout_capping(
@@ -1017,47 +979,39 @@ class AdbTests(unittest.TestCase):
         mock_cache: mock.Mock,
     ) -> None:
         """Test on_device_boot fails fast on non-positive timeout without mutating cached state."""
-        self._check_connection_patcher.stop()
-        try:
-            self.adb_obj._is_root = True
-            self.adb_obj._cached_adbd_pid = "3333"
-            with self.assertRaises(adb_errors.AdbTimeoutError):
-                self.adb_obj.on_device_boot(timeout=0.0)
-            self.assertTrue(self.adb_obj._is_root)
-            self.assertEqual(self.adb_obj._cached_adbd_pid, "3333")
-            mock_connect_tcp.assert_not_called()
-            mock_run.assert_not_called()
-            mock_log_devices.assert_not_called()
-            mock_cache.assert_not_called()
-        finally:
-            self._check_connection_patcher.start()
+        self.adb_obj._is_root = True
+        self.adb_obj._cached_adbd_pid = "3333"
+        with self.assertRaises(adb_errors.AdbTimeoutError):
+            self.adb_obj.on_device_boot(timeout=0.0)
+        self.assertTrue(self.adb_obj._is_root)
+        self.assertEqual(self.adb_obj._cached_adbd_pid, "3333")
+        mock_connect_tcp.assert_not_called()
+        mock_run.assert_not_called()
+        mock_log_devices.assert_not_called()
+        mock_cache.assert_not_called()
 
     def test_on_device_boot_propagates_connection_errors(self) -> None:
         """Test on_device_boot propagates connection/auth errors and skips _cache_adbd_pid."""
-        self._check_connection_patcher.stop()
-        try:
-            for err_cls in (
-                adb_errors.AdbConnectionError,
-                adb_errors.AdbUnauthorizedError,
-            ):
-                with self.subTest(err_cls=err_cls):
-                    with (
-                        mock.patch.object(
-                            self.adb_obj,
-                            "check_connection",
-                            side_effect=err_cls("boom"),
-                            autospec=True,
-                        ) as mock_check,
-                        mock.patch.object(
-                            self.adb_obj, "_cache_adbd_pid", autospec=True
-                        ) as mock_cache,
-                    ):
-                        with self.assertRaises(err_cls):
-                            self.adb_obj.on_device_boot(timeout=5.0)
-                    mock_check.assert_called_once_with(timeout=5.0)
-                    mock_cache.assert_not_called()
-        finally:
-            self._check_connection_patcher.start()
+        for err_cls in (
+            adb_errors.AdbConnectionError,
+            adb_errors.AdbUnauthorizedError,
+        ):
+            with self.subTest(err_cls=err_cls):
+                with (
+                    mock.patch.object(
+                        self.adb_obj,
+                        "check_connection",
+                        side_effect=err_cls("boom"),
+                        autospec=True,
+                    ) as mock_check,
+                    mock.patch.object(
+                        self.adb_obj, "_cache_adbd_pid", autospec=True
+                    ) as mock_cache,
+                ):
+                    with self.assertRaises(err_cls):
+                        self.adb_obj.on_device_boot(timeout=5.0)
+                mock_check.assert_called_once_with(timeout=5.0)
+                mock_cache.assert_not_called()
 
     @mock.patch.object(adb.Adb, "_log_adb_devices", autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
@@ -1069,18 +1023,14 @@ class AdbTests(unittest.TestCase):
         mock_log_devices: mock.Mock,
     ) -> None:
         """Test check_connection fails fast on non-positive timeout without side effects."""
-        self._check_connection_patcher.stop()
-        try:
-            for serial in (_SERIAL_NUMBER, _TCP_SERIAL_NUMBER):
-                self.adb_obj._serial_number = serial
-                with self.subTest(serial=serial):
-                    with self.assertRaises(adb_errors.AdbTimeoutError):
-                        self.adb_obj.check_connection(timeout=0.0)
-                mock_connect_tcp.assert_not_called()
-                mock_run.assert_not_called()
-                mock_log_devices.assert_not_called()
-        finally:
-            self._check_connection_patcher.start()
+        for serial in (_SERIAL_NUMBER, _TCP_SERIAL_NUMBER):
+            self.adb_obj._serial_number = serial
+            with self.subTest(serial=serial):
+                with self.assertRaises(adb_errors.AdbTimeoutError):
+                    self.adb_obj.check_connection(timeout=0.0)
+            mock_connect_tcp.assert_not_called()
+            mock_run.assert_not_called()
+            mock_log_devices.assert_not_called()
 
     @mock.patch.object(adb, "time", autospec=True)
     def test_get_remaining_timeout_edge_cases(
@@ -1157,41 +1107,37 @@ class AdbTests(unittest.TestCase):
         mock_run: mock.Mock,
     ) -> None:
         """Test check_connection runs wait-for-device with default, custom, and None timeouts."""
-        self._check_connection_patcher.stop()
-        try:
-            cases: tuple[tuple[str, dict[str, Any], float | None], ...] = (
-                ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
-                ("custom", {"timeout": 10.0}, 10.0),
-                ("none", {"timeout": None}, None),
-            )
-            for case, kwargs, expected_timeout in cases:
-                with self.subTest(serial="usb", case=case):
-                    mock_run.reset_mock()
-                    self.adb_obj.check_connection(**kwargs)
-                    mock_run.assert_called_once_with(
-                        self.adb_obj,
-                        ["wait-for-device"],
-                        timeout=expected_timeout,
-                        attempts=adb._DEFAULT_RUN_ATTEMPTS,
-                        log_devices_on_failure=False,
-                    )
+        cases: tuple[tuple[str, dict[str, Any], float | None], ...] = (
+            ("default", {}, adb.DEFAULT_CHECK_CONNECTION_TIMEOUT_SECS),
+            ("custom", {"timeout": 10.0}, 10.0),
+            ("none", {"timeout": None}, None),
+        )
+        for case, kwargs, expected_timeout in cases:
+            with self.subTest(serial="usb", case=case):
+                mock_run.reset_mock()
+                self.adb_obj.check_connection(**kwargs)
+                mock_run.assert_called_once_with(
+                    self.adb_obj,
+                    ["wait-for-device"],
+                    timeout=expected_timeout,
+                    attempts=adb._DEFAULT_RUN_ATTEMPTS,
+                    log_devices_on_failure=False,
+                )
 
-            self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
-            mock_run.reset_mock()
-            with mock.patch.object(
-                self.adb_obj, "_connect_tcp", autospec=True
-            ) as mock_connect_tcp:
-                self.adb_obj.check_connection(timeout=None)
-            mock_connect_tcp.assert_called_once_with(timeout=None)
-            mock_run.assert_called_once_with(
-                self.adb_obj,
-                ["wait-for-device"],
-                timeout=None,
-                attempts=adb._DEFAULT_RUN_ATTEMPTS,
-                log_devices_on_failure=False,
-            )
-        finally:
-            self._check_connection_patcher.start()
+        self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
+        mock_run.reset_mock()
+        with mock.patch.object(
+            self.adb_obj, "_connect_tcp", autospec=True
+        ) as mock_connect_tcp:
+            self.adb_obj.check_connection(timeout=None)
+        mock_connect_tcp.assert_called_once_with(timeout=None)
+        mock_run.assert_called_once_with(
+            self.adb_obj,
+            ["wait-for-device"],
+            timeout=None,
+            attempts=adb._DEFAULT_RUN_ATTEMPTS,
+            log_devices_on_failure=False,
+        )
 
     @mock.patch.object(
         host_shell,
@@ -1211,35 +1157,30 @@ class AdbTests(unittest.TestCase):
     ) -> None:
         """Test check_connection logs adb devices -l and raises AdbConnectionError if timeout expires during connect_tcp."""
         self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
-        self._check_connection_patcher.stop()
-        try:
-            with (
-                self.assertLogs(adb._LOGGER, level="INFO") as logs,
-                self.assertRaises(adb_errors.AdbConnectionError) as context,
-            ):
-                self.adb_obj.check_connection(timeout=10.0)
-            self.assertIn("connect_tcp", str(context.exception))
-            self.assertNotIn("List of devices attached", str(context.exception))
-            self.assertTrue(
-                any(
-                    f"(serial {_TCP_SERIAL_NUMBER}) state on host: offline"
-                    in msg
-                    for msg in logs.output
-                )
+        with (
+            self.assertLogs(adb._LOGGER, level="INFO") as logs,
+            self.assertRaises(adb_errors.AdbConnectionError) as context,
+        ):
+            self.adb_obj.check_connection(timeout=10.0)
+        self.assertIn("connect_tcp", str(context.exception))
+        self.assertNotIn("List of devices attached", str(context.exception))
+        self.assertTrue(
+            any(
+                f"(serial {_TCP_SERIAL_NUMBER}) state on host: offline" in msg
+                for msg in logs.output
             )
-            self.assertIsInstance(
-                context.exception.__cause__, adb_errors.AdbTimeoutError
-            )
-            mock_run.assert_not_called()
-            mock_host_shell_run.assert_called_once_with(
-                cmd=["/custom/adb", "devices", "-l"],
-                capture_output=True,
-                capture_error_in_output=True,
-                timeout=adb._COLLECT_ADB_DEVICES_TIMEOUT_SECS,
-                env=mock.ANY,
-            )
-        finally:
-            self._check_connection_patcher.start()
+        )
+        self.assertIsInstance(
+            context.exception.__cause__, adb_errors.AdbTimeoutError
+        )
+        mock_run.assert_not_called()
+        mock_host_shell_run.assert_called_once_with(
+            cmd=["/custom/adb", "devices", "-l"],
+            capture_output=True,
+            capture_error_in_output=True,
+            timeout=adb._COLLECT_ADB_DEVICES_TIMEOUT_SECS,
+            env=mock.ANY,
+        )
 
     @mock.patch.object(
         host_shell,
@@ -1257,37 +1198,33 @@ class AdbTests(unittest.TestCase):
     ) -> None:
         """Test check_connection logs adb devices -l and re-raises the original error when _connect_tcp raises."""
         self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
-        self._check_connection_patcher.stop()
-        try:
-            for err_cls, err_msg in (
-                (adb_errors.AdbConnectionError, "tcp connect timed out"),
-                (adb_errors.AdbUnauthorizedError, "tcp unauthorized"),
-            ):
-                with self.subTest(err_cls=err_cls):
-                    mock_host_shell_run.reset_mock()
-                    cause = errors.HostCmdError("underlying connect error")
-                    connect_err = err_cls(err_msg)
-                    connect_err.__cause__ = cause
-                    mock_connect_tcp.side_effect = connect_err
-                    with (
-                        self.assertLogs(adb._LOGGER, level="INFO") as logs,
-                        self.assertRaises(err_cls) as ctx,
-                    ):
-                        self.adb_obj.check_connection(timeout=10.0)
-                    self.assertIs(ctx.exception, connect_err)
-                    self.assertEqual(str(ctx.exception), err_msg)
-                    self.assertIs(ctx.exception.__cause__, cause)
-                    self.assertTrue(
-                        any(
-                            f"(serial {_TCP_SERIAL_NUMBER}) state on host: "
-                            "not listed" in msg
-                            for msg in logs.output
-                        )
+        for err_cls, err_msg in (
+            (adb_errors.AdbConnectionError, "tcp connect timed out"),
+            (adb_errors.AdbUnauthorizedError, "tcp unauthorized"),
+        ):
+            with self.subTest(err_cls=err_cls):
+                mock_host_shell_run.reset_mock()
+                cause = errors.HostCmdError("underlying connect error")
+                connect_err = err_cls(err_msg)
+                connect_err.__cause__ = cause
+                mock_connect_tcp.side_effect = connect_err
+                with (
+                    self.assertLogs(adb._LOGGER, level="INFO") as logs,
+                    self.assertRaises(err_cls) as ctx,
+                ):
+                    self.adb_obj.check_connection(timeout=10.0)
+                self.assertIs(ctx.exception, connect_err)
+                self.assertEqual(str(ctx.exception), err_msg)
+                self.assertIs(ctx.exception.__cause__, cause)
+                self.assertTrue(
+                    any(
+                        f"(serial {_TCP_SERIAL_NUMBER}) state on host: "
+                        "not listed" in msg
+                        for msg in logs.output
                     )
-                    mock_run.assert_not_called()
-                    mock_host_shell_run.assert_called_once()
-        finally:
-            self._check_connection_patcher.start()
+                )
+                mock_run.assert_not_called()
+                mock_host_shell_run.assert_called_once()
 
     @mock.patch.object(host_shell, "run", autospec=True)
     def test_check_connection_wait_for_device_failure_collects_once(
@@ -1295,106 +1232,85 @@ class AdbTests(unittest.TestCase):
         mock_host_shell_run: mock.Mock,
     ) -> None:
         """Test check_connection logs adb devices -l once when wait-for-device fails."""
-        self._check_connection_patcher.stop()
-        try:
-            mock_server = mock.create_autospec(
-                adb_server.AdbServer, instance=True
+        mock_server = mock.create_autospec(adb_server.AdbServer, instance=True)
+        mock_server.host.return_value = "127.0.0.1"
+        mock_server.port.return_value = 5037
+        # 3 failed wait-for-device attempts (adb._DEFAULT_RUN_ATTEMPTS = 3),
+        # followed by 1 `adb devices -l` call after the final attempt.
+        mock_host_shell_run.side_effect = [
+            errors.HoneydewTimeoutError("timed out 1"),
+            errors.HoneydewTimeoutError("timed out 2"),
+            errors.HoneydewTimeoutError("timed out 3"),
+            f"List of devices attached\n{_SERIAL_NUMBER}\toffline\n",
+        ]
+        with (
+            mock.patch.object(self.adb_obj, "_adb_server", mock_server),
+            mock.patch.object(
+                self.adb_obj, "_recover_adb_server", autospec=True
+            ) as mock_recover,
+            self.assertLogs(adb._LOGGER, level="INFO") as logs,
+            self.assertRaises(adb_errors.AdbConnectionError) as context,
+        ):
+            self.adb_obj.check_connection(timeout=10.0)
+        self.assertEqual(mock_recover.call_count, 2)
+        self.assertNotIn("List of devices attached", str(context.exception))
+        self.assertIn("(adb state: offline) with err:", str(context.exception))
+        self.assertEqual(sum("ADB Triage:" in msg for msg in logs.output), 1)
+        self.assertTrue(
+            any(
+                f"(serial {_SERIAL_NUMBER}) state on host: offline" in msg
+                for msg in logs.output
             )
-            mock_server.host.return_value = "127.0.0.1"
-            mock_server.port.return_value = 5037
-            # 3 failed wait-for-device attempts (adb._DEFAULT_RUN_ATTEMPTS = 3),
-            # followed by 1 `adb devices -l` call after the final attempt.
-            mock_host_shell_run.side_effect = [
-                errors.HoneydewTimeoutError("timed out 1"),
-                errors.HoneydewTimeoutError("timed out 2"),
-                errors.HoneydewTimeoutError("timed out 3"),
-                f"List of devices attached\n{_SERIAL_NUMBER}\toffline\n",
-            ]
-            with (
-                mock.patch.object(self.adb_obj, "_adb_server", mock_server),
-                mock.patch.object(
-                    self.adb_obj, "_recover_adb_server", autospec=True
-                ) as mock_recover,
-                self.assertLogs(adb._LOGGER, level="INFO") as logs,
-                self.assertRaises(adb_errors.AdbConnectionError) as context,
-            ):
-                self.adb_obj.check_connection(timeout=10.0)
-            self.assertEqual(mock_recover.call_count, 2)
-            self.assertNotIn("List of devices attached", str(context.exception))
-            self.assertIn(
-                "(adb state: offline) with err:", str(context.exception)
-            )
-            self.assertEqual(
-                sum("ADB Triage:" in msg for msg in logs.output), 1
-            )
-            self.assertTrue(
-                any(
-                    f"(serial {_SERIAL_NUMBER}) state on host: offline" in msg
-                    for msg in logs.output
-                )
-            )
-            base_cmd = ["/custom/adb", "-H", "127.0.0.1", "-P", "5037"]
-            wait_cmd = [*base_cmd, "-s", _SERIAL_NUMBER, "wait-for-device"]
-            devices_cmd = [*base_cmd, "devices", "-l"]
-            self.assertEqual(
-                [
-                    call.kwargs["cmd"]
-                    for call in mock_host_shell_run.call_args_list
-                ],
-                [wait_cmd, wait_cmd, wait_cmd, devices_cmd],
-            )
-        finally:
-            self._check_connection_patcher.start()
+        )
+        base_cmd = ["/custom/adb", "-H", "127.0.0.1", "-P", "5037"]
+        wait_cmd = [*base_cmd, "-s", _SERIAL_NUMBER, "wait-for-device"]
+        devices_cmd = [*base_cmd, "devices", "-l"]
+        self.assertEqual(
+            [call.kwargs["cmd"] for call in mock_host_shell_run.call_args_list],
+            [wait_cmd, wait_cmd, wait_cmd, devices_cmd],
+        )
 
     @mock.patch.object(adb.Adb, "run", autospec=True)
     def test_check_connection_failure_wait_for_device(
         self, mock_run: mock.Mock
     ) -> None:
         """Test check_connection raises AdbConnectionError with the adb state when wait-for-device fails."""
-        self._check_connection_patcher.stop()
-        try:
-            for adb_state, expected_msg in (
-                (
-                    "offline",
-                    f"ADB connection check failed for {self.adb_obj._device_name} "
-                    "(adb state: offline) with err: wait-for-device failed",
-                ),
-                # No state is added if `adb devices -l` itself fails.
-                (
-                    None,
-                    f"ADB connection check failed for {self.adb_obj._device_name} "
-                    "with err: wait-for-device failed",
-                ),
-            ):
-                with self.subTest(adb_state=adb_state):
-                    mock_run.side_effect = adb_errors.AdbCommandError(
+        for adb_state, expected_msg in (
+            (
+                "offline",
+                f"ADB connection check failed for {self.adb_obj._device_name} "
+                "(adb state: offline) with err: wait-for-device failed",
+            ),
+            # No state is added if `adb devices -l` itself fails.
+            (
+                None,
+                f"ADB connection check failed for {self.adb_obj._device_name} "
+                "with err: wait-for-device failed",
+            ),
+        ):
+            with self.subTest(adb_state=adb_state):
+                mock_run.side_effect = adb_errors.AdbCommandError(
+                    "wait-for-device failed"
+                )
+                with (
+                    mock.patch.object(
+                        self.adb_obj,
+                        "_log_adb_devices",
+                        return_value=adb_state,
+                        autospec=True,
+                    ) as mock_log_adb_devices,
+                    self.assertRaises(adb_errors.AdbConnectionError) as context,
+                ):
+                    self.adb_obj.check_connection(timeout=10.0)
+                self.assertEqual(str(context.exception), expected_msg)
+                self.assertIs(context.exception.__cause__, mock_run.side_effect)
+                mock_log_adb_devices.assert_called_once_with(
+                    reason=(
+                        f"ADB connection check for "
+                        f"{self.adb_obj._device_name} failed with error: "
                         "wait-for-device failed"
                     )
-                    with (
-                        mock.patch.object(
-                            self.adb_obj,
-                            "_log_adb_devices",
-                            return_value=adb_state,
-                            autospec=True,
-                        ) as mock_log_adb_devices,
-                        self.assertRaises(
-                            adb_errors.AdbConnectionError
-                        ) as context,
-                    ):
-                        self.adb_obj.check_connection(timeout=10.0)
-                    self.assertEqual(str(context.exception), expected_msg)
-                    self.assertIs(
-                        context.exception.__cause__, mock_run.side_effect
-                    )
-                    mock_log_adb_devices.assert_called_once_with(
-                        reason=(
-                            f"ADB connection check for "
-                            f"{self.adb_obj._device_name} failed with error: "
-                            "wait-for-device failed"
-                        )
-                    )
-        finally:
-            self._check_connection_patcher.start()
+                )
 
     @mock.patch("time.time", side_effect=[100.0, 102.0], autospec=True)
     @mock.patch.object(adb.Adb, "run", autospec=True)
@@ -1407,19 +1323,15 @@ class AdbTests(unittest.TestCase):
     ) -> None:
         """Test check_connection connects over TCP before wait-for-device."""
         self.adb_obj._serial_number = _TCP_SERIAL_NUMBER
-        self._check_connection_patcher.stop()
-        try:
-            self.adb_obj.check_connection(timeout=10.0)
-            mock_connect_tcp.assert_called_once_with(self.adb_obj, timeout=10.0)
-            mock_run.assert_called_once_with(
-                self.adb_obj,
-                ["wait-for-device"],
-                timeout=8.0,
-                attempts=adb._DEFAULT_RUN_ATTEMPTS,
-                log_devices_on_failure=False,
-            )
-        finally:
-            self._check_connection_patcher.start()
+        self.adb_obj.check_connection(timeout=10.0)
+        mock_connect_tcp.assert_called_once_with(self.adb_obj, timeout=10.0)
+        mock_run.assert_called_once_with(
+            self.adb_obj,
+            ["wait-for-device"],
+            timeout=8.0,
+            attempts=adb._DEFAULT_RUN_ATTEMPTS,
+            log_devices_on_failure=False,
+        )
 
     @mock.patch.object(host_shell, "run", autospec=True)
     def test_connect_tcp_success(self, mock_host_shell_run: mock.Mock) -> None:
@@ -2073,12 +1985,8 @@ class AdbTests(unittest.TestCase):
         self, mock_run: mock.Mock
     ) -> None:
         """Test check_connection propagates non-host-command exceptions as-is."""
-        self._check_connection_patcher.stop()
-        try:
-            with self.assertRaises(signals.TestAbortAll):
-                self.adb_obj.check_connection(timeout=10.0)
-        finally:
-            self._check_connection_patcher.start()
+        with self.assertRaises(signals.TestAbortAll):
+            self.adb_obj.check_connection(timeout=10.0)
 
     @mock.patch.object(
         host_shell,
@@ -2103,21 +2011,27 @@ class AdbTests(unittest.TestCase):
         mock_server.restart.assert_not_called()
 
     @mock.patch.object(
+        adb.Adb, "_log_adb_devices", return_value=None, autospec=True
+    )
+    @mock.patch.object(
         adb.Adb,
         "run",
         side_effect=adb_errors.AdbUnauthorizedError("Device unauthorized"),
         autospec=True,
     )
     def test_check_connection_unauthorized_error(
-        self, mock_run: mock.Mock
+        self, mock_run: mock.Mock, mock_log_adb_devices: mock.Mock
     ) -> None:
         """Test check_connection propagates AdbUnauthorizedError."""
-        self._check_connection_patcher.stop()
-        try:
-            with self.assertRaises(adb_errors.AdbUnauthorizedError):
-                self.adb_obj.check_connection(timeout=10.0)
-        finally:
-            self._check_connection_patcher.start()
+        with self.assertRaises(adb_errors.AdbUnauthorizedError):
+            self.adb_obj.check_connection(timeout=10.0)
+        mock_log_adb_devices.assert_called_once_with(
+            self.adb_obj,
+            reason=(
+                f"ADB connection check for {self.adb_obj._device_name} "
+                "failed with error: Device unauthorized"
+            ),
+        )
 
     @mock.patch.object(adb.Adb, "_recover_adb_server", autospec=True)
     @mock.patch.object(
@@ -2447,22 +2361,6 @@ class AdbTests(unittest.TestCase):
                         self.adb_obj.run(["shell", "id"])
 
                 self.assertIs(context.exception.__cause__, underlying_err)
-
-    @mock.patch.object(adb.Adb, "run", autospec=True)
-    def test_check_connection_chains_underlying_error(
-        self, mock_run: mock.Mock
-    ) -> None:
-        """Test check_connection chains the underlying error as __cause__ of AdbConnectionError."""
-        underlying_err = adb_errors.AdbCommandError("wait-for-device failed")
-        mock_run.side_effect = underlying_err
-        self._check_connection_patcher.stop()
-        try:
-            with self.assertRaises(adb_errors.AdbConnectionError) as context:
-                self.adb_obj.check_connection(timeout=10.0)
-        finally:
-            self._check_connection_patcher.start()
-
-        self.assertIs(context.exception.__cause__, underlying_err)
 
     @mock.patch.object(host_shell, "run", autospec=True)
     def test_run_concurrent_calls_return_own_output(
@@ -4112,7 +4010,11 @@ class AdbTests(unittest.TestCase):
         self, mock_host_run: mock.Mock
     ) -> None:
         """Test Adb(..., attempts=1) defaults commands to 1 attempt without retries."""
-        with mock.patch.object(adb.Adb, "_cache_adbd_pid"):
+        with (
+            mock.patch.object(adb.Adb, "verify_supported", autospec=True),
+            mock.patch.object(adb.Adb, "check_connection", autospec=True),
+            mock.patch.object(adb.Adb, "_cache_adbd_pid", autospec=True),
+        ):
             obj = adb.Adb(
                 device_name=_DEVICE_NAME,
                 serial_number=_SERIAL_NUMBER,
