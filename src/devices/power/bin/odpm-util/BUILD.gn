@@ -2,13 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/assembly/bootfs_files_for_assembly.gni")
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
 
-# Kept in GN because :bin transitively depends on rustc_dylib
-# //src/storage/lib/vfs/rust:vfs via //src/lib/fuchsia-component
-# (https://fxbug.dev/583936559).
+# Kept in GN so export_fuchsia_package_to_bazel preserves third-party Rust crate
+# licenses via GN applicable_licenses metadata until downstream SDK board input
+# bundles migrate directly to `:package` via
+# `board_input_bundle_from_fuchsia_platform` (https://fxbug.dev/583936559).
 fuchsia_package("odpm_util") {
   package_name = "odpm_util"
   deps = [ ":bin" ]
@@ -16,10 +16,6 @@ fuchsia_package("odpm_util") {
 
 export_fuchsia_package_to_bazel("odpm_util_export") {
   package = ":odpm_util"
-}
-
-bootfs_files_for_assembly("bootfs") {
-  deps = [ ":bin" ]
 }
 
 group("tests") {
