@@ -29,7 +29,6 @@ namespace wlan::testing {
 namespace {
 
 constexpr size_t kListenInterval = 100;
-constexpr zx_handle_t kDummyMlmeChannel = 73939133;  // An arbitrary value not ZX_HANDLE_INVALID
 
 class WlanPhyDeviceTest : public FakeUcodeTest {
  public:
@@ -105,9 +104,11 @@ TEST_F(WlanPhyDeviceTest, GetSupportedMacRoles) {
 }
 
 TEST_F(WlanPhyDeviceTest, PartialCreateCleanup) {
+  zx::channel local, remote;
+  ASSERT_EQ(ZX_OK, zx::channel::create(0, &local, &remote));
   wlan_phy_impl_create_iface_req_t req = {
       .role = WLAN_MAC_ROLE_CLIENT,
-      .mlme_channel = kDummyMlmeChannel,
+      .mlme_channel = local.get(),
   };
   uint16_t iface_id;
   struct iwl_trans* iwl_trans = sim_trans_.iwl_trans();

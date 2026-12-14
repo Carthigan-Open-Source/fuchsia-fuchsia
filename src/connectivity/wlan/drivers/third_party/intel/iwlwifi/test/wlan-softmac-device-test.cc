@@ -46,7 +46,6 @@ namespace {
 constexpr size_t kListenInterval = 100;
 constexpr uint8_t kInvalidBandIdFillByte = 0xa5;
 constexpr wlan_band_t kInvalidBandId = 0xa5;
-constexpr zx_handle_t kDummyMlmeChannel = 73939133;  // An arbitrary value not ZX_HANDLE_INVALID
 constexpr size_t kDefaultBeaconPeriod = 100;
 constexpr size_t kNonDefaultBeaconPeriod = 123;
 constexpr size_t kWlanSoftmacBandCapabilityBufferSize =
@@ -67,7 +66,9 @@ class WlanSoftmacDeviceTest : public SingleApTest,
   WlanSoftmacDeviceTest() : test_arena_(nullptr) {
     mvmvif_ = reinterpret_cast<struct iwl_mvm_vif*>(calloc(1, sizeof(struct iwl_mvm_vif)));
     mvmvif_->mvm = iwl_trans_get_mvm(sim_trans_.iwl_trans());
-    mvmvif_->mlme_channel = kDummyMlmeChannel;
+    zx::channel mlme_channel;
+    EXPECT_EQ(zx::channel::create(0, &mlme_channel, &mlme_channel_peer_), ZX_OK);
+    mvmvif_->mlme_channel = mlme_channel.release();
     mvmvif_->mac_role = WLAN_MAC_ROLE_CLIENT;
     mvmvif_->bss_conf = {.beacon_int = kListenInterval};
     mvmvif_->mvm->mvmvif[0] = mvmvif_;
@@ -113,6 +114,7 @@ class WlanSoftmacDeviceTest : public SingleApTest,
 
  protected:
   struct iwl_mvm_vif* mvmvif_;
+  zx::channel mlme_channel_peer_;
   std::unique_ptr<::wlan::iwlwifi::WlanSoftmacDevice> device_;
 
   fdf::WireSyncClient<fuchsia_wlan_softmac::WlanSoftmac> client_;
@@ -325,11 +327,16 @@ TEST_F(WlanSoftmacDeviceTest, MacStart) {
 
 TEST_F(WlanSoftmacDeviceTest, MacStartOnlyOneMlmeChannelAllowed) {
   // The normal case. A channel will be transferred to MLME.
-  constexpr zx_handle_t kMlmeChannel = static_cast<zx_handle_t>(0xF001);
+  zx::channel local, remote;
+  ASSERT_EQ(zx::channel::create(0, &local, &remote), ZX_OK);
+  const zx_handle_t expected_mlme_channel = local.get();
 
   // Manually set mlme channel here, in reality, this is set when WlanPhyImplDevice::CreateIface()
   // is called.
-  mvmvif_->mlme_channel = kMlmeChannel;
+  if (mvmvif_->mlme_channel != ZX_HANDLE_INVALID) {
+    ASSERT_EQ(zx_handle_close(mvmvif_->mlme_channel), ZX_OK);
+  }
+  mvmvif_->mlme_channel = local.release();
 
   {
     // Don't need to bind the server here because we won't need to use WlanSoftmacIfc calls.
@@ -341,7 +348,7 @@ TEST_F(WlanSoftmacDeviceTest, MacStartOnlyOneMlmeChannelAllowed) {
     EXPECT_TRUE(result.ok());
     EXPECT_FALSE(result->is_error());
     // Verify the channel returned.
-    ASSERT_EQ(result->value()->sme_channel, kMlmeChannel);
+    ASSERT_EQ(result->value()->sme_channel, expected_mlme_channel);
     ASSERT_EQ(mvmvif_->mlme_channel, ZX_HANDLE_INVALID);  // Driver no longer holds the ownership.
   }
 
@@ -402,15 +409,19 @@ TEST_F(WlanSoftmacDeviceTest, SingleRxPacket) {
 TEST_F(WlanSoftmacDeviceTest, Release) {
   // Create a channel. Let this test case holds one end while driver holds the other end.
   char dummy[1];
-  zx_handle_t case_end;
-  ASSERT_EQ(zx_channel_create(0 /* option */, &case_end, &mvmvif_->mlme_channel), ZX_OK);
-  ASSERT_EQ(zx_channel_write(case_end, 0 /* option */, dummy, sizeof(dummy), nullptr, 0), ZX_OK);
+  if (mvmvif_->mlme_channel != ZX_HANDLE_INVALID) {
+    ASSERT_EQ(zx_handle_close(mvmvif_->mlme_channel), ZX_OK);
+    mvmvif_->mlme_channel = ZX_HANDLE_INVALID;
+  }
+  zx::channel case_end, driver_end;
+  ASSERT_EQ(zx::channel::create(0 /* option */, &case_end, &driver_end), ZX_OK);
+  mvmvif_->mlme_channel = driver_end.release();
+  ASSERT_EQ(case_end.write(0 /* option */, dummy, sizeof(dummy), nullptr, 0), ZX_OK);
 
   // Destroy the device and the sme channel should be closed so that we will get a peer-close error
   // while trying to write any data to it.
   device_.reset();
-  ASSERT_EQ(zx_channel_write(case_end, 0 /* option */, dummy, sizeof(dummy), nullptr, 0),
-            ZX_ERR_PEER_CLOSED);
+  ASSERT_EQ(case_end.write(0 /* option */, dummy, sizeof(dummy), nullptr, 0), ZX_ERR_PEER_CLOSED);
 }
 
 // The class for WLAN device MAC testing.
