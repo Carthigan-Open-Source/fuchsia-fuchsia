@@ -35,7 +35,10 @@ source_set("common") {
   public_deps = [
     "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/logging/cpp",
@@ -43,10 +46,13 @@ source_set("common") {
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/usb/lib/usb:cdc",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
+    "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zx",
   ]
+  deps = [ "//sdk/lib/fit" ]
 }
 
 fuchsia_cc_driver("usb-cdc-acm-driver") {
@@ -161,11 +167,16 @@ test("usb-cdc-acm-unittest-bin") {
     ":common",
     "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.serialimpl:fuchsia.hardware.serialimpl_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//src/devices/usb/lib/usb:descriptors",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
@@ -175,6 +186,13 @@ test("usb-cdc-acm-unittest-bin") {
 
 fuchsia_unittest_package("usb-cdc-acm-unittest") {
   deps = [ ":usb-cdc-acm-unittest-bin" ]
+  test_specs = {
+    log_settings = {
+      # Negative tests intentionally trigger ERROR logs (e.g. malformed FIDL
+      # completions and endpoint init rollback failures).
+      max_severity = "ERROR"
+    }
+  }
 }
 
 group("tests") {

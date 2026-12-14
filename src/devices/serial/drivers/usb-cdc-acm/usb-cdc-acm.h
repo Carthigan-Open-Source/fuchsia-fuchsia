@@ -7,19 +7,25 @@
 
 #include <fidl/fuchsia.hardware.serialimpl/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
+#include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/stdcompat/span.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include <lib/zx/result.h>
 #include <zircon/types.h>
 
-#include <memory>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <optional>
 #include <vector>
 
 #include <fbl/auto_lock.h>
-#include <usb/request-cpp.h>
-#include <usb/usb-request.h>
+#include <fbl/mutex.h>
+#include <usb-endpoint/usb-endpoint-client.h>
+#include <usb/request-fidl.h>
 #include <usb/usb.h>
 
 namespace usb_cdc_acm_serial {
@@ -50,23 +56,84 @@ class UsbCdcAcmDevice : public fdf::DriverBase2,
   void Stop(fdf::StopCompleter completer) override;
 
  private:
+  template <size_t Capacity>
+  class VmoIdSet {
+   public:
+    void insert(uint64_t id) {
+      if (contains(id) || count_ >= ids_.size()) {
+        return;
+      }
+      ids_[count_++] = id;
+    }
+
+    bool erase(uint64_t id) {
+      for (size_t i = 0; i < count_; ++i) {
+        if (ids_[i] == id) {
+          ids_[i] = ids_[--count_];
+          return true;
+        }
+      }
+      return false;
+    }
+
+    template <size_t OtherCapacity>
+    void merge(VmoIdSet<OtherCapacity>& other) {
+      for (uint64_t id : other) {
+        insert(id);
+      }
+      other.clear();
+    }
+
+    void clear() { count_ = 0; }
+    bool empty() const { return count_ == 0; }
+    size_t size() const { return count_; }
+    bool contains(uint64_t id) const {
+      for (size_t i = 0; i < count_; ++i) {
+        if (ids_[i] == id) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    const uint64_t* begin() const { return ids_.data(); }
+    const uint64_t* end() const { return ids_.data() + count_; }
+
+   private:
+    std::array<uint64_t, Capacity> ids_{};
+    size_t count_ = 0;
+  };
+
+  using InVmoIdSet = VmoIdSet<kReadRequestCount>;
+  using OutVmoIdSet = VmoIdSet<kWriteRequestCount>;
+
+  struct CompletedRead {
+    usb::FidlRequest request;
+    usb::MappedVmo mapped;
+    size_t region_offset = 0;
+    size_t transfer_size = 0;
+  };
+
   struct WriteContext {
     WriteContext(WriteCompleter::Async completer, cpp20::span<const uint8_t> data,
                  size_t pending_requests)
         : completer(std::move(completer)), data(data), pending_requests(pending_requests) {}
 
     void Complete(fdf::Arena& arena) {
-      if (cancel_all_completer) {
-        cancel_all_completer->buffer(arena).Reply();
-      }
       completer.buffer(arena).Reply(zx::make_result(status));
+      for (auto& cancel_completer : cancel_all_completers) {
+        cancel_completer.buffer(arena).Reply();
+      }
     }
 
     WriteCompleter::Async completer;
     cpp20::span<const uint8_t> data;
     size_t pending_requests;
     zx_status_t status = ZX_OK;
-    std::optional<CancelAllCompleter::Async> cancel_all_completer;
+    bool saw_io_refused = false;
+    OutVmoIdSet active_vmo_ids;
+    size_t unrecoverable_vmo_count = 0;
+    std::vector<CancelAllCompleter::Async> cancel_all_completers;
   };
 
   // fdf::WireServer<fuchsia_hardware_serialimpl::Device> implementations.
@@ -83,61 +150,81 @@ class UsbCdcAcmDevice : public fdf::DriverBase2,
       fidl::UnknownMethodMetadata<fuchsia_hardware_serialimpl::Device> metadata,
       fidl::UnknownMethodCompleter::Sync& completer) override;
 
-  void ReadComplete(usb_request_t* request);
-  void WriteComplete(usb_request_t* request);
-  static size_t CopyFromRequest(usb::Request<>& request, size_t request_offset,
-                                cpp20::span<uint8_t> buffer);
-  // Writes as much data as possible with a single USB request, and returns a subspan pointing to
-  // the remaining data that did not fit into the request.
-  cpp20::span<const uint8_t> QueueWriteRequest(cpp20::span<const uint8_t> data, usb::Request<> req);
+  void ReadComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+  void WriteComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
+  void OnEndpointUnbind(const char* name, fidl::UnbindInfo info);
+
+  static size_t CopyFromCompletedRead(const CompletedRead& entry, size_t request_offset,
+                                      cpp20::span<uint8_t> buffer);
+  static zx::result<> PrepareInRequest(usb::FidlRequest& request, usb::MappedVmo mapped);
+  zx::result<> PrepareInRequest(usb::FidlRequest& request,
+                                usb::EndpointClient<UsbCdcAcmDevice>& ep);
+  static zx::result<cpp20::span<const uint8_t>> PrepareOutRequest(usb::FidlRequest& request,
+                                                                  usb::MappedVmo mapped,
+                                                                  cpp20::span<const uint8_t> data);
+  zx::result<cpp20::span<const uint8_t>> PrepareOutRequest(usb::FidlRequest& request,
+                                                           cpp20::span<const uint8_t> data);
+  [[nodiscard]] static zx_status_t CancelEndpoint(usb::EndpointClient<UsbCdcAcmDevice>& ep,
+                                                  const char* name, bool expected_teardown);
+
+  struct DrainedBulkInState {
+    std::deque<CompletedRead> buffered_reads;
+    std::vector<usb::FidlRequest> stalled_reads;
+  };
+  DrainedBulkInState DrainBulkInStateLocked() __TA_REQUIRES(lock_);
+  void ReturnBulkInState(DrainedBulkInState drained);
+  static void ShutdownEndpoint(usb::EndpointClient<UsbCdcAcmDevice>& ep, const char* name);
+  void FinishWriteContextLocked(std::optional<WriteContext>& out_completed,
+                                bool wait_for_stale_drain) __TA_REQUIRES(lock_);
+  bool FinishStaleOutDrainIfCompleteLocked() __TA_REQUIRES(lock_);
+
+  zx::result<> ClearEndpointHalt(uint8_t ep_addr);
   zx_status_t ConfigureDevice(uint32_t baud_rate, uint32_t flags);
-  void CancelAll(std::optional<CancelAllCompleter::Async> completer = std::nullopt);
 
   fbl::Mutex lock_;
 
-  // USB connection, endpoints address, request size, and current configuration.
+  // USB connection (kept for EP0 control transfers and descriptor enumeration), endpoint
+  // addresses, and current configuration.
   ddk::UsbProtocolClient usb_client_ = {};
   uint8_t bulk_in_addr_ = 0;
   uint8_t bulk_out_addr_ = 0;
-  size_t parent_req_size_ = 0;
   uint32_t baud_rate_ = 0;
   uint32_t config_flags_ = 0;
   uint16_t comm_intf_num_ = 0;
 
-  // Queues of free USB write requests and completed reads not yet read by the upper layer.
-  usb::RequestQueue<> free_write_queue_ __TA_GUARDED(lock_);
-  usb::RequestQueue<> completed_reads_queue_ __TA_GUARDED(lock_);
+  bool stopping_ __TA_GUARDED(lock_) = false;
+  bool endpoints_unbound_ __TA_GUARDED(lock_) = false;
+  bool bulk_in_stall_pending_ __TA_GUARDED(lock_) = false;
+  bool bulk_in_stall_cancel_sent_ __TA_GUARDED(lock_) = false;
+  size_t in_flight_reads_ __TA_GUARDED(lock_) = 0;
+  InVmoIdSet active_in_vmo_ids_ __TA_GUARDED(lock_);
+  size_t pending_cancel_rearms_ __TA_GUARDED(lock_) = 0;
+  std::vector<usb::FidlRequest> stalled_in_requests_ __TA_GUARDED(lock_);
 
-  // Current offset into the first completed read request.
-  size_t read_offset_ = 0;
+  // Completed reads not yet read by the upper layer and offset into the front entry.
+  std::deque<CompletedRead> completed_reads_queue_ __TA_GUARDED(lock_);
+  size_t read_offset_ __TA_GUARDED(lock_) = 0;
 
-  // SerialImpl port info and callback.
+  // SerialImpl port info and pending operations.
   fuchsia_hardware_serial::wire::SerialPortInfo serial_port_info_ __TA_GUARDED(lock_);
-
-  // USB callback functions.
-  usb_request_complete_callback_t read_request_complete_ = {
-      .callback =
-          [](void* ctx, usb_request_t* request) {
-            reinterpret_cast<UsbCdcAcmDevice*>(ctx)->ReadComplete(request);
-          },
-      .ctx = this,
-  };
-  usb_request_complete_callback_t write_request_complete_ = {
-      .callback =
-          [](void* ctx, usb_request_t* request) {
-            reinterpret_cast<UsbCdcAcmDevice*>(ctx)->WriteComplete(request);
-          },
-      .ctx = this,
-  };
-
   std::optional<ReadCompleter::Async> read_completer_ __TA_GUARDED(lock_);
 
   std::vector<uint8_t> write_buffer_ __TA_GUARDED(lock_);
   std::optional<WriteContext> write_context_ __TA_GUARDED(lock_);
+  OutVmoIdSet stale_out_vmo_ids_ __TA_GUARDED(lock_);
+  size_t stale_unrecoverable_out_vmo_count_ __TA_GUARDED(lock_) = 0;
+  bool pending_bulk_out_halt_clear_ __TA_GUARDED(lock_) = false;
+  bool stale_out_drain_pending_ __TA_GUARDED(lock_) = false;
 
   fdf::ServerBindingGroup<fuchsia_hardware_serialimpl::Device> bindings_;
-
   fidl::ClientEnd<fuchsia_driver_framework::NodeController> controller_;
+
+  // Declared last so endpoint clients stop callbacks and unmap VMOs before driver state is
+  // destroyed.
+  usb::EndpointClient<UsbCdcAcmDevice> bulk_in_ep_{usb::EndpointType::BULK, this,
+                                                   std::mem_fn(&UsbCdcAcmDevice::ReadComplete)};
+  usb::EndpointClient<UsbCdcAcmDevice> bulk_out_ep_{usb::EndpointType::BULK, this,
+                                                    std::mem_fn(&UsbCdcAcmDevice::WriteComplete)};
 };
 
 }  // namespace usb_cdc_acm_serial

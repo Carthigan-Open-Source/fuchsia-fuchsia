@@ -21,6 +21,9 @@
     capabilities: [
         { service: "fuchsia.hardware.serialimpl.Service" },
     ],
+    use: [
+        { service: "fuchsia.hardware.usb.UsbService" },
+    ],
     expose: [
         {
             service: "fuchsia.hardware.serialimpl.Service",
