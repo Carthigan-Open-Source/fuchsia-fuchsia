@@ -23,6 +23,10 @@ _BOOTFS_TESTS = [
     "//src/zircon/tests/vdso:vdso-base-bootfs-test",
     "//src/zircon/tests/vdso:vdso-bootfs-test",
     "//src/zircon/tests/vdso:vdso-variant-bootfs-test",
+    "//zircon/system/ulib/test-utils/test:test-utils-bootfs-test",
+    "//zircon/system/ulib/trace-reader/test:trace-reader-test-bootfs-test",
+    "//zircon/system/ulib/zx/test:zx-bootfs-test",
+    "//zircon/system/ulib/zxtest/test:zxtest-bootfs-test",
 ]
 
 _X64_BOOTFS_TESTS = [
