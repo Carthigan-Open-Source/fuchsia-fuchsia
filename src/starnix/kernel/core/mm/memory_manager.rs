@@ -161,7 +161,8 @@ bitflags! {
       const DONT_EXPAND       = 1 << 8;
       const LAZY_PRIVATE_FILE = 1 << 9;
       const DONTDUMP          = 1 << 10;
-      const POPULATE          = 1 << 11;
+      const NO_MAY_READ       = 1 << 11;
+      const POPULATE          = 1 << 12;
     }
 }
 
@@ -1134,6 +1135,13 @@ impl MemoryManagerState {
         if !mapped_addr.is_aligned(*PAGE_SIZE) || memory_offset % *PAGE_SIZE != 0 {
             return error!(EINVAL);
         }
+        if flags.contains(MappingFlags::READ)
+            && (flags.contains(MappingFlags::NO_MAY_READ)
+                || (!matches!(name, MappingName::Vvar)
+                    && !memory.get_rights().contains(zx::Rights::READ)))
+        {
+            return error!(EPERM);
+        }
         if flags.contains(MappingFlags::WRITE)
             && !flags.contains(MappingFlags::LAZY_PRIVATE_FILE)
             && !memory.get_rights().contains(zx::Rights::WRITE)
@@ -1191,6 +1199,9 @@ impl MemoryManagerState {
 
         let flags = MappingFlags::from_access_flags_and_options(prot_flags, options);
         let selected_addr = self.select_address(addr, length, flags)?;
+        if flags.contains(MappingFlags::READ) && flags.contains(MappingFlags::NO_MAY_READ) {
+            return error!(EPERM);
+        }
         let mapped_addr = selected_addr.addr();
         let backing_memory_offset = selected_addr.addr().ptr();
 
@@ -2338,8 +2349,15 @@ impl MemoryManagerState {
             let intersection = range.intersect(&prot_range);
             let prot_flags = effective_prot_flags(mapping, prot_flags, personality, probes);
 
-            // Mappings that can't be writable (e.g. shared mappings of read-only files) or
-            // executable (e.g. of files on a `noexec` mount) can't be granted those permissions.
+            // Mappings that can't be readable (e.g. ashmem with `PROT_READ` cleared from its
+            // protection mask), writable (e.g. shared mappings of read-only files), or executable
+            // (e.g. of files on a `noexec` mount) can't be granted those permissions.
+            if prot_flags.contains(ProtectionFlags::READ)
+                && !mapping.can_read()
+                && !mapping.may_read()
+            {
+                return error!(EACCES);
+            }
             if prot_flags.contains(ProtectionFlags::WRITE)
                 && !mapping.can_write()
                 && !mapping.may_write()
@@ -12364,6 +12382,7 @@ mod tests {
             MappingName::Vvar,
             MappingMode::Lazy,
         );
+        assert!(vvar_clock_mapping.may_read());
         assert!(!vvar_clock_mapping.may_write());
         assert!(!vvar_clock_mapping.may_exec());
         let mut vvar_sink = DynamicFileBuf::default();
@@ -12412,6 +12431,216 @@ mod tests {
                 ),
                 error!(EPERM),
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_map_memory_no_may_read_rejects_read_and_mprotect_read() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let memory = Arc::new(MemoryObject::from(zx::Vmo::create(page_size as u64).unwrap()));
+            let no_read_memory =
+                Arc::new(memory.duplicate_handle(memory.get_rights() - zx::Rights::READ).unwrap());
+
+            // Mapping `PROT_READ` with `NO_MAY_READ` or a handle lacking `Rights::READ` fails,
+            // including private and shared anonymous mappings.
+            assert_eq!(
+                mm.map_memory(
+                    DesiredAddress::Any,
+                    memory.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+            assert_eq!(
+                mm.map_memory(
+                    DesiredAddress::Any,
+                    no_read_memory.clone(),
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::NO_MAY_READ,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+            assert_eq!(
+                mm.map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+                    MappingName::None,
+                ),
+                error!(EPERM),
+            );
+
+            // Private anonymous `PROT_WRITE` with `NO_MAY_READ` succeeds while disallowing
+            // `mprotect(PROT_READ)`.
+            let anon_addr = mm
+                .map_anonymous(
+                    DesiredAddress::Any,
+                    page_size,
+                    ProtectionFlags::WRITE,
+                    MappingOptions::NO_MAY_READ,
+                    MappingName::None,
+                )
+                .unwrap();
+            assert!(!mm.state.read().mappings.get(anon_addr).unwrap().1.may_read());
+            assert_eq!(
+                mm.protect(&current_task, anon_addr, page_size, ProtectionFlags::READ),
+                error!(EACCES),
+            );
+
+            // Mapping a handle lacking `Rights::READ` as `PROT_NONE` clears `may_read()` and
+            // rejects `mprotect(PROT_READ)` with `EACCES`.
+            let no_read_addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    no_read_memory,
+                    0,
+                    page_size,
+                    ProtectionFlags::empty(),
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .unwrap();
+            assert!(!mm.state.read().mappings.get(no_read_addr).unwrap().1.may_read());
+            assert_eq!(
+                mm.protect(&current_task, no_read_addr, page_size, ProtectionFlags::READ),
+                error!(EACCES),
+            );
+
+            // Mapping `PROT_WRITE` with `NO_MAY_READ` succeeds while disallowing `mprotect(READ)`.
+            let addr = mm
+                .map_memory(
+                    DesiredAddress::Any,
+                    memory,
+                    0,
+                    page_size,
+                    ProtectionFlags::WRITE,
+                    MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+                    MappingName::Ashmem("write_only".into()),
+                )
+                .unwrap();
+            assert!(!mm.state.read().mappings.get(addr).unwrap().1.may_read());
+            assert_eq!(
+                mm.protect(&current_task, addr, page_size, ProtectionFlags::READ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                mm.protect(
+                    &current_task,
+                    addr,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES),
+            );
+            mm.protect(&current_task, addr, page_size, ProtectionFlags::empty()).unwrap();
+            assert_eq!(
+                mm.protect(&current_task, addr, page_size, ProtectionFlags::READ),
+                error!(EACCES)
+            );
+            mm.protect(&current_task, addr, page_size, ProtectionFlags::WRITE).unwrap();
+
+            // TODO(https://fxbug.dev/418975186): Re-enable execute-only `PROT_EXEC` testing once
+            // Zircon either supports execute-only mappings on `riscv64` or stops reporting
+            // `ZX_VM_FEATURE_CAN_MAP_XOM`.
+            #[cfg(not(target_arch = "riscv64"))]
+            let exec_addr = {
+                let exec_memory = Arc::new(MemoryObject::from(
+                    zx::Vmo::create(page_size as u64)
+                        .unwrap()
+                        .replace_as_executable(&VMEX_RESOURCE)
+                        .unwrap(),
+                ));
+                // Mapping `PROT_EXEC` with `NO_MAY_READ` succeeds while disallowing
+                // `mprotect(READ)`.
+                let exec_addr = mm
+                    .map_memory(
+                        DesiredAddress::Any,
+                        exec_memory,
+                        0,
+                        page_size,
+                        ProtectionFlags::EXEC,
+                        MappingOptions::SHARED | MappingOptions::NO_MAY_READ,
+                        MappingName::Ashmem("exec_only".into()),
+                    )
+                    .unwrap();
+                {
+                    let state = mm.state.read();
+                    let mapping = state.mappings.get(exec_addr).unwrap().1;
+                    assert!(!mapping.may_read());
+                    assert!(mapping.may_exec());
+                }
+                assert_eq!(
+                    mm.protect(&current_task, exec_addr, page_size, ProtectionFlags::READ),
+                    error!(EACCES),
+                );
+                assert_eq!(
+                    mm.protect(
+                        &current_task,
+                        exec_addr,
+                        page_size,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    ),
+                    error!(EACCES),
+                );
+                mm.protect(&current_task, exec_addr, page_size, ProtectionFlags::empty()).unwrap();
+                mm.protect(&current_task, exec_addr, page_size, ProtectionFlags::EXEC).unwrap();
+                exec_addr
+            };
+
+            // Fork (`snapshot_of`) preserves `!may_read()` and `mprotect(PROT_READ)` rejection
+            // across private anonymous, shared `NO_MAY_READ`, and no-read-handle mappings.
+            let child = current_task.clone_task_for_test(0, None);
+            let child_mm = child.mm().unwrap();
+            let targets = [
+                ("private_anon", anon_addr),
+                ("no_read_handle", no_read_addr),
+                ("shared_write", addr),
+                #[cfg(not(target_arch = "riscv64"))]
+                ("shared_exec", exec_addr),
+            ];
+            for (label, target) in targets {
+                assert!(
+                    !child_mm.state.read().mappings.get(target).unwrap().1.may_read(),
+                    "{label}: expected child may_read to be false"
+                );
+                assert_eq!(
+                    child_mm.protect(&child, target, page_size, ProtectionFlags::READ),
+                    error!(EACCES),
+                    "{label}: expected child mprotect(PROT_READ) to fail with EACCES"
+                );
+            }
+
+            // With `READ_IMPLIES_EXEC`, `mprotect(PROT_READ)` still returns `EACCES` even when
+            // `effective_prot_flags()` implies `PROT_EXEC`.
+            current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+            for (label, target) in targets {
+                assert_eq!(
+                    mm.protect(&current_task, target, page_size, ProtectionFlags::READ),
+                    error!(EACCES),
+                    "{label}: expected READ_IMPLIES_EXEC mprotect(PROT_READ) to fail with EACCES"
+                );
+            }
         })
         .await;
     }
