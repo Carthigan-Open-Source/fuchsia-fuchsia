@@ -1,0 +1,97 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest", "fx_test_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The bare binary only runs inside its custom-manifest
+# component; the test runs through the :input_tests fx_test.
+rustc_test(
+    name = "input_integration_test",
+    srcs = [
+        "src/common.rs",
+        "src/input_tests.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/input_tests.rs",
+    edition = "2024",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-component-test",
+        "//src/settings/service/integration_tests/utils",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin",
+    testonly = True,
+    binary = ":input_integration_test",
+    binary_name = "input_integration_test",
+)
+
+fx_component_manifest(
+    name = "input_integration_test_manifest",
+    testonly = True,
+    component_name = "input_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/input_integration_test.cml",
+)
+
+fx_test_component(
+    name = "input_integration_test_component",
+    compiled_manifest = ":input_integration_test_manifest",
+    deps = [":bin"],
+)
+
+resource(
+    name = "tests_config",
+    srcs = [
+        "testdata/input_device_config.json",
+        "testdata/interface_configuration.json",
+    ],
+    outputs = ["input_integration_test_pkg/{{source_file_part}}"],
+)
+
+fx_package(
+    name = "input_integration_test_pkg",
+    package_name = "input_integration_test",
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/settings/service:setui_service_with_camera",
+    ],
+    resources = [
+        ":tests_config",
+        "//src/lib/icu:icudtl",
+    ],
+    subpackages = ["//src/sys/stash:pkg"],
+    test_components = [":input_integration_test_component"],
+)
+
+fx_test(
+    name = "input_tests",
+    package = ":input_integration_test_pkg",
+)
