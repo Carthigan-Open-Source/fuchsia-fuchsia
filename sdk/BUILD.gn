@@ -333,6 +333,10 @@ bazel_test_suite("bazel_tests") {
     # this suite.
     "//sdk/ctf/tests/pkg/fidl/cpp/...",
 
+    # Exported by :bazel_bootfs_tests instead, only in builds that install
+    # it in BootFS.
+    "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
+
     # Run by its own suite through //src/media:tests, which minimal.x64
     # builds don't include.
     "//sdk/lib/media/audio/cpp/...",
@@ -340,10 +344,6 @@ bazel_test_suite("bazel_tests") {
     # Needs builders that resolve fdio-spawn-tests by its absolute URL. Only
     # the CTF builders do, and they run the GN copy.
     "//sdk/ctf/tests/pkg/fdio:fdio-spawn-tests-package_test",
-
-    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
-    # not core/minimal images.
-    "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
   ]
 }
 
@@ -1120,4 +1120,13 @@ copy("idk_build_tools") {
 # Controls the maximum number of simultaneous subbuilds.
 pool("subbuild_pool") {
   depth = sdk_max_simultaneous_sub_builds
+}
+
+# Exports the migrated Bazel `fx_bootfs_test()`s to `tests.json`, only in
+# builds whose product includes the bringup BootFS test files package, which is
+# where the tests are installed (see //src/bringup/tests/BUILD.bazel).
+# `:bazel_tests` excludes them for that reason.
+bazel_test_suite("bazel_bootfs_tests") {
+  visibility += [ "//src/bringup/tests:*" ]
+  tests = [ "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test" ]
 }

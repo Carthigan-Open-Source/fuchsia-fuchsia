@@ -9,6 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 # The `fx_bootfs_test()` targets migrated from GN's `:bootfs-tests` group.
 # TODO(https://fxbug.dev/590684026): Migrate the remaining `bootfs_test()`s.
 _BOOTFS_TESTS = [
+    "//sdk/lib/zircon-assert/test:zircon-assert-bootfs-test",
     "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
     "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
     "//src/devices/board/lib/smbios:smbios-bootfs-test",

@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/testing/bootfs_test.gni")
 import("//build/testing/host_test.gni")
 
 group("test") {
@@ -24,13 +23,6 @@ if (is_host) {
     target = get_label_info(":zircon-assert-unittests", "label_with_toolchain")
     deps = [ ":zircon-assert-unittests" ]
   }
-}
-
-# Kept in GN for //src/bringup/tests:bootfs-tests (fx_bootfs_test is
-# noGNEquivalent in bazel2gn).
-bootfs_test("zircon-assert-bootfs-test") {
-  name = "zircon-assert-unittests"
-  deps = [ ":zircon-assert-unittests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -68,25 +60,6 @@ cc_test_executable("zircon-assert-unittests") {
   deps += [ "//src/sys/test_runners/gtest:death_test" ]
   testonly = true
   emit_tool_path = false
-  metadata = {
-    distribution_entries = [
-      {
-        source =
-            rebase_path("$root_out_dir/zircon-assert-unittests", root_build_dir)
-        destination = "test/zircon-assert-unittests"
-        label =
-            get_label_info(":zircon-assert-unittests", "label_with_toolchain")
-      },
-    ]
-    test_component_manifest_program = [
-      {
-        program = {
-          binary = "test/zircon-assert-unittests"
-        }
-      },
-    ]
-    test_component_manifest_program_barrier = []
-  }
 }
 
 fuchsia_unittest_package("zircon-assert-tests") {
