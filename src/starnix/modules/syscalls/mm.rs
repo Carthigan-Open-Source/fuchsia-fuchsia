@@ -6,8 +6,8 @@ use fuchsia_runtime::UtcTimeline;
 use linux_uapi::MLOCK_ONFAULT;
 use starnix_core::mm::syscalls::do_mmap;
 use starnix_core::mm::{
-    BarrierType, FutexKey, IOVecPtr, MembarrierType, MemoryAccessorExt, MremapFlags, MsyncFlags,
-    PrivateFutexKey, ProtectionFlags, SharedFutexKey, notify_debugger_of_module_list,
+    BarrierType, FutexKey, IOVecPtr, MembarrierType, MemoryAccessorExt, MlockallFlags, MremapFlags,
+    MsyncFlags, PrivateFutexKey, ProtectionFlags, SharedFutexKey, notify_debugger_of_module_list,
     system_barrier,
 };
 use starnix_core::syscalls::time::TimeSpecPtr;
@@ -602,14 +602,22 @@ pub fn sys_munlock(
     current_task.mm()?.munlock(current_task, addr, length)
 }
 
-pub fn sys_mlockall(_current_task: &CurrentTask, _flags: u64) -> Result<(), Errno> {
-    track_stub!(TODO("https://fxbug.dev/297292097"), "mlockall()");
-    error!(ENOSYS)
+pub fn sys_mlockall(current_task: &CurrentTask, flags: u32) -> Result<(), Errno> {
+    let flags = MlockallFlags::from_bits(flags).ok_or_else(|| errno!(EINVAL))?;
+    // MCL_ONFAULT only modifies MCL_CURRENT and MCL_FUTURE.
+    if !flags.intersects(MlockallFlags::CURRENT | MlockallFlags::FUTURE) {
+        return error!(EINVAL);
+    }
+    if flags.contains(MlockallFlags::FUTURE) {
+        track_stub!(TODO("https://fxbug.dev/297292097"), "mlockall(MCL_FUTURE)");
+        return error!(EINVAL);
+    }
+    current_task.mm()?.mlockall(current_task, flags)
 }
 
-pub fn sys_munlockall(_current_task: &CurrentTask, _flags: u64) -> Result<(), Errno> {
-    track_stub!(TODO("https://fxbug.dev/297292097"), "munlockall()");
-    error!(ENOSYS)
+pub fn sys_munlockall(current_task: &CurrentTask) -> Result<(), Errno> {
+    current_task.mm()?.munlockall();
+    Ok(())
 }
 
 pub fn sys_mincore(
