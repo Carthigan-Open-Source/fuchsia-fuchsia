@@ -286,7 +286,7 @@ def _now_micros() -> int:
 
 
 def _is_mocked(fuchsia_dir: pathlib.Path) -> bool:
-    return (
+    return (fuchsia_dir / ".fx" / "metrics.mock").is_file() or (
         fuchsia_dir
         / "tools"
         / "devshell"

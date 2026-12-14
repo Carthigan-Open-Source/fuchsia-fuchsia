@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from collections.abc import Mapping
@@ -2708,6 +2709,371 @@ class MetricsTest(unittest.TestCase):
             (unconf_xdg / "Fuchsia/metrics/uuid").exists()
             or unconf_log.exists()
         )
+
+    def test_python_metrics_mock_sentinel(self) -> None:
+        log_path = self.root_dir / "mock_sentinel.log"
+        self._write_fx_metrics_cfg(
+            'METRICS_ENABLED=1\nMETRICS_UUID="u-mock"\n'
+            f"_METRICS_DEBUG_LOG_FILE={log_path}\n"
+        )
+        internal_env = test_utils.isolated_python_env(
+            _base_env(
+                self.home_dir,
+                hostname="dev.c.googlers.com",
+                xdg_data_home=self.xdg_dir,
+            )
+            | {
+                "_METRICS_DEBUG": "1",
+                "_METRICS_DEBUG_LOG_FILE": str(log_path),
+            }
+        )
+        py_mock_sentinel = self.fuchsia_dir / ".fx" / "metrics.mock"
+        py_mock_sentinel.parent.mkdir(parents=True, exist_ok=True)
+        py_mock_sentinel.write_text("", encoding="utf-8")
+        try:
+            self.assertTrue(metrics._is_mocked(self.fuchsia_dir))
+            err_buf = io.StringIO()
+            cfg, ok = metrics.read_and_validate(
+                self.fuchsia_dir,
+                hide_init_warning=False,
+                stderr=err_buf,
+                env=internal_env,
+            )
+            self.assertTrue(ok)
+            self.assertTrue(cfg.is_mocked)
+            self.assertFalse(cfg.should_report)
+            self.assertEqual(err_buf.getvalue(), "")
+
+            init_cfg = metrics.init_command_metrics(
+                self.fuchsia_dir,
+                "build",
+                (),
+                stderr=err_buf,
+                env=internal_env,
+            )
+            self.assertTrue(init_cfg.is_mocked)
+            self.assertFalse(init_cfg.should_report)
+
+            with mock.patch.dict(os.environ, internal_env, clear=True):
+                self.assertEqual(
+                    metrics.main(
+                        (
+                            "should-track-test",
+                            "--fuchsia-dir",
+                            str(self.fuchsia_dir),
+                        )
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    metrics.main(
+                        (
+                            "track-custom-event",
+                            "--fuchsia-dir",
+                            str(self.fuchsia_dir),
+                            "--subcommand",
+                            "test",
+                            "--action",
+                            "act",
+                            "lbl",
+                        )
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    metrics.main(
+                        (
+                            "track-test-event",
+                            "--fuchsia-dir",
+                            str(self.fuchsia_dir),
+                            "--start-time-micros",
+                            "1000",
+                            "--end-time-micros",
+                            "2000",
+                            "--exit-status",
+                            "0",
+                            "--was-aborted",
+                            "0",
+                            "--stats-json",
+                            "{}",
+                        )
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    metrics.main(
+                        (
+                            "send-new-user",
+                            "--fuchsia-dir",
+                            str(self.fuchsia_dir),
+                        )
+                    ),
+                    0,
+                )
+            self.assertFalse(log_path.exists())
+        finally:
+            py_mock_sentinel.unlink()
+
+    def test_cli_track_test_custom_and_build_no_pycache(self) -> None:
+        log_path = self.root_dir / "cli_events.log"
+        pycache_dir = self.root_dir / "cli_pycache"
+        build_dir = self.fuchsia_dir / "out" / "default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        (build_dir / "args.json").write_text(
+            json.dumps(
+                {
+                    "build_info_product": "core",
+                    "build_info_board": "x64",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._write_fx_metrics_cfg(
+            'METRICS_ENABLED=1\nMETRICS_UUID="cli-uuid"\n'
+            f"_METRICS_DEBUG_LOG_FILE={log_path}\n"
+        )
+        internal_env = test_utils.isolated_python_env(
+            _base_env(
+                self.home_dir,
+                hostname="dev.c.googlers.com",
+                xdg_data_home=self.xdg_dir,
+            )
+            | {
+                "_METRICS_DEBUG": "1",
+                "_METRICS_DEBUG_LOG_FILE": str(log_path),
+                "PYTHONPYCACHEPREFIX": str(pycache_dir),
+            }
+        )
+        counter_script = (
+            self.fuchsia_dir
+            / "tools"
+            / "devshell"
+            / "contrib"
+            / "lib"
+            / "count-ninja-actions.py"
+        )
+        counter_script.parent.mkdir(parents=True, exist_ok=True)
+        counter_script.write_text(
+            "import os, sys\n"
+            "assert sys.flags.dont_write_bytecode == 1\n"
+            "assert sys.flags.no_site == 1\n"
+            'assert os.environ.get("PYTHONDONTWRITEBYTECODE") == "1"\n'
+            'print("7")\n',
+            encoding="utf-8",
+        )
+
+        with mock.patch.dict(os.environ, internal_env, clear=True):
+            # 1. track-test-event extracts sel, strips it from stats_json1, and chunks >500 chars.
+            chunk1 = "A" * 500
+            chunk2 = "B" * 200
+            self.assertEqual(
+                metrics.main(
+                    (
+                        "track-test-event",
+                        "--fuchsia-dir",
+                        str(self.fuchsia_dir),
+                        "--start-time-micros",
+                        "1000000",
+                        "--end-time-micros",
+                        "2000000",
+                        "--exit-status",
+                        "130",
+                        "--was-aborted",
+                        "1",
+                        "--stats-json",
+                        '{"t":1000000,"a":1,"sel":"--package foo"}',
+                        "--build-dir",
+                        str(build_dir),
+                    )
+                ),
+                0,
+            )
+            self.assertEqual(
+                metrics.main(
+                    (
+                        "track-test-event",
+                        "--fuchsia-dir",
+                        str(self.fuchsia_dir),
+                        "--start-time-micros",
+                        "1000000",
+                        "--end-time-micros",
+                        "2000000",
+                        "--exit-status",
+                        "0",
+                        "--was-aborted",
+                        "0",
+                        "--stats-json",
+                        chunk1 + chunk2,
+                        "--build-dir",
+                        str(build_dir),
+                    )
+                ),
+                0,
+            )
+
+            # 2. track-custom-event accepts allowlisted subcommands and rejects disallowed ones.
+            self.assertEqual(
+                metrics.main(
+                    (
+                        "track-custom-event",
+                        "--fuchsia-dir",
+                        str(self.fuchsia_dir),
+                        "--subcommand",
+                        "worktree",
+                        "--action",
+                        "daily_snapshot",
+                        '{"at":1.0}',
+                    )
+                ),
+                0,
+            )
+            self.assertEqual(
+                metrics.main(
+                    (
+                        "track-custom-event",
+                        "--fuchsia-dir",
+                        str(self.fuchsia_dir),
+                        "--subcommand",
+                        "disallowed",
+                        "--action",
+                        "act",
+                    )
+                ),
+                1,
+            )
+
+            # 3. track-build-event invokes count-ninja-actions.py with -B -S and no pycache.
+            self.assertEqual(
+                metrics.main(
+                    (
+                        "track-build-event",
+                        "--fuchsia-dir",
+                        str(self.fuchsia_dir),
+                        "--start-time-micros",
+                        "1000000",
+                        "--end-time-micros",
+                        "2000000",
+                        "--exit-status",
+                        "0",
+                        "--ninja-switches",
+                        "",
+                        "--fuchsia-targets",
+                        "",
+                        "--build-dir",
+                        str(build_dir),
+                        "--is-no-op",
+                        "0",
+                        "--is-clean-build",
+                        "false",
+                        "--quiet",
+                        "false",
+                    )
+                ),
+                0,
+            )
+
+        self.assertFalse(pycache_dir.exists())
+        log_text = log_path.read_text(encoding="utf-8")
+        self.assertIn('"name":"test"', log_text)
+        self.assertIn('"product":"core"', log_text)
+        self.assertIn('"board":"x64"', log_text)
+        self.assertIn('"exit_status":"130"', log_text)
+        self.assertIn('"was_aborted":"1"', log_text)
+        self.assertIn('"test_selection":"--package foo"', log_text)
+        self.assertIn('"stats_json1":"{\\"t\\":1000000,\\"a\\":1}"', log_text)
+        self.assertIn(f'"stats_json1":"{chunk1}"', log_text)
+        self.assertIn(f'"stats_json2":"{chunk2}"', log_text)
+        self.assertIn('"name":"custom"', log_text)
+        self.assertIn('"subcommand":"worktree"', log_text)
+        self.assertIn('"label":"{\\"at\\":1.0}"', log_text)
+        self.assertIn('"name":"build"', log_text)
+        self.assertIn('"target_count":7', log_text)
+
+    def test_detached_finish_metrics_does_not_hold_pipe_open(self) -> None:
+        log_path = self.root_dir / "detached_pipe.log"
+        release_file = self.root_dir / "ffx_release"
+        outcome_file = self.root_dir / "ffx_outcome"
+        self._write_fx_metrics_cfg(
+            'METRICS_ENABLED=1\nMETRICS_UUID="pipe-uuid"\n'
+            f"_METRICS_DEBUG_LOG_FILE={log_path}\n"
+        )
+        build_dir = self.fuchsia_dir / "out" / "default"
+        ffx_bin = build_dir / "host-tools" / "ffx"
+        ffx_bin.parent.mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+        ffx_bin.write_text(
+            "#!/bin/bash\n"
+            'outcome="timed out"\n'
+            "for _ in {1..200}; do\n"
+            f'  if [[ -f "{release_file}" ]]; then\n'
+            '    outcome="released"\n'
+            "    break\n"
+            "  fi\n"
+            "  sleep 0.05\n"
+            "done\n"
+            f'printf "%s\\n" "$outcome" > "{outcome_file}"\n'
+            'echo "[::1]:8022"\n',
+            encoding="utf-8",
+        )
+        ffx_bin.chmod(0o755)
+
+        child_env = test_utils.fx_cli_subprocess_env(
+            {
+                "_METRICS_DEBUG": "1",
+                "_METRICS_DEBUG_LOG_FILE": str(log_path),
+                "FUCHSIA_METRICS_CALL_STACK": "fx",
+            },
+            base_env=_base_env(
+                self.home_dir,
+                hostname="ext.example.com",
+                xdg_data_home=self.xdg_dir,
+            ),
+        )
+
+        # Spawn a child that calls spawn_command_finish_metrics and immediately exits.
+        # Because the detached worker closes inherited stdout/stderr pipes, communicate()
+        # must return well before release_file exists.
+        child_code = (
+            "import io, pathlib, sys, metrics; "
+            "fdir = pathlib.Path(sys.argv[1]); "
+            'cfg = metrics.init_command_metrics(fdir, "build", (), stderr=io.StringIO()); '
+            'metrics.spawn_command_finish_metrics(fdir, "build", (), 1000000, 1050000, 3, cfg); '
+            'print("parent-done")'
+        )
+        try:
+            completed = subprocess.run(
+                (sys.executable, "-B", "-c", child_code, str(self.fuchsia_dir)),
+                env=child_env,
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+            self.assertEqual(completed.stdout.strip(), "parent-done")
+        finally:
+            release_file.write_text("go\n", encoding="utf-8")
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if (
+                log_path.is_file()
+                and '"name":"finish"' in log_path.read_text(encoding="utf-8")
+                and outcome_file.is_file()
+            ):
+                break
+            time.sleep(0.05)
+
+        self.assertTrue(outcome_file.is_file(), "mock ffx did not complete")
+        self.assertEqual(
+            outcome_file.read_text(encoding="utf-8").strip(), "released"
+        )
+        log_text = log_path.read_text(encoding="utf-8")
+        self.assertIn('"name":"finish"', log_text)
+        self.assertIn('"is_remote":"1"', log_text)
+        self.assertIn('"exit_status":"3"', log_text)
 
 
 if __name__ == "__main__":

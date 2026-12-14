@@ -6,7 +6,25 @@
 ### Test expected behavior of 'fx use'
 
 BT_FILE_DEPS=(
+    "build/profile/procfs.py"
+    "build/scripts/lock_utils.py"
     "scripts/fx"
+    "tools/devshell/fx_cli/__init__.py"
+    "tools/devshell/fx_cli/builder.py"
+    "tools/devshell/fx_cli/fx_builtins/__init__.py"
+    "tools/devshell/fx_cli/fx_builtins/common.py"
+    "tools/devshell/fx_cli/fx_builtins/help.py"
+    "tools/devshell/fx_cli/fx_builtins/host_tool.py"
+    "tools/devshell/fx_cli/fx_builtins/metrics_cmd.py"
+    "tools/devshell/fx_cli/fx_builtins/use.py"
+    "tools/devshell/fx_cli/fx_builtins/vendor.py"
+    "tools/devshell/fx_cli/fx_builtins/workspace.py"
+    "tools/devshell/fx_cli/locator.py"
+    "tools/devshell/fx_cli/main.py"
+    "tools/devshell/fx_cli/metadata.py"
+    "tools/devshell/fx_cli/metrics.py"
+    "tools/devshell/fx_cli/registry.py"
+    "tools/devshell/fx_cli/suggestions.py"
     "tools/devshell/lib/vars.sh"
     "tools/devshell/lib/is_invoked_by_agent.sh"
     "tools/devshell/lib/agent_session_ids.txt"
@@ -28,6 +46,7 @@ BT_MKDIR_DEPS=(
 BT_SET_UP() {
     source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
     fx="$(btf::setup_fx)"
+    btf::link_host_python3 >/dev/null || return $?
     btf::make_out_dir "out/secondary"
     FUCHSIA_DIR="${BT_TEMP_DIR}"
     mkdir -p "$FUCHSIA_DIR/build"

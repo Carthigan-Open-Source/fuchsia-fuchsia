@@ -114,6 +114,7 @@ host_py_test(
         "metadata.py",
         "metrics.py",
         "registry.py",
+        "test_utils.py",
     ] + _FX_BUILTINS_SRCS,
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",

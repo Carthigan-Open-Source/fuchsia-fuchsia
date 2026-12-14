@@ -145,7 +145,12 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
     `track-custom-event`) without sourcing `lib/metrics.sh` or requiring `jq`.
 3.  User-facing management (`fx metrics status|enable|disable`) lives in
     [`fx_builtins/metrics_cmd.py`](../fx_builtins/metrics_cmd.py), calling into
-    `metrics.py` without introducing any reverse dependency.
+    `metrics.py` without introducing any reverse dependency. Hermetic tests
+    suppress telemetry via the Python-native `.fx/metrics.mock` sentinel
+    (installed by `btf::mock_metrics` in
+    [`tools/devshell/tests/lib/fuchsia-mock.sh`](../../tests/lib/fuchsia-mock.sh),
+    alongside legacy `tools/devshell/lib/metrics.sh.mock_side_effects` during
+    the `FX_PYTHON_CLI=0` soak window).
 4.  Setting `FUCHSIA_ANALYTICS_DISABLED` (to any value, including empty,
     matching Fuchsia's Rust and C++ analytics libraries) suppresses runtime
     notices, config/UUID writes, and reporting while leaving persisted config

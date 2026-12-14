@@ -47,6 +47,54 @@ btf::add_fx_metadata_deps() {
   BT_FILE_DEPS+=("${rel_fx_path}" "${rel_resolved}")
 }
 
+# Symlinks the host's python3 at the platform.sh-declared vendored python3 path
+# under ${1:-${BT_TEMP_DIR}}.
+btf::link_host_python3() {
+  local root="${1:-${BT_TEMP_DIR}}"
+  root="${root%/}"
+  local py_bin
+  py_bin="$(
+    FUCHSIA_DIR="${root}" bash -c '
+      source "${FUCHSIA_DIR}/tools/devshell/lib/platform.sh" || exit $?
+      printf "%s" "${PREBUILT_PYTHON3}"
+    '
+  )" || return $?
+  if [[ -z "${py_bin}" || "${py_bin}" != "${root}/"* ]]; then
+    echo >&2 "ERROR: vendored python3 resolved to an invalid path under ${root}: ${py_bin}"
+    return 1
+  fi
+  local host_py3
+  host_py3="$(command -v python3)" || return $?
+  mkdir -p "$(dirname "${py_bin}")" && ln -sf "${host_py3}" "${py_bin}" || return $?
+  printf '%s' "${py_bin}"
+}
+
+# Installs both the Python-native .fx/metrics.mock sentinel and the legacy
+# tools/devshell/lib/metrics.sh mock (kept for FX_PYTHON_CLI=0 soak).
+btf::mock_metrics() {
+  local root="${1:-${BT_TEMP_DIR}}"
+  mkdir -p "${root}/.fx"
+  touch "${root}/.fx/metrics.mock"
+  btf::make_mock "${root}/tools/devshell/lib/metrics.sh"
+  cat > "${root}/tools/devshell/lib/metrics.sh.mock_side_effects" <<EOF
+  function metrics-init {
+    :
+  }
+  function track-feature-status {
+    :
+  }
+  function track-command-execution {
+    :
+  }
+  function track-command-finished {
+    :
+  }
+  function track-build-event {
+    :
+  }
+EOF
+}
+
 btf::setup_fx() {
   if [[ -z "${BT_TEMP_DIR}" ]]; then
     echo "Cannot proceed, BT_TEMP_DIR is unset" 1>&2
@@ -129,26 +177,12 @@ EOF
 EOF
 
   if (( with_metrics )); then
-    BT_ASSERT_FILE_EXISTS "${_FUCHSIA_DIR}/tools/devshell/lib/metrics.sh"
+    rm -f "${_FUCHSIA_DIR}/.fx/metrics.mock"
+    if [[ ! -f "${_FUCHSIA_DIR}/tools/devshell/fx_cli/metrics.py" && ! -f "${_FUCHSIA_DIR}/tools/devshell/lib/metrics.sh" ]]; then
+      BT_ASSERT_FILE_EXISTS "${_FUCHSIA_DIR}/tools/devshell/fx_cli/metrics.py"
+    fi
   else
-    btf::make_mock "${_FUCHSIA_DIR}/tools/devshell/lib/metrics.sh"
-    cat > "${_FUCHSIA_DIR}/tools/devshell/lib/metrics.sh.mock_side_effects" <<EOF
-  function metrics-init {
-    :
-  }
-  function track-feature-status {
-    :
-  }
-  function track-command-execution {
-   :
-  }
-  function track-command-finished {
-   :
-  }
-  function track-build-event {
-   :
-  }
-EOF
+    btf::mock_metrics "${_FUCHSIA_DIR}"
   fi
   # If the host-tool command is not mocked, some code in vars.sh will
   # not work well. If a custom mock of 'fx host-tool' is needed, mock it

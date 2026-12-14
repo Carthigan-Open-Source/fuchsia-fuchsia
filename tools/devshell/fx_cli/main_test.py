@@ -130,6 +130,11 @@ class MainTest(unittest.TestCase):
 
         self._tmp = tempfile.TemporaryDirectory()
         self.fuchsia_dir = pathlib.Path(self._tmp.name)
+        os.environ.pop("ANTIGRAVITY_AGENT", None)
+        os.environ["_FX_PROC_STATUS"] = str(self.fuchsia_dir / "nonexistent")
+        os.environ["_FX_SANDBOX_MARKER"] = str(
+            self.fuchsia_dir / "nonexistent_sandbox"
+        )
         (self.fuchsia_dir / ".fx-root").write_text("", encoding="utf-8")
         reg_dir = self.fuchsia_dir / "tools" / "devshell"
         reg_dir.mkdir(parents=True, exist_ok=True)
@@ -2705,6 +2710,140 @@ class MainTest(unittest.TestCase):
             self.assertEqual(regular_env, base_env)
             self.assertEqual(_python_launcher(str(regular_py)), str(regular_py))
 
+            with mock.patch.object(
+                test_utils,
+                "isolated_python_env",
+                return_value={
+                    "PYTHONHOME": str(compact_dir),
+                    "PYTHONPATH": str(stdlib_zip),
+                },
+            ):
+                sub_env = test_utils.fx_cli_subprocess_env(
+                    {"PYTHONPATH": "/custom/extra"},
+                    base_env=base_env,
+                    module_file=fx_main.__file__,
+                )
+            pypath_parts = sub_env["PYTHONPATH"].split(os.pathsep)
+            self.assertEqual(
+                pypath_parts[0],
+                test_utils.fx_cli_import_root(fx_main.__file__),
+            )
+            self.assertIn("/custom/extra", pypath_parts)
+            self.assertIn(str(stdlib_zip), pypath_parts)
+            self.assertEqual(sub_env["PYTHONHOME"], str(compact_dir))
+            self.assertNotIn("PYTHONSAFEPATH", sub_env)
+
+    def test_fx_cli_subprocess_env_preserves_compact_stdlib_default_base(
+        self,
+    ) -> None:
+        import_root = test_utils.fx_cli_import_root(fx_main.__file__)
+        compact_dir = "/compact/prebuilt_python"
+        stdlib_zip = f"{compact_dir}/lib_python3.14.zip"
+        compact_env = {
+            "PYTHONHOME": compact_dir,
+            "PYTHONPATH": stdlib_zip,
+        }
+
+        with mock.patch.object(
+            test_utils, "isolated_python_env", return_value=compact_env
+        ):
+            # 1. base_env=None with extra_env overriding PYTHONPATH still keeps
+            #    the compact stdlib zip and PYTHONHOME.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PYTHONHOME": compact_dir,
+                    "PYTHONPATH": stdlib_zip,
+                    "PYTHONSAFEPATH": "1",
+                    "LD_LIBRARY_PATH": "/ambient/lib",
+                },
+                clear=True,
+            ):
+                sub_env = test_utils.fx_cli_subprocess_env(
+                    {"PYTHONPATH": "/custom/extra"},
+                    module_file=fx_main.__file__,
+                )
+            pypath_parts = sub_env["PYTHONPATH"].split(os.pathsep)
+            self.assertEqual(pypath_parts[0], import_root)
+            self.assertIn("/custom/extra", pypath_parts)
+            self.assertIn(stdlib_zip, pypath_parts)
+            self.assertEqual(sub_env["PYTHONHOME"], compact_dir)
+            self.assertEqual(sub_env["LD_LIBRARY_PATH"], "/ambient/lib")
+            self.assertNotIn("PYTHONSAFEPATH", sub_env)
+
+            # 2. base_env=None with remove_keys targeting PYTHONPATH,
+            #    PYTHONHOME, and LD_LIBRARY_PATH restores compact stdlib keys
+            #    while keeping LD_LIBRARY_PATH removed (fallback only applies
+            #    when base_env is provided).
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PYTHONHOME": compact_dir,
+                    "PYTHONPATH": stdlib_zip,
+                    "LD_LIBRARY_PATH": "/ambient/lib",
+                },
+                clear=True,
+            ):
+                removed_env = test_utils.fx_cli_subprocess_env(
+                    remove_keys=("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH"),
+                    module_file=fx_main.__file__,
+                )
+            removed_parts = removed_env["PYTHONPATH"].split(os.pathsep)
+            self.assertEqual(removed_parts, [import_root, stdlib_zip])
+            self.assertEqual(removed_env["PYTHONHOME"], compact_dir)
+            self.assertNotIn("LD_LIBRARY_PATH", removed_env)
+
+            # 3. base_env=None with a scrubbed os.environ (e.g., after an
+            #    in-process main.main() pops PYTHONHOME) restores both keys.
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin"}, clear=True):
+                scrubbed_env = test_utils.fx_cli_subprocess_env(
+                    module_file=fx_main.__file__,
+                )
+            self.assertEqual(
+                scrubbed_env["PYTHONPATH"].split(os.pathsep),
+                [import_root, stdlib_zip],
+            )
+            self.assertEqual(scrubbed_env["PYTHONHOME"], compact_dir)
+
+            # 4. base_env=None when os.environ already has the compact keys is
+            #    a no-op (does not duplicate the stdlib zip).
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PYTHONHOME": compact_dir,
+                    "PYTHONPATH": f"/existing{os.pathsep}{stdlib_zip}",
+                },
+                clear=True,
+            ):
+                noop_env = test_utils.fx_cli_subprocess_env(
+                    module_file=fx_main.__file__,
+                )
+            self.assertEqual(
+                noop_env["PYTHONPATH"].split(os.pathsep),
+                [import_root, "/existing", stdlib_zip],
+            )
+            self.assertEqual(noop_env["PYTHONHOME"], compact_dir)
+
+            # 5. Non-None base_env still inherits LD_LIBRARY_PATH from
+            #    os.environ.
+            with mock.patch.dict(
+                os.environ,
+                {"LD_LIBRARY_PATH": "/ambient/lib"},
+                clear=True,
+            ):
+                base_provided_env = test_utils.fx_cli_subprocess_env(
+                    base_env={},
+                    module_file=fx_main.__file__,
+                )
+            self.assertEqual(
+                base_provided_env["LD_LIBRARY_PATH"], "/ambient/lib"
+            )
+            self.assertEqual(base_provided_env["PYTHONHOME"], compact_dir)
+            self.assertEqual(
+                base_provided_env["PYTHONPATH"].split(os.pathsep),
+                [import_root, stdlib_zip],
+            )
+
     @mock.patch.object(
         fx_main.metrics,
         "spawn_command_finish_metrics",
@@ -4043,34 +4182,26 @@ class MainTest(unittest.TestCase):
         )
         fd_cmd.chmod(0o755)
 
-        main_py_path = pathlib.Path(fx_main.__file__).resolve()
+        main_py_path = pathlib.Path(fx_main.__file__).absolute()
         if main_py_path.is_file():
-            pypath_entry = str(main_py_path.parent)
             py_cmd = (
                 f'exec "{sys.executable}" -B "{main_py_path}" '
                 'fx-reentry fd-reader <(echo "proc-sub-ok") 3<<<"fd3-ok"'
             )
         else:
-            archive_path = next(p for p in main_py_path.parents if p.is_file())
-            pypath_entry = str(archive_path)
             py_cmd = (
                 f'exec "{sys.executable}" -B -c '
                 '"import sys, main; sys.exit(main.main(sys.argv[1:]))" '
                 'fx-reentry fd-reader <(echo "proc-sub-ok") 3<<<"fd3-ok"'
             )
-        existing_pypath = os.environ.get("PYTHONPATH", "")
-        new_pypath = (
-            f"{pypath_entry}:{existing_pypath}"
-            if existing_pypath
-            else pypath_entry
+        sub_env = test_utils.fx_cli_subprocess_env(
+            {
+                "FUCHSIA_DIR": str(sym_root),
+                "FX_ENTRY_CMD": "outer-cmd",
+            },
+            remove_keys=("_FX_TEST_FUCHSIA_DIR",),
+            module_file=fx_main.__file__,
         )
-        sub_env = os.environ | {
-            "FUCHSIA_DIR": str(sym_root),
-            "FX_ENTRY_CMD": "outer-cmd",
-            "PYTHONPATH": new_pypath,
-        }
-        sub_env.pop("_FX_TEST_FUCHSIA_DIR", None)
-        sub_env.pop("PYTHONSAFEPATH", None)
 
         shell_script = f'echo "SHELL_PID=$$"\n{py_cmd}\n'
         completed = subprocess.run(
@@ -4179,21 +4310,7 @@ class MainTest(unittest.TestCase):
             "#!/bin/bash\nbash -c 'yes | head -1'\n", encoding="utf-8"
         )
         legacy_fx.chmod(0o755)
-        main_py_path = pathlib.Path(fx_main.__file__).resolve()
-        pypath_entry = (
-            str(main_py_path.parent)
-            if main_py_path.is_file()
-            else str(next(p for p in main_py_path.parents if p.is_file()))
-        )
-        existing_pypath = os.environ.get("PYTHONPATH", "")
-        sub_env = os.environ | {
-            "PYTHONPATH": (
-                f"{pypath_entry}:{existing_pypath}"
-                if existing_pypath
-                else pypath_entry
-            )
-        }
-        sub_env.pop("PYTHONSAFEPATH", None)
+        sub_env = test_utils.fx_cli_subprocess_env(module_file=fx_main.__file__)
         completed = subprocess.run(
             (
                 sys.executable,
@@ -4266,6 +4383,348 @@ class MainTest(unittest.TestCase):
                 self.assertEqual(err_buf.getvalue(), "")
                 mock_spawn.assert_not_called()
                 self.assertFalse(log_path.exists())
+
+    def test_target_flag_precedence_and_device_file_isolation(self) -> None:
+        build_dir = self.fuchsia_dir / "out" / "default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+        (self.fuchsia_dir / "out" / "default.device").write_text(
+            "fx-default-target\n", encoding="utf-8"
+        )
+        cmd_script = self.fuchsia_dir / "tools" / "devshell" / "show-target"
+        cmd_script.parent.mkdir(parents=True, exist_ok=True)
+        cmd_script.write_text(
+            '#!/bin/bash\nprintf "<%s,%s>\\n" '
+            '"${FUCHSIA_NODENAME:-}" "${FUCHSIA_DEVICE_ADDR:-}"\n',
+            encoding="utf-8",
+        )
+        cmd_script.chmod(0o755)
+        mock_marker = self.fuchsia_dir / ".fx" / "metrics.mock"
+        mock_marker.parent.mkdir(parents=True, exist_ok=True)
+        mock_marker.write_text("", encoding="utf-8")
+
+        cases: tuple[tuple[list[str], dict[str, str], str], ...] = (
+            (["show-target"], {}, "<,>"),
+            (["-t", "foo", "show-target"], {}, "<foo,>"),
+            (
+                ["-t", "serial:EM-C0B2F2D96", "show-target"],
+                {},
+                "<serial:EM-C0B2F2D96,>",
+            ),
+            (
+                ["-t", "id:EM-C0B2F2D96", "show-target"],
+                {},
+                "<id:EM-C0B2F2D96,>",
+            ),
+            (
+                ["--target=foo", "show-target"],
+                {"FUCHSIA_NODENAME": "bar", "FUCHSIA_DEVICE_ADDR": "baz"},
+                "<foo,>",
+            ),
+        )
+        for argv, extra_env, expected in cases:
+            out = io.StringIO()
+            err = io.StringIO()
+            case_env = {
+                "_FX_PROC_STATUS": str(self.fuchsia_dir / "nonexistent"),
+                "_FX_SANDBOX_MARKER": str(
+                    self.fuchsia_dir / "nonexistent_sandbox"
+                ),
+            } | extra_env
+            with mock.patch.dict(os.environ, case_env, clear=False):
+                os.environ.pop("ANTIGRAVITY_AGENT", None)
+                if not extra_env:
+                    os.environ.pop("FUCHSIA_NODENAME", None)
+                    os.environ.pop("FUCHSIA_DEVICE_ADDR", None)
+                rc = fx_main.main(
+                    argv,
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=out,
+                    stderr=err,
+                )
+            self.assertEqual(rc, 0, msg=f"argv={argv} stderr={err.getvalue()}")
+            self.assertEqual(
+                out.getvalue().strip(), expected, msg=f"argv={argv}"
+            )
+
+    def test_antigravity_quiet_build_and_verbosity_overrides(self) -> None:
+        cmd_script = self.fuchsia_dir / "tools" / "devshell" / "show-quiet"
+        cmd_script.parent.mkdir(parents=True, exist_ok=True)
+        cmd_script.write_text(
+            '#!/bin/bash\nprintf "FX_BUILD_QUIET=%s\\n" "${FX_BUILD_QUIET:-}"\n',
+            encoding="utf-8",
+        )
+        cmd_script.chmod(0o755)
+        mock_marker = self.fuchsia_dir / ".fx" / "metrics.mock"
+        mock_marker.parent.mkdir(parents=True, exist_ok=True)
+        mock_marker.write_text("", encoding="utf-8")
+
+        base_env = {
+            "ANTIGRAVITY_AGENT": "1",
+            "_FX_PROC_STATUS": str(self.fuchsia_dir / "nonexistent"),
+            "_FX_SANDBOX_MARKER": str(self.fuchsia_dir / "nonexistent_sandbox"),
+        }
+        cases: tuple[tuple[list[str], dict[str, str], str], ...] = (
+            (["show-quiet"], {}, "FX_BUILD_QUIET=1"),
+            (
+                ["show-quiet"],
+                {"FUCHSIA_DEVSHELL_VERBOSITY": "1"},
+                "FX_BUILD_QUIET=",
+            ),
+            (["-x", "show-quiet"], {}, "FX_BUILD_QUIET="),
+        )
+        for argv, extra_env, expected in cases:
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, base_env | extra_env, clear=False):
+                os.environ.pop("FX_BUILD_QUIET", None)
+                if "FUCHSIA_DEVSHELL_VERBOSITY" not in extra_env:
+                    os.environ.pop("FUCHSIA_DEVSHELL_VERBOSITY", None)
+                rc = fx_main.main(
+                    argv,
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=out,
+                    stderr=err,
+                )
+            self.assertEqual(rc, 0, msg=f"argv={argv} stderr={err.getvalue()}")
+            self.assertIn(
+                expected, out.getvalue().splitlines(), msg=f"argv={argv}"
+            )
+
+    def test_agent_sandbox_seccomp_matrix(self) -> None:
+        cmd_script = self.fuchsia_dir / "tools" / "devshell" / "ping-cmd"
+        cmd_script.parent.mkdir(parents=True, exist_ok=True)
+        cmd_script.write_text("#!/bin/bash\necho success\n", encoding="utf-8")
+        cmd_script.chmod(0o755)
+        mock_marker = self.fuchsia_dir / ".fx" / "metrics.mock"
+        mock_marker.parent.mkdir(parents=True, exist_ok=True)
+        mock_marker.write_text("", encoding="utf-8")
+
+        sandbox_marker = self.fuchsia_dir / "mock_sandbox"
+        sandbox_marker.mkdir(exist_ok=True)
+        sandboxed = self.fuchsia_dir / "proc_sandboxed"
+        sandboxed.write_text(
+            "Name:\tbash\nState:\tS (sleeping)\nSeccomp:\t2\n", encoding="utf-8"
+        )
+        unsandboxed = self.fuchsia_dir / "proc_unsandboxed"
+        unsandboxed.write_text(
+            "Name:\tbash\nState:\tS (sleeping)\nSeccomp:\t0\n", encoding="utf-8"
+        )
+        no_seccomp = self.fuchsia_dir / "proc_no_seccomp"
+        no_seccomp.write_text(
+            "Name:\tbash\nState:\tS (sleeping)\n", encoding="utf-8"
+        )
+        missing = self.fuchsia_dir / "proc_nonexistent"
+
+        cases = (
+            ("1", sandboxed, 1, "BypassSandbox: true"),
+            ("1", unsandboxed, 0, "success"),
+            ("", sandboxed, 0, "success"),
+            ("1", no_seccomp, 0, "success"),
+            ("1", missing, 0, "success"),
+        )
+        for agent_val, status_path, expected_rc, expected_text in cases:
+            out = io.StringIO()
+            err = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ANTIGRAVITY_AGENT": agent_val,
+                    "_FX_PROC_STATUS": str(status_path),
+                    "_FX_SANDBOX_MARKER": str(sandbox_marker),
+                },
+                clear=False,
+            ):
+                rc = fx_main.main(
+                    ["ping-cmd"],
+                    fuchsia_dir=self.fuchsia_dir,
+                    stdout=out,
+                    stderr=err,
+                )
+            self.assertEqual(
+                rc,
+                expected_rc,
+                msg=f"agent={agent_val!r} status={status_path.name} err={err.getvalue()}",
+            )
+            combined = out.getvalue() + err.getvalue()
+            self.assertIn(expected_text, combined)
+
+    def test_scripts_fx_foreign_checkout_guard_and_path_redirect(self) -> None:
+        fx_copy = self._setup_scripts_fx_sandbox(
+            vars_sh_script="exit 0\n",
+            py3_script=f'#!/bin/bash\nexec "{_python_launcher()}" "$@"\n',
+        )
+        jiri_bin = self.fuchsia_dir / ".jiri_root" / "bin"
+        jiri_bin.mkdir(parents=True, exist_ok=True)
+        (jiri_bin / "fx").symlink_to(
+            pathlib.Path("..") / ".." / "scripts" / "fx"
+        )
+
+        with tempfile.TemporaryDirectory() as foreign_tmp:
+            foreign_root = pathlib.Path(foreign_tmp)
+            (foreign_root / ".fx-root").write_text("", encoding="utf-8")
+            foreign_sub = foreign_root / "some_dir"
+            foreign_sub.mkdir(parents=True, exist_ok=True)
+            foreign_fx = foreign_root / "scripts" / "fx"
+            foreign_fx.parent.mkdir(parents=True, exist_ok=True)
+            foreign_fx.write_text(
+                '#!/bin/bash\nprintf "FOREIGN|args=%s|cwd=%s\\n" "$*" "$(pwd)"\n',
+                encoding="utf-8",
+            )
+            foreign_fx.chmod(0o755)
+
+            run_env = os.environ.copy()
+            run_env.pop("_FX_TEST_FUCHSIA_DIR", None)
+            run_env.pop("FUCHSIA_DIR", None)
+
+            # 1. Invoking via .jiri_root/bin/fx on PATH redirects to foreign checkout.
+            path_env = run_env | {
+                "PATH": f"{jiri_bin}:{run_env.get('PATH', '/usr/bin:/bin')}"
+            }
+            res_redirect = subprocess.run(
+                ["fx", "help", "arg1", "arg2"],
+                cwd=str(foreign_sub),
+                env=path_env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(
+                res_redirect.returncode, 0, msg=res_redirect.stderr
+            )
+            self.assertEqual(
+                res_redirect.stdout.strip(),
+                f"FOREIGN|args=help arg1 arg2|cwd={foreign_sub.resolve()}",
+            )
+
+            # 2. Invoking primary scripts/fx directly from foreign checkout fails.
+            res_direct = subprocess.run(
+                [str(fx_copy), "help", "arg1", "arg2"],
+                cwd=str(foreign_sub),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(res_direct.returncode, 1)
+            self.assertIn(
+                "ERROR: You are executing fx from outside of the current source tree",
+                res_direct.stderr,
+            )
+            self.assertIn(
+                f"'fx' was executed from: {self.fuchsia_dir}",
+                res_direct.stderr,
+            )
+
+    def test_scripts_fx_supports_spaces_in_fuchsia_dir(self) -> None:
+        real_fx = _locate_scripts_fx()
+        self.assertIsNotNone(real_fx)
+        assert real_fx is not None
+        spaced_root = self.fuchsia_dir / "dir with spaces"
+        spaced_root.mkdir(parents=True, exist_ok=True)
+        (spaced_root / ".fx-root").write_text("", encoding="utf-8")
+        (spaced_root / ".jiri_root" / "bin").mkdir(parents=True, exist_ok=True)
+        (spaced_root / ".fx").mkdir(parents=True, exist_ok=True)
+        (spaced_root / ".fx" / "metrics.mock").write_text("", encoding="utf-8")
+
+        fx_script = spaced_root / "scripts" / "fx"
+        fx_script.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_fx, fx_script)
+        fx_script.chmod(0o755)
+
+        cli_src = pathlib.Path(fx_main.__file__).absolute().parent
+        cli_dst = spaced_root / "tools" / "devshell" / "fx_cli"
+        shutil.copytree(
+            cli_src,
+            cli_dst,
+            ignore=shutil.ignore_patterns("*_test.py", "__pycache__", "*.pyc"),
+        )
+        import_root = builder._find_import_root(pathlib.Path(builder.__file__))
+        self.assertIsNotNone(import_root)
+        assert import_root is not None
+        for rel_dep in (
+            pathlib.Path("build", "scripts", "lock_utils.py"),
+            pathlib.Path("build", "profile", "procfs.py"),
+        ):
+            dep_dst = spaced_root / rel_dep
+            dep_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(import_root / rel_dep, dep_dst)
+        lib_dst = spaced_root / "tools" / "devshell" / "lib"
+        lib_dst.mkdir(parents=True, exist_ok=True)
+        (lib_dst / "agents.txt").write_text("", encoding="utf-8")
+        (lib_dst / "agent_session_ids.txt").write_text("", encoding="utf-8")
+        (lib_dst / "fx-optional-features.sh").write_text("", encoding="utf-8")
+
+        host_os = "mac" if sys.platform == "darwin" else "linux"
+        machine = platform.machine()
+        host_cpu = "arm64" if machine in ("aarch64", "arm64") else "x64"
+        py3_bin = (
+            spaced_root
+            / ("pre" + "built")
+            / "third_party"
+            / "python3"
+            / f"{host_os}-{host_cpu}"
+            / "bin"
+            / "python3"
+        )
+        py3_bin.parent.mkdir(parents=True, exist_ok=True)
+        py3_bin.write_text(
+            f'#!/bin/bash\nexec "{_python_launcher()}" "$@"\n',
+            encoding="utf-8",
+        )
+        py3_bin.chmod(0o755)
+
+        tool_dir = (
+            spaced_root / "tools" / "devshell" / "host_tools" / "space_test"
+        )
+        tool_dir.mkdir(parents=True, exist_ok=True)
+        (tool_dir / "helper_mod.py").write_text(
+            'TAG = "SPACE_PY_OK"\n', encoding="utf-8"
+        )
+        (tool_dir / "space_py.py").write_text(
+            "import sys\nimport helper_mod\n"
+            'print(f"{helper_mod.TAG}|" + " ".join(sys.argv[1:]))\n',
+            encoding="utf-8",
+        )
+        (spaced_root / "tools" / "devshell" / "fx_host_tools.json").write_text(
+            json.dumps(
+                {
+                    "space-py": {
+                        "category": "Build",
+                        "summary": "spaced python script",
+                        "script": "//tools/devshell/host_tools/space_test/space_py.py",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        run_env = os.environ | {
+            "FX_PYTHON_CLI": "1",
+            "_FX_PROC_STATUS": str(spaced_root / "nonexistent"),
+            "_FX_SANDBOX_MARKER": str(spaced_root / "nonexistent_sandbox"),
+        }
+        run_env.pop("_FX_TEST_FUCHSIA_DIR", None)
+        run_env.pop("FUCHSIA_DIR", None)
+        run_env.pop("FUCHSIA_OUT_DIR", None)
+        run_env.pop("PYTHONPYCACHEPREFIX", None)
+        run_env.pop("PYTHONPATH", None)
+
+        res = subprocess.run(
+            [str(fx_script), "space-py", "hello", "world"],
+            cwd=str(spaced_root),
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(res.stdout.strip(), "SPACE_PY_OK|hello world")
 
 
 if __name__ == "__main__":

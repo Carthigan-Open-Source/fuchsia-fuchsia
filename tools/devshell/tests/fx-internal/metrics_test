@@ -3,20 +3,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-### Test expected behavior of metrics.sh shell wrappers and fx integration.
+### Test expected behavior of fx metrics integration and legacy metrics.sh parity.
 ### Exhaustive 72-state config matrix unit tests live in
 ### //tools/devshell/fx_cli/metrics_test.py.
-
-HOST_PLATFORM="$(
-  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/../../lib/platform.sh &&
-    printf '%s' "${HOST_PLATFORM}"
-)" || exit $?
 
 BT_FILE_DEPS=(
   "build/profile/procfs.py"
   "build/scripts/lock_utils.py"
-  "prebuilt/third_party/jq/${HOST_PLATFORM}/bin/jq"
-  "tools/devshell/jq.fx"
   "scripts/fx"
   "tools/devshell/fx_cli/__init__.py"
   "tools/devshell/fx_cli/builder.py"
@@ -63,13 +56,11 @@ declare fx mycurl metrics_log metrics_notice
 declare metrics_config_internal metrics_config_external metrics_config_fx
 
 BT_SET_UP() {
-  local mock_py_path="prebuilt/third_party/python3/${HOST_PLATFORM}/bin/python3"
   source "${BT_TEMP_DIR}/tools/devshell/tests/lib/fuchsia-mock.sh"
   fx="$(btf::setup_fx_with_metrics)"
   mycurl="$(btf::make_mock_binary curl)"
   btf::add_binary_to_path "${mycurl}"
-  mkdir -p "$(dirname "${BT_TEMP_DIR}/${mock_py_path}")"
-  ln -sf "$(command -v python3)" "${BT_TEMP_DIR}/${mock_py_path}"
+  btf::link_host_python3 >/dev/null || return $?
   metrics_log="${BT_TEMP_DIR}/metrics_log"
   metrics_notice="${BT_TEMP_DIR}/metrics_notice"
   metrics_config_internal="${BT_TEMP_DIR}/Fuchsia/metrics/analytics-status-internal"
@@ -444,10 +435,8 @@ EOF
 }
 
 TEST_metrics_sh_parity_guards() {
-  # 0. Legacy _metrics-service drains stdin cleanly and platform.sh resolves
-  # tool paths under BT_TEMP_DIR rather than host root.
+  # 0. Legacy _metrics-service drains stdin cleanly.
   BT_EXPECT "(_metrics-service <<< 'legacy-fifo-line')"
-  BT_EXPECT_EQ "${jq}" "${BT_TEMP_DIR}/${BT_FILE_DEPS[2]}"
 
   # 1. Non-migrated internal user exits 0 from metrics-read-config (set -e safe).
   set_up_environment "N" "N" "N" "1"
@@ -898,6 +887,34 @@ TEST_analytics_disabled_env_var() {
     [[ "${METRICS_LEVEL}" -eq 0 && "${METRICS_ENABLED}" -eq 0 && ! -s "${metrics_notice}" ]]
   ) || rc=$?
   BT_EXPECT_EQ "${rc}" "0"
+}
+
+TEST_python_metrics_mock_sentinel() {
+  # 1. Enabled internal config: should-track-test exits 0 unmocked, and fails
+  #    synchronously once .fx/metrics.mock is installed.
+  set_up_environment "N" "N" "2" "1"
+  export HOSTNAME
+  rm -f "${BT_TEMP_DIR}/.fx/metrics.mock"
+  BT_EXPECT _fx-metrics-run should-track-test --fuchsia-dir="${BT_TEMP_DIR}"
+  mkdir -p "${BT_TEMP_DIR}/.fx"
+  touch "${BT_TEMP_DIR}/.fx/metrics.mock"
+  BT_EXPECT_FAIL _fx-metrics-run should-track-test --fuchsia-dir="${BT_TEMP_DIR}"
+
+  # 2. Unconfigured internal user: notice emission is synchronous on stderr
+  #    when unmocked, and suppressed by .fx/metrics.mock.
+  set_up_environment "N" "N" "N" "1"
+  export HOSTNAME
+  rm -f "${metrics_log}" "${metrics_notice}"
+  local rc=0
+  (
+    _unset_agent_env_vars
+    unset _METRICS_DEBUG _METRICS_DEBUG_LOG_FILE _METRICS_TESTING_DEBUG_LOG_FILE
+    FX_PYTHON_CLI=1 "${fx}" get-src-dir >/dev/null 2>"${metrics_notice}"
+  ) || rc=$?
+  BT_EXPECT_EQ "${rc}" "0"
+  expect_not_show_notice
+  expect_not_send_analytics
+  rm -f "${BT_TEMP_DIR}/.fx/metrics.mock"
 }
 
 BT_RUN_TESTS "$@"
