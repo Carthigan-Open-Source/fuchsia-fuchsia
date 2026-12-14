@@ -5818,3 +5818,132 @@ async fn create_node_parent_default_acl_lookup_error_aborts_before_create() {
     })
     .await;
 }
+
+#[::fuchsia::test]
+async fn has_no_posix_acl_tracks_access_and_default_flags() {
+    spawn_kernel_and_run(async |current_task| {
+        let acl_fs = create_test_fs(&current_task, true);
+        let dir = make_node(
+            &acl_fs,
+            InMemoryNodeOps,
+            mode!(IFDIR, 0o755),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        let mount = MountInfo::detached();
+        assert!(dir.has_no_access_acl());
+        assert!(dir.has_no_default_acl());
+        assert!(dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(dir.has_no_posix_acl(PosixAclKind::Default));
+
+        let acl = sample_extended_acl();
+
+        dir.set_xattr(
+            &current_task,
+            &mount,
+            PosixAclKind::Default.xattr_name(),
+            &acl.to_xattr(),
+            XattrOp::Set,
+        )
+        .expect("set default ACL");
+        assert!(dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(!dir.has_no_posix_acl(PosixAclKind::Default));
+        assert!(!dir.has_no_default_acl());
+
+        dir.remove_xattr(&current_task, &mount, PosixAclKind::Default.xattr_name())
+            .expect("remove default ACL");
+        assert!(dir.has_no_posix_acl(PosixAclKind::Default));
+        assert!(dir.has_no_default_acl());
+
+        // Setting and removing `PosixAclKind::Access` toggles `NO_ACCESS_ACL` while leaving
+        // `NO_DEFAULT_ACL` unaffected.
+        dir.set_xattr(
+            &current_task,
+            &mount,
+            PosixAclKind::Access.xattr_name(),
+            &acl.to_xattr(),
+            XattrOp::Set,
+        )
+        .expect("set access ACL");
+        assert!(!dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(!dir.has_no_access_acl());
+        assert!(dir.has_no_posix_acl(PosixAclKind::Default));
+        assert!(dir.has_no_default_acl());
+
+        dir.remove_xattr(&current_task, &mount, PosixAclKind::Access.xattr_name())
+            .expect("remove access ACL");
+        assert!(dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(dir.has_no_access_acl());
+        assert!(dir.has_no_posix_acl(PosixAclKind::Default));
+        assert!(dir.has_no_default_acl());
+
+        // Cached directory starts uncached (false), sets `NO_DEFAULT_ACL` after a cold negative
+        // lookup without affecting `NO_ACCESS_ACL`, and clears it on `forget_cached_posix_acls()`.
+        let cached_state = MockCachedState::new();
+        let cached_dir = make_node(
+            &acl_fs,
+            MockCachedNodeOps::new(cached_state),
+            mode!(IFDIR, 0o755),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert!(!cached_dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(!cached_dir.has_no_posix_acl(PosixAclKind::Default));
+        assert_eq!(cached_dir.get_posix_acl(&current_task, PosixAclKind::Default), Ok(None));
+        assert!(!cached_dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(cached_dir.has_no_posix_acl(PosixAclKind::Default));
+        assert!(cached_dir.has_no_default_acl());
+
+        cached_dir.forget_cached_posix_acls();
+        assert!(!cached_dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(!cached_dir.has_no_posix_acl(PosixAclKind::Default));
+        assert!(!cached_dir.has_no_default_acl());
+
+        // Non-directory always reports `has_no_default_acl() == true`.
+        let cached_file = make_node(
+            &acl_fs,
+            MockCachedNodeOps::new(MockCachedState::new()),
+            mode!(IFREG, 0o644),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert!(!cached_file.has_no_posix_acl(PosixAclKind::Access));
+        assert!(cached_file.has_no_posix_acl(PosixAclKind::Default));
+        assert!(cached_file.has_no_default_acl());
+
+        // `Uncached` (`DONT_CACHE_POSIX_ACL`) directory never sets negative fast-path flags even
+        // after `get_posix_acl` returns `Ok(None)`; non-directory keeps `NO_DEFAULT_ACL == true`.
+        let uncached_dir = make_node(
+            &acl_fs,
+            UncachedNodeOps::new(UncachedState::new()),
+            mode!(IFDIR, 0o755),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert!(!uncached_dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(!uncached_dir.has_no_posix_acl(PosixAclKind::Default));
+        assert_eq!(uncached_dir.get_posix_acl(&current_task, PosixAclKind::Access), Ok(None));
+        assert_eq!(uncached_dir.get_posix_acl(&current_task, PosixAclKind::Default), Ok(None));
+        assert!(!uncached_dir.has_no_posix_acl(PosixAclKind::Access));
+        assert!(!uncached_dir.has_no_access_acl());
+        assert!(!uncached_dir.has_no_posix_acl(PosixAclKind::Default));
+        assert!(!uncached_dir.has_no_default_acl());
+
+        let uncached_file = make_node(
+            &acl_fs,
+            UncachedNodeOps::new(UncachedState::new()),
+            mode!(IFREG, 0o644),
+            FsCred::root(),
+            FsNodeFlags::empty(),
+        );
+        assert!(!uncached_file.has_no_posix_acl(PosixAclKind::Access));
+        assert!(uncached_file.has_no_posix_acl(PosixAclKind::Default));
+        assert_eq!(uncached_file.get_posix_acl(&current_task, PosixAclKind::Access), Ok(None));
+        assert_eq!(uncached_file.get_posix_acl(&current_task, PosixAclKind::Default), Ok(None));
+        assert!(!uncached_file.has_no_posix_acl(PosixAclKind::Access));
+        assert!(!uncached_file.has_no_access_acl());
+        assert!(uncached_file.has_no_posix_acl(PosixAclKind::Default));
+        assert!(uncached_file.has_no_default_acl());
+    })
+    .await;
+}

@@ -402,11 +402,32 @@ impl From<&FsNodeInfo> for AccessCheckSnapshot {
 }
 
 impl FsNode {
+    /// Returns `true` if the negative fast-path flag for `kind` is set on this node.
+    ///
+    /// For [`PosixAclKind::Access`] (where minimal ACLs are omitted), returning `true` guarantees
+    /// that no extended access ACL is present. For [`PosixAclKind::Default`] (where minimal
+    /// default ACLs are stored and clear [`FsNodeFlags::NO_DEFAULT_ACL`]), returning `true`
+    /// guarantees that no default ACL is present at all.
+    ///
+    /// Returning `false` does not guarantee that an ACL is present (for example, on cold
+    /// [`PosixAclCachePolicy::Cached`] nodes or [`PosixAclCachePolicy::Uncached`] directories).
+    #[inline]
+    pub fn has_no_posix_acl(&self, kind: PosixAclKind) -> bool {
+        self.flags.load(Ordering::Acquire).contains(kind.no_acl_flag())
+    }
+
     /// Returns `true` if [`FsNodeFlags::NO_ACCESS_ACL`] is set on this node, guaranteeing that no
     /// extended access ACL is present.
     #[inline]
     pub fn has_no_access_acl(&self) -> bool {
-        self.flags.load(Ordering::Acquire).contains(FsNodeFlags::NO_ACCESS_ACL)
+        self.has_no_posix_acl(PosixAclKind::Access)
+    }
+
+    /// Returns `true` if [`FsNodeFlags::NO_DEFAULT_ACL`] is set on this node, guaranteeing that
+    /// no default ACL is present.
+    #[inline]
+    pub fn has_no_default_acl(&self) -> bool {
+        self.has_no_posix_acl(PosixAclKind::Default)
     }
 
     /// Invalidates cached POSIX.1e ACLs on [`PosixAclCachePolicy::Cached`] nodes (analogous to
