@@ -345,6 +345,12 @@ bazel_test_suite("bazel_tests") {
     # the CTF builders do, and they run the GN copy.
     "//sdk/ctf/tests/pkg/fdio:fdio-spawn-tests-package_test",
   ]
+
+  # //third_party/Vulkan-ValidationLayers:VkLayer_khronos_validation OOMs under
+  # HWASan.
+  if (is_hwasan) {
+    exclude_tests += [ "//sdk/ctf/tests/pkg/vulkan/..." ]
+  }
 }
 
 group("tests_no_e2e") {
