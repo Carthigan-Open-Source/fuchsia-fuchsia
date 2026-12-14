@@ -28,7 +28,6 @@ fuchsia_idk_contents = {
   source_libraries = _common_source_libraries
   sysroot = _common_sysroot
 
-  dart_library = [ "//sdk:core_dart_library" ]
   packages = [ "//sdk:core_packages" ]
   vulkan_layers = [ "//src/lib/vulkan:vulkan_layers" ]
 
@@ -78,9 +77,6 @@ in_tree_idk_contents = {
   prebuilt_libraries = _common_prebuilt_libraries
   source_libraries = _common_source_libraries
   sysroot = _common_sysroot
-
-  # Not used in-tree.
-  dart_library = []
 
   # The packages are large and not used in-tree.
   packages = []

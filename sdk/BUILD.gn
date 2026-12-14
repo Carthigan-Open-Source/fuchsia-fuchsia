@@ -10,7 +10,6 @@ import("//build/bazel/bazel_test_suite.gni")
 import("//build/config/build_api_module.gni")
 import("//build/config/fuchsia/platform_version.gni")
 import("//build/config/fuchsia/target_api_level.gni")
-import("//build/dart/toolchain.gni")
 import("//build/fidl/toolchain.gni")
 import("//build/sdk/config.gni")
 import("//build/sdk/idk.gni")
@@ -651,11 +650,6 @@ sdk_molecule("core_data") {
     "//sdk/lib/vulkan",
     "//src/developer/ffx/lib/symbol-index:symbol-index-sdk",
   ]
-}
-
-sdk_molecule("core_dart_library") {
-  visibility += [ "//vendor/*" ]
-  deps = [ "//sdk/testing/sl4f/client:client_sdk($dart_toolchain)" ]
 }
 
 sdk_molecule("core_experimental_python_e2e_tests") {
