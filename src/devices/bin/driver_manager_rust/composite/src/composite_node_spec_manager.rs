@@ -7,7 +7,6 @@ use driver_manager_bind::{BindSpecResult, CompositeNodeAndDriver};
 use driver_manager_node::Node;
 use fidl_fuchsia_driver_development as fdd;
 use fidl_fuchsia_driver_framework as fdf;
-use fuchsia_async as fasync;
 use futures::channel::oneshot;
 use log::{error, info, warn};
 use std::cell::RefCell;
@@ -49,6 +48,7 @@ impl CompositeNodeSpecManager {
             return result;
         }
 
+        let parents = fidl_spec.parents2.clone().unwrap_or_default();
         let index_result = self.bridge.add_spec_to_driver_index(fidl_spec).await;
         if matches!(index_result, Ok(()) | Err(zx::Status::ALREADY_EXISTS))
             && let Some(result) = self.check_existing_spec(&spec)
@@ -61,11 +61,7 @@ impl CompositeNodeSpecManager {
         }
 
         self.specs.borrow_mut().insert(spec.name().to_string(), spec);
-        let bridge = self.bridge.box_clone();
-        fasync::Task::local(async move {
-            bridge.bind_nodes_for_composite_node_spec().await;
-        })
-        .detach();
+        self.bridge.bind_nodes_for_parent_specs(&parents).await;
         Ok(())
     }
 
@@ -265,6 +261,8 @@ mod tests {
         }
 
         async fn bind_nodes_for_composite_node_spec(&self) {}
+
+        async fn bind_nodes_for_parent_specs(&self, _parent_specs: &[fdf::ParentSpec2]) {}
 
         async fn add_spec_to_driver_index(
             &self,

@@ -8,6 +8,7 @@ use fidl_fuchsia_driver_development as fdd;
 use fidl_fuchsia_driver_framework as fdf;
 use flyweights::FlyStr;
 use futures::channel::oneshot;
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -86,6 +87,90 @@ impl std::convert::From<ParentSpec> for fdf::ParentSpec2 {
             properties: source.properties.into_iter().map(|p| p.into()).collect(),
         }
     }
+}
+
+const BIND_PROTOCOL_KEY: &str = "fuchsia.BIND_PROTOCOL";
+
+trait BindValueMatch {
+    fn matches_prop(&self, prop_val: &fdf::NodePropertyValue) -> bool;
+    fn is_bool_false(&self) -> bool;
+}
+
+impl BindValueMatch for fdf::NodePropertyValue {
+    fn matches_prop(&self, prop_val: &fdf::NodePropertyValue) -> bool {
+        match (self, prop_val) {
+            (fdf::NodePropertyValue::IntValue(a), fdf::NodePropertyValue::IntValue(b)) => a == b,
+            (fdf::NodePropertyValue::StringValue(a), fdf::NodePropertyValue::StringValue(b)) => {
+                a == b
+            }
+            (fdf::NodePropertyValue::BoolValue(a), fdf::NodePropertyValue::BoolValue(b)) => a == b,
+            (fdf::NodePropertyValue::EnumValue(a), fdf::NodePropertyValue::EnumValue(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn is_bool_false(&self) -> bool {
+        matches!(self, fdf::NodePropertyValue::BoolValue(false))
+    }
+}
+
+fn build_node_property_map(
+    properties: &[fdf::NodeProperty2],
+) -> Option<HashMap<&str, &fdf::NodePropertyValue>> {
+    let mut prop_map: HashMap<&str, &fdf::NodePropertyValue> =
+        HashMap::with_capacity(properties.len());
+    for prop in properties {
+        if prop.key == BIND_PROTOCOL_KEY {
+            prop_map.insert(prop.key.as_str(), &prop.value);
+        } else if let Some(&existing) = prop_map.get(prop.key.as_str()) {
+            if existing != &prop.value {
+                return None;
+            }
+        } else {
+            prop_map.insert(prop.key.as_str(), &prop.value);
+        }
+    }
+    Some(prop_map)
+}
+
+fn eval_bind_rule<V: BindValueMatch>(
+    key: &str,
+    condition: Condition,
+    values: &[V],
+    prop_map: &HashMap<&str, &fdf::NodePropertyValue>,
+) -> bool {
+    match (condition, prop_map.get(key).copied()) {
+        (Condition::Accept, Some(prop_val)) => values.iter().any(|v| v.matches_prop(prop_val)),
+        (Condition::Accept, None) => values.iter().any(BindValueMatch::is_bool_false),
+        (Condition::Reject, Some(prop_val)) => !values.iter().any(|v| v.matches_prop(prop_val)),
+        (Condition::Reject, None) => true,
+        (Condition::Unknown, _) => false,
+    }
+}
+
+fn parent_spec_matches_with_map(
+    parent_spec: &fdf::ParentSpec2,
+    prop_map: &HashMap<&str, &fdf::NodePropertyValue>,
+) -> bool {
+    if parent_spec.bind_rules.is_empty() {
+        return false;
+    }
+    parent_spec.bind_rules.iter().all(|rule| {
+        eval_bind_rule(rule.key.as_str(), rule.condition.into(), &rule.values, prop_map)
+    })
+}
+
+pub fn any_parent_spec_matches(
+    parent_specs: &[fdf::ParentSpec2],
+    properties: &[fdf::NodeProperty2],
+) -> bool {
+    if parent_specs.is_empty() {
+        return false;
+    }
+    let Some(prop_map) = build_node_property_map(properties) else {
+        return false;
+    };
+    parent_specs.iter().any(|spec| parent_spec_matches_with_map(spec, &prop_map))
 }
 
 #[derive(Clone)]
@@ -387,5 +472,162 @@ impl CompositeNodeSpec {
         self.driver_url.clear();
         self.composite_info = None;
         let _ = callback.send(Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bind_rule(
+        key: &str,
+        condition: fdf::Condition,
+        values: Vec<fdf::NodePropertyValue>,
+    ) -> fdf::BindRule2 {
+        fdf::BindRule2 { key: key.to_string(), condition, values }
+    }
+
+    fn accept_rule(key: &str, values: Vec<fdf::NodePropertyValue>) -> fdf::BindRule2 {
+        bind_rule(key, fdf::Condition::Accept, values)
+    }
+
+    fn reject_rule(key: &str, values: Vec<fdf::NodePropertyValue>) -> fdf::BindRule2 {
+        bind_rule(key, fdf::Condition::Reject, values)
+    }
+
+    fn parent_spec(bind_rules: Vec<fdf::BindRule2>) -> fdf::ParentSpec2 {
+        fdf::ParentSpec2 { bind_rules, properties: vec![] }
+    }
+
+    fn prop(key: &str, value: fdf::NodePropertyValue) -> fdf::NodeProperty2 {
+        fdf::NodeProperty2 { key: key.to_string(), value }
+    }
+
+    #[test]
+    fn test_any_parent_spec_matches_empty_specs_or_bind_rules_returns_false() {
+        assert!(!any_parent_spec_matches(&[], &[prop("k", fdf::NodePropertyValue::IntValue(1))]));
+        assert!(!any_parent_spec_matches(
+            &[parent_spec(vec![])],
+            &[prop("k", fdf::NodePropertyValue::IntValue(1))],
+        ));
+    }
+
+    #[test]
+    fn test_any_parent_spec_matches_accept_reject_and_unknown() {
+        let specs = [parent_spec(vec![
+            accept_rule("a", vec![fdf::NodePropertyValue::IntValue(1)]),
+            reject_rule("b", vec![fdf::NodePropertyValue::StringValue("bad".into())]),
+        ])];
+        assert!(any_parent_spec_matches(
+            &specs,
+            &[
+                prop("a", fdf::NodePropertyValue::IntValue(1)),
+                prop("b", fdf::NodePropertyValue::StringValue("good".into())),
+            ],
+        ));
+        assert!(any_parent_spec_matches(&specs, &[prop("a", fdf::NodePropertyValue::IntValue(1))]));
+        assert!(!any_parent_spec_matches(
+            &specs,
+            &[
+                prop("a", fdf::NodePropertyValue::IntValue(1)),
+                prop("b", fdf::NodePropertyValue::StringValue("bad".into())),
+            ],
+        ));
+
+        let unknown_spec = [parent_spec(vec![bind_rule(
+            "a",
+            fdf::Condition::Unknown,
+            vec![fdf::NodePropertyValue::IntValue(1)],
+        )])];
+        assert!(!any_parent_spec_matches(&unknown_spec, &[]));
+        assert!(!any_parent_spec_matches(
+            &unknown_spec,
+            &[prop("a", fdf::NodePropertyValue::IntValue(1))],
+        ));
+    }
+
+    #[test]
+    fn test_any_parent_spec_matches_multiple_specs() {
+        let specs = [
+            parent_spec(vec![accept_rule("k", vec![fdf::NodePropertyValue::IntValue(1)])]),
+            parent_spec(vec![accept_rule("k", vec![fdf::NodePropertyValue::IntValue(2)])]),
+        ];
+        assert!(any_parent_spec_matches(&specs, &[prop("k", fdf::NodePropertyValue::IntValue(2))]));
+        assert!(!any_parent_spec_matches(
+            &specs,
+            &[prop("k", fdf::NodePropertyValue::IntValue(3))],
+        ));
+    }
+
+    #[test]
+    fn test_any_parent_spec_matches_accept_and_reject_bool_false_on_absent_property() {
+        let accept_false = [parent_spec(vec![accept_rule(
+            "flag",
+            vec![fdf::NodePropertyValue::BoolValue(false)],
+        )])];
+        assert!(any_parent_spec_matches(&accept_false, &[]));
+        assert!(any_parent_spec_matches(
+            &accept_false,
+            &[prop("flag", fdf::NodePropertyValue::BoolValue(false))],
+        ));
+        assert!(!any_parent_spec_matches(
+            &accept_false,
+            &[prop("flag", fdf::NodePropertyValue::BoolValue(true))],
+        ));
+
+        let reject_false = [parent_spec(vec![reject_rule(
+            "flag",
+            vec![fdf::NodePropertyValue::BoolValue(false)],
+        )])];
+        assert!(any_parent_spec_matches(&reject_false, &[]));
+        assert!(!any_parent_spec_matches(
+            &reject_false,
+            &[prop("flag", fdf::NodePropertyValue::BoolValue(false))],
+        ));
+        assert!(any_parent_spec_matches(
+            &reject_false,
+            &[prop("flag", fdf::NodePropertyValue::BoolValue(true))],
+        ));
+    }
+
+    #[test]
+    fn test_any_parent_spec_matches_duplicate_protocol_and_non_protocol_properties() {
+        let proto_specs = [parent_spec(vec![accept_rule(
+            BIND_PROTOCOL_KEY,
+            vec![fdf::NodePropertyValue::IntValue(2)],
+        )])];
+        // Duplicate BIND_PROTOCOL uses last property value.
+        assert!(any_parent_spec_matches(
+            &proto_specs,
+            &[
+                prop(BIND_PROTOCOL_KEY, fdf::NodePropertyValue::IntValue(1)),
+                prop(BIND_PROTOCOL_KEY, fdf::NodePropertyValue::IntValue(2)),
+            ],
+        ));
+        assert!(!any_parent_spec_matches(
+            &proto_specs,
+            &[
+                prop(BIND_PROTOCOL_KEY, fdf::NodePropertyValue::IntValue(2)),
+                prop(BIND_PROTOCOL_KEY, fdf::NodePropertyValue::IntValue(1)),
+            ],
+        ));
+
+        // Identical duplicate non-protocol properties succeed; conflicting ones fail matching.
+        let dup_specs =
+            [parent_spec(vec![accept_rule("k", vec![fdf::NodePropertyValue::IntValue(1)])])];
+        assert!(any_parent_spec_matches(
+            &dup_specs,
+            &[
+                prop("k", fdf::NodePropertyValue::IntValue(1)),
+                prop("k", fdf::NodePropertyValue::IntValue(1)),
+            ],
+        ));
+        assert!(!any_parent_spec_matches(
+            &dup_specs,
+            &[
+                prop("k", fdf::NodePropertyValue::IntValue(1)),
+                prop("k", fdf::NodePropertyValue::IntValue(2)),
+            ],
+        ));
     }
 }

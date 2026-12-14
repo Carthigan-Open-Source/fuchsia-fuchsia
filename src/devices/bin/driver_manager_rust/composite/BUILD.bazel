@@ -31,7 +31,6 @@ rustc_library(
         "//sdk/rust/zx",
         "//src/devices/bin/driver_manager_rust/bind:driver_manager_bind",
         "//src/devices/bin/driver_manager_rust/node:driver_manager_node",
-        "//src/lib/fuchsia-async",
         "//third_party/rust_crates/vendor:flyweights",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",

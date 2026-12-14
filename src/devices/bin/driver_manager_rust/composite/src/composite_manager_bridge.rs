@@ -11,6 +11,8 @@ pub trait CompositeManagerBridge {
 
     async fn bind_nodes_for_composite_node_spec(&self);
 
+    async fn bind_nodes_for_parent_specs(&self, parent_specs: &[fdf::ParentSpec2]);
+
     async fn add_spec_to_driver_index(
         &self,
         spec: fdf::CompositeNodeSpec,

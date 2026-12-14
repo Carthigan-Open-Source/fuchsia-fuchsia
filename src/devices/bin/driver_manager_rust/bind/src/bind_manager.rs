@@ -41,6 +41,11 @@ pub struct BindRequest {
 pub trait BindManagerBridge {
     fn box_clone(&self) -> Box<dyn BindManagerBridge>;
     fn on_binding_state_changed(&self);
+    fn node_matches_any_parent_spec(
+        &self,
+        node: &Rc<Node>,
+        parent_specs: &[fdf::ParentSpec2],
+    ) -> bool;
     async fn request_match_from_driver_index(
         &self,
         args: fdi::MatchDriverArgs,
@@ -63,6 +68,7 @@ pub struct BindManager {
     bind_node_set: RefCell<BindNodeSet>,
     pending_bind_requests: RefCell<Vec<BindRequest>>,
     pending_orphan_rebind_completers: RefCell<Vec<NodeBindingInfoResultCompleter>>,
+    pending_spec_bind_filters: RefCell<Vec<fdf::ParentSpec2>>,
     weak_self: Weak<Self>,
     scope: fasync::Scope,
 }
@@ -93,6 +99,7 @@ impl BindManager {
                 bind_node_set: RefCell::new(bind_node_set),
                 pending_bind_requests: RefCell::new(Vec::new()),
                 pending_orphan_rebind_completers: RefCell::new(Vec::new()),
+                pending_spec_bind_filters: RefCell::new(Vec::new()),
                 weak_self: weak_self.clone(),
                 scope,
             }
@@ -153,6 +160,72 @@ impl BindManager {
         let results = rx.await.unwrap_or_default();
         self.process_pending_bind_requests();
         results
+    }
+
+    fn collect_matching_available_requests(
+        &self,
+        parent_specs: &[fdf::ParentSpec2],
+    ) -> Vec<(String, Weak<Node>, bool)> {
+        let candidates: Vec<(Weak<Node>, bool)> = {
+            let node_set = self.bind_node_set.borrow();
+            if node_set.num_of_available_nodes() == 0 {
+                return Vec::new();
+            }
+            node_set
+                .current_multibind_nodes()
+                .into_values()
+                .map(|node_weak| (node_weak, true))
+                .chain(
+                    node_set
+                        .current_orphaned_nodes()
+                        .into_values()
+                        .map(|node_weak| (node_weak, false)),
+                )
+                .collect()
+        };
+
+        candidates
+            .into_iter()
+            .filter_map(|(node_weak, composite_only)| {
+                let node = node_weak.upgrade()?;
+                self.bridge
+                    .node_matches_any_parent_spec(&node, parent_specs)
+                    .then(|| (node.make_component_moniker(), node_weak, composite_only))
+            })
+            .collect()
+    }
+
+    pub async fn try_bind_for_parent_specs(&self, parent_specs: &[fdf::ParentSpec2]) {
+        if parent_specs.is_empty() {
+            return;
+        }
+
+        if self.bind_node_set.borrow().is_bind_ongoing() {
+            self.pending_spec_bind_filters.borrow_mut().extend(parent_specs.iter().cloned());
+            return;
+        }
+
+        let matched = self.collect_matching_available_requests(parent_specs);
+        if matched.is_empty() {
+            return;
+        }
+
+        self.bind_node_set.borrow_mut().start_next_bind_process();
+
+        let (tx, rx) = oneshot::channel();
+        let tracker = Rc::new(RefCell::new(BindResultTracker::new(matched.len(), tx)));
+        for (node_moniker, node, composite_only) in matched {
+            let request = BindRequest {
+                node_moniker,
+                node,
+                driver_url_suffix: String::new(),
+                tracker: tracker.clone(),
+                composite_only,
+            };
+            self.bind_internal(request).await;
+        }
+        let _ = rx.await;
+        self.process_pending_bind_requests();
     }
 
     async fn bind_internal(&self, request: BindRequest) {
@@ -375,6 +448,7 @@ impl BindManager {
         assert!(self.bind_node_set.borrow().is_bind_ongoing());
         if self.pending_bind_requests.borrow().is_empty()
             && self.pending_orphan_rebind_completers.borrow().is_empty()
+            && self.pending_spec_bind_filters.borrow().is_empty()
         {
             self.bind_node_set.borrow_mut().end_bind_process();
             return;
@@ -388,15 +462,31 @@ impl BindManager {
             }
         }
 
+        // Commit newly orphaned/multibind nodes and pending bind removals before filtering.
         self.bind_node_set.borrow_mut().start_next_bind_process();
 
         let have_bind_all_orphans_request =
             !self.pending_orphan_rebind_completers.borrow().is_empty();
+        let filtered_spec_requests = if have_bind_all_orphans_request {
+            self.pending_spec_bind_filters.borrow_mut().clear();
+            Vec::new()
+        } else if !self.pending_spec_bind_filters.borrow().is_empty() {
+            let filters = std::mem::take(&mut *self.pending_spec_bind_filters.borrow_mut());
+            let requests = self.collect_matching_available_requests(&filters);
+            if self.pending_bind_requests.borrow().is_empty() && requests.is_empty() {
+                self.bind_node_set.borrow_mut().end_bind_process();
+                return;
+            }
+            requests
+        } else {
+            Vec::new()
+        };
+
         let bind_tracker_size = if have_bind_all_orphans_request {
             self.pending_bind_requests.borrow().len()
                 + self.bind_node_set.borrow().num_of_available_nodes()
         } else {
-            self.pending_bind_requests.borrow().len()
+            self.pending_bind_requests.borrow().len() + filtered_spec_requests.len()
         };
 
         if have_bind_all_orphans_request && bind_tracker_size == 0 {
@@ -427,6 +517,18 @@ impl BindManager {
         self.scope.spawn_local(async move {
             if let Some(this) = weak_self.upgrade() {
                 for request in pending_bind {
+                    this.bind_internal(request).await;
+                    tracker.borrow_mut().report_no_bind();
+                }
+
+                for (node_moniker, node, composite_only) in filtered_spec_requests {
+                    let request = BindRequest {
+                        node_moniker,
+                        node,
+                        driver_url_suffix: String::new(),
+                        tracker: tracker.clone(),
+                        composite_only,
+                    };
                     this.bind_internal(request).await;
                 }
 
@@ -460,7 +562,449 @@ impl BindManagerHandle {
         self.0.try_bind_all_available().await
     }
 
+    pub async fn try_bind_for_parent_specs(&self, parent_specs: &[fdf::ParentSpec2]) {
+        self.0.try_bind_for_parent_specs(parent_specs).await;
+    }
+
     pub fn record_inspect(&self, root: &fuchsia_inspect::Node) {
         self.0.record_inspect(root);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use driver_manager_driver_host::DriverHost;
+    use driver_manager_node::{MemoryAttributor, NodeManager};
+    use driver_manager_utils::DictionaryUtil;
+    use fidl::endpoints::DiscoverableProtocolMarker;
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    struct MockNodeManager;
+
+    #[async_trait(?Send)]
+    impl NodeManager for MockNodeManager {
+        fn clone_box(&self) -> Box<dyn NodeManager> {
+            Box::new(MockNodeManager)
+        }
+        fn bind(&self, _node: &Rc<Node>, _tracker: Rc<RefCell<BindResultTracker>>) {}
+        fn bind_to_url(
+            &self,
+            _node: &Rc<Node>,
+            _url: &str,
+            _tracker: Rc<RefCell<BindResultTracker>>,
+        ) {
+        }
+        async fn create_driver_host(
+            &self,
+            _use_next_vdso: bool,
+            _driver_host_name_for_colocation: String,
+        ) -> Result<Rc<dyn DriverHost>, zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+        async fn create_driver_host_dynamic_linker(
+            &self,
+            _driver_host_name_for_colocation: String,
+        ) -> Result<Rc<dyn DriverHost>, zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+        fn is_test_shutdown_delay_enabled(&self) -> bool {
+            false
+        }
+        fn get_shutdown_test_rng(&self) -> Weak<RefCell<rand::rngs::StdRng>> {
+            Weak::new()
+        }
+        async fn wait_for_bootup(&self) {}
+        fn get_dictionary_util(&self) -> Result<Rc<DictionaryUtil>, zx::Status> {
+            Err(zx::Status::NOT_SUPPORTED)
+        }
+        fn memory_attributor(&self) -> Option<Rc<dyn MemoryAttributor>> {
+            None
+        }
+    }
+
+    type MatchGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    #[derive(Default)]
+    struct TestBindState {
+        state_changed_tx: Option<mpsc::UnboundedSender<()>>,
+        matching_nodes: HashSet<String>,
+        seen_filter_lens: Vec<usize>,
+        match_calls: Vec<String>,
+        start_driver_calls: Vec<String>,
+        bind_spec_calls: Vec<(String, bool)>,
+        match_responses: HashMap<String, VecDeque<fidl::Result<fdi::MatchDriverResult>>>,
+        match_gates: HashMap<String, MatchGate>,
+    }
+
+    struct MockBindManagerBridge {
+        state: Rc<RefCell<TestBindState>>,
+    }
+
+    #[async_trait(?Send)]
+    impl BindManagerBridge for MockBindManagerBridge {
+        fn box_clone(&self) -> Box<dyn BindManagerBridge> {
+            Box::new(Self { state: self.state.clone() })
+        }
+
+        fn on_binding_state_changed(&self) {
+            if let Some(tx) = &self.state.borrow().state_changed_tx {
+                let _ = tx.unbounded_send(());
+            }
+        }
+
+        fn node_matches_any_parent_spec(
+            &self,
+            node: &Rc<Node>,
+            parent_specs: &[fdf::ParentSpec2],
+        ) -> bool {
+            let mut state = self.state.borrow_mut();
+            state.seen_filter_lens.push(parent_specs.len());
+            state.matching_nodes.contains(node.name())
+        }
+
+        async fn request_match_from_driver_index(
+            &self,
+            args: fdi::MatchDriverArgs,
+        ) -> fidl::Result<fdi::MatchDriverResult> {
+            let name = args.name.unwrap_or_default();
+            let gate = {
+                let mut state = self.state.borrow_mut();
+                state.match_calls.push(name.clone());
+                state.match_gates.remove(&name)
+            };
+            if let Some((entered_tx, proceed_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = proceed_rx.await;
+            }
+            let mut state = self.state.borrow_mut();
+            state
+                .match_responses
+                .get_mut(&name)
+                .and_then(|queue| queue.pop_front())
+                .unwrap_or_else(not_found_err)
+        }
+
+        async fn start_driver(
+            &self,
+            node: &Rc<Node>,
+            driver_info: fdf::DriverInfo,
+        ) -> Result<String, zx::Status> {
+            self.state.borrow_mut().start_driver_calls.push(node.name().to_string());
+            Ok(driver_info.url.unwrap_or_else(|| "driver://started".to_string()))
+        }
+
+        fn bind_to_parent_spec(
+            &self,
+            parents: &[fdf::CompositeParent],
+            node: Weak<Node>,
+            enable_multibind: bool,
+        ) -> Result<BindSpecResult, zx::Status> {
+            let node_name =
+                node.upgrade().map(|n| n.name().to_string()).unwrap_or_else(|| "<freed>".into());
+            self.state.borrow_mut().bind_spec_calls.push((node_name, enable_multibind));
+            Ok(BindSpecResult {
+                bound_composite_parents: parents.to_vec(),
+                completed_node_and_drivers: vec![],
+            })
+        }
+    }
+
+    fn not_found_err() -> fidl::Result<fdi::MatchDriverResult> {
+        Err(fidl::Error::ClientChannelClosed {
+            epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NOT_FOUND)),
+            protocol_name: fdi::DriverIndexMarker::PROTOCOL_NAME,
+        })
+    }
+
+    fn driver_match(url: &str) -> fidl::Result<fdi::MatchDriverResult> {
+        Ok(fdi::MatchDriverResult::Driver(fdf::DriverInfo {
+            url: Some(url.to_string()),
+            ..Default::default()
+        }))
+    }
+
+    fn composite_match(spec_name: &str) -> fidl::Result<fdi::MatchDriverResult> {
+        Ok(fdi::MatchDriverResult::CompositeParents(vec![fdf::CompositeParent {
+            composite: Some(fdf::CompositeInfo {
+                spec: Some(fdf::CompositeNodeSpec {
+                    name: Some(spec_name.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            index: Some(0),
+            ..Default::default()
+        }]))
+    }
+
+    fn sample_parent_spec(key: &str, val: u32) -> fdf::ParentSpec2 {
+        fdf::ParentSpec2 {
+            bind_rules: vec![fdf::BindRule2 {
+                key: key.to_string(),
+                condition: fdf::Condition::Accept,
+                values: vec![fdf::NodePropertyValue::IntValue(val)],
+            }],
+            properties: vec![],
+        }
+    }
+
+    fn create_test_bind_manager()
+    -> (BindManagerHandle, Rc<RefCell<TestBindState>>, mpsc::UnboundedReceiver<()>) {
+        let (state_tx, state_rx) = mpsc::unbounded();
+        let state = Rc::new(RefCell::new(TestBindState {
+            state_changed_tx: Some(state_tx),
+            ..Default::default()
+        }));
+        let bridge = Box::new(MockBindManagerBridge { state: state.clone() });
+        (BindManagerHandle::new(bridge), state, state_rx)
+    }
+
+    fn new_node(name: &str) -> Rc<Node> {
+        Node::new(name, Weak::new(), Box::new(MockNodeManager))
+    }
+
+    async fn wait_until_idle(
+        handle: &BindManagerHandle,
+        state_rx: &mut mpsc::UnboundedReceiver<()>,
+    ) {
+        while handle.has_ongoing_bind() {
+            state_rx.next().await.expect("bind state channel closed");
+        }
+    }
+
+    fn start_tracked_bind(
+        handle: &BindManagerHandle,
+        node: &Rc<Node>,
+    ) -> oneshot::Receiver<Vec<fdd::NodeBindingInfo>> {
+        let (tx, rx) = oneshot::channel();
+        let tracker = Rc::new(RefCell::new(BindResultTracker::new(1, tx)));
+        handle.bind(node, "", tracker);
+        rx
+    }
+
+    #[fuchsia::test]
+    async fn test_try_bind_for_parent_specs_filters_available_nodes() {
+        let (handle, state, mut state_rx) = create_test_bind_manager();
+
+        let orphan_match = new_node("orphan_match");
+        let orphan_no_match = new_node("orphan_no_match");
+        let orphan_freed = new_node("orphan_freed");
+        let multibind_match = new_node("multibind_match");
+        let multibind_no_match = new_node("multibind_no_match");
+
+        // Register orphans and multibind nodes.
+        assert!(start_tracked_bind(&handle, &orphan_match).await.unwrap().is_empty());
+        wait_until_idle(&handle, &mut state_rx).await;
+        assert!(start_tracked_bind(&handle, &orphan_no_match).await.unwrap().is_empty());
+        wait_until_idle(&handle, &mut state_rx).await;
+        assert!(start_tracked_bind(&handle, &orphan_freed).await.unwrap().is_empty());
+        wait_until_idle(&handle, &mut state_rx).await;
+
+        {
+            let mut s = state.borrow_mut();
+            s.match_responses
+                .entry("multibind_match".into())
+                .or_default()
+                .push_back(composite_match("spec_a"));
+            s.match_responses
+                .entry("multibind_no_match".into())
+                .or_default()
+                .push_back(composite_match("spec_b"));
+        }
+        assert_eq!(start_tracked_bind(&handle, &multibind_match).await.unwrap().len(), 1);
+        wait_until_idle(&handle, &mut state_rx).await;
+        assert_eq!(start_tracked_bind(&handle, &multibind_no_match).await.unwrap().len(), 1);
+        wait_until_idle(&handle, &mut state_rx).await;
+
+        drop(orphan_freed);
+
+        {
+            let mut s = state.borrow_mut();
+            s.match_calls.clear();
+            s.start_driver_calls.clear();
+            s.bind_spec_calls.clear();
+            s.matching_nodes.insert("orphan_match".into());
+            s.matching_nodes.insert("multibind_match".into());
+            // Orphan binds regular driver (composite_only = false); multibind binds composite spec.
+            s.match_responses
+                .entry("orphan_match".into())
+                .or_default()
+                .push_back(driver_match("driver://orphan_bound"));
+            s.match_responses
+                .entry("multibind_match".into())
+                .or_default()
+                .push_back(composite_match("spec_new"));
+        }
+
+        // Empty parent_specs is a no-op.
+        handle.try_bind_for_parent_specs(&[]).await;
+        assert!(state.borrow().match_calls.is_empty());
+
+        handle.try_bind_for_parent_specs(&[sample_parent_spec("k", 1)]).await;
+        wait_until_idle(&handle, &mut state_rx).await;
+
+        let s = state.borrow();
+        let match_set: HashSet<&str> = s.match_calls.iter().map(String::as_str).collect();
+        assert_eq!(match_set, HashSet::from(["orphan_match", "multibind_match"]));
+        assert_eq!(s.start_driver_calls, vec!["orphan_match".to_string()]);
+        assert_eq!(s.bind_spec_calls, vec![("multibind_match".to_string(), true)]);
+    }
+
+    #[fuchsia::test]
+    async fn test_pending_spec_bind_filters_post_wave_orphans_and_skips_pending_bind() {
+        let (handle, state, mut state_rx) = create_test_bind_manager();
+
+        let node_pending = new_node("node_pending");
+        let orphan_nomatch = new_node("orphan_nomatch");
+        assert!(start_tracked_bind(&handle, &node_pending).await.unwrap().is_empty());
+        wait_until_idle(&handle, &mut state_rx).await;
+        assert!(start_tracked_bind(&handle, &orphan_nomatch).await.unwrap().is_empty());
+        wait_until_idle(&handle, &mut state_rx).await;
+
+        // Gate wave 1 on node_ongoing so it stays ongoing while requests queue.
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (proceed_tx, proceed_rx) = oneshot::channel();
+        let node_ongoing = new_node("node_ongoing");
+        {
+            let mut s = state.borrow_mut();
+            s.match_calls.clear();
+            s.start_driver_calls.clear();
+            s.match_gates.insert("node_ongoing".into(), (entered_tx, proceed_rx));
+            // Wave 1 returns NOT_FOUND so node_ongoing becomes a post-wave orphan;
+            // wave 2 matches node_ongoing via the queued spec filter.
+            let q = s.match_responses.entry("node_ongoing".into()).or_default();
+            q.push_back(not_found_err());
+            q.push_back(driver_match("driver://ongoing_spec"));
+            s.match_responses
+                .entry("node_pending".into())
+                .or_default()
+                .push_back(driver_match("driver://pending"));
+        }
+
+        let rx_ongoing = start_tracked_bind(&handle, &node_ongoing);
+        assert!(handle.has_ongoing_bind());
+        entered_rx.await.unwrap();
+
+        {
+            let mut s = state.borrow_mut();
+            s.match_calls.clear();
+            s.matching_nodes.insert("node_ongoing".into());
+            s.matching_nodes.insert("node_pending".into());
+        }
+
+        // Enqueue a bind for pre-existing orphan node_pending and two spec filter requests.
+        let rx_pending = start_tracked_bind(&handle, &node_pending);
+        handle.try_bind_for_parent_specs(&[sample_parent_spec("k", 1)]).await;
+        handle.try_bind_for_parent_specs(&[sample_parent_spec("k", 2)]).await;
+        assert_eq!(handle.0.pending_spec_bind_filters.borrow().len(), 2);
+
+        let _ = proceed_tx.send(());
+
+        assert!(rx_ongoing.await.unwrap().is_empty());
+        let pending_results = rx_pending.await.unwrap();
+        wait_until_idle(&handle, &mut state_rx).await;
+
+        assert_eq!(pending_results.len(), 1);
+        assert_eq!(pending_results[0].node_name.as_deref(), Some("node_pending"));
+        assert_eq!(pending_results[0].driver_url.as_deref(), Some("driver://pending"));
+
+        let s = state.borrow();
+        // Post-wave orphan node_ongoing matched once in wave 2; node_pending matched only once
+        // (not re-queued by filtered_spec_requests).
+        assert_eq!(s.match_calls.iter().filter(|n| *n == "node_ongoing").count(), 1);
+        assert_eq!(s.match_calls.iter().filter(|n| *n == "node_pending").count(), 1);
+        assert!(!s.match_calls.iter().any(|n| n == "orphan_nomatch"));
+        assert!(s.seen_filter_lens.iter().all(|&len| len == 2));
+    }
+
+    #[fuchsia::test]
+    async fn test_pending_spec_bind_filters_cleared_by_try_bind_all_and_preserves_results() {
+        let (handle, state, mut state_rx) = create_test_bind_manager();
+
+        let orphan1 = new_node("orphan1");
+        assert!(start_tracked_bind(&handle, &orphan1).await.unwrap().is_empty());
+        wait_until_idle(&handle, &mut state_rx).await;
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (proceed_tx, proceed_rx) = oneshot::channel();
+        let node_ongoing = new_node("node_ongoing");
+        let node_pending = new_node("node_pending");
+        {
+            let mut s = state.borrow_mut();
+            s.match_gates.insert("node_ongoing".into(), (entered_tx, proceed_rx));
+            s.match_responses
+                .entry("node_ongoing".into())
+                .or_default()
+                .push_back(driver_match("driver://ongoing"));
+            s.match_responses
+                .entry("node_pending".into())
+                .or_default()
+                .push_back(driver_match("driver://pending"));
+            s.match_responses
+                .entry("orphan1".into())
+                .or_default()
+                .push_back(driver_match("driver://orphan"));
+        }
+
+        let rx_ongoing = start_tracked_bind(&handle, &node_ongoing);
+        entered_rx.await.unwrap();
+
+        state.borrow_mut().matching_nodes.insert("orphan1".into());
+        let rx_pending = start_tracked_bind(&handle, &node_pending);
+        handle.try_bind_for_parent_specs(&[sample_parent_spec("k", 1)]).await;
+        assert_eq!(handle.0.pending_spec_bind_filters.borrow().len(), 1);
+
+        let mut bind_all_fut = std::pin::pin!(handle.try_bind_all_available());
+        assert!(futures::poll!(bind_all_fut.as_mut()).is_pending());
+
+        state.borrow_mut().match_calls.clear();
+        state.borrow_mut().seen_filter_lens.clear();
+        let _ = proceed_tx.send(());
+
+        assert_eq!(rx_ongoing.await.unwrap().len(), 1);
+        let pending_results = rx_pending.await.unwrap();
+        let bind_all_results = bind_all_fut.await;
+        wait_until_idle(&handle, &mut state_rx).await;
+
+        assert!(handle.0.pending_spec_bind_filters.borrow().is_empty());
+        assert!(state.borrow().seen_filter_lens.is_empty());
+
+        assert_eq!(pending_results.len(), 1);
+        assert_eq!(pending_results[0].node_name.as_deref(), Some("node_pending"));
+        assert_eq!(pending_results[0].driver_url.as_deref(), Some("driver://pending"));
+
+        assert_eq!(bind_all_results.len(), 1);
+        assert_eq!(bind_all_results[0].node_name.as_deref(), Some("orphan1"));
+        assert_eq!(bind_all_results[0].driver_url.as_deref(), Some("driver://orphan"));
+    }
+
+    #[fuchsia::test]
+    async fn test_pending_spec_bind_filters_no_matches_ends_bind_process() {
+        let (handle, state, mut state_rx) = create_test_bind_manager();
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (proceed_tx, proceed_rx) = oneshot::channel();
+        let node_ongoing = new_node("node_ongoing");
+        {
+            let mut s = state.borrow_mut();
+            s.match_gates.insert("node_ongoing".into(), (entered_tx, proceed_rx));
+            s.match_responses
+                .entry("node_ongoing".into())
+                .or_default()
+                .push_back(driver_match("driver://ongoing"));
+        }
+
+        let rx_ongoing = start_tracked_bind(&handle, &node_ongoing);
+        entered_rx.await.unwrap();
+
+        handle.try_bind_for_parent_specs(&[sample_parent_spec("k", 1)]).await;
+        assert_eq!(handle.0.pending_spec_bind_filters.borrow().len(), 1);
+
+        let _ = proceed_tx.send(());
+        assert_eq!(rx_ongoing.await.unwrap().len(), 1);
+        wait_until_idle(&handle, &mut state_rx).await;
+        assert!(!handle.has_ongoing_bind());
+        assert!(handle.0.pending_spec_bind_filters.borrow().is_empty());
     }
 }
