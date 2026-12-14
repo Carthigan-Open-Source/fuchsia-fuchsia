@@ -320,7 +320,16 @@ def _merge_link_depfile_text(
             dep_abs, dep_normalized = _normalize_dep_path(
                 dep, resolved_cwd, relativize_roots
             )
-            if dep_abs in existing_abs or not os.path.exists(dep_abs):
+            # Ephemeral rustc `.rcgu.o` objects are deleted when rustc exits,
+            # but another concurrent rustc invocation sharing an output prefix
+            # may temporarily have the same `.rcgu.o` path on disk
+            # (https://fxbug.dev/590155776), so filter them unconditionally
+            # rather than relying solely on os.path.exists.
+            if (
+                dep_abs in existing_abs
+                or dep_normalized.endswith(".rcgu.o")
+                or not os.path.exists(dep_abs)
+            ):
                 continue
             existing_abs.add(dep_abs)
             new_deps.append(dep_normalized)
@@ -345,9 +354,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "and optionally merge persistent linker dependencies from a linker\n"
             "--dependency-file into the depfile (removing the linker depfile).\n\n"
             "Verification runs against the pre-merge rustc depfile. When\n"
-            "--link-depfile is given, linker inputs that no longer exist on disk\n"
-            "(such as ephemeral rustc .rcgu.o objects or temporary version\n"
-            "scripts) and inputs already recorded in --depfile are omitted."
+            "--link-depfile is given, ephemeral rustc .rcgu.o objects, linker\n"
+            "inputs that no longer exist on disk (such as temporary version\n"
+            "scripts), and inputs already recorded in --depfile are omitted."
         ),
     )
     parser.add_argument(

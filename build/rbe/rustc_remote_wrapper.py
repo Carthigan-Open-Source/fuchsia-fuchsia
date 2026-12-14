@@ -19,10 +19,11 @@ For full usage, see `rustc_remote_wrapper.py -h`.
 import argparse
 import functools
 import os
+import posixpath
 import stat
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +57,64 @@ def remove_prefix(text: str, prefix: str) -> str:
     if text.startswith(prefix):
         return text[len(prefix) :]
     return text
+
+
+def _normalize_link_dep_path(
+    raw_path: str,
+    working_dir_abs: str,
+    exec_root_abs: str,
+    transform: Callable[[str], str],
+) -> str:
+    """Unescapes, transforms, and relativizes a linker depfile path."""
+    transformed = transform(depfile.unescape_path(raw_path))
+    dep_abs = os.path.abspath(os.path.join(working_dir_abs, transformed))
+    for root in (working_dir_abs, exec_root_abs):
+        if os.path.commonpath((root, dep_abs)) == root:
+            return os.path.relpath(dep_abs, working_dir_abs)
+    return posixpath.normpath(transformed)
+
+
+def _filter_persistent_link_deps(
+    src: Path,
+    dst: Path,
+    working_dir: Path,
+    exec_root: Path,
+    transform: Callable[[str], str],
+) -> None:
+    """Writes a normalized linker depfile keeping only persistent deps on disk."""
+    working_dir_abs = os.path.abspath(working_dir)
+    exec_root_abs = os.path.abspath(exec_root)
+    lines = []
+    for rule in depfile.parse_lines(
+        src.read_text(encoding="utf-8", errors="surrogateescape").splitlines(
+            keepends=True
+        )
+    ):
+        if rule.is_phony:
+            continue
+        targets = " ".join(
+            depfile.escape_path(
+                _normalize_link_dep_path(
+                    t.text, working_dir_abs, exec_root_abs, transform
+                )
+            )
+            for t in rule.targets
+        )
+        persistent = " ".join(
+            depfile.escape_path(dep)
+            for dep in (
+                _normalize_link_dep_path(
+                    d.text, working_dir_abs, exec_root_abs, transform
+                )
+                for d in rule.deps
+            )
+            # Exclude ephemeral .rcgu.o files unconditionally; another
+            # concurrent rustc invocation may transiently have one on disk
+            # (https://fxbug.dev/590155776).
+            if not dep.endswith(".rcgu.o") and (working_dir / dep).exists()
+        )
+        lines.append(f"{targets}: {persistent}\n")
+    dst.write_text("".join(lines), encoding="utf-8", errors="surrogateescape")
 
 
 # This is needed in some places to workaround b/203540556 (reclient).
@@ -955,6 +1014,7 @@ class RustRemoteAction(object):
             working_dir=self.working_dir,
             exec_root=self.exec_root,
             post_remote_run_success_action=self._post_remote_success_action,
+            compare_output_filter=self._filtered_outputs_for_comparison,
         )
         self._prepare_status = 0  # exit code success
         return self._prepare_status
@@ -1179,6 +1239,50 @@ class RustRemoteAction(object):
                 quiet_unrelativizable=quiet_unrelativizable,
             ),
         )
+
+    def _filtered_outputs_for_comparison(
+        self,
+        local_file: Path,
+        local_file_filtered: Path,
+        remote_file: Path,
+        remote_file_filtered: Path,
+    ) -> bool:
+        """Filters Rust-specific outputs before local-vs-remote diffing.
+
+        Matches RemoteAction.compare_output_filter: writes filtered views of
+        local_file and remote_file to local_file_filtered and
+        remote_file_filtered and returns True if handled, or False to fall
+        through to RemoteAction's built-in comparison filters.
+        """
+        if self.link_depfile is not None and os.path.abspath(
+            self.working_dir / local_file
+        ) == os.path.abspath(self.working_dir / self.link_depfile):
+            # Raw linker depfiles from rustc may contain ephemeral temp
+            # paths (e.g., /tmp/rustcXXXXXX/* or *.rcgu.o) whose names
+            # differ between local and remote runs; compare only persistent
+            # dependencies that exist in the working directory.
+            _filter_persistent_link_deps(
+                local_file,
+                local_file_filtered,
+                self.working_dir,
+                self.exec_root,
+                functools.partial(
+                    self.remote_action._relativize_remote_or_local_deps,
+                    quiet_unrelativizable=True,
+                ),
+            )
+            _filter_persistent_link_deps(
+                remote_file,
+                remote_file_filtered,
+                self.working_dir,
+                self.exec_root,
+                functools.partial(
+                    self.remote_action._relativize_remote_deps,
+                    quiet_unrelativizable=True,
+                ),
+            )
+            return True
+        return False
 
     def run_remote(self) -> int:
         prepare_status = self.prepare()

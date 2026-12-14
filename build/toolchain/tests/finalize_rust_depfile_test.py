@@ -148,6 +148,27 @@ class FinalizeRustDepfileTest(unittest.TestCase):
         )
         self.assertEqual(merged, depfile_text)
 
+    def test_merge_skips_existing_rcgu_object(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            scrt1 = root / "Scrt1.o"
+            scrt1.write_bytes(b"scrt1")
+            rcgu = root / "foo.rustc_link_symbols.rcgu.o"
+            rcgu.write_bytes(b"ephemeral")
+
+            depfile_text = "exe.unstripped/foo: src/main.rs\n"
+            link_depfile_text = (
+                f"exe.unstripped/foo: \\\n  {scrt1} \\\n  {rcgu}\n"
+            )
+            merged = finalize_rust_depfile._merge_link_depfile_text(
+                depfile_text, link_depfile_text, cwd=str(root)
+            )
+            self.assertEqual(
+                merged,
+                "exe.unstripped/foo: src/main.rs\n"
+                "exe.unstripped/foo: Scrt1.o\n",
+            )
+
     def test_main_verifies_then_merges_and_unlinks_link_depfile(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
