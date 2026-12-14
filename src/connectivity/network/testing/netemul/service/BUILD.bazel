@@ -106,7 +106,10 @@ fx_package(
         "//src/connectivity/network/testing/netemul/network-context:package",
         "//src/connectivity/network/tun/network-tun",
     ],
-    visibility = ["//src/connectivity/network:__subpackages__"],
+    visibility = [
+        "//src/connectivity/network:__subpackages__",
+        "//src/lib/network/fidl_fuchsia_posix_socket_ext:__pkg__",
+    ],
 )
 
 fx_packaged_binary(

@@ -99,5 +99,8 @@ cml_shard(
     name = "client.shard",
     includes = ["//src/connectivity/network/testing/netemul/service/meta:client.shard"],
     shard = "client.shard.cml",
-    visibility = ["//src/connectivity/network:__subpackages__"],
+    visibility = [
+        "//src/connectivity/network:__subpackages__",
+        "//src/lib/network/fidl_fuchsia_posix_socket_ext:__pkg__",
+    ],
 )

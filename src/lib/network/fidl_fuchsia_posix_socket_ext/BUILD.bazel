@@ -2,19 +2,22 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# NOTE: `fidl_fuchsia_posix_socket_ext_test`,
-# `fidl-fuchsia-posix-socket-ext-test`, and
-# `fidl-fuchsia-posix-socket-ext-tests` remain in BUILD.gn above the sentinel
-# because the test depends on
-# `//src/connectivity/network/testing/netemul/rust:lib` and
-# `//src/connectivity/network/tests/integration/common:netstack_testing_common`
-# and subpackages `//src/connectivity/network/netstack3:package-debug` and
-# `//src/connectivity/network/testing/netemul/service:package`, which
-# have no Bazel build yet.
 rustc_library(
     name = "fidl_fuchsia_posix_socket_ext",
     srcs = ["src/lib.rs"],
@@ -36,4 +39,71 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//third_party/rust_crates/vendor:socket2",
     ],
+)
+
+rustc_test(
+    name = "fidl_fuchsia_posix_socket_ext_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate = ":fidl_fuchsia_posix_socket_ext",
+    # Preserves the GN binary name referenced by meta/fidl-fuchsia-posix-socket-ext-test.cml.
+    crate_name = "fidl_fuchsia_posix_socket_ext_lib_test",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    proc_macro_deps = [
+        "//src/connectivity/network/tests/integration/macros:netstack_testing_macros",
+    ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+        "//src/connectivity/lib/net-declare",
+        "//src/connectivity/lib/net-types",
+        "//src/connectivity/lib/packet-formats",
+        "//src/connectivity/network/lib/sockaddr",
+        "//src/connectivity/network/testing/netemul/network-context/fidl:network_rust",
+        "//src/connectivity/network/testing/netemul/rust:lib",
+        "//src/connectivity/network/tests/integration/common:netstack_testing_common",
+        "//src/lib/fuchsia",
+        "//src/lib/network/fidl_fuchsia_net_ext",
+        "//third_party/rust_crates/vendor:libc",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fidl_fuchsia_posix_socket_ext_test_packaged",
+    testonly = True,
+    binary = ":fidl_fuchsia_posix_socket_ext_test",
+    binary_name = "fidl_fuchsia_posix_socket_ext_lib_test",
+)
+
+fx_component_manifest(
+    name = "fidl-fuchsia-posix-socket-ext-test_manifest",
+    testonly = True,
+    component_name = "fidl-fuchsia-posix-socket-ext-test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/connectivity/network/tests/integration/common:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/fidl-fuchsia-posix-socket-ext-test.cml",
+)
+
+fx_test_component(
+    name = "fidl-fuchsia-posix-socket-ext-test",
+    compiled_manifest = ":fidl-fuchsia-posix-socket-ext-test_manifest",
+    deps = [":fidl_fuchsia_posix_socket_ext_test_packaged"],
+)
+
+fx_package(
+    name = "fidl-fuchsia-posix-socket-ext-tests",
+    subpackages = [
+        "//src/connectivity/network/netstack3:package-debug",
+        "//src/connectivity/network/testing/netemul/service:package",
+    ],
+    test_components = [":fidl-fuchsia-posix-socket-ext-test"],
+)
+
+fx_test(
+    name = "fidl-fuchsia-posix-socket-ext-tests_test",
+    package = ":fidl-fuchsia-posix-socket-ext-tests",
 )

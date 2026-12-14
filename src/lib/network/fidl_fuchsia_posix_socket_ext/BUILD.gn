@@ -2,60 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_test.gni")
-
-# The library is defined in BUILD.bazel. The unit and integration tests stay in
-# GN because they depend on
-# //src/connectivity/network/testing/netemul/rust:lib and
-# //src/connectivity/network/tests/integration/common:netstack_testing_common,
-# and subpackage //src/connectivity/network/netstack3:package-debug and
-# //src/connectivity/network/testing/netemul/service:package, which are
-# not built by Bazel yet.
-rustc_test("fidl_fuchsia_posix_socket_ext_test") {
-  output_name = "fidl_fuchsia_posix_socket_ext_lib_test"
-  edition = "2024"
-  deps = [
-    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
-    "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
-    "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_rust",
-    "//sdk/fidl/fuchsia.posix.socket.packet:fuchsia.posix.socket.packet_rust",
-    "//sdk/rust/zx",
-    "//src/connectivity/lib/net-declare",
-    "//src/connectivity/lib/net-types",
-    "//src/connectivity/lib/packet-formats",
-    "//src/connectivity/network/lib/sockaddr",
-    "//src/connectivity/network/testing/netemul/network-context/fidl:network_rust",
-    "//src/connectivity/network/testing/netemul/rust:lib",
-    "//src/connectivity/network/tests/integration/common:netstack_testing_common",
-    "//src/connectivity/network/tests/integration/macros:netstack_testing_macros",
-    "//src/lib/fdio/rust:fdio",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia",
-    "//src/lib/network/fidl_fuchsia_net_ext",
-    "//third_party/rust_crates:libc",
-    "//third_party/rust_crates:socket2",
-  ]
-
-  sources = [ "src/lib.rs" ]
-
-  configs += [ "//build/config/rust/lints:deny_unused_results" ]
-  configs += [ "//build/config/rust/lints:clippy_warn_all" ]
-}
-
-fuchsia_test_component("fidl-fuchsia-posix-socket-ext-test") {
-  manifest = "meta/fidl-fuchsia-posix-socket-ext-test.cml"
-  deps = [ ":fidl_fuchsia_posix_socket_ext_test" ]
-}
-
-fuchsia_test_package("fidl-fuchsia-posix-socket-ext-tests") {
-  test_components = [ ":fidl-fuchsia-posix-socket-ext-test" ]
-  subpackages = [
-    "//src/connectivity/network/netstack3:package-debug",
-    "//src/connectivity/network/testing/netemul/service:package",
-  ]
-}
-
 group("tests") {
   testonly = true
   public_deps = [ ":fidl-fuchsia-posix-socket-ext-tests" ]
@@ -106,5 +52,56 @@ rustc_library("fidl_fuchsia_posix_socket_ext") {
     "//src/lib/fdio/rust:fdio",
     "//src/lib/fidl/rust/fidl",
     "//third_party/rust_crates:socket2",
+  ]
+}
+if (is_fuchsia) {
+  rustc_test("fidl_fuchsia_posix_socket_ext_test") {
+    sources = [ "src/lib.rs" ]
+    edition = "2024"
+    deps = [
+             "//sdk/fidl/fuchsia.posix.socket:fuchsia.posix.socket_rust",
+             "//sdk/fidl/fuchsia.posix.socket.packet:fuchsia.posix.socket.packet_rust",
+             "//sdk/rust/zx",
+             "//src/lib/fdio/rust:fdio",
+             "//src/lib/fidl/rust/fidl",
+             "//third_party/rust_crates:socket2",
+           ] + [
+             "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_rust",
+             "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
+             "//src/connectivity/lib/net-declare",
+             "//src/connectivity/lib/net-types",
+             "//src/connectivity/lib/packet-formats",
+             "//src/connectivity/network/lib/sockaddr",
+             "//src/connectivity/network/testing/netemul/network-context/fidl:network_rust",
+             "//src/connectivity/network/testing/netemul/rust:lib",
+             "//src/connectivity/network/tests/integration/common:netstack_testing_common",
+             "//src/lib/fuchsia",
+             "//src/lib/network/fidl_fuchsia_net_ext",
+             "//third_party/rust_crates:libc",
+           ]
+    configs += [ "//build/config/rust/lints:deny_unused_results" ]
+    output_name = "fidl_fuchsia_posix_socket_ext_lib_test"
+    lint_config = "//build/config/rust/lints:clippy_warn_all"
+    proc_macro_deps = [ "//src/connectivity/network/tests/integration/macros:netstack_testing_macros" ]
+  }
+}
+
+fuchsia_component_manifest("fidl-fuchsia-posix-socket-ext-test_manifest") {
+  testonly = true
+  component_name = "fidl-fuchsia-posix-socket-ext-test"
+  manifest = "meta/fidl-fuchsia-posix-socket-ext-test.cml"
+}
+
+fuchsia_test_component("fidl-fuchsia-posix-socket-ext-test") {
+  cm_label = ":fidl-fuchsia-posix-socket-ext-test_manifest"
+  deps = [ ":fidl_fuchsia_posix_socket_ext_test" ]
+}
+
+fuchsia_test_package("fidl-fuchsia-posix-socket-ext-tests") {
+  package_name = "fidl-fuchsia-posix-socket-ext-tests-gn"
+  test_components = [ ":fidl-fuchsia-posix-socket-ext-test" ]
+  subpackages = [
+    "//src/connectivity/network/netstack3:package-debug",
+    "//src/connectivity/network/testing/netemul/service:package",
   ]
 }
