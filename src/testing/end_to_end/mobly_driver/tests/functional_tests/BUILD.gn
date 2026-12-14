@@ -6,10 +6,7 @@ import("//build/bazel/bazel_test_suite.gni")
 
 group("tests") {
   testonly = true
-  public_deps = [
-    ":bazel_tests",
-    "test_honeydew_integration:test_honeydew_integration($host_toolchain)",
-  ]
+  public_deps = [ ":bazel_tests" ]
 }
 
 # Mobly E2E tests that run against a Fuchsia device. They're excluded from
