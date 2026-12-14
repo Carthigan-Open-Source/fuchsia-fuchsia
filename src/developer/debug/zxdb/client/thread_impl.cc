@@ -69,6 +69,12 @@ debug_ipc::ThreadRecord::BlockedReason ThreadImpl::GetBlockedReason() const {
 std::optional<StopInfo> ThreadImpl::CurrentStopInfo() const { return current_stop_info_; }
 
 void ThreadImpl::Pause(fit::callback<void()> on_paused) {
+  if (CurrentStopSupportsFrames()) {
+    debug::MessageLoop::Current()->PostTask(
+        FROM_HERE, [on_paused = std::move(on_paused)] mutable { on_paused(); });
+    return;
+  }
+
   // The frames may have been requested when the thread was running which will have marked them
   // "empty but complete." When a pause happens the frames will become available so we want
   // subsequent requests to request them.
@@ -81,15 +87,36 @@ void ThreadImpl::Pause(fit::callback<void()> on_paused) {
       request, [weak_thread = weak_factory_.GetWeakPtr(), on_paused = std::move(on_paused)](
                    const Err& err, debug_ipc::PauseReply reply) mutable {
         if (!err.has_error() && weak_thread) {
-          // Save the new metadata.
-          if (reply.threads.size() == 1 && reply.threads[0].id.thread == weak_thread->koid_) {
-            weak_thread->SetMetadata(reply.threads[0]);
-          } else {
-            // If the client thread still exists, the agent's record of that thread should have
-            // existed at the time the message was sent so there should be no reason the update
-            // doesn't match.
-            FX_NOTREACHED();
+          auto update_thread = [weak_thread, reply = std::move(reply)] {
+            if (!weak_thread) {
+              return;
+            }
+            // Save the new metadata.
+            if (reply.threads.size() == 1 && reply.threads[0].id.thread == weak_thread->koid_) {
+              weak_thread->SetMetadata(reply.threads[0]);
+            } else {
+              // If the client thread still exists, the agent's record of that thread should have
+              // existed at the time the message was sent so there should be no reason the update
+              // doesn't match.
+              FX_NOTREACHED();
+            }
+          };
+
+          // Weakly attached processes do not receive module notifications on attach and may have a
+          // single thread paused without ever hitting an exception. Synchronize the module list
+          // before updating thread stack metadata and invoking the completion callback so stack
+          // unwinding and symbol resolution have module metadata.
+          if (!weak_thread->process_->HasLoadedSymbols()) {
+            weak_thread->process_->GetModules(
+                false, [update_thread = std::move(update_thread), on_paused = std::move(on_paused)](
+                           const Err&, const std::vector<debug_ipc::Module>&) mutable {
+                  update_thread();
+                  on_paused();
+                });
+            return;
           }
+
+          update_thread();
         }
         on_paused();
       });

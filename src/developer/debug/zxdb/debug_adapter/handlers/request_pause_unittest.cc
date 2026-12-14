@@ -161,4 +161,83 @@ TEST_F(RequestPauseTest, PauseProcessAndThreadError) {
   EXPECT_EQ(got.error.message, "Cannot specify both processId and threadId");
 }
 
+namespace {
+
+TEST_F(RequestPauseTest, PauseProcessOnDump) {
+  session().set_dump_type_for_testing(Session::DumpType::kZxdump);
+
+  bool process_stopped = false;
+  std::vector<int64_t> stopped_threads;
+  client().registerHandler(
+      [&process_stopped, &stopped_threads](const dap::ProcessStoppedEventZxdb& arg) {
+        EXPECT_EQ(arg.processId, static_cast<dap::integer>(kProcessKoid));
+        process_stopped = true;
+        for (const auto& t : arg.threads) {
+          stopped_threads.push_back(t);
+        }
+      });
+
+  InitializeDebugging();
+  InjectProcess(kProcessKoid);
+  constexpr uint64_t kThreadKoid2 = kThreadKoid + 1;
+  for (uint64_t tid : {kThreadKoid, kThreadKoid2}) {
+    debug_ipc::NotifyThreadStarting notify;
+    notify.record.id = {.process = kProcessKoid, .thread = tid};
+    notify.record.state = debug_ipc::ThreadRecord::State::kCoreDump;
+    session().DispatchNotifyThreadStarting(notify);
+  }
+  RunPendingClientCalls();
+
+  dap::PauseRequestZxdb request = {};
+  request.processId = kProcessKoid;
+  auto response = client().send(request);
+
+  context().OnStreamReadable();
+  loop().RunUntilNoTasks();
+  RunPendingClientCalls();
+
+  auto got = response.get();
+  EXPECT_FALSE(got.error);
+  EXPECT_TRUE(process_stopped);
+  ASSERT_EQ(stopped_threads.size(), 2u);
+  EXPECT_EQ(stopped_threads[0], static_cast<int64_t>(kThreadKoid));
+  EXPECT_EQ(stopped_threads[1], static_cast<int64_t>(kThreadKoid2));
+}
+
+TEST_F(RequestPauseTest, PauseThreadOnDump) {
+  session().set_dump_type_for_testing(Session::DumpType::kZxdump);
+
+  bool paused = false;
+  client().registerHandler([&paused](const dap::StoppedEvent& arg) {
+    if (arg.threadId) {
+      EXPECT_EQ(arg.threadId.value(), static_cast<dap::integer>(kThreadKoid));
+    }
+    if (arg.reason == "pause") {
+      paused = true;
+    }
+  });
+
+  InitializeDebugging();
+  InjectProcess(kProcessKoid);
+  debug_ipc::NotifyThreadStarting notify;
+  notify.record.id = {.process = kProcessKoid, .thread = kThreadKoid};
+  notify.record.state = debug_ipc::ThreadRecord::State::kCoreDump;
+  session().DispatchNotifyThreadStarting(notify);
+  RunPendingClientCalls();
+
+  dap::PauseRequestZxdb request = {};
+  request.threadId = kThreadKoid;
+  auto response = client().send(request);
+
+  context().OnStreamReadable();
+  loop().RunUntilNoTasks();
+  RunPendingClientCalls();
+
+  auto got = response.get();
+  EXPECT_FALSE(got.error);
+  EXPECT_TRUE(paused);
+}
+
+}  // namespace
+
 }  // namespace zxdb
