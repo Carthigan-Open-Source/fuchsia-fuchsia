@@ -353,3 +353,14 @@ expect_includes(
         "//src/devices/tests/runtime-composite-test:__pkg__",
     ],
 )
+
+# GN defines group("static") above the bazel2gn sentinel bundling `:client_includes`
+# with `:driver_test_realm` components. In Bazel, packages embed those components
+# explicitly via `driver_test_realm_deps.bzl`, so this alias forwards `:client_includes`.
+# @bazel2gn:skip
+alias(
+    name = "static",
+    testonly = True,
+    actual = ":client_includes",
+    visibility = ["//src/devices/tests/nonbindable:__pkg__"],
+)
