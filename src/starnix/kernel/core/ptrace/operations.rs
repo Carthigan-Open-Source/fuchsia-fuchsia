@@ -995,7 +995,7 @@ mod tests {
             let ptrace = state.ptrace.as_ref().expect("child is attached");
             assert!(Arc::ptr_eq(ptrace.tracer_waiters(), &ptrace_state.tracer_waiters));
             assert_eq!(ptrace.event_data.as_ref().map(|data| data.event), Some(PtraceEvent::Stop));
-            assert_eq!(state.queued_signal_count(SIGTRAP), 1);
+            assert_eq!(state.queued_signal_count_for_test(SIGTRAP), 1);
             assert!(child.should_check_for_pending_signals());
         })
         .await;
@@ -1037,7 +1037,7 @@ mod tests {
             let ptrace = state.ptrace.as_ref().expect("child is attached");
             assert!(Arc::ptr_eq(ptrace.tracer_waiters(), &ptrace_state.tracer_waiters));
             assert!(ptrace.event_data.is_none());
-            assert_eq!(state.queued_signal_count(SIGSTOP), 1);
+            assert_eq!(state.queued_signal_count_for_test(SIGSTOP), 1);
             assert!(child.should_check_for_pending_signals());
         })
         .await;

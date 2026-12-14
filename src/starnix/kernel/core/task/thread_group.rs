@@ -8,15 +8,15 @@ use crate::ptrace::{
     AtomicStopState, PtraceAllowedPtracers, PtraceEvent, PtraceOptions, StopState, ZombiePtracees,
 };
 use crate::security;
-use crate::signals::syscalls::WaitingOptions;
 use crate::signals::{
     DeliveryAction, IntoSignalInfoOptions, QueuedSignals, SignalActions, SignalDetail, SignalInfo,
-    UncheckedSignalInfo, action_for_signal,
+    UncheckedSignalInfo, WaitingOptions, action_for_signal,
 };
 use crate::task::memory_attribution::MemoryAttributionLifecycleEvent;
 use crate::task::{
     CurrentTask, ExitStatus, Kernel, Pid, PidEntry, PidTableGuard, Task, TaskFlags,
-    TaskPersistentInfo, TaskWriteGuard, TypedWaitQueue, WaitResult, ZombieProcess, ZombieState,
+    TaskMutableState, TaskPersistentInfo, TaskWriteGuard, TypedWaitQueue, WaitResult, Waiter,
+    ZombieProcess, ZombieState,
 };
 use crate::time::{IntervalTimerHandle, TimerTable};
 use crate::vfs::rw_queue::RwQueue;
@@ -36,7 +36,7 @@ use starnix_types::stats::TaskTimeStats;
 use starnix_types::time::{itimerspec_from_itimerval, timeval_from_duration};
 use starnix_uapi::auth::{CAP_SYS_ADMIN, CAP_SYS_RESOURCE};
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::Errno;
+use starnix_uapi::errors::{Errno, ErrnoResultExt};
 use starnix_uapi::resource_limits::{Resource, ResourceLimits};
 use starnix_uapi::signals::{
     SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SigSet, Signal,
@@ -2154,7 +2154,7 @@ impl ThreadGroup {
     }
 }
 
-pub enum WaitableChildResult {
+pub(crate) enum WaitableChildResult {
     ReadyNow(Box<WaitResult>),
     ShouldWait,
     NoneFound,
@@ -2500,7 +2500,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     /// all.
     ///
     /// Will remove the waitable status from the child depending on `options`.
-    pub fn get_waitable_child(
+    pub(crate) fn get_waitable_child(
         &mut self,
         selector: &ProcessSelector,
         options: &WaitingOptions,
@@ -2925,14 +2925,109 @@ impl ThreadGroupWriteGuard<'_> {
     }
 }
 
+/// Waits on a child or ptracee matching `selector` to exit or change state according to
+/// `options`.
+///
+/// Returns:
+/// - `Ok(Some(result))` when a matching child or tracee is waitable.
+/// - `Ok(None)` on a non-blocking wait (`!options.block`, e.g. `WNOHANG`) when at least one
+///   matching child or tracee exists, but none is currently waitable.
+/// - `Err(ECHILD)` when no child or tracee matches `selector` and `options`.
+/// - `Err(ERESTARTSYS)` when a blocking wait is interrupted by a signal.
+pub fn wait_on_pid(
+    current_task: &mut CurrentTask,
+    selector: &ProcessSelector,
+    options: &WaitingOptions,
+) -> Result<Option<WaitResult>, Errno> {
+    let kernel = Arc::clone(current_task.kernel());
+    loop {
+        let waiter = options.block.then(Waiter::new);
+        {
+            let mut pids = kernel.pids.lock();
+            // Waits and notifies on a given task need to be done atomically
+            // with respect to changes to the task's waitable state; otherwise,
+            // we see missing notifications. We do that by holding the task lock.
+            // This next line checks for waitable traces without holding the
+            // task lock, because constructing WaitResult objects requires
+            // holding all sorts of locks that are incompatible with holding the
+            // task lock.  We therefore have to check to see if a tracee has
+            // become waitable again, after we acquire the lock.
+            if let Some(tracee) =
+                current_task.ptrace().get_waitable_ptracee(selector, options, &mut pids)
+            {
+                return Ok(Some(tracee));
+            }
+
+            // We could be racing with `ptrace::do_attach()` here. Both the `lifecycle_waiters`
+            // registration below and `do_attach()`'s `notify_child_status()` lock
+            // `thread_group.write()`, so either:
+            // a) `do_attach()`'s `notify_child_status()` locked it first, publishing
+            //    `add_ptracee()` and the `ptracees` insertion before `get_ptracees_and()` below
+            //    checks `has_ptracees()`, so `get_ptracees_and()` will see the newly attached
+            //    tracee and register on its `tracer_waiters`.
+            // b) `lifecycle_waiters` registration locked it first, in which case `do_attach()`'s
+            //    `notify_child_status()` is guaranteed to see our registration and wake us up so
+            //    we don't miss the wakeup.
+            if let Some(waiter) = &waiter {
+                current_task
+                    .thread_group()
+                    .write()
+                    .lifecycle_waiters
+                    .wait_async_value(waiter, ThreadGroupLifecycleWaitValue::ChildStatus);
+            }
+
+            let mut has_waitable_tracee = false;
+            let mut has_any_tracee = false;
+            current_task.ptrace().get_ptracees_and(
+                selector,
+                &mut |task: &Task, task_state: &TaskMutableState| {
+                    if let Some(ptrace) = &task_state.ptrace {
+                        has_any_tracee = true;
+                        if let Some(waiter) = &waiter {
+                            ptrace.tracer_waiters().wait_async(waiter);
+                        }
+                        if ptrace.is_waitable(task.load_stopped(), options) {
+                            has_waitable_tracee = true;
+                        }
+                    }
+                },
+            );
+            if has_waitable_tracee {
+                continue;
+            }
+
+            {
+                let mut thread_group = current_task.thread_group().write();
+
+                if thread_group.zombie_ptracees.has_zombie_matching(selector) {
+                    continue;
+                }
+                match thread_group.get_waitable_child(selector, options, &mut pids) {
+                    WaitableChildResult::ReadyNow(child) => {
+                        return Ok(Some(*child));
+                    }
+                    WaitableChildResult::ShouldWait => (),
+                    WaitableChildResult::NoneFound => {
+                        if !has_any_tracee {
+                            return error!(ECHILD);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(waiter) = waiter else {
+            return Ok(None);
+        };
+        waiter.wait(current_task).map_eintr(|| errno!(ERESTARTSYS))?;
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::mm::{MemoryAccessorExt, PAGE_SIZE};
     use crate::ptrace::{PtraceAttachType, Tracee, ptrace_attach, ptrace_dispatch, ptrace_traceme};
-    use crate::signals::syscalls::{RUsagePtr, sys_wait4};
     use crate::signals::{dequeue_signal, send_signal};
-    use crate::task::Waiter;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
     use starnix_syscalls::SUCCESS;
@@ -3090,7 +3185,7 @@ mod test {
                 );
                 assert!(current_task.thread_group().is_running());
                 assert!(!current_task.is_exitted());
-                assert_eq!(current_task.read().queued_signal_count(signal), 0);
+                assert_eq!(current_task.read().queued_signal_count_for_test(signal), 0);
 
                 // Task-directed SIGKILL and SIGSTOP from userspace to init (PID 1) are also
                 // ignored.
@@ -3106,7 +3201,7 @@ mod test {
                 assert_eq!(send_signal(current_task, user_signal_info), Ok(()));
                 assert!(current_task.thread_group().is_running());
                 assert!(!current_task.is_exitted());
-                assert_eq!(current_task.read().queued_signal_count(signal), 0);
+                assert_eq!(current_task.read().queued_signal_count_for_test(signal), 0);
             }
 
             // Ptrace operations (`PTRACE_KILL`, `PTRACE_CONT` with `SIGKILL` or `SIGSTOP`, and
@@ -3167,7 +3262,7 @@ mod test {
                 assert!(current_task.thread_group().is_running());
                 assert!(!current_task.is_exitted());
                 assert_eq!(current_task.load_stopped(), StopState::Waking);
-                assert_eq!(current_task.read().queued_signal_count(signal), 0);
+                assert_eq!(current_task.read().queued_signal_count_for_test(signal), 0);
             }
 
             // When `init` is ptraced, `SIGSTOP` is still queued so the tracer can observe
@@ -3184,19 +3279,19 @@ mod test {
             current_task.write().set_stopped(StopState::Awake, None, None, None);
 
             assert_eq!(send_signal(current_task, SignalInfo::kernel(SIGSTOP)), Ok(()));
-            assert_eq!(current_task.read().queued_signal_count(SIGSTOP), 1);
+            assert_eq!(current_task.read().queued_signal_count_for_test(SIGSTOP), 1);
 
             // Dropping the tracer triggers `detach_ptracees` with `PTRACE_O_EXITKILL`, which must
             // also not terminate `init`.
             std::mem::drop(tracer);
             assert!(current_task.thread_group().is_running());
             assert!(!current_task.is_exitted());
-            assert_eq!(current_task.read().queued_signal_count(SIGKILL), 0);
+            assert_eq!(current_task.read().queued_signal_count_for_test(SIGKILL), 0);
 
             // Dequeuing the `SIGSTOP` that was queued while ptraced now goes through
             // `deliver_signal`, which ignores it for `init`.
             dequeue_signal(current_task);
-            assert_eq!(current_task.read().queued_signal_count(SIGSTOP), 0);
+            assert_eq!(current_task.read().queued_signal_count_for_test(SIGSTOP), 0);
             assert_eq!(current_task.thread_group().load_stopped(), StopState::Awake);
             assert!(current_task.thread_group().is_running());
             assert!(!current_task.is_exitted());
@@ -4420,8 +4515,7 @@ mod test {
     #[::fuchsia::test]
     async fn test_thread_group_external_kill_wakes_ptrace_event_exit() {
         spawn_kernel_and_run(async |current_task| {
-            let wait_status_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            let wait_status_reference = UserRef::<i32>::new(wait_status_address);
+            let options = WaitingOptions::new_for_wait4(__WALL).expect("WaitingOptions");
 
             for kill_via_write_guard in [true, false] {
                 let attach_barrier = Arc::new(Barrier::new(2));
@@ -4453,6 +4547,9 @@ mod test {
 
                 let (victim_pid, victim_tid, victim_thread_group, victim_task) =
                     details_receiver.recv().expect("receive victim details");
+                let selector = ProcessSelector::Pid(
+                    current_task.kernel().pids.get(victim_pid).expect("victim pid"),
+                );
                 assert_eq!(
                     ptrace_attach(
                         current_task,
@@ -4464,20 +4561,13 @@ mod test {
                 );
                 attach_barrier.wait();
 
-                // Block in `wait4` until the victim reports `PTRACE_EVENT_EXIT`, guaranteeing the
+                // Block until the victim reports `PTRACE_EVENT_EXIT`, guaranteeing the
                 // thread group is `Exiting(Exit(42))` while the victim task is still unexited.
-                assert_eq!(
-                    sys_wait4(
-                        current_task,
-                        victim_pid,
-                        wait_status_reference,
-                        __WALL,
-                        RUsagePtr::default(),
-                    ),
-                    Ok(victim_pid)
-                );
-                let wait_status =
-                    current_task.read_object(wait_status_reference).expect("read wait status");
+                let stop_result = wait_on_pid(current_task, &selector, &options)
+                    .expect("wait for ptrace stop")
+                    .expect("wait result");
+                assert_eq!(stop_result.pid.id, victim_pid);
+                let wait_status = stop_result.zombie_state.exit_status.wait_status();
                 assert_eq!(wait_status, ExitStatus::Stop(SIGTRAP, PtraceEvent::Exit).wait_status());
                 assert_eq!((wait_status >> 16) as u32, PTRACE_EVENT_EXIT);
                 assert!(!victim_thread_group.is_running());
@@ -4506,19 +4596,13 @@ mod test {
                 assert_eq!(victim_thread_group.exit_status(), Some(ExitStatus::Exit(42)));
 
                 // Reap the exited child and verify the preserved exit status.
+                let exit_result = wait_on_pid(current_task, &selector, &options)
+                    .expect("wait for exit")
+                    .expect("wait result");
+                assert_eq!(exit_result.pid.id, victim_pid);
                 assert_eq!(
-                    sys_wait4(
-                        current_task,
-                        victim_pid,
-                        wait_status_reference,
-                        __WALL,
-                        RUsagePtr::default(),
-                    ),
-                    Ok(victim_pid)
-                );
-                assert_eq!(
-                    current_task.read_object(wait_status_reference),
-                    Ok(ExitStatus::Exit(42).wait_status())
+                    exit_result.zombie_state.exit_status.wait_status(),
+                    ExitStatus::Exit(42).wait_status()
                 );
             }
         })

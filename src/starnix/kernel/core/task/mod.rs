@@ -62,3 +62,5 @@ pub use zombie::*;
 
 pub mod limits;
 pub mod syscalls;
+
+pub type RUsagePtr = starnix_uapi::user_address::UserRef<starnix_uapi::uapi::rusage>;

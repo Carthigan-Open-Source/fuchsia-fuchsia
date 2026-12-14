@@ -13,8 +13,7 @@ use starnix_uapi::{CLONE_PTRACE, CLONE_UNTRACED, CLONE_VFORK, SIGCHLD, clone_arg
 use crate::ptrace::{
     PtraceEvent, PtraceEventData, PtraceOptions, PtraceStatus, StopState, ptrace_attach_from_state,
 };
-use crate::signals::syscalls::WaitingOptions;
-use crate::signals::{SignalDetail, SignalInfo, send_signal_first};
+use crate::signals::{SignalDetail, SignalInfo, WaitingOptions, send_signal_first};
 use crate::task::{
     CurrentTask, ExitStatus, PidTableGuard, ProcessSelector, Task, TaskBuilder, TaskMutableState,
     WaitResult, ZombieState,

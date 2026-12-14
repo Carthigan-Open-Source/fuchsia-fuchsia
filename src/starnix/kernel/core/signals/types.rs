@@ -8,16 +8,19 @@ use crate::time::IntervalTimerHandle;
 use fuchsia_rcu::RcuDroppable;
 use fuchsia_trace::{TraceCategoryContext, trace_site_t};
 
+use starnix_logging::track_stub;
 use starnix_sync::{LockDepRwLock, SignalActionsLock};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::{SigSet, Signal, UNBLOCKABLE_SIGNALS, UncheckedSignal};
 use starnix_uapi::union::struct_with_union_into_bytes;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::{
-    SI_KERNEL, SI_MAX_SIZE, SI_TKILL, SIG_DFL, SIG_IGN, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD,
-    SIGEV_THREAD_ID, c_int, c_uint, errno, error, sigaction_t, sigaltstack, sigevent, sigval_t,
-    tid_t, uaddr, uapi, uid_t,
+    __WALL, __WCLONE, __WNOTHREAD, SI_KERNEL, SI_MAX_SIZE, SI_TKILL, SIG_DFL, SIG_IGN, SIGEV_NONE,
+    SIGEV_SIGNAL, SIGEV_THREAD, SIGEV_THREAD_ID, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED,
+    WUNTRACED, c_int, c_uint, errno, error, sigaction_t, sigaltstack, sigevent, sigval_t, tid_t,
+    uaddr, uapi, uid_t,
 };
+use static_assertions::const_assert_eq;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
@@ -281,8 +284,7 @@ impl QueuedSignals {
         self.iter().count()
     }
 
-    #[cfg(test)]
-    pub fn queued_count(&self, signal: Signal) -> usize {
+    pub(crate) fn queued_count(&self, signal: Signal) -> usize {
         self.iter_queued_by_number(signal).count()
     }
 }
@@ -423,8 +425,7 @@ impl SignalState {
         *self = SignalState::default();
     }
 
-    #[cfg(test)]
-    pub fn queued_count(&self, signal: Signal) -> usize {
+    pub(crate) fn queued_count(&self, signal: Signal) -> usize {
         self.queue.queued_count(signal)
     }
 }
@@ -1023,6 +1024,68 @@ impl SignalSource {
         let location = std::panic::Location::caller();
         let task = starnix_logging::with_current_task_info(|info| info.to_string());
         Self { location, task }
+    }
+}
+
+/// The generic options for both waitid and wait4.
+#[derive(Debug)]
+pub struct WaitingOptions {
+    /// Wait for a process that has exited.
+    pub wait_for_exited: bool,
+    /// Wait for a process in the stop state.
+    pub wait_for_stopped: bool,
+    /// Wait for a process that was continued.
+    pub wait_for_continued: bool,
+    /// Do not block if no child has exited.
+    pub wnohang: bool,
+    /// Block the wait until a process matches.
+    pub block: bool,
+    /// Do not clear the waitable state.
+    pub keep_waitable_state: bool,
+    /// Wait for all children processes.
+    pub wait_for_all: bool,
+    /// Wait for children who deliver no signal or a signal other than SIGCHLD, ignored if wait_for_all is true
+    pub wait_for_clone: bool,
+}
+
+impl WaitingOptions {
+    fn new(options: u32) -> Self {
+        const_assert_eq!(WUNTRACED, WSTOPPED);
+        if options & __WNOTHREAD != 0 {
+            track_stub!(TODO("https://fxbug.dev/509926462"), "wait options wnothread");
+        }
+        Self {
+            wait_for_exited: options & WEXITED > 0,
+            wait_for_stopped: options & WSTOPPED > 0,
+            wait_for_continued: options & WCONTINUED > 0,
+            wnohang: options & WNOHANG > 0,
+            block: options & WNOHANG == 0,
+            keep_waitable_state: options & WNOWAIT > 0,
+            wait_for_all: options & __WALL > 0,
+            wait_for_clone: options & __WCLONE > 0,
+        }
+    }
+
+    /// Build a `WaitingOptions` from the waiting flags of waitid.
+    pub fn new_for_waitid(options: u32) -> Result<Self, Errno> {
+        if options & !(__WCLONE | __WALL | WNOHANG | WNOWAIT | WSTOPPED | WEXITED | WCONTINUED) != 0
+        {
+            track_stub!(TODO("https://fxbug.dev/322874788"), "waitid options", options);
+            return error!(EINVAL);
+        }
+        if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
+            return error!(EINVAL);
+        }
+        Ok(Self::new(options))
+    }
+
+    /// Build a `WaitingOptions` from the waiting flags of wait4.
+    pub fn new_for_wait4(options: u32) -> Result<Self, Errno> {
+        if options & !(__WCLONE | __WNOTHREAD | __WALL | WNOHANG | WUNTRACED | WCONTINUED) != 0 {
+            track_stub!(TODO("https://fxbug.dev/322874017"), "wait4 options", options);
+            return error!(EINVAL);
+        }
+        Ok(Self::new(options | WEXITED))
     }
 }
 

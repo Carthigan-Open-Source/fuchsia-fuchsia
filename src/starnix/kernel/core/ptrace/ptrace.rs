@@ -3,8 +3,7 @@
 // found in the LICENSE file.
 
 use crate::ptrace::{PtraceEventData, PtraceOptions, StopState};
-use crate::signals::SignalInfo;
-use crate::signals::syscalls::WaitingOptions;
+use crate::signals::{SignalInfo, WaitingOptions};
 use crate::task::{
     Pid, PidTableGuard, ProcessSelector, Task, ThreadGroup, WaitQueue, WaitResult,
     ZombieNotification, ZombieProcess,

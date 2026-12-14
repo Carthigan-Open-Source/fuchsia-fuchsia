@@ -732,18 +732,6 @@ pub fn sys_restart_syscall(current_task: &mut CurrentTask) -> Result<SyscallResu
     }
 }
 
-/// Test utilities for signal handling.
-#[cfg(test)]
-pub(crate) mod testing {
-    use super::*;
-    use crate::testing::AutoReleasableTask;
-    use std::ops::DerefMut as _;
-
-    pub(crate) fn dequeue_signal_for_test(current_task: &mut AutoReleasableTask) {
-        dequeue_signal(current_task.deref_mut());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
