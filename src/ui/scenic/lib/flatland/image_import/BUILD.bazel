@@ -1,0 +1,56 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "image_import",
+    srcs = [
+        "imported_collection.cc",
+        "imported_image.cc",
+    ],
+    hdrs = [
+        "engine_image_importer.h",
+        "image_importer.h",
+        "imported_collection.h",
+        "imported_image.h",
+    ],
+    build_flags = ["//src/ui/scenic/lib/utils:pmr_stack_arena_config"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/trace",
+    ],
+    # Unguarded Zircon/FIDL headers and Fuchsia-only dep (//src/ui/scenic/lib/utils).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/scenic/lib/flatland:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/fit",
+        "//src/ui/scenic/lib/allocation",
+        "//src/ui/scenic/lib/display:types",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "testing",
+    testonly = True,
+    hdrs = ["testing/image_import_test_peer.h"],
+    # Unguarded FIDL header and Fuchsia-only dep (:image_import).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/lib/flatland/engine/tests:__pkg__",
+        "//src/ui/scenic/lib/flatland/image_import/tests:__pkg__",
+        "//src/ui/scenic/lib/flatland/renderer/tests:__pkg__",
+        "//src/ui/scenic/lib/flatland/tests:__pkg__",
+    ],
+    deps = [":image_import"],
+    alwayslink = True,
+)
