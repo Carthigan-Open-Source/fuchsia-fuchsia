@@ -27,6 +27,13 @@ _BOOTFS_TESTS = [
     "//zircon/system/ulib/trace-reader/test:trace-reader-test-bootfs-test",
     "//zircon/system/ulib/zx/test:zx-bootfs-test",
     "//zircon/system/ulib/zxtest/test:zxtest-bootfs-test",
+    "//zircon/system/utest/debugger:debugger-bootfs-test",
+    "//zircon/system/utest/namespace:namespace-bootfs-test",
+    "//zircon/system/utest/paver:paver-bootfs-test",
+    "//zircon/system/utest/psutils:ps-bootfs-test",
+    "//zircon/system/utest/race-tests:race-tests-bootfs-test",
+    "//zircon/system/utest/task-utils:task-utils-bootfs-test",
+    "//zircon/system/utest/utc-procargs:utc-procargs-bootfs-test",
 ]
 
 _X64_BOOTFS_TESTS = [
