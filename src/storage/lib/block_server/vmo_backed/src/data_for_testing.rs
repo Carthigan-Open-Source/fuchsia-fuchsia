@@ -22,6 +22,7 @@ pub struct Data {
     pub observer: Option<Box<dyn Observer>>,
     // Maps keyslots to lblk32 software ciphers used to encrypt/decrypt file contents.
     pub fscrypt_keys: Mutex<FscryptKeys>,
+    pub disable_mapper: bool,
 }
 
 impl Data {
@@ -55,6 +56,10 @@ impl Data {
 }
 
 impl Interface for Data {
+    fn supports_mapper(&self) -> bool {
+        !self.disable_mapper
+    }
+
     fn get_info(&self) -> Cow<'_, DeviceInfo> {
         Cow::Borrowed(&self.info)
     }

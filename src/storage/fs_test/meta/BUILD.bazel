@@ -13,5 +13,6 @@ cml_shard(
         "//src/storage/fs_test:__pkg__",
         "//src/storage/fxfs/test:__pkg__",
         "//src/storage/fxfs/test-fxfs:__pkg__",
+        "//src/storage/tests/e2e:__pkg__",
     ],
 )

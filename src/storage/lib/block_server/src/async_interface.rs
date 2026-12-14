@@ -76,6 +76,11 @@ pub trait Interface: Send + Sync + Unpin + 'static {
         )
     }
 
+    /// Returns `true` if this interface supports `fuchsia.storage.block.Mapper`.
+    fn supports_mapper(&self) -> bool {
+        true
+    }
+
     /// Opens a mapper session. Implementations that serve mapper requests directly or
     /// forward them can implement this method.
     fn open_mapper_session(
@@ -86,6 +91,9 @@ pub trait Interface: Send + Sync + Unpin + 'static {
         port: Option<zx::Port>,
         delivery_queue: Option<zx::Vmo>,
     ) -> Result<impl Future<Output = Result<(), Error>> + Send + 'static, zx::Status> {
+        if !session_manager.interface.supports_mapper() {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
         let buffer_source = BufferSource::new(MAX_READ_BUFFER_SIZE * 16);
         let vmo = buffer_source.vmo().clone();
         let allocator = Arc::new(BufferAllocator::new(
@@ -906,6 +914,10 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
 
     async fn shrink(&self, start_slice: u64, slice_count: u64) -> Result<(), zx::Status> {
         self.interface.shrink(start_slice, slice_count).await
+    }
+
+    fn supports_mapper(&self) -> bool {
+        self.interface.supports_mapper()
     }
 
     fn open_mapper_session(

@@ -23,12 +23,7 @@ rustc_library(
     ],
     visibility = [
         "//src/connectivity/policy/http-client:__pkg__",
-        "//src/storage/benchmarks/fuchsia:__pkg__",
-        "//src/storage/fshost/integration:__pkg__",
-        "//src/storage/fxfs/platform:__pkg__",
-        "//src/storage/fxfs/test:__pkg__",
-        "//src/storage/lib/fs_management/rust:__pkg__",
-        "//src/storage/stress-tests/blobfs:__pkg__",
+        "//src/storage:__subpackages__",
         "//src/sys/lib/fidl-fuchsia-pkg-ext:__pkg__",
         "//src/sys/pkg/testing/blobfs-ramdisk:__pkg__",
         "//src/sys/pkg/tests/pkg-cache:__pkg__",

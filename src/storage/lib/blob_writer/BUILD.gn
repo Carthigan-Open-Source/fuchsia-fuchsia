@@ -72,12 +72,7 @@ rustc_library("blob-writer") {
   visibility = [
     ":*",
     "//src/connectivity/policy/http-client:*",
-    "//src/storage/benchmarks/fuchsia:*",
-    "//src/storage/fshost/integration:*",
-    "//src/storage/fxfs/platform:*",
-    "//src/storage/fxfs/test:*",
-    "//src/storage/lib/fs_management/rust:*",
-    "//src/storage/stress-tests/blobfs:*",
+    "//src/storage/*",
     "//src/sys/lib/fidl-fuchsia-pkg-ext:*",
     "//src/sys/pkg/testing/blobfs-ramdisk:*",
     "//src/sys/pkg/tests/pkg-cache:*",

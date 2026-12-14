@@ -24,6 +24,8 @@ use data::Data;
 #[cfg(feature = "for-testing")]
 mod data_for_testing;
 #[cfg(feature = "for-testing")]
+pub use block_server::WriteOptions;
+#[cfg(feature = "for-testing")]
 use data_for_testing::{Data, FscryptKeys};
 #[cfg(feature = "for-testing")]
 pub use data_for_testing::{Observer, WriteAction, WriteCache};
@@ -172,6 +174,9 @@ pub struct VmoBackedServerOptions<'a> {
     /// for testing race conditions due to out-of-order block requests.
     #[cfg(feature = "for-testing")]
     pub max_jitter_usec: Option<u64>,
+    /// If true, `Block.ConnectMapper` and `Mapper.OpenSession` fail with `ZX_ERR_NOT_SUPPORTED`.
+    #[cfg(feature = "for-testing")]
+    pub disable_mapper: bool,
 }
 
 impl Default for VmoBackedServerOptions<'_> {
@@ -190,6 +195,8 @@ impl Default for VmoBackedServerOptions<'_> {
             write_tracking: false,
             #[cfg(feature = "for-testing")]
             max_jitter_usec: None,
+            #[cfg(feature = "for-testing")]
+            disable_mapper: false,
         }
     }
 }
@@ -262,6 +269,8 @@ impl VmoBackedServerOptions<'_> {
                     max_jitter_usec: self.max_jitter_usec,
                     #[cfg(feature = "for-testing")]
                     fscrypt_keys: fuchsia_sync::Mutex::new(FscryptKeys::new()),
+                    #[cfg(feature = "for-testing")]
+                    disable_mapper: self.disable_mapper,
                 }),
             ),
         })
@@ -369,5 +378,39 @@ mod tests {
             assert_eq!(slot, expected_slot);
         }
         assert_eq!(server.program_key(&key), Err(zx::Status::NO_RESOURCES));
+    }
+
+    #[fuchsia::test]
+    async fn test_disable_mapper() {
+        let server = Arc::new(
+            VmoBackedServerOptions {
+                block_size: 4096,
+                initial_contents: InitialContents::FromCapacity(16),
+                disable_mapper: true,
+                ..Default::default()
+            }
+            .build()
+            .expect("build failed"),
+        );
+
+        let block_proxy: fblock::BlockProxy = server.connect();
+        let (_mapper_client, mapper_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperMarker>();
+        assert_eq!(
+            block_proxy.connect_mapper(mapper_server).await.expect("FIDL error on connect_mapper"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+
+        let mapper_proxy = server.connect_mapper();
+        let (_session_client, session_server) =
+            fidl::endpoints::create_endpoints::<fblock::MapperSessionMarker>();
+        let mapping_vmo = zx::Vmo::create(4096).expect("Vmo::create failed");
+        assert_eq!(
+            mapper_proxy
+                .open_session(session_server, mapping_vmo, None, None)
+                .await
+                .expect("FIDL error on open_session"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
     }
 }

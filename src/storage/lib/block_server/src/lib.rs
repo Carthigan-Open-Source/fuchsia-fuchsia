@@ -658,6 +658,11 @@ pub trait SessionManager: 'static {
         async { Err(zx::Status::NOT_SUPPORTED) }
     }
 
+    /// Returns `true` if this server supports `fuchsia.storage.block.Mapper`.
+    fn supports_mapper(&self) -> bool {
+        true
+    }
+
     /// Opens a new mapper session.
     fn open_mapper_session(
         _orchestrator: Arc<Self::Orchestrator>,
@@ -772,6 +777,11 @@ impl<SM: SessionManager> BlockServer<SM> {
                         delivery_queue,
                         responder,
                     } => {
+                        let session_manager: &SM = orchestrator.as_ref().borrow();
+                        if !session_manager.supports_mapper() {
+                            responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?;
+                            continue;
+                        }
                         match SM::open_mapper_session(
                             orchestrator.clone(),
                             session,
@@ -877,6 +887,10 @@ impl<SM: SessionManager> BlockServer<SM> {
                 )));
             }
             fblock::BlockRequest::ConnectMapper { server_end, responder } => {
+                if !self.session_manager().supports_mapper() {
+                    let _ = responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                    return Ok(None);
+                }
                 let orchestrator = self.orchestrator.clone();
                 let block_size = self.block_size;
                 scope.spawn(async move {
