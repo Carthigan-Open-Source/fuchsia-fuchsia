@@ -1041,8 +1041,8 @@ pub struct Task {
 
     /// Whether this task has explicitly set its command name (via `execve`, `PR_SET_NAME`, or
     /// `/proc/<pid>/[task/<tid>/]comm`). Tasks created via `fork` or `clone` inherit their
-    /// creator's [`TaskCommand`], which must not trigger name-specific [`RoleOverrides`] until the
-    /// new task explicitly sets its own command name.
+    /// creator's [`TaskCommand`], which must not trigger name-specific [`role_overrides::RoleOverrides`]
+    /// until the new task explicitly sets its own command name.
     has_explicit_command: LockGuarded<AtomicBool, TaskCommand>,
 
     /// Tasks ptraced by this task.
@@ -1881,9 +1881,10 @@ mod test {
     use super::*;
     use crate::mm::PAGE_SIZE;
     use crate::security;
-    use crate::task::{RoleOverrides, SchedulerManager, SchedulingPolicy};
+    use crate::task::{SchedulerManager, SchedulingPolicy};
     use crate::testing::*;
     use fidl_fuchsia_scheduler::RoleManagerMarker;
+    use role_overrides::RoleOverrides;
     use starnix_uapi::auth::{CAP_SYS_ADMIN, Capabilities};
     use starnix_uapi::resource_limits::Resource;
     use starnix_uapi::signals::{SIGCHLD, SIGUSR1};
@@ -2100,7 +2101,7 @@ mod test {
 
     #[::fuchsia::test]
     async fn test_set_command_name_syncs_scheduler_role() {
-        use crate::task::{RoleOverrides, SchedulerManager};
+        use crate::task::SchedulerManager;
 
         let mut builder = RoleOverrides::new();
         builder.add("test-role").processes(["renamed-thread"]).threads(["renamed-thread"]);
@@ -2128,7 +2129,7 @@ mod test {
 
     #[::fuchsia::test]
     async fn test_set_command_name_on_leader_syncs_sibling_scheduler_roles() {
-        use crate::task::{RoleOverrides, SchedulerManager};
+        use crate::task::SchedulerManager;
         use fidl_fuchsia_scheduler::{
             RoleManagerMarker, RoleManagerRequest, RoleManagerSetRoleResponse,
         };
@@ -2191,7 +2192,7 @@ mod test {
 
     #[::fuchsia::test]
     async fn test_fork_does_not_inherit_custom_role() {
-        use crate::task::{RoleOverrides, SchedulerManager};
+        use crate::task::SchedulerManager;
 
         let mut builder = RoleOverrides::new();
         builder.add("test-role").processes(["renamed-thread"]).threads(["renamed-thread"]);

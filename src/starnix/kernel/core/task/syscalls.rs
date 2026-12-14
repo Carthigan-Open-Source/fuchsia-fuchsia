@@ -2083,7 +2083,7 @@ pub fn sys_vhangup(current_task: &CurrentTask) -> Result<(), Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::{RoleOverrides, SchedulerManager};
+    use crate::task::SchedulerManager;
     use crate::testing::{
         AutoReleasableTask, map_memory, spawn_kernel_and_run,
         spawn_kernel_with_scheduler_and_run_sync,
@@ -2092,6 +2092,7 @@ mod tests {
         RoleManagerMarker, RoleManagerRequest, RoleManagerSetRoleResponse,
     };
     use futures::StreamExt;
+    use role_overrides::RoleOverrides;
     use starnix_sync::Mutex;
     use starnix_syscalls::SUCCESS;
     use starnix_task_command::TaskCommand;

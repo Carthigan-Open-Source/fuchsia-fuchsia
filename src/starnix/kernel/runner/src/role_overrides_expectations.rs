@@ -7,8 +7,9 @@
 
 use anyhow::{Context, Error, bail, ensure};
 use fidl_fuchsia_component_decl as fdecl;
+use role_overrides::RoleOverrides;
 use serde::Deserialize;
-use starnix_core::task::{DEFAULT_SYSTEM_MODE, RoleOverrides, SchedulerManager, SchedulerState};
+use starnix_core::task::{DEFAULT_SYSTEM_MODE, SchedulerManager, SchedulerState};
 use starnix_kernel_runner::ContainerProgram;
 use std::ffi::OsStr;
 use std::fs;
@@ -204,7 +205,7 @@ mod tests {
         evaluate_expectations, load_role_overrides_from_bytes, select_container_manifest_path,
     };
     use fidl_fuchsia_component_decl as fdecl;
-    use starnix_core::task::RoleOverrides;
+    use role_overrides::RoleOverrides;
     use std::path::{Path, PathBuf};
 
     fn sample_overrides() -> RoleOverrides {

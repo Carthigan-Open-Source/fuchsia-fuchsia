@@ -149,6 +149,7 @@ if (is_fuchsia) {
            ] +
            [
              "//src/lib/fuchsia",
+             "//src/starnix/lib/role_overrides",
              "//src/starnix/lib/starnix_task_command",
              "//third_party/rust_crates:assert_matches",
              "//third_party/rust_crates:memoffset",

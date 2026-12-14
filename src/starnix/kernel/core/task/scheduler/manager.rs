@@ -2,13 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::task::{Kernel, RoleOverrides, Task};
+use crate::task::{Kernel, Task};
 use fidl_fuchsia_scheduler::{
     RoleManagerGetProfileForRoleRequest, RoleManagerMarker, RoleManagerSetRoleRequest,
     RoleManagerSynchronousProxy, RoleName, RoleTarget, RoleType,
 };
 use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_rcu::{RcuBox, RcuReadScope};
+use role_overrides::RoleOverrides;
 use starnix_logging::{impossible_error, log_debug, log_error, log_warn, track_stub};
 use starnix_rcu::RcuHashMap;
 use starnix_sync::{LockDepMutex, ProfileHandleCacheLock, SystemModeLock};

@@ -2,9 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#[cfg(test)]
-use super::manager::DEFAULT_SYSTEM_MODE;
-use crate::task::SCHED_CAPACITY_SCALE;
 use anyhow::{Error, ensure};
 use bstr::ByteSlice;
 use starnix_task_command::TaskCommand;
@@ -206,7 +203,7 @@ impl RoleOverrides {
 
     /// Returns true if transitioning from `previous_mode` to `new_mode` changes the match outcome
     /// of at least one `system_mode` filter rule.
-    pub(super) fn has_system_mode_transition(&self, previous_mode: &str, new_mode: &str) -> bool {
+    pub fn has_system_mode_transition(&self, previous_mode: &str, new_mode: &str) -> bool {
         if previous_mode == new_mode {
             return false;
         }
@@ -218,7 +215,7 @@ impl RoleOverrides {
 
     /// Returns the role names of all override rules that can match in `mode` (both
     /// `system_mode`-filtered rules matching `mode` and unconditional fallback rules).
-    pub(super) fn role_names_for_system_mode<'a>(
+    pub fn role_names_for_system_mode<'a>(
         &'a self,
         mode: &'a str,
     ) -> impl Iterator<Item = &'a str> + 'a {
@@ -233,7 +230,7 @@ impl RoleOverrides {
 
     /// Get the overridden role name (if any) for provided process, thread, and cgroup names using
     /// default task attributes (`is_leader = false`, `nice = 0`, `uclamp_min = 0`, and
-    /// `DEFAULT_SYSTEM_MODE`).
+    /// `system_mode = "NOMINAL"`).
     #[cfg(test)]
     fn get_role_name(
         &self,
@@ -248,7 +245,7 @@ impl RoleOverrides {
             false,
             0,
             0,
-            DEFAULT_SYSTEM_MODE,
+            "NOMINAL",
         )
         .0
     }
@@ -264,7 +261,7 @@ impl RoleOverrides {
     /// `is_system_mode_dependent` is `true` if the task's attributes (`is_leader`, `uclamp_min`,
     /// `nice`, `cgroup_path`, `process_name`, `thread_name`) match at least one `system_mode`-gated
     /// rule before any unconditional rule match.
-    pub(super) fn get_role_name_with_filters(
+    pub fn get_role_name_with_filters(
         &self,
         process_name: Option<&TaskCommand>,
         thread_name: Option<&TaskCommand>,
@@ -417,6 +414,7 @@ impl RoleOverridesBuilder {
     pub fn build(self) -> Result<RoleOverrides, Error> {
         const MIN_NICE: i8 = -20;
         const MAX_NICE: i8 = 19;
+        const SCHED_CAPACITY_SCALE: u32 = 1024;
 
         let mut rules = Vec::with_capacity(self.rules.len());
         for spec in self.rules {
@@ -493,7 +491,7 @@ mod tests {
         )
     }
 
-    #[fuchsia::test]
+    #[test]
     fn exact_list_and_prefix_filters() {
         assert_eq!(
             StringFilter::any_of(["surfaceflinger"]),
@@ -554,7 +552,7 @@ mod tests {
         assert_eq!(str_role_name(&mappings, "other", "worker", "/foreground"), None);
     }
 
-    #[fuchsia::test]
+    #[test]
     fn cgroup_patterns() {
         let mut builder = RoleOverrides::new();
         builder.add("bg_role").processes(["proc"]).threads(["thread"]).cgroups(["/background"]);
@@ -568,7 +566,7 @@ mod tests {
         assert_eq!(str_role_name(&mappings, "proc", "thread", "/"), Some("default_role"));
     }
 
-    #[fuchsia::test]
+    #[test]
     fn leader_and_nice_filters() {
         let mut builder = RoleOverrides::new();
         builder.add("leader_role").cgroups(["/active"]).is_leader(true);
@@ -630,7 +628,7 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn uclamp_min_and_system_mode_patterns() {
         let mut builder = RoleOverrides::new();
         builder
@@ -836,7 +834,7 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn waterfall_layer_and_modifier_precedence_independent_of_declaration_order() {
         let mut builder = RoleOverrides::new();
         // Declare from least specific to most specific and baseline before state-modified to
@@ -994,7 +992,7 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn waterfall_cross_layer_fallthrough() {
         let mut builder = RoleOverrides::new();
         builder.add("layer4_cgroup").cgroups(["/top-app"]);
@@ -1085,7 +1083,7 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn optional_process_and_thread_names_by_layer() {
         let mut builder = RoleOverrides::new();
         builder.add("layer1_sf_binder").processes(["surfaceflinger"]).thread_prefix("binder:");
@@ -1166,7 +1164,7 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
+    #[test]
     fn invalid_uclamp_range_rejected() {
         for (range, expected_err) in [
             ((600, 500), "uclamp_min range [600, 500] must satisfy min <= max <= 1024"),
@@ -1184,7 +1182,7 @@ mod tests {
         }
     }
 
-    #[fuchsia::test]
+    #[test]
     fn invalid_nice_bounds_rejected() {
         for (min_nice, max_nice, expected_err) in [
             (Some(-21), None, "min_nice=-21 outside valid Linux range [-20, 19]"),
@@ -1210,7 +1208,7 @@ mod tests {
         valid.build().expect("valid nice bounds should succeed");
     }
 
-    #[fuchsia::test]
+    #[test]
     fn invalid_string_filters_rejected() {
         for ch in ['^', '$', '*', '+', '?', '|', '\\'] {
             let value = format!("app{ch}name");
