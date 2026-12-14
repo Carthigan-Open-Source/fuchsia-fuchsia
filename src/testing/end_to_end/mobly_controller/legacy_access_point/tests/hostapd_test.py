@@ -40,21 +40,21 @@ rx bitrate: 72.2 MBit/s"""
 class HostapdTest(unittest.TestCase):
     def test_sta_authenticated_true_for_authenticated_sta(self) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
-        hostapd_mock._run_hostapd_cli_cmd = Mock(  # type: ignore[method-assign]
+        hostapd_mock._run_hostapd_cli_cmd = Mock(
             return_value=STA_OUTPUT_WITH_STA_AUTHENTICATED
         )
         self.assertTrue(hostapd_mock.sta_authenticated(STA_MAC))
 
     def test_sta_authenticated_false_for_unauthenticated_sta(self) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
-        hostapd_mock._run_hostapd_cli_cmd = Mock(  # type: ignore[method-assign]
+        hostapd_mock._run_hostapd_cli_cmd = Mock(
             return_value=STA_OUTPUT_WITHOUT_STA_AUTHENTICATED
         )
         self.assertFalse(hostapd_mock.sta_authenticated(STA_MAC))
 
     def test_sta_associated_true_for_associated_sta(self) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
-        hostapd_mock._run_hostapd_cli_cmd = Mock(  # type: ignore[method-assign]
+        hostapd_mock._run_hostapd_cli_cmd = Mock(
             return_value=STA_OUTPUT_WITH_STA_ASSOCIATED
         )
         self.assertTrue(hostapd_mock.sta_associated(STA_MAC))
@@ -62,14 +62,14 @@ class HostapdTest(unittest.TestCase):
     def test_sta_associated_false_for_unassociated_sta(self) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
         # Uses the authenticated-only CLI output.
-        hostapd_mock._run_hostapd_cli_cmd = Mock(  # type: ignore[method-assign]
+        hostapd_mock._run_hostapd_cli_cmd = Mock(
             return_value=STA_OUTPUT_WITH_STA_AUTHENTICATED
         )
         self.assertFalse(hostapd_mock.sta_associated(STA_MAC))
 
     def test_sta_authorized_true_for_authorized_sta(self) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
-        hostapd_mock._run_hostapd_cli_cmd = Mock(  # type: ignore[method-assign]
+        hostapd_mock._run_hostapd_cli_cmd = Mock(
             return_value=STA_OUTPUT_WITH_STA_AUTHORIZED
         )
         self.assertTrue(hostapd_mock.sta_authorized(STA_MAC))
@@ -77,14 +77,14 @@ class HostapdTest(unittest.TestCase):
     def test_sta_authorized_false_for_unauthorized_sta(self) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
         # Uses the associated-only CLI output.
-        hostapd_mock._run_hostapd_cli_cmd = Mock(  # type: ignore[method-assign]
+        hostapd_mock._run_hostapd_cli_cmd = Mock(
             return_value=STA_OUTPUT_WITH_STA_ASSOCIATED
         )
         self.assertFalse(hostapd_mock.sta_authorized(STA_MAC))
 
     def test_get_sta_status_with_rates(self) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
-        hostapd_mock._run_hostapd_cli_cmd = Mock(  # type: ignore[method-assign]
+        hostapd_mock._run_hostapd_cli_cmd = Mock(
             return_value=STA_OUTPUT_WITH_RATES
         )
         status = hostapd_mock.get_sta_status(STA_MAC)
@@ -100,7 +100,7 @@ class HostapdTest(unittest.TestCase):
 
     def test_get_sta_status_without_rates(self) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
-        hostapd_mock._run_hostapd_cli_cmd = Mock(  # type: ignore[method-assign]
+        hostapd_mock._run_hostapd_cli_cmd = Mock(
             return_value=STA_OUTPUT_WITHOUT_STA_AUTHENTICATED
         )
         with self.assertRaises(hostapd.Error):
@@ -184,10 +184,8 @@ class HostapdTest(unittest.TestCase):
         self,
     ) -> None:
         hostapd_mock = hostapd.Hostapd(Mock(), "wlan0")
-        hostapd_mock.is_alive = Mock(return_value=True)  # type: ignore[method-assign]
-        hostapd_mock._shell.search_file = Mock(  # type: ignore[method-assign]
-            side_effect=[False, True]
-        )
+        hostapd_mock.is_alive = Mock(return_value=True)
+        hostapd_mock._shell.search_file = Mock(side_effect=[False, True])
         with self.assertRaises(hostapd.InterfaceInitError) as context:
             hostapd_mock._scan_for_errors(False)
         self.assertIn("Interface wasn't started", str(context.exception))
@@ -195,10 +193,10 @@ class HostapdTest(unittest.TestCase):
     def test_start_retries_on_interface_init_error(self) -> None:
         mock_runner = Mock()
         hostapd_mock = hostapd.Hostapd(mock_runner, "wlan0")
-        hostapd_mock.stop = Mock()  # type: ignore[method-assign]
-        hostapd_mock._write_configs = Mock()  # type: ignore[method-assign]
-        hostapd_mock._wait_for_process = Mock()  # type: ignore[method-assign]
-        hostapd_mock._wait_for_interface = Mock(  # type: ignore[method-assign]
+        hostapd_mock.stop = Mock()
+        hostapd_mock._write_configs = Mock()
+        hostapd_mock._wait_for_process = Mock()
+        hostapd_mock._wait_for_interface = Mock(
             side_effect=[
                 hostapd.InterfaceInitError(
                     "Interface wasn't started", hostapd_mock
