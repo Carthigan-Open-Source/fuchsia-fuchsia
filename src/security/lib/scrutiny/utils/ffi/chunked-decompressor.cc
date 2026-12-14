@@ -5,8 +5,9 @@
 #include "chunked-decompressor.h"
 
 #include <fbl/array.h>
-#include <src/lib/chunked-compression/chunked-decompressor.h>
-#include <src/lib/chunked-compression/status.h>
+
+#include "src/lib/chunked-compression/chunked-decompressor.h"
+#include "src/lib/chunked-compression/status.h"
 
 size_t zstd_chunked_decompress(const void* src, size_t src_len, void* dst, size_t dst_capacity) {
   using namespace chunked_compression;

@@ -5,8 +5,7 @@
 #include "src/firmware/paver/system_shutdown_state.h"
 
 #include <fidl/fuchsia.system.state/cpp/fidl.h>
-
-#include <sdk/lib/component/incoming/cpp/protocol.h>
+#include <lib/component/incoming/cpp/protocol.h>
 
 #include "src/firmware/paver/pave-logging.h"
 

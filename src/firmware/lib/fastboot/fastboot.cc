@@ -15,6 +15,7 @@
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fastboot/fastboot.h>
 #include <lib/fdio/directory.h>
+#include <lib/syslog/cpp/macros.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <zircon/status.h>
@@ -30,7 +31,6 @@
 #include <vector>
 
 #include <fbl/unique_fd.h>
-#include <sdk/lib/syslog/cpp/macros.h>
 
 #include "src/firmware/lib/fastboot/sparse_format.h"
 #include "src/lib/fxl/strings/split_string.h"

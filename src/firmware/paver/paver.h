@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.mem/cpp/wire.h>
 #include <fidl/fuchsia.paver/cpp/wire.h>
 #include <lib/async/dispatcher.h>
+#include <lib/syslog/cpp/macros.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/result.h>
 #include <zircon/types.h>
@@ -18,7 +19,6 @@
 #include <fbl/mutex.h>
 #include <fbl/string.h>
 #include <fbl/unique_fd.h>
-#include <sdk/lib/syslog/cpp/macros.h>
 
 #include "abr-client.h"
 #include "block-devices.h"
