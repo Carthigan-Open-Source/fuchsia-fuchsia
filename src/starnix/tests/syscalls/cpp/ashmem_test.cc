@@ -10,8 +10,10 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/personality.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <fstream>
@@ -20,7 +22,9 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <linux/capability.h>
 
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -1325,6 +1329,176 @@ TEST_F(AshmemTest, SetVmaAnonNameRejectedWithEbadf) {
     ASSERT_NE(entry, std::nullopt);
     EXPECT_TRUE(cpp23::contains(entry->pathname, "/dev/ashmem/ashmem_vma_name_test"));
     EXPECT_FALSE(cpp23::contains(entry->pathname, "renamed"));
+  }
+}
+
+TEST_F(AshmemTest, MprotectCannotUpgradeProtNoneToReadable) {
+  char name[] = "prot_none_test";
+  auto fd = CreateRegion(name, PAGE_SIZE);
+  ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_PROT_MASK, PROT_NONE), SyscallSucceeds());
+
+  for (int map_flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(map_flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_NONE, map_flags, fd.get(), 0));
+
+    auto verify = [&] {
+      auto smaps_entry = FindSmapsEntry(mapping.mapping());
+      ASSERT_NE(smaps_entry, std::nullopt);
+      EXPECT_FALSE(smaps_entry->ContainsFlag("mr"));
+      EXPECT_FALSE(smaps_entry->ContainsFlag("mw"));
+      EXPECT_FALSE(smaps_entry->ContainsFlag("me"));
+
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ), SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_WRITE),
+                  SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_EXEC), SyscallFailsWithErrno(EACCES));
+    };
+
+    ASSERT_NO_FATAL_FAILURE(verify());
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] { ASSERT_NO_FATAL_FAILURE(verify()); });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+}
+
+TEST_F(AshmemTest, ProtMaskWithoutReadOmitsMayRead) {
+  constexpr int kProtMasks[] = {
+      PROT_WRITE,
+#ifndef __riscv
+      // TODO(https://fxbug.dev/418975186): Re-enable execute-only `PROT_EXEC` testing once Zircon
+      // either supports execute-only mappings on `riscv64` or stops reporting
+      // `ZX_VM_FEATURE_CAN_MAP_XOM`.
+      PROT_EXEC,
+#endif
+      PROT_WRITE | PROT_EXEC,
+  };
+  for (int prot_mask : kProtMasks) {
+    SCOPED_TRACE(testing::Message() << "prot_mask=" << prot_mask);
+    char name[] = "no_read_mask_test";
+    auto fd = CreateRegion(name, PAGE_SIZE);
+    ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_PROT_MASK, prot_mask), SyscallSucceeds());
+
+    for (int map_flags : {MAP_SHARED, MAP_PRIVATE}) {
+      SCOPED_TRACE(map_flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+      EXPECT_THAT(
+          test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, map_flags, fd.get(), 0),
+          SyscallResultIsErrno(EINVAL));
+
+      auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(
+          test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, prot_mask, map_flags, fd.get(), 0));
+
+      auto smaps_entry = FindSmapsEntry(mapping.mapping());
+      ASSERT_NE(smaps_entry, std::nullopt);
+      EXPECT_FALSE(smaps_entry->ContainsFlag("mr"));
+      EXPECT_EQ(smaps_entry->ContainsFlag("mw"), (prot_mask & PROT_WRITE) != 0);
+      EXPECT_EQ(smaps_entry->ContainsFlag("me"), (prot_mask & PROT_EXEC) != 0);
+
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ), SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | prot_mask),
+                  SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_NONE), SyscallSucceeds());
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ), SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, prot_mask), SyscallSucceeds());
+    }
+  }
+}
+
+TEST_F(AshmemTest, PrivateMappingDoesNotMutateSharedAshmem) {
+  char name[] = "private_cow_test";
+  auto fd = CreateRegion(name, PAGE_SIZE);
+
+  auto shared = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+  constexpr char kInitial[] = "initial";
+  memcpy(shared.mapping(), kInitial, sizeof(kInitial));
+
+  // Direct `MAP_PRIVATE | PROT_READ | PROT_WRITE` writes must not mutate the shared region.
+  auto priv_rw = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+  EXPECT_STREQ(static_cast<const char *>(priv_rw.mapping()), kInitial);
+  constexpr char kPrivateRw[] = "private-rw";
+  memcpy(priv_rw.mapping(), kPrivateRw, sizeof(kPrivateRw));
+  EXPECT_STREQ(static_cast<const char *>(priv_rw.mapping()), kPrivateRw);
+  EXPECT_STREQ(static_cast<const char *>(shared.mapping()), kInitial);
+
+  // `MAP_PRIVATE | PROT_READ` upgraded via `mprotect(PROT_WRITE)` must also stay private.
+  auto priv_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, MAP_PRIVATE, fd.get(), 0));
+  EXPECT_STREQ(static_cast<const char *>(priv_ro.mapping()), kInitial);
+  ASSERT_THAT(mprotect(priv_ro.mapping(), PAGE_SIZE, PROT_READ | PROT_WRITE), SyscallSucceeds());
+  constexpr char kPrivateMprotect[] = "private-mprotect";
+  memcpy(priv_ro.mapping(), kPrivateMprotect, sizeof(kPrivateMprotect));
+  EXPECT_STREQ(static_cast<const char *>(priv_ro.mapping()), kPrivateMprotect);
+  EXPECT_STREQ(static_cast<const char *>(shared.mapping()), kInitial);
+
+  char buf[sizeof(kInitial) + 1] = {};
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(read(fd.get(), buf, sizeof(kInitial)), SyscallSucceedsWithValue(sizeof(kInitial)));
+  EXPECT_STREQ(buf, kInitial);
+}
+
+TEST_F(AshmemTest, ReadOnlyOpenSharedMappingCannotMprotectWrite) {
+  fbl::unique_fd fd(open("/dev/ashmem", O_RDONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_SIZE, PAGE_SIZE), SyscallSucceeds());
+
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            fd.get(), 0),
+              SyscallResultIsErrno(EACCES));
+
+  auto shared_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ, MAP_SHARED, fd.get(), 0));
+  auto smaps_entry = FindSmapsEntry(shared_ro.mapping());
+  ASSERT_NE(smaps_entry, std::nullopt);
+  EXPECT_TRUE(smaps_entry->ContainsFlag("mr"));
+  EXPECT_FALSE(smaps_entry->ContainsFlag("mw"));
+  EXPECT_THAT(mprotect(shared_ro.mapping(), PAGE_SIZE, PROT_READ | PROT_WRITE),
+              SyscallFailsWithErrno(EACCES));
+
+  // Private mappings of an `O_RDONLY` ashmem fd remain writable via copy-on-write.
+  auto priv_rw = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+  static_cast<volatile char *>(priv_rw.mapping())[0] = 'P';
+  EXPECT_EQ(static_cast<volatile char *>(priv_rw.mapping())[0], 'P');
+  EXPECT_EQ(static_cast<volatile char *>(shared_ro.mapping())[0], '\0');
+}
+
+TEST_F(AshmemTest, NoexecMountForbidsExecAndOmitsMayExec) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasSysAdmin() || !test_helper::HasCapability(CAP_MKNOD))) {
+    GTEST_SKIP() << "Test uses mount()/mknod() without CAP_SYS_ADMIN/CAP_MKNOD. Skipping.";
+  }
+
+  struct stat st = {};
+  ASSERT_THAT(stat("/dev/ashmem", &st), SyscallSucceeds());
+
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_THAT(mount(nullptr, temp_dir.path().c_str(), "tmpfs", MS_NOEXEC, nullptr),
+              SyscallSucceeds());
+  auto cleanup_mount =
+      fit::defer([&] { EXPECT_THAT(umount(temp_dir.path().c_str()), SyscallSucceeds()); });
+
+  std::string node_path = temp_dir.path() + "/ashmem";
+  ASSERT_THAT(mknod(node_path.c_str(), S_IFCHR | 0666, st.st_rdev), SyscallSucceeds());
+  fbl::unique_fd fd(open(node_path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(ioctl(fd.get(), ASHMEM_SET_SIZE, PAGE_SIZE), SyscallSucceeds());
+
+  for (int map_flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(map_flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, PAGE_SIZE, PROT_READ | PROT_EXEC, map_flags,
+                                              fd.get(), 0),
+                SyscallResultIsErrno(EPERM));
+
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, PAGE_SIZE, PROT_READ | PROT_WRITE, map_flags, fd.get(), 0));
+    auto smaps_entry = FindSmapsEntry(mapping.mapping());
+    ASSERT_NE(smaps_entry, std::nullopt);
+    EXPECT_FALSE(smaps_entry->ContainsFlag("me"));
+    EXPECT_THAT(mprotect(mapping.mapping(), PAGE_SIZE, PROT_READ | PROT_EXEC),
+                SyscallFailsWithErrno(EACCES));
   }
 }
 

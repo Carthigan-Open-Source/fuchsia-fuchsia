@@ -160,13 +160,13 @@ impl FileOps for Ashmem {
 
     fn mmap(
         &self,
-        _file: &FileObject,
+        file: &FileObject,
         current_task: &CurrentTask,
         addr: DesiredAddress,
         memory_offset: u64,
         length: usize,
         prot_flags: ProtectionFlags,
-        mapping_options: MappingOptions,
+        mut mapping_options: MappingOptions,
     ) -> Result<UserAddress, Errno> {
         let state = self.state.lock();
         let size_paged_aligned = round_up_to_increment(state.size, *PAGE_SIZE as usize)?;
@@ -194,20 +194,47 @@ impl FileOps for Ashmem {
             let memory = MemoryObject::from(vmo).with_zx_name(b"starnix:ashmem");
             Ok(Arc::new(memory))
         })?;
-        // Strip rights that have been cleared from the protection mask so the mapping cannot later
-        // gain them via `mprotect()`.
-        let mut rights_to_strip = zx::Rights::empty();
-        if !state.prot_flags.contains(ProtectionFlags::WRITE) {
-            rights_to_strip |= zx::Rights::WRITE;
+
+        let is_shared = mapping_options.contains(MappingOptions::SHARED);
+        let allow_read = state.prot_flags.contains(ProtectionFlags::READ);
+        let allow_write =
+            state.prot_flags.contains(ProtectionFlags::WRITE) && (!is_shared || file.can_write());
+        let allow_exec = state.prot_flags.contains(ProtectionFlags::EXEC) && file.can_exec();
+
+        if !allow_read {
+            // Retain `zx::Rights::READ` on the VMO handle because Zircon requires it for writable
+            // or executable mappings, and enforce `!VM_MAYREAD` via `MappingOptions::NO_MAY_READ`.
+            mapping_options |= MappingOptions::NO_MAY_READ;
         }
-        if !state.prot_flags.contains(ProtectionFlags::EXEC) {
-            rights_to_strip |= zx::Rights::EXECUTE;
-        }
-        let memory = if rights_to_strip.is_empty() {
-            memory.clone()
+
+        let memory = if !is_shared && allow_write {
+            // Writable `MAP_PRIVATE` ashmem mappings use a copy-on-write child so private writes
+            // do not mutate the shared ashmem region.
+            let child = memory
+                .create_child(zx::VmoChildOptions::SNAPSHOT_AT_LEAST_ON_WRITE, 0, memory.get_size())
+                .map_err(|_| errno!(ENOMEM))?;
+            let child = if allow_exec {
+                child.replace_as_executable(&VMEX_RESOURCE).map_err(|_| errno!(ENOMEM))?
+            } else {
+                child
+            };
+            Arc::new(child)
         } else {
-            let rights = memory.get_rights() - rights_to_strip;
-            Arc::new(memory.duplicate_handle(rights).map_err(|_| errno!(ENOMEM))?)
+            // Strip rights disallowed by the protection mask or open/mount mode so the mapping
+            // cannot later gain them via `mprotect()`.
+            let mut rights_to_strip = zx::Rights::empty();
+            if !allow_write {
+                rights_to_strip |= zx::Rights::WRITE | zx::Rights::RESIZE;
+            }
+            if !allow_exec {
+                rights_to_strip |= zx::Rights::EXECUTE;
+            }
+            if rights_to_strip.is_empty() {
+                memory.clone()
+            } else {
+                let rights = memory.get_rights() - rights_to_strip;
+                Arc::new(memory.duplicate_handle(rights).map_err(|_| errno!(ENOMEM))?)
+            }
         };
 
         let mapped_addr = current_task.mm()?.map_memory(
