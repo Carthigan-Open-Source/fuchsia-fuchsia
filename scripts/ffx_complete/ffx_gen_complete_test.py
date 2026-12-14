@@ -2,11 +2,13 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 import argparse
+import atexit
 import json
 import logging
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -19,9 +21,24 @@ parser.add_argument("--ffx_path", help="Path to the ffx binary.", required=True)
 
 ARGS, sys.argv = parser.parse_known_args(sys.argv)
 
+_TEMP_OUTDIR: tempfile.TemporaryDirectory[str] | None = None
+
 
 def test_outdir() -> Path:
-    return Path(os.environ["FUCHSIA_TEST_OUTDIR"]).resolve()
+    global _TEMP_OUTDIR
+    outdir = (
+        os.environ.get("FUCHSIA_TEST_OUTDIR")
+        or os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR")
+        or os.environ.get("TEST_TMPDIR")
+    )
+    if outdir:
+        path = Path(outdir).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    if _TEMP_OUTDIR is None:
+        _TEMP_OUTDIR = tempfile.TemporaryDirectory()
+        atexit.register(_TEMP_OUTDIR.cleanup)
+    return Path(_TEMP_OUTDIR.name).resolve()
 
 
 class CompletionTest(unittest.TestCase):

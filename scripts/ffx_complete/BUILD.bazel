@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors and remove
+# no-pyrefly.
+host_py_test(
+    name = "ffx_gen_complete_test",
+    srcs = [
+        "ffx_gen_complete.py",
+        "ffx_gen_complete_test.py",
+    ],
+    imports = ["."],
+    tags = ["no-pyrefly"],
+    test_args = [
+        "--ffx_path",
+        "host-tools/ffx",
+    ],
+    test_data = ["//src/developer/ffx:suite_test_data"],
+    deps = ["//src/memory/tools/dataclasses_json_lite"],
+)

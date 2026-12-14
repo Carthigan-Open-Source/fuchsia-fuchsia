@@ -63,6 +63,7 @@ filegroup(
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = [
+        "//scripts/ffx_complete:__pkg__",
         "//src/developer/ffx:__subpackages__",
         "//src/memory/tools/dupefinder/tests/e2e:__pkg__",
     ],

@@ -19,7 +19,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "debug:tests($host_toolchain)",
-    "ffx_complete:tests",
     "fxtest:tests",
     "lib:tests",
     "shac/tests($host_toolchain)",
