@@ -6,6 +6,7 @@
 """Fetch an on-demand CIPD prebuilt package via `jiri fetch-package` and materialize it in bazel-out/."""
 
 import argparse
+import contextlib
 import os
 import pwd
 import shutil
@@ -14,7 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 
 # Add the checkout/execroot root to sys.path because Bazel invokes Python
@@ -27,6 +28,26 @@ if str(_IMPORT_ROOT) not in sys.path:
 from build.scripts import luci  # noqa: E402
 
 _TERMINATE_GRACE_SECONDS = 5.0
+_BUILD_AUTH_CONFIG_RELPATH = Path(".fx", "config", "build-auth")
+
+
+def _is_machine_build_auth(fuchsia_dir: Path) -> bool:
+    """Returns True if `.fx/config/build-auth` sets `auth_type=machine`."""
+    try:
+        text = (fuchsia_dir / _BUILD_AUTH_CONFIG_RELPATH).read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+    for line in text.splitlines():
+        key, sep, value = line.partition("#")[0].partition("=")
+        if not sep:
+            continue
+        if key.strip() == "auth_type":
+            val = value.strip().strip("'\"")
+            if val and val != "auto":
+                return val == "machine"
+    return False
 
 
 def _build_jiri_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -53,6 +74,32 @@ def _build_jiri_env(env: Mapping[str, str]) -> dict[str, str]:
         jiri_env[luci.ENV_LUCI_AUTH_CREDENTIAL_HELPER] = sso_cred_helper
 
     return jiri_env
+
+
+@contextlib.contextmanager
+def _jiri_env(
+    env: Mapping[str, str],
+    fuchsia_dir: Path,
+) -> Iterator[dict[str, str]]:
+    """Yields the `jiri fetch-package` env, adding GCE auth when appropriate.
+
+    When no LUCI auth env vars or `sso-cred-helper` are present and the
+    checkout is configured for `auth_type=machine` (e.g. GCE/TBI VMs), probes
+    GCE metadata token minting and provides a temporary executable wrapper
+    around `//build/scripts/luci.py` as `LUCI_AUTH_CREDENTIAL_HELPER`.
+    """
+    jiri_env = _build_jiri_env(env)
+    if (
+        luci.ENV_LUCI_AUTH_CREDENTIAL_HELPER not in jiri_env
+        and not jiri_env.get("LUCI_CONTEXT")
+        and _is_machine_build_auth(fuchsia_dir)
+        and luci.has_gce_metadata_credentials()
+    ):
+        with luci.gce_credential_helper() as helper_path:
+            jiri_env[luci.ENV_LUCI_AUTH_CREDENTIAL_HELPER] = helper_path
+            yield jiri_env
+        return
+    yield jiri_env
 
 
 def _run_jiri(
@@ -344,17 +391,32 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
             str(stage_dir),
             norm_path,
         ]
-        result = _run_jiri(
-            cmd,
-            cwd=fuchsia_dir,
-            has_sigterm_handler=prev_sigterm is not None,
-            env=_build_jiri_env(env),
-        )
+        with _jiri_env(env, fuchsia_dir) as jiri_env:
+            has_luci_auth = bool(
+                jiri_env.get(luci.ENV_LUCI_AUTH_CREDENTIAL_HELPER)
+                or jiri_env.get("LUCI_CONTEXT")
+            )
+            result = _run_jiri(
+                cmd,
+                cwd=fuchsia_dir,
+                has_sigterm_handler=prev_sigterm is not None,
+                env=jiri_env,
+            )
         if result.returncode != 0:
+            auth_hint = ""
+            if not has_luci_auth:
+                auth_hint = (
+                    "\nHINT: No LUCI credentials were configured for jiri "
+                    "(neither LUCI_AUTH_CREDENTIAL_HELPER nor LUCI_CONTEXT "
+                    "was set). On a GCE/TBI machine, ensure "
+                    f"{fuchsia_dir / _BUILD_AUTH_CONFIG_RELPATH} sets "
+                    "'auth_type=machine' (for example via `fx rbe auth`) and "
+                    "that GCE metadata credentials are available."
+                )
             print(
                 f"ERROR: Command {cmd} failed with exit code {result.returncode}:\n"
                 f"stdout:\n{result.stdout}\n"
-                f"stderr:\n{result.stderr}",
+                f"stderr:\n{result.stderr}{auth_hint}",
                 file=sys.stderr,
             )
             return result.returncode
