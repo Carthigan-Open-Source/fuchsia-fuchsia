@@ -33,8 +33,12 @@ BT_SET_UP() {
   PATH_DIR_FOR_TEST="${BT_TEMP_DIR}/_isolated_path_for"
   export PATH="${PATH_DIR_FOR_TEST}:${PATH}"
 
+  export HOME="${BT_TEMP_DIR}/home"
+  mkdir -p "${HOME}"
+  unset XDG_CACHE_HOME FX_SET_GOCACHE
+
   _FUCHSIA_DIR="${BT_TEMP_DIR}"
-  mkdir -p ${_FUCHSIA_DIR}/.git
+  mkdir -p "${_FUCHSIA_DIR}/.git"
   touch "${_FUCHSIA_DIR}/.fx-root"
   fx="${_FUCHSIA_DIR}/scripts/fx"
   BT_ASSERT_FILE_EXISTS "${fx}"
@@ -136,6 +140,131 @@ EOF
   # will be to use the args to select the build directory.
   output="$(BT_ASSERT "$fx" set myproduct.myboard)"
   BT_EXPECT_STRING_CONTAINS_SUBSTRING "$output" "ARGS=\[myproduct.myboard\]"
+}
+
+_setup_mock_go() {
+  local fx_set="${_FUCHSIA_DIR}/.fx/fx-set"
+  btf::make_mock "${BT_TEMP_DIR}/tools/devshell/go"
+  {
+    cat <<'EOF'
+echo "GOCACHE_SEEN=[${GOCACHE:-}]"
+EOF
+    local line
+    for line in "$@"; do
+      printf '%s\n' "${line}"
+    done
+    cat <<EOF
+echo "echo fx-set-ok" > "${fx_set}" && chmod +x "${fx_set}"
+EOF
+  } > "${BT_TEMP_DIR}/tools/devshell/go.mock_side_effects"
+}
+
+TEST_fx-set-gocache-defaults-to-fx-cache-dir() {
+  _setup_mock_go 'echo "GO_ARGS=[$*]"'
+
+  local xdg_dir="${BT_TEMP_DIR}/xdg_cache"
+  mkdir -p "${xdg_dir}"
+  local expected_default
+  expected_default="$(cd "${_FUCHSIA_DIR}/.fx" && pwd -P)/gocache"
+
+  local output
+  output="$(BT_ASSERT XDG_CACHE_HOME="${xdg_dir}" "$fx" set myproduct.myboard)"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$output" "GOCACHE_SEEN=\[${expected_default}\]"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$output" "-trimpath"
+  BT_EXPECT test ! -e "${xdg_dir}/fuchsia/fx-set/gocache"
+  BT_EXPECT test ! -e "${HOME}/.cache/fuchsia/fx-set/gocache"
+  BT_EXPECT test ! -e "${HOME}/.cache/go-build"
+
+  rm -f "${_FUCHSIA_DIR}/.fx/fx-set" "${_FUCHSIA_DIR}/.fx/fx-set-revision"
+  output="$(
+    BT_ASSERT \
+      XDG_CACHE_HOME="${xdg_dir}" \
+      FX_SET_GOCACHE="" \
+      "$fx" set myproduct.myboard
+  )"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$output" "GOCACHE_SEEN=\[${expected_default}\]"
+  BT_EXPECT test ! -e "${xdg_dir}/fuchsia/fx-set/gocache"
+  BT_EXPECT test ! -e "${HOME}/.cache/fuchsia/fx-set/gocache"
+}
+
+TEST_fx-set-gocache-opt-in-relative-and-go-env-isolation() {
+  _setup_mock_go \
+    'echo "GOENV_SEEN=[${GOENV:-}]"' \
+    'echo "GO_ENV_SEEN=[${GOOS:-}|${GOARCH:-}|${GOAMD64:-}|${GOARM64:-}|${GOEXPERIMENT:-}|${GOFLAGS:-}|${GOTOOLCHAIN:-}]"'
+
+  local work_cwd="${BT_TEMP_DIR}/sub_cwd"
+  mkdir -p "${work_cwd}"
+  local expected_abs
+  expected_abs="$(cd "${work_cwd}" && pwd -P)/rel_gocache/nested"
+
+  local output
+  output="$(
+    cd "${work_cwd}" && \
+    BT_ASSERT \
+      FX_SET_GOCACHE="rel_gocache/nested" \
+      GOENV="${BT_TEMP_DIR}/ambient_goenv" \
+      GOOS="fuchsia" \
+      GOARCH="arm64" \
+      GOAMD64="v3" \
+      GOARM64="v8.2" \
+      GOEXPERIMENT="fieldtrack" \
+      GOFLAGS="-mod=readonly" \
+      GOTOOLCHAIN="go1.99.0" \
+      "$fx" set myproduct.myboard
+  )"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$output" "GOCACHE_SEEN=\[${expected_abs}\]"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$output" "GOENV_SEEN=\[off\]"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$output" "GO_ENV_SEEN=\[\|\|\|\|\|\|\]"
+  BT_EXPECT test -d "${expected_abs}"
+  BT_EXPECT test ! -e "${_FUCHSIA_DIR}/.fx/gocache"
+
+  rm -f "${_FUCHSIA_DIR}/.fx/fx-set" "${_FUCHSIA_DIR}/.fx/fx-set-revision"
+  local shared_dir="${BT_TEMP_DIR}/shared_gocache"
+  mkdir -p "${shared_dir}"
+  local expected_shared
+  expected_shared="$(cd "${shared_dir}" && pwd -P)"
+  output="$(BT_ASSERT FX_SET_GOCACHE="${shared_dir}" "$fx" set myproduct.myboard)"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "$output" "GOCACHE_SEEN=\[${expected_shared}\]"
+}
+
+TEST_fx-set-gocache-unwritable-or-file-fails() {
+  local go_ran="${BT_TEMP_DIR}/go_ran"
+  btf::make_mock "${BT_TEMP_DIR}/tools/devshell/go"
+  cat > "${BT_TEMP_DIR}/tools/devshell/go.mock_side_effects" <<EOF
+touch "${go_ran}"
+exit 1
+EOF
+
+  local bad_file="${BT_TEMP_DIR}/not_a_dir"
+  touch "${bad_file}"
+  local output=""
+  local rc=0
+  output="$(FX_SET_GOCACHE="${bad_file}" "$fx" set myproduct.myboard 2>&1)" || rc=$?
+  BT_EXPECT_BAD_STATUS "${rc}"
+  BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "Failed to resolve Go build cache directory."
+  BT_EXPECT_FILE_DOES_NOT_EXIST "${go_ran}"
+
+  if [[ "$(id -u)" -ne 0 ]]; then
+    local ro_dir="${BT_TEMP_DIR}/ro_gocache"
+    mkdir -p "${ro_dir}"
+    chmod 0555 "${ro_dir}"
+
+    output=""
+    rc=0
+    output="$(FX_SET_GOCACHE="${ro_dir}" "$fx" set myproduct.myboard 2>&1)" || rc=$?
+    BT_EXPECT_BAD_STATUS "${rc}"
+    BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "Failed to resolve Go build cache directory."
+    BT_EXPECT_FILE_DOES_NOT_EXIST "${go_ran}"
+
+    output=""
+    rc=0
+    output="$(FX_SET_GOCACHE="${ro_dir}/nested" "$fx" set myproduct.myboard 2>&1)" || rc=$?
+    BT_EXPECT_BAD_STATUS "${rc}"
+    BT_EXPECT_STRING_CONTAINS_SUBSTRING "${output}" "Failed to resolve Go build cache directory."
+    BT_EXPECT_FILE_DOES_NOT_EXIST "${go_ran}"
+
+    chmod 0755 "${ro_dir}"
+  fi
 }
 
 BT_RUN_TESTS "$@"

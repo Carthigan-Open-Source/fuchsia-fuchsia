@@ -155,6 +155,92 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/lib/vars.
 
 set -e
 
+# Creates writable <dir> (resolving relative paths against $PWD) and prints its
+# canonical physical path.
+#
+# `main` switches into a temporary directory via `pushd "$BUILD_DIR"` before
+# invoking `go build`, so any relative FX_SET_GOCACHE path must be
+# canonicalized beforehand; otherwise Go rejects a relative GOCACHE.
+function _fx-ensure-abs-dir {
+  local dir="$1"
+  if [[ "${dir}" != /* ]]; then
+    dir="${PWD}/${dir}"
+  fi
+  mkdir -p "${dir}" || return 1
+  local abs_dir=""
+  abs_dir="$(cd "${dir}" >/dev/null 2>&1 && pwd -P)" || return 1
+  if [[ -z "${abs_dir}" || ! -w "${abs_dir}" ]]; then
+    fx-error "Go build cache directory is not writable: ${dir}"
+    return 1
+  fi
+  printf "%s\n" "${abs_dir}"
+}
+
+# Marks <dir> with `casfs.exclude=1` so ABFS/casfs workspaces keep Go build
+# cache files out of filesystem snapshots.
+#
+# Uses `setfattr` when available. Otherwise falls back to Python's
+# `os.setxattr` only when <dir> resides on a `casfs` mount (some ABFS
+# environments such as fuchsia-devbox do not ship `setfattr`, while non-casfs
+# paths avoid spawning Python). Errors are ignored because non-casfs
+# filesystems do not support this extended attribute.
+function _fx-mark-casfs-exclude {
+  local -r dir="$1"
+  if command -v setfattr >/dev/null 2>&1; then
+    setfattr -n casfs.exclude -v 1 "${dir}" 2>/dev/null || true
+    return 0
+  fi
+
+  local fs_type=""
+  fs_type="$(df --output=fstype -- "${dir}" 2>/dev/null || true)"
+  fs_type="${fs_type##*$'\n'}"
+  fs_type="${fs_type//[[:space:]]/}"
+  if [[ "${fs_type}" != "casfs" && "${fs_type}" != "fuse.casfs" ]]; then
+    return 0
+  fi
+
+  local python3_bin=""
+  # Use system python3 directly rather than _fx_ensure_python3_bin, which can
+  # trigger a prebuilt fetch just for this best-effort xattr call.
+  python3_bin="$(command -v python3 2>/dev/null || true)"
+  if [[ -n "${python3_bin}" && -x "${python3_bin}" ]]; then
+    "${python3_bin}" -B -S -c \
+      'import os, sys; os.setxattr(sys.argv[1], "casfs.exclude", b"1")' \
+      "${dir}" 2>/dev/null || true
+  fi
+}
+
+# Resolves, creates, and prints the absolute GOCACHE directory used to compile
+# `fx-set`, marking it excluded from casfs snapshots.
+#
+# By default `fx set` preserves commit 304dfdb121 by keeping GOCACHE inside the
+# Fuchsia checkout at `${FX_CACHE_DIR}/gocache`, rather than writing to Go's
+# default per-user `~/.cache/go-build`, so bootstrapping never writes outside
+# `$FUCHSIA_DIR` in infra, sandboxed, or shared-`HOME` environments. Callers
+# who want to share compiled Go packages across multiple Fuchsia workspaces
+# (or reuse an external cache without setting ambient `GOCACHE`) can opt in by
+# setting `FX_SET_GOCACHE` to a shared directory.
+#
+# Precedence:
+#   1. Explicit non-empty $FX_SET_GOCACHE opt-in override.
+#   2. Per-workspace default at ${FX_CACHE_DIR}/gocache (when FX_SET_GOCACHE
+#      is unset or empty).
+function _fx-resolve-gocache-dir {
+  local gocache=""
+
+  if [[ -n "${FX_SET_GOCACHE:-}" ]]; then
+    # Opt-in shared Go build cache override.
+    gocache="$(_fx-ensure-abs-dir "${FX_SET_GOCACHE}")" || return 1
+  else
+    # Default per-workspace cache inside $FX_CACHE_DIR (commit 304dfdb121).
+    gocache="$(_fx-ensure-abs-dir "${FX_CACHE_DIR}/gocache")" || return 1
+  fi
+
+  [[ -n "${gocache}" ]] || return 1
+  _fx-mark-casfs-exclude "${gocache}"
+  printf "%s\n" "${gocache}"
+}
+
 function main {
   fx-standard-switches "$@"
 
@@ -196,19 +282,25 @@ function main {
   # revision referenced in the cached file.
   local should_rebuild=true
   if ! $dev && [ -f "$exe_path" ] && [ -f "$revision_file" ]; then
-    local fx_set_revision
-    fx_set_revision="$(head -n 1 "$revision_file")"
+    local fx_set_revision=""
+    IFS= read -r fx_set_revision <"$revision_file" || true
     if [ "$fx_set_revision" = "$current_revision" ]; then
       should_rebuild=false
     fi
   fi
 
   if $should_rebuild; then
+    local gocache_dir=""
+    if ! gocache_dir="$(_fx-resolve-gocache-dir)" || [[ -z "${gocache_dir}" ]]; then
+      fx-error "Failed to resolve Go build cache directory."
+      return 1
+    fi
+
     # Build in a temporary directory where we can arrange the module.
     #
     # Avoid "TMPDIR" since Go looks at that environment variable.
     BUILD_DIR=$(mktemp -d)
-    trap 'rm -rf $BUILD_DIR' EXIT
+    trap 'rm -rf "$BUILD_DIR"' EXIT
     pushd "$BUILD_DIR" >/dev/null
     for target in go.{mod,sum} vendor; do
       ln -s "$FUCHSIA_DIR"/third_party/golibs/"${target}" .
@@ -225,9 +317,19 @@ function main {
     #   resulting binary. It's not needed, and including it requires `go build`
     #   to query for git status, which takes time and can trigger git garbage
     #   collection that messes with ninja build convergence.
-    # - GOCACHE="${FX_CACHE_DIR}/gocache" makes sure this script won't write
-    #   outside of Fuchsia dir when bootstrapping.
-    if ! CGO_ENABLED=0 GOPROXY=off GO111MODULE=on GOCACHE="${FX_CACHE_DIR}/gocache" fx-command-run go build -buildvcs=false -o "$exe_path" ./tools/build/fx-set/cmd; then
+    # - -trimpath removes ephemeral $BUILD_DIR paths from compiled packages so
+    #   non-stdlib packages hit GOCACHE across rebuilds.
+    # - GOCACHE="${gocache_dir}" honors opt-in FX_SET_GOCACHE to share the Go
+    #   build cache across workspaces, and otherwise defaults to
+    #   "${FX_CACHE_DIR}/gocache" so bootstrapping won't write outside the
+    #   Fuchsia dir by default.
+    # - GOENV=off and unsetting ambient Go knobs prevent `go env -w` or
+    #   cross-compilation environment variables from affecting the host build.
+    if ! (
+      unset GOOS GOARCH GOAMD64 GOARM64 GOEXPERIMENT GOFLAGS GOTOOLCHAIN
+      GOENV=off CGO_ENABLED=0 GOPROXY=off GO111MODULE=on GOCACHE="${gocache_dir}" fx-command-run go build -buildvcs=false -trimpath -o "$exe_path" ./tools/build/fx-set/cmd
+    ); then
+      popd >/dev/null
       if ! $dev; then # If running in dev mode, compilation failures are expected.
         fx-error "Failed to build fx set."
       fi
