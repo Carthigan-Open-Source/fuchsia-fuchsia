@@ -4,7 +4,6 @@
 
 #include <lib/magma/magma.h>
 #include <lib/magma/util/utils.h>
-#include <lib/magma_client/test_util/inflight_list.h>
 #include <lib/magma_client/test_util/magma_map_cpu.h>
 #include <lib/magma_client/test_util/test_device_helper.h>
 #include <magma_intel_gen_defs.h>
@@ -98,7 +97,12 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
     // initialize semaphore location to 0
     ClearBuffer(semaphore_buffer, size, 0);
 
-    magma::InflightList list;
+    std::vector<magma_semaphore_t> signal_semaphores(3);
+    std::vector<magma_semaphore_id_t> signal_semaphore_ids(3);
+    for (size_t i = 0; i < signal_semaphores.size(); i++) {
+      ASSERT_EQ(MAGMA_STATUS_OK, magma_connection_create_semaphore(
+                                     connection_, &signal_semaphores[i], &signal_semaphore_ids[i]));
+    }
 
     {
       // Wait for semaphore on render command streamer
@@ -108,14 +112,12 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
 
       InitCommand(&descriptor, &command_buffer, &exec_resources, wait_batch_buffer_id, kSize,
                   semaphore_buffer_id, kSize);
+      descriptor.signal_semaphore_count = 1;
+      descriptor.semaphore_ids = &signal_semaphore_ids[0];
       descriptor.flags = kMagmaIntelGenCommandBufferForRender;
 
       EXPECT_EQ(MAGMA_STATUS_OK,
                 magma_connection_execute_command(connection_, context_ids_[0], &descriptor));
-
-      for (auto resource : exec_resources) {
-        list.add(resource.buffer_id);
-      }
     }
 
     {
@@ -127,14 +129,12 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
 
       InitCommand(&descriptor, &command_buffer, &exec_resources, signal_batch_buffer_id, kSize,
                   semaphore_buffer_id, kSize);
+      descriptor.signal_semaphore_count = 1;
+      descriptor.semaphore_ids = &signal_semaphore_ids[1];
       descriptor.flags = kMagmaIntelGenCommandBufferForRender;
 
       EXPECT_EQ(MAGMA_STATUS_OK,
                 magma_connection_execute_command(connection_, context_ids_[0], &descriptor));
-
-      for (auto resource : exec_resources) {
-        list.add(resource.buffer_id);
-      }
     }
 
     {
@@ -146,28 +146,24 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
 
       InitCommand(&descriptor, &command_buffer, &exec_resources, signal_batch_buffer_id, kSize,
                   semaphore_buffer_id, kSize);
+      descriptor.signal_semaphore_count = 1;
+      descriptor.semaphore_ids = &signal_semaphore_ids[2];
       descriptor.flags = kMagmaIntelGenCommandBufferForVideo;
 
       uint32_t context = context_count == 2 ? context_ids_[1] : context_ids_[0];
 
       EXPECT_EQ(MAGMA_STATUS_OK,
                 magma_connection_execute_command(connection_, context, &descriptor));
-
-      for (auto resource : exec_resources) {
-        list.add(resource.buffer_id);
-      }
     }
 
-    while (list.size()) {
-      uint64_t start_size = list.size();
-
-      magma::Status status =
-          list.WaitForCompletion(connection_, std::numeric_limits<int64_t>::max());
-      ASSERT_EQ(MAGMA_STATUS_OK, status.get());
-
-      list.ServiceCompletions(connection_);
-
-      ASSERT_LT(list.size(), start_size);
+    for (magma_semaphore_t semaphore : signal_semaphores) {
+      magma_poll_item_t item = {
+          .semaphore = semaphore,
+          .type = MAGMA_POLL_TYPE_SEMAPHORE,
+          .condition = MAGMA_POLL_CONDITION_SIGNALED,
+      };
+      ASSERT_EQ(MAGMA_STATUS_OK, magma_poll(&item, 1, std::numeric_limits<int64_t>::max()));
+      magma_connection_release_semaphore(connection_, semaphore);
     }
 
     magma_connection_release_buffer(connection_, wait_batch_buffer);
@@ -226,7 +222,12 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
       ClearBuffer(result_buffer, size, 0xfefefefe);
     }
 
-    magma::InflightList list;
+    std::vector<magma_semaphore_t> signal_semaphores(count);
+    std::vector<magma_semaphore_id_t> signal_semaphore_ids(count);
+    for (uint32_t i = 0; i < count; i++) {
+      ASSERT_EQ(MAGMA_STATUS_OK, magma_connection_create_semaphore(
+                                     connection_, &signal_semaphores[i], &signal_semaphore_ids[i]));
+    }
 
     // Submit everything close together.
     for (uint32_t i = 0; i < count; i++) {
@@ -236,6 +237,8 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
 
       InitCommand(&descriptor, &command_buffer, &exec_resources, batch_buffer_ids[i], kSize,
                   result_buffer_ids[i], kSize);
+      descriptor.signal_semaphore_count = 1;
+      descriptor.semaphore_ids = &signal_semaphore_ids[i];
 
       switch (mode) {
         case RENDER_ONLY:
@@ -258,22 +261,16 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
         EXPECT_EQ(MAGMA_STATUS_OK,
                   magma_connection_execute_command(connection_, context, &descriptor));
       }
-
-      for (auto resource : exec_resources) {
-        list.add(resource.buffer_id);
-      }
     }
 
-    while (list.size()) {
-      uint64_t start_size = list.size();
-
-      magma::Status status =
-          list.WaitForCompletion(connection_, std::numeric_limits<int64_t>::max());
-      ASSERT_EQ(MAGMA_STATUS_OK, status.get());
-
-      list.ServiceCompletions(connection_);
-
-      ASSERT_LT(list.size(), start_size);
+    for (magma_semaphore_t semaphore : signal_semaphores) {
+      magma_poll_item_t item = {
+          .semaphore = semaphore,
+          .type = MAGMA_POLL_TYPE_SEMAPHORE,
+          .condition = MAGMA_POLL_CONDITION_SIGNALED,
+      };
+      ASSERT_EQ(MAGMA_STATUS_OK, magma_poll(&item, 1, std::numeric_limits<int64_t>::max()));
+      magma_connection_release_semaphore(connection_, semaphore);
     }
 
     for (uint32_t i = 0; i < count; i++) {
@@ -392,8 +389,6 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
       submits.push_back(std::move(submit));
     }
 
-    magma::InflightList list;
-
     for (size_t i = 0; i < submits.size(); i++) {
       magma_command_descriptor descriptor;
       magma_exec_command_buffer command_buffer;
@@ -411,10 +406,6 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
         uint32_t context = context_ids_[0];
         EXPECT_EQ(MAGMA_STATUS_OK,
                   magma_connection_execute_command(connection_, context, &descriptor));
-      }
-
-      for (auto resource : exec_resources) {
-        list.add(resource.buffer_id);
       }
     }
 
@@ -478,19 +469,6 @@ class TestExecuteWithCount : public testing::TestWithParam<uint32_t> {
         EXPECT_EQ(MAGMA_STATUS_OK, magma_poll(&item, 1, kOneSecondInNs))
             << "signal semaphore index " << i;
       }
-    }
-
-    // Check completion notifications
-    while (list.size()) {
-      uint64_t start_size = list.size();
-
-      magma::Status status =
-          list.WaitForCompletion(connection_, std::numeric_limits<int64_t>::max());
-      ASSERT_EQ(MAGMA_STATUS_OK, status.get());
-
-      list.ServiceCompletions(connection_);
-
-      ASSERT_LT(list.size(), start_size);
     }
 
     // Check results and cleanup

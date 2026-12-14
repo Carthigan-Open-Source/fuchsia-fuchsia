@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#ifndef MSD_INTEL_CONNECTION_H
-#define MSD_INTEL_CONNECTION_H
+#ifndef SRC_GRAPHICS_DRIVERS_MSD_INTEL_GEN_SRC_MSD_INTEL_CONNECTION_H_
+#define SRC_GRAPHICS_DRIVERS_MSD_INTEL_GEN_SRC_MSD_INTEL_CONNECTION_H_
 
 #include <lib/magma/util/short_macros.h>
 #include <lib/magma_service/msd.h>
@@ -44,11 +44,6 @@ class MsdIntelConnection {
 
   void SetNotificationCallback(msd::NotificationHandler* handler) { notifications_.Set(handler); }
 
-  // Called by the device thread when command buffers complete.
-  void SendNotification(std::vector<uint64_t>& buffer_ids) {
-    notifications_.SendBufferIds(buffer_ids);
-  }
-
   void SendContextKilled() {
     notifications_.SendContextKilled();
     sent_context_killed_ = true;
@@ -67,10 +62,6 @@ class MsdIntelConnection {
                              uint64_t page_offset, uint64_t page_count);
 
   void ReleaseBuffer(magma::PlatformBuffer* buffer);
-
-  // A value chosen for historical reasons, just want to prevent sending channel messages
-  // that are too large.
-  static constexpr size_t kMaxUint64PerChannelSend = 510;
 
  private:
   MsdIntelConnection(Owner* owner, std::shared_ptr<PerProcessGtt> ppgtt,
@@ -94,23 +85,6 @@ class MsdIntelConnection {
 
   class Notifications {
    public:
-    void SendBufferIds(std::vector<uint64_t>& buffer_ids) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (!handler_)
-        return;
-
-      for (size_t src_index = 0; src_index < buffer_ids.size();) {
-        size_t count = std::min(buffer_ids.size() - src_index, kMaxUint64PerChannelSend);
-
-        auto start = reinterpret_cast<uint8_t*>(&buffer_ids[src_index]);
-        auto end = reinterpret_cast<uint8_t*>(&buffer_ids[src_index + count]);
-
-        handler_->NotificationChannelSend(cpp20::span(start, end));
-
-        src_index += count;
-      }
-    }
-
     void SendContextKilled() {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!handler_)
@@ -161,4 +135,4 @@ class MsdIntelAbiConnection : public msd::Connection {
   std::shared_ptr<MsdIntelConnection> ptr_;
 };
 
-#endif  // MSD_INTEL_CONNECTION_H
+#endif  // SRC_GRAPHICS_DRIVERS_MSD_INTEL_GEN_SRC_MSD_INTEL_CONNECTION_H_

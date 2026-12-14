@@ -5,9 +5,9 @@
 #include <fidl/fuchsia.gpu.magma/cpp/wire.h>
 #include <lib/fdio/directory.h>
 #include <lib/magma/magma.h>
+#include <lib/magma/util/dlog.h>
 #include <lib/magma/util/short_macros.h>
 #include <lib/magma/util/utils.h>
-#include <lib/magma_client/test_util/inflight_list.h>
 #include <lib/magma_client/test_util/magma_map_cpu.h>
 #include <lib/magma_client/test_util/test_device_helper.h>
 #include <lib/zx/channel.h>
@@ -46,14 +46,14 @@ class TestConnection : public magma::TestDeviceBase {
     DASSERT(connection_);
 
     uint32_t context_id;
-    magma::Status status =
+    magma_status_t status =
         magma_connection_create_context2(connection_, MAGMA_PRIORITY_MEDIUM, &context_id);
-    if (!status.ok())
-      return DRET(status.get());
+    if (status != MAGMA_STATUS_OK)
+      return DRET(status);
 
     status = magma_connection_flush(connection_);
-    if (!status.ok())
-      return DRET(status.get());
+    if (status != MAGMA_STATUS_OK)
+      return DRET(status);
 
     const uint64_t page_size = zx_system_get_page_size();
     uint64_t size;
@@ -61,9 +61,9 @@ class TestConnection : public magma::TestDeviceBase {
     magma_buffer_id_t batch_buffer_id;
     status = magma_connection_create_buffer(connection_, page_size, &size, &batch_buffer,
                                             &batch_buffer_id);
-    if (!status.ok()) {
+    if (status != MAGMA_STATUS_OK) {
       magma_connection_release_context(connection_, context_id);
-      return DRET(status.get());
+      return DRET(status);
     }
 
     constexpr uint64_t kMapFlags =
@@ -71,38 +71,57 @@ class TestConnection : public magma::TestDeviceBase {
 
     status = magma_connection_map_buffer(connection_, gpu_addr_, batch_buffer, 0,
                                          magma::page_size(), kMapFlags);
-    if (!status.ok()) {
+    if (status != MAGMA_STATUS_OK) {
       magma_connection_release_context(connection_, context_id);
       magma_connection_release_buffer(connection_, batch_buffer);
-      return DRET(status.get());
+      return DRET(status);
     }
 
     gpu_addr_ += (1 + extra_page_count_) * page_size;
 
     EXPECT_TRUE(InitBatchBuffer(batch_buffer, size));
 
+    magma_semaphore_t signal_semaphore;
+    magma_semaphore_id_t signal_semaphore_id;
+    status =
+        magma_connection_create_semaphore(connection_, &signal_semaphore, &signal_semaphore_id);
+    if (status != MAGMA_STATUS_OK) {
+      magma_connection_release_context(connection_, context_id);
+      magma_connection_release_buffer(connection_, batch_buffer);
+      return DRET(status);
+    }
+
     magma_command_descriptor descriptor;
     magma_exec_command_buffer command_buffer;
     magma_exec_resource exec_resource;
     EXPECT_TRUE(InitCommand(&descriptor, &command_buffer, &exec_resource, batch_buffer,
                             batch_buffer_id, size));
+    descriptor.signal_semaphore_count = 1;
+    descriptor.semaphore_ids = &signal_semaphore_id;
 
     status = magma_connection_execute_command(connection_, context_id, &descriptor);
-    if (!status.ok()) {
+    if (status != MAGMA_STATUS_OK) {
+      magma_connection_release_semaphore(connection_, signal_semaphore);
       magma_connection_release_context(connection_, context_id);
       magma_connection_release_buffer(connection_, batch_buffer);
-      return DRET(status.get());
+      return DRET(status);
     }
 
-    magma::InflightList list;
-    status = list.WaitForCompletion(connection_, kOneSecondInNs);
-    EXPECT_TRUE(status.get() == MAGMA_STATUS_OK || status.get() == MAGMA_STATUS_CONNECTION_LOST);
+    magma_poll_item_t item = {
+        .semaphore = signal_semaphore,
+        .type = MAGMA_POLL_TYPE_SEMAPHORE,
+        .condition = MAGMA_POLL_CONDITION_SIGNALED,
+    };
+    status = magma_poll(&item, 1, kOneSecondInNs);
+    EXPECT_TRUE(status == MAGMA_STATUS_OK ||
+                magma_connection_flush(connection_) == MAGMA_STATUS_CONNECTION_LOST);
 
+    magma_connection_release_semaphore(connection_, signal_semaphore);
     magma_connection_release_context(connection_, context_id);
     magma_connection_release_buffer(connection_, batch_buffer);
 
     status = magma_connection_flush(connection_);
-    return DRET(status.get());
+    return DRET(status);
   }
 
   bool InitBatchBuffer(magma_buffer_t buffer, uint64_t size) {
