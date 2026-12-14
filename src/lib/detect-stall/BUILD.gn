@@ -46,6 +46,7 @@ rustc_library("detect-stall") {
   ]
   visibility = [
     ":*",
+    "//src/bringup/bin/kernel-args-forwarder:*",
     "//src/connectivity/policy/http-client:*",
     "//src/devices/bin/driver-index:*",
     "//src/hwinfo:*",
