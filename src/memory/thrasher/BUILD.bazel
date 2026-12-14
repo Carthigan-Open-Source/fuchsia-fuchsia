@@ -130,7 +130,6 @@ fx_packaged_binary(
     binary = ":thrasher_test",
     binary_name = "thrasher_test",
     install_root = "test/",
-    target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
 fx_component_manifest(
@@ -153,9 +152,6 @@ fx_test_component(
     deps = [":thrasher_test_packaged"],
 )
 
-# Kept in BUILD.gn above the sentinel because bazel2gn cannot translate
-# resource() or test packages with resources.
-# @bazel2gn:skip
 resource(
     name = "thrasher_test_resources",
     testonly = True,
@@ -163,7 +159,6 @@ resource(
     dest = "data/test_data",
 )
 
-# @bazel2gn:skip
 resource(
     name = "thrasher_empty_dir_resource",
     testonly = True,
@@ -171,7 +166,6 @@ resource(
     dest = "data/empty_dir/.placeholder",
 )
 
-# @bazel2gn:skip
 resource(
     name = "thrasher_unmappable_dir_resource",
     testonly = True,
@@ -179,7 +173,6 @@ resource(
     dest = "data/unmappable_dir/empty_file",
 )
 
-# @bazel2gn:skip
 resource(
     name = "thrasher_test_dir_resource",
     testonly = True,
@@ -187,7 +180,6 @@ resource(
     dest = "data/test_dir/test_data",
 )
 
-# @bazel2gn:skip
 fx_package(
     name = "thrasher_tests_package",
     package_name = "thrasher_tests",

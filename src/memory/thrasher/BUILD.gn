@@ -3,8 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_fuchsia_package.gni")
-import("//build/components.gni")
-import("//build/dist/renamed_binary.gni")
 
 # Kept in BUILD.gn because //bundles/tools depends on
 # //src/memory/thrasher and bazel2gn does not translate non-test
@@ -14,56 +12,9 @@ bazel_fuchsia_package("thrasher") {
   bazel_config = "fuchsia_platform"
 }
 
-# GN copy of thrasher_tests, kept above the sentinel because bazel2gn cannot
-# translate resource() or test packages with resources.
-renamed_binary("thrasher_test_packaged") {
-  testonly = true
-  source = "$root_out_dir/thrasher_test"
-  source_deps = [ ":thrasher_test" ]
-  dest = "test/thrasher_test"
-}
-
-fuchsia_unittest_package("thrasher_tests") {
-  package_name = "thrasher_tests-gn"
-  component_name = "thrasher_tests"
-  manifest = "meta/thrasher_tests.cml"
-  deps = [
-    ":thrasher_empty_dir_resource",
-    ":thrasher_test_dir_resource",
-    ":thrasher_test_packaged",
-    ":thrasher_test_resources",
-    ":thrasher_unmappable_dir_resource",
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-  ]
-}
-
-resource("thrasher_test_resources") {
-  testonly = true
-  sources = [ "test_data" ]
-  outputs = [ "data/test_data" ]
-}
-
-resource("thrasher_empty_dir_resource") {
-  testonly = true
-  sources = [ "empty_dir/.placeholder" ]
-  outputs = [ "data/empty_dir/.placeholder" ]
-}
-
-resource("thrasher_unmappable_dir_resource") {
-  testonly = true
-  sources = [ "unmappable_dir/empty_file" ]
-  outputs = [ "data/unmappable_dir/empty_file" ]
-}
-
-resource("thrasher_test_dir_resource") {
-  testonly = true
-  sources = [ "test_dir/test_data" ]
-  outputs = [ "data/test_dir/test_data" ]
-}
-
 group("tests") {
   testonly = true
-  deps = [ ":thrasher_tests" ]
+  deps = [ ":thrasher_tests_package" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -171,4 +122,60 @@ if (is_fuchsia) {
     testonly = true
     emit_tool_path = false
   }
+}
+
+renamed_binary("thrasher_test_packaged") {
+  testonly = true
+  source = "$root_out_dir/thrasher_test"
+  source_deps = [ ":thrasher_test" ]
+  dest = "test/thrasher_test"
+}
+if (is_fuchsia) {
+  fuchsia_component_manifest("thrasher_tests_manifest") {
+    testonly = true
+    component_name = "thrasher_tests"
+    manifest = "meta/thrasher_tests.cml"
+  }
+}
+if (is_fuchsia) {
+  fuchsia_test_component("thrasher_tests_component") {
+    cm_label = ":thrasher_tests_manifest"
+    deps = [ ":thrasher_test_packaged" ]
+  }
+}
+
+resource("thrasher_test_resources") {
+  testonly = true
+  sources = [ "test_data" ]
+  outputs = [ "data/test_data" ]
+}
+
+resource("thrasher_empty_dir_resource") {
+  testonly = true
+  sources = [ "empty_dir/.placeholder" ]
+  outputs = [ "data/empty_dir/.placeholder" ]
+}
+
+resource("thrasher_unmappable_dir_resource") {
+  testonly = true
+  sources = [ "unmappable_dir/empty_file" ]
+  outputs = [ "data/unmappable_dir/empty_file" ]
+}
+
+resource("thrasher_test_dir_resource") {
+  testonly = true
+  sources = [ "test_dir/test_data" ]
+  outputs = [ "data/test_dir/test_data" ]
+}
+
+fuchsia_test_package("thrasher_tests_package") {
+  package_name = "thrasher_tests-gn"
+  test_components = [ ":thrasher_tests_component" ]
+  deps = [
+    ":thrasher_empty_dir_resource",
+    ":thrasher_test_dir_resource",
+    ":thrasher_test_resources",
+    ":thrasher_unmappable_dir_resource",
+    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+  ]
 }
