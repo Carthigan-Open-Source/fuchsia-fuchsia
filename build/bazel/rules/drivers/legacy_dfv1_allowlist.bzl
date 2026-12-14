@@ -50,8 +50,6 @@ DEPRECATED_LEGACY_DFV1_PACKAGES = [
     "//src/connectivity/openthread/drivers/ot-radio",
     "//src/connectivity/openthread/tests/fake-drivers/fake-ot-radio",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac",
-    "//src/connectivity/wlan/drivers/wlanif",
-    "//src/connectivity/wlan/drivers/wlanif/test",
     "//src/connectivity/wlan/drivers/wlansoftmac",
     "//src/developer/adb/drivers/usb-adb-function",
     "//src/developer/remote-control/usb",
