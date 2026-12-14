@@ -9,6 +9,7 @@ use dm_verity::{
     DmVerityError, DmVerityTargetOptionalParams, DmVerityTargetParams, HashAlgorithm,
     MerkleVerifier,
 };
+use fuchsia_rcu::{RcuReadScope, RcuWeak};
 use linux_uapi::DM_UUID_LEN;
 use mundane::hash::{Digest, Hasher, Sha256, Sha512};
 use starnix_core::device::DeviceMode;
@@ -21,17 +22,19 @@ use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::buffers::{InputBuffer, VecOutputBuffer};
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::{
-    FileHandle, FileObject, FileObjectState, FileOps, FileToken, FsString, NamespaceNode,
-    OutputBuffer, fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekable,
-    fileops_impl_seekless,
+    FileHandle, FileObject, FileObjectState, FileOps, FileReleaser, FileToken, FsString,
+    NamespaceNode, OutputBuffer, fileops_impl_dataless, fileops_impl_noop_sync,
+    fileops_impl_seekable, fileops_impl_seekless,
 };
 use starnix_ext::map_ext::EntryExt;
 use starnix_logging::{bug_ref, log_trace, track_stub};
-use starnix_sync::{DeviceMapperRegistryDevicesLock, DmDeviceStateLock, LockDepMutex};
+use starnix_sync::{
+    DeviceMapperRegistryDevicesLock, DmDeviceStateLock, LockDepGuard, LockDepMutex, LockGuarded,
+};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_uapi::auth::CAP_SYS_ADMIN;
 use starnix_uapi::device_id::{DEVICE_MAPPER_MAJOR, DeviceId, LOOP_MAJOR};
-use starnix_uapi::errors::Errno;
+use starnix_uapi::errors::{ENOTSUP, Errno};
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserCString, UserRef};
@@ -45,9 +48,75 @@ use starnix_uapi::{
     DM_UEVENT_GENERATED_FLAG, DM_VERSION, DM_VERSION_MAJOR, DM_VERSION_MINOR,
     DM_VERSION_PATCHLEVEL, errno, error, uapi,
 };
+use std::cell::RefCell;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::Sub;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+
+const MAX_DM_DELEGATION_DEPTH: usize = 8;
+
+thread_local! {
+    static ACTIVE_DM_DELEGATIONS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Per-thread RAII guard preventing cyclic or overly deep backing-file delegation once
+/// `DmDeviceStateLock` has been released (for example, a `loop` -> `dm` -> `loop` cycle formed
+/// after `DM_TABLE_LOAD`).
+struct DmDelegationGuard {
+    device_addr: usize,
+}
+
+impl DmDelegationGuard {
+    fn enter(device: &DmDevice) -> Result<Self, Errno> {
+        let device_addr = std::ptr::from_ref(device) as usize;
+        ACTIVE_DM_DELEGATIONS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.contains(&device_addr) || active.len() >= MAX_DM_DELEGATION_DEPTH {
+                return error!(ELOOP);
+            }
+            active.push(device_addr);
+            Ok(Self { device_addr })
+        })
+    }
+}
+
+impl Drop for DmDelegationGuard {
+    fn drop(&mut self) {
+        ACTIVE_DM_DELEGATIONS.with(|active| {
+            let popped = active.borrow_mut().pop();
+            debug_assert_eq!(popped, Some(self.device_addr));
+        });
+    }
+}
+
+fn validate_verity_block_device(
+    dm_device: &Arc<DmDevice>,
+    block_device: &FileHandle,
+) -> Result<(), Errno> {
+    let mut visited: Vec<FileHandle> = Vec::new();
+    let mut dm_depth = 1;
+    let mut file = block_device.clone();
+    loop {
+        if let Some(dm_file) = file.downcast_file::<DmDeviceFile>() {
+            if Arc::ptr_eq(&dm_file.device, dm_device) {
+                return error!(ELOOP);
+            }
+            dm_depth += 1;
+            if dm_depth > MAX_DM_DELEGATION_DEPTH {
+                return error!(ELOOP);
+            }
+        }
+        if visited.iter().any(|existing| Arc::ptr_eq(existing, &file)) {
+            return error!(ELOOP);
+        }
+        let Some(next) = file.ops().backing_file() else {
+            break;
+        };
+        visited.push(file);
+        file = next;
+    }
+    Ok(())
+}
 
 const SECTOR_SIZE: u64 = 512;
 // The value of the data_size field in the output dm_ioctl struct when no data is returned as per
@@ -217,6 +286,7 @@ impl DeviceMapperRegistry {
 pub struct DmDevice {
     number: DeviceId,
     state: LockDepMutex<DmDeviceState, DmDeviceStateLock>,
+    active_verity_backing_file: LockGuarded<RcuWeak<FileReleaser>, DmDeviceState>,
 }
 
 impl DmDevice {
@@ -255,6 +325,59 @@ impl DmDevice {
         state.open_count += 1;
         Box::new(DmDeviceFile { device: self.clone() })
     }
+
+    fn sync_active_verity_backing_file(&self, state: &LockDepGuard<'_, DmDeviceState>) {
+        let backing =
+            state.active_verity_block_device().ok().map(Arc::downgrade).unwrap_or_else(Weak::new);
+        self.active_verity_backing_file.write(state).update(backing);
+    }
+
+    fn suspend(&self, state: &mut LockDepGuard<'_, DmDeviceState>) {
+        state.suspended = true;
+        self.sync_active_verity_backing_file(state);
+    }
+
+    fn resume(&self, state: &mut LockDepGuard<'_, DmDeviceState>) {
+        // Keep the displaced table alive until after `sync_active_verity_backing_file` updates
+        // the RCU weak reference so readers never observe a newly expired pointer before the
+        // replacement reference is published.
+        let _old_table = if let Some(inactive_table) = state.inactive_table.take() {
+            state.active_table.replace(inactive_table)
+        } else {
+            None
+        };
+        state.suspended = false;
+        self.sync_active_verity_backing_file(state);
+    }
+
+    fn remove_active_table(&self, state: &mut LockDepGuard<'_, DmDeviceState>) {
+        // Keep the removed table alive until after `sync_active_verity_backing_file` clears the
+        // RCU weak reference.
+        let _old_table = state.active_table.take();
+        state.suspended = false;
+        self.sync_active_verity_backing_file(state);
+    }
+
+    fn active_verity_block_device(&self) -> Result<FileHandle, Errno> {
+        let state = self.state.lock();
+        match state.active_verity_block_device() {
+            Ok(block_device) => Ok(block_device.clone()),
+            Err(e) => {
+                if state.suspended {
+                    track_stub!(
+                        TODO("https://fxbug.dev/338241090"),
+                        "Defer io for suspended devices."
+                    );
+                } else if e == ENOTSUP {
+                    track_stub!(
+                        TODO("https://fxbug.dev/339701082"),
+                        "Support pager-backed vmos for multiple targets."
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 impl BlockDeviceInfo for DmDevice {
@@ -280,6 +403,25 @@ impl FileOps for DmDeviceFile {
 
     // Writes aren't supported for these files, no need to sync the data.
     fileops_impl_noop_sync!();
+
+    fn backing_file(&self) -> Option<FileHandle> {
+        // Note: Unlike FUSE passthrough (which transitions monotonically `Some -> None`),
+        // `active_verity_backing_file` can transition `None -> Some` or `Some(A) -> Some(B)` on
+        // `DM_DEV_SUSPEND` resume. `FileObject::can_map_executable()` and `default_mmap()`
+        // currently snapshot `backing_files()` once up front, so a concurrent resume between that
+        // snapshot and `ops().can_map_executable()` / `ops().get_memory()` can observe a stale
+        // snapshot (`get_memory()` still validates the live backing file on delegation).
+        // Re-validating non-monotonic `backing_file()` transitions in `FileObject` is left for a
+        // follow-up in `FileObject`.
+        self.device.active_verity_backing_file.upgrade()
+    }
+
+    fn can_map_executable(&self) -> bool {
+        // Capability checks across backing chains are performed iteratively by
+        // `FileObject::can_map_executable()` via `backing_files()` (see the non-monotonic resume
+        // note on `backing_file()` above).
+        self.device.active_verity_backing_file.strong_count(&RcuReadScope::new()) > 0
+    }
 
     fn write(
         &self,
@@ -364,37 +506,8 @@ impl FileOps for DmDeviceFile {
         length: Option<usize>,
         prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
-        let device = &self.device;
-        let state = device.state.lock();
-        if state.suspended {
-            track_stub!(TODO("https://fxbug.dev/338241090"), "Defer io for suspended devices.");
-            return error!(EINVAL);
-        }
-        if let Some(active_table) = &state.active_table {
-            if active_table.targets.is_empty() {
-                return error!(EINVAL);
-            }
-            if active_table.targets.len() > 1 {
-                track_stub!(
-                    TODO("https://fxbug.dev/339701082"),
-                    "Support pager-backed vmos for multiple targets."
-                );
-                return error!(ENOTSUP);
-            }
-            match &active_table.targets[0].target_type {
-                TargetType::Verity(verity_target) => verity_target.block_device.ops().get_memory(
-                    &verity_target.block_device,
-                    current_task,
-                    length,
-                    prot,
-                ),
-                TargetType::Error => {
-                    error!(EIO)
-                }
-            }
-        } else {
-            error!(EINVAL)
-        }
+        let _guard = DmDelegationGuard::enter(&self.device)?;
+        self.device.active_verity_block_device()?.get_memory(current_task, length, prot)
     }
 
     fn get_file_token(
@@ -402,32 +515,14 @@ impl FileOps for DmDeviceFile {
         _file: &FileObject,
         current_task: &CurrentTask,
     ) -> Result<FileToken, Errno> {
-        let state = self.device.state.lock();
-        if state.suspended {
-            return error!(EINVAL);
-        }
-        if let Some(active_table) = &state.active_table {
-            if active_table.targets.is_empty() {
-                return error!(EINVAL);
-            }
-            if active_table.targets.len() > 1 {
-                return error!(ENOTSUP);
-            }
-            match &active_table.targets[0].target_type {
-                TargetType::Verity(verity_target) => {
-                    // `get_file_token` only succeeds when `block_device` is backed by a Fuchsia
-                    // package blob (`RemoteBundle` / `VmoBlob` in `pkg-cache`), which is already
-                    // cryptographically verified at page-in time against the Fuchsia blob's Merkle
-                    // tree by `BlobPagerAndVerifier` before any child VMO pages are supplied.
-                    // Furthermore, `VerityTarget::create_and_verify` has already verified the
-                    // dm-verity root digest and leaf hashes during `DM_TABLE_LOAD`.
-                    verity_target.block_device.get_file_token(current_task)
-                }
-                TargetType::Error => error!(EIO),
-            }
-        } else {
-            error!(EINVAL)
-        }
+        let _guard = DmDelegationGuard::enter(&self.device)?;
+        // `get_file_token` only succeeds when `block_device` is backed by a Fuchsia
+        // package blob (`RemoteBundle` / `VmoBlob` in `pkg-cache`), which is already
+        // cryptographically verified at page-in time against the Fuchsia blob's Merkle
+        // tree by `BlobPagerAndVerifier` before any child VMO pages are supplied.
+        // Furthermore, `VerityTarget::create_and_verify` has already verified the
+        // dm-verity root digest and leaf hashes during `DM_TABLE_LOAD`.
+        self.device.active_verity_block_device()?.get_file_token(current_task)
     }
 
     fn ioctl(
@@ -495,6 +590,25 @@ impl Default for DmDeviceState {
 }
 
 impl DmDeviceState {
+    fn active_verity_block_device(&self) -> Result<&FileHandle, Errno> {
+        if self.suspended {
+            return error!(EINVAL);
+        }
+        let Some(active_table) = &self.active_table else {
+            return error!(EINVAL);
+        };
+        if active_table.targets.is_empty() {
+            return error!(EINVAL);
+        }
+        if active_table.targets.len() > 1 {
+            return error!(ENOTSUP);
+        }
+        match &active_table.targets[0].target_type {
+            TargetType::Verity(verity_target) => Ok(&verity_target.block_device),
+            TargetType::Error => error!(EIO),
+        }
+    }
+
     fn set_version(&mut self) {
         self.version = [DM_VERSION_MAJOR, DM_VERSION_MINOR, DM_VERSION_PATCHLEVEL];
     }
@@ -509,18 +623,6 @@ impl DmDeviceState {
 
     fn set_inactive_table(&mut self, inactive_table: DmDeviceTable) {
         self.inactive_table = Some(inactive_table);
-    }
-
-    fn resume(&mut self) {
-        if let Some(inactive_table) = self.inactive_table.take() {
-            self.active_table = Some(inactive_table);
-        }
-        self.suspended = false;
-    }
-
-    fn remove(&mut self) {
-        self.active_table.take();
-        self.suspended = false;
     }
 
     fn set_target_count(&mut self, target_count: u32) {
@@ -550,10 +652,6 @@ impl DmDeviceState {
             flags |= DeviceMapperFlags::SUSPEND;
         }
         flags
-    }
-
-    fn suspend(&mut self) {
-        self.suspended = true;
     }
 
     fn set_k_device(&mut self, k_device: Device) {
@@ -888,16 +986,20 @@ impl FileOps for DeviceMapper {
                     let target_type = current_task
                         .read_c_string_to_vec(target_type_cstring, DM_MAX_TYPE_NAME as usize)?;
 
+                    let parsed_target_type = parse_parameter_string(
+                        current_task,
+                        &target_type.to_string(),
+                        parameters.to_string(),
+                    )?;
+                    if let TargetType::Verity(verity_target) = &parsed_target_type {
+                        validate_verity_block_device(&dm_device, &verity_target.block_device)?;
+                    }
                     let device_target = DmDeviceTarget {
                         sector_start: target.sector_start,
                         length: target.length,
                         status: target.status,
                         name: target.target_type,
-                        target_type: parse_parameter_string(
-                            current_task,
-                            &target_type.to_string(),
-                            parameters.to_string(),
-                        )?,
+                        target_type: parsed_target_type,
                     };
                     table.targets.push(device_target);
                     num_targets += 1;
@@ -929,9 +1031,9 @@ impl FileOps for DeviceMapper {
                 let dm_device = self.registry.get(&info)?;
                 let mut state = dm_device.state.lock();
                 if flags.contains(DeviceMapperFlags::SUSPEND) {
-                    state.suspend();
+                    dm_device.suspend(&mut state);
                 } else {
-                    state.resume();
+                    dm_device.resume(&mut state);
                 }
                 let mut out_flags = state.get_flags();
                 if !flags.contains(DeviceMapperFlags::SUSPEND) {
@@ -983,7 +1085,7 @@ impl FileOps for DeviceMapper {
                     dm_device.number.minor(),
                     &state.k_device,
                 )?;
-                state.remove();
+                dm_device.remove_active_table(&mut state);
                 let i = uapi::dm_ioctl {
                     name: state.name,
                     version: state.version,
@@ -1266,7 +1368,289 @@ fn get_or_create_dm_device(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::fs::tmpfs::TmpFs;
+    use starnix_core::mm::syscalls::do_mmap;
+    use starnix_core::mm::{PAGE_SIZE, ProcSmapsFile, VMEX_RESOURCE};
+    use starnix_core::task::TaskContainer;
+    use starnix_core::testing::{anon_test_file, spawn_kernel_and_run};
+    use starnix_core::vfs::{
+        Anon, FdFlags, FdNumber, FileMapping, FileWriteGuardMode, Mount, WeakFileHandle,
+        WhatToMount,
+    };
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::personality::PersonalityFlags;
+    use starnix_uapi::seal_flags::SealFlags;
+    use starnix_uapi::user_address::UserAddress;
+    use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
+
+    struct OverPermissiveBackingOps {
+        memory: Arc<MemoryObject>,
+        can_map_executable: bool,
+        backing: Option<WeakFileHandle>,
+        file_token: Option<(zx::Event, u64)>,
+    }
+
+    impl OverPermissiveBackingOps {
+        fn new(memory: Arc<MemoryObject>) -> Self {
+            Self { memory, can_map_executable: true, backing: None, file_token: None }
+        }
+
+        fn with_can_map_executable(mut self, can_map_executable: bool) -> Self {
+            self.can_map_executable = can_map_executable;
+            self
+        }
+
+        fn with_backing(mut self, backing: WeakFileHandle) -> Self {
+            self.backing = Some(backing);
+            self
+        }
+
+        fn with_file_token(mut self, event: zx::Event, offset: u64) -> Self {
+            self.file_token = Some((event, offset));
+            self
+        }
+    }
+
+    impl FileOps for OverPermissiveBackingOps {
+        fileops_impl_dataless!();
+        fileops_impl_seekable!();
+        fileops_impl_noop_sync!();
+
+        fn backing_file(&self) -> Option<FileHandle> {
+            self.backing.as_ref().and_then(Weak::upgrade)
+        }
+
+        fn can_map_executable(&self) -> bool {
+            self.can_map_executable
+        }
+
+        fn get_memory(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _length: Option<usize>,
+            _prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            Ok(Arc::clone(&self.memory))
+        }
+
+        fn get_file_token(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+        ) -> Result<FileToken, Errno> {
+            let Some((event, offset)) = &self.file_token else {
+                return error!(ENOTSUP);
+            };
+            let (client, _server) = zx::Channel::create();
+            Ok(FileToken {
+                token: event
+                    .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                    .expect("duplicate token event"),
+                offset: *offset,
+                keep_alive: fidl_fuchsia_io::FileSynchronousProxy::new(client),
+            })
+        }
+    }
+
+    fn new_full_rights_memory() -> Arc<MemoryObject> {
+        let vmo = zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, *PAGE_SIZE)
+            .expect("create resizable VMO")
+            .replace_as_executable(&VMEX_RESOURCE)
+            .expect("make VMO executable");
+        Arc::new(MemoryObject::from(vmo))
+    }
+
+    fn new_verity_target(block_device: FileHandle) -> DmDeviceTarget {
+        let params = DmVerityTargetParams {
+            version: "1".to_string(),
+            block_device_path: "7:0".to_string(),
+            hash_device_path: "7:0".to_string(),
+            data_block_size: *PAGE_SIZE,
+            hash_block_size: *PAGE_SIZE,
+            num_data_blocks: 1,
+            hash_start_block: 1,
+            hash_algorithm: HashAlgorithm::Sha256,
+            root_digest: "00".repeat(32),
+            salt: String::new(),
+            optional_params: DmVerityTargetOptionalParams::default(),
+        };
+        let verity =
+            VerityTarget::create_and_verify(params, block_device, vec![0u8; 32].into_boxed_slice())
+                .expect("create_and_verify test verity target");
+        DmDeviceTarget {
+            sector_start: 0,
+            length: *PAGE_SIZE / SECTOR_SIZE,
+            status: 0,
+            name: [0; DM_MAX_TYPE_NAME as usize],
+            target_type: TargetType::Verity(Box::new(verity)),
+        }
+    }
+
+    fn new_error_target() -> DmDeviceTarget {
+        DmDeviceTarget {
+            sector_start: 0,
+            length: *PAGE_SIZE / SECTOR_SIZE,
+            status: 0,
+            name: [0; DM_MAX_TYPE_NAME as usize],
+            target_type: TargetType::Error,
+        }
+    }
+
+    fn new_dm_device(active_table: Option<DmDeviceTable>, suspended: bool) -> Arc<DmDevice> {
+        let device = Arc::new(DmDevice::default());
+        {
+            let mut state = device.state.lock();
+            state.active_table = active_table;
+            state.suspended = suspended;
+            device.sync_active_verity_backing_file(&state);
+        }
+        device
+    }
+
+    fn open_dm_device_file(
+        current_task: &CurrentTask,
+        device: &Arc<DmDevice>,
+        open_flags: OpenFlags,
+    ) -> FileHandle {
+        Anon::new_file(current_task, device.create_file_ops(), open_flags, "[dm_test]")
+            .expect("create test dm device file")
+    }
+
+    fn new_dm_device_file(
+        current_task: &CurrentTask,
+        active_table: Option<DmDeviceTable>,
+        suspended: bool,
+        open_flags: OpenFlags,
+    ) -> FileHandle {
+        let device = new_dm_device(active_table, suspended);
+        open_dm_device_file(current_task, &device, open_flags)
+    }
+
+    fn new_verity_dm_device(block_device: FileHandle) -> Arc<DmDevice> {
+        new_dm_device(
+            Some(DmDeviceTable { targets: vec![new_verity_target(block_device)], readonly: true }),
+            false,
+        )
+    }
+
+    fn new_verity_dm_file(
+        current_task: &CurrentTask,
+        block_device: FileHandle,
+        open_flags: OpenFlags,
+    ) -> FileHandle {
+        let device = new_verity_dm_device(block_device);
+        open_dm_device_file(current_task, &device, open_flags)
+    }
+
+    fn resume_with_table(dm_device: &DmDevice, table: DmDeviceTable) {
+        let mut state = dm_device.state.lock();
+        state.set_inactive_table(table);
+        dm_device.resume(&mut state);
+    }
+
+    fn new_noexec_tmpfs_file(
+        current_task: &CurrentTask,
+        name: &str,
+        open_flags: OpenFlags,
+    ) -> FileHandle {
+        let fs = TmpFs::new_fs(current_task.kernel());
+        let mount = {
+            let mounts = current_task.kernel().mounts_lock();
+            Mount::new(&mounts, WhatToMount::Fs(fs.clone()), MountpointFlags::NOEXEC)
+                .expect("mount noexec tmpfs")
+        };
+        let node = NamespaceNode::new(mount, fs.root().clone())
+            .create_node(current_task, name.into(), mode!(IFREG, 0o600), DeviceId::NONE)
+            .expect("create noexec tmpfs file");
+        let reopened = {
+            let rw = node.open(current_task, OpenFlags::RDWR).expect("open noexec tmpfs RW");
+            rw.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate noexec tmpfs file");
+            node.open(current_task, open_flags).expect("reopen noexec tmpfs file")
+        };
+        current_task.trigger_delayed_releaser();
+        reopened
+    }
+
+    fn mmap_page(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+        prot: u32,
+        flags: u32,
+    ) -> Result<UserAddress, Errno> {
+        do_mmap(current_task, UserAddress::default(), *PAGE_SIZE as usize, prot, flags, fd, 0)
+    }
+
+    fn mmap_page_read_implies_exec(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+        flags: u32,
+    ) -> Result<UserAddress, Errno> {
+        current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+        let res = mmap_page(current_task, fd, PROT_READ, flags);
+        current_task.write().personality.remove(PersonalityFlags::READ_IMPLIES_EXEC);
+        res
+    }
+
+    fn protect_page(
+        current_task: &CurrentTask,
+        addr: UserAddress,
+        prot: ProtectionFlags,
+    ) -> Result<(), Errno> {
+        current_task.mm().unwrap().protect(current_task, addr, *PAGE_SIZE as usize, prot)
+    }
+
+    fn unmap_page(current_task: &CurrentTask, addr: UserAddress) {
+        current_task.mm().unwrap().unmap(addr, *PAGE_SIZE as usize).unwrap();
+    }
+
+    fn read_smaps_entry(current_task: &CurrentTask, addr: UserAddress) -> String {
+        let mm = current_task.mm().unwrap();
+        let smaps_file = anon_test_file(
+            current_task,
+            Box::new(ProcSmapsFile::new(
+                Arc::downgrade(&mm),
+                TaskContainer::from_task(&current_task.task),
+            )),
+            OpenFlags::RDONLY,
+        );
+        let mut buf = VecOutputBuffer::new(64 * 1024);
+        let read = smaps_file.read(current_task, &mut buf).expect("read smaps");
+        let smaps = std::str::from_utf8(&buf.data()[..read]).expect("smaps utf8");
+        let header_prefix = format!("{:08x}-{:08x} ", addr.ptr(), addr.ptr() + *PAGE_SIZE as usize);
+        let mut lines = smaps.lines().skip_while(|line| !line.starts_with(&header_prefix));
+        let mut entry = String::new();
+        let header = lines
+            .next()
+            .unwrap_or_else(|| panic!("missing smaps entry for {header_prefix} in:\n{smaps}"));
+        entry.push_str(header);
+        entry.push('\n');
+        for line in lines {
+            entry.push_str(line);
+            entry.push('\n');
+            if line.starts_with("VmFlags:") {
+                break;
+            }
+        }
+        entry
+    }
+
+    fn smaps_perms(entry: &str) -> &str {
+        entry
+            .lines()
+            .next()
+            .and_then(|header| header.split_whitespace().nth(1))
+            .expect("smaps header permissions")
+    }
+
+    fn smaps_has_vm_flag(entry: &str, flag: &str) -> bool {
+        entry
+            .lines()
+            .find_map(|line| line.strip_prefix("VmFlags:"))
+            .expect("VmFlags line in smaps entry")
+            .split_whitespace()
+            .any(|f| f == flag)
+    }
 
     #[::fuchsia::test]
     async fn device_mapper_init_registers_sysfs_module_parameters() {
@@ -1284,6 +1668,822 @@ mod tests {
                 .lookup("module/dm_verity/parameters/prefetch_cluster".into())
                 .expect("dm_verity prefetch_cluster should exist");
             assert_eq!(prefetch_cluster.info().mode, mode!(IFREG, 0o644));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn verity_get_memory_enforces_backing_open_flags_and_rights() {
+        spawn_kernel_and_run(async |current_task| {
+            let full_memory = new_full_rights_memory();
+
+            // 1. An `O_RDWR` dm-verity device backed by an `O_RDONLY` block device whose
+            // `FileOps::get_memory()` returns an over-permissive VMO must reject `WRITE` and
+            // `MAP_SHARED | PROT_WRITE` with `EACCES`, strip unrequested rights on both
+            // `FileObject::get_memory()` and `FileOps::get_memory()`, avoid holding a
+            // `WriteMapping` guard on `MAP_SHARED | PROT_READ`, reject `mprotect(PROT_WRITE)`,
+            // and allow `mprotect(PROT_EXEC)` and `MAP_PRIVATE | PROT_WRITE`.
+            let ro_backing = anon_test_file(
+                current_task,
+                Box::new(OverPermissiveBackingOps::new(Arc::clone(&full_memory))),
+                OpenFlags::RDONLY,
+            );
+            let dm_file = new_verity_dm_file(current_task, ro_backing.clone(), OpenFlags::RDWR);
+            assert!(!dm_file.supports_shared_mmap_write_upgrade());
+
+            assert_eq!(
+                dm_file.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                dm_file
+                    .ops()
+                    .get_memory(&dm_file, current_task, None, ProtectionFlags::WRITE)
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+
+            for mem in [
+                dm_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap(),
+                dm_file
+                    .ops()
+                    .get_memory(&dm_file, current_task, None, ProtectionFlags::READ)
+                    .unwrap(),
+            ] {
+                assert!(mem.get_rights().contains(zx::Rights::READ));
+                assert!(
+                    !mem.get_rights()
+                        .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+                );
+            }
+
+            for mem in [
+                dm_file
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .unwrap(),
+                dm_file
+                    .ops()
+                    .get_memory(
+                        &dm_file,
+                        current_task,
+                        None,
+                        ProtectionFlags::READ | ProtectionFlags::EXEC,
+                    )
+                    .unwrap(),
+            ] {
+                assert!(mem.get_rights().contains(zx::Rights::READ | zx::Rights::EXECUTE));
+                assert!(!mem.get_rights().intersects(zx::Rights::WRITE | zx::Rights::RESIZE));
+            }
+
+            dm_file.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            let dm_fd = current_task.add_file(dm_file.clone(), FdFlags::empty()).unwrap();
+            assert_eq!(
+                mmap_page(current_task, dm_fd, PROT_READ | PROT_WRITE, MAP_SHARED),
+                error!(EACCES)
+            );
+
+            let shared_addr = mmap_page(current_task, dm_fd, PROT_READ, MAP_SHARED).unwrap();
+            assert_eq!(
+                dm_file.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    shared_addr,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                ),
+                error!(EACCES)
+            );
+            protect_page(current_task, shared_addr, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .unwrap();
+            unmap_page(current_task, shared_addr);
+
+            let priv_addr =
+                mmap_page(current_task, dm_fd, PROT_READ | PROT_WRITE, MAP_PRIVATE).unwrap();
+            unmap_page(current_task, priv_addr);
+
+            // 2. An `O_RDWR` dm-verity device backed by an `O_WRONLY` block device must reject
+            // `READ` and `mmap(PROT_READ)` with `EACCES`.
+            let wo_backing = anon_test_file(
+                current_task,
+                Box::new(OverPermissiveBackingOps::new(Arc::clone(&full_memory))),
+                OpenFlags::WRONLY,
+            );
+            let dm_over_wo = new_verity_dm_file(current_task, wo_backing, OpenFlags::RDWR);
+            assert_eq!(
+                dm_over_wo.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                dm_over_wo
+                    .ops()
+                    .get_memory(&dm_over_wo, current_task, None, ProtectionFlags::READ)
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+            let dm_over_wo_fd = current_task.add_file(dm_over_wo, FdFlags::empty()).unwrap();
+            assert_eq!(
+                mmap_page(current_task, dm_over_wo_fd, PROT_READ, MAP_SHARED),
+                error!(EACCES)
+            );
+            assert_eq!(
+                mmap_page(current_task, dm_over_wo_fd, PROT_READ, MAP_PRIVATE),
+                error!(EACCES)
+            );
+
+            // 3. An `O_WRONLY` dm-verity device backed by an `O_RDONLY` block device rejects both
+            // `READ` and `WRITE` with `EACCES` and strips all data rights for empty `prot`.
+            let wo_dm_file = new_verity_dm_file(current_task, ro_backing, OpenFlags::WRONLY);
+            assert_eq!(
+                wo_dm_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                wo_dm_file.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            let empty_mem =
+                wo_dm_file.get_memory(current_task, None, ProtectionFlags::empty()).unwrap();
+            assert!(!empty_mem.get_rights().intersects(
+                zx::Rights::READ | zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE
+            ));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn verity_get_memory_enforces_backing_exec_restrictions() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let assert_exec_blocked = |label: &str, dm_file: &FileHandle| {
+                assert!(
+                    !dm_file.can_map_executable(),
+                    "{label}: expected can_map_executable() == false"
+                );
+                assert_eq!(
+                    dm_file
+                        .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                        .unwrap_err(),
+                    errno!(EPERM),
+                    "{label}: FileObject::get_memory(READ | EXEC) should fail with EPERM"
+                );
+                assert_eq!(
+                    dm_file
+                        .ops()
+                        .get_memory(
+                            dm_file,
+                            current_task,
+                            None,
+                            ProtectionFlags::READ | ProtectionFlags::EXEC,
+                        )
+                        .unwrap_err(),
+                    errno!(EPERM),
+                    "{label}: FileOps::get_memory(READ | EXEC) should fail with EPERM"
+                );
+
+                let dm_fd = current_task.add_file(dm_file.clone(), FdFlags::empty()).unwrap();
+                for flags in [MAP_PRIVATE, MAP_SHARED] {
+                    assert_eq!(
+                        mmap_page(current_task, dm_fd, PROT_READ | PROT_EXEC, flags),
+                        error!(EPERM),
+                        "{label}: mmap(PROT_READ | PROT_EXEC, {flags:#x}) should fail with EPERM"
+                    );
+                    let addr = mmap_page(current_task, dm_fd, PROT_READ, flags).unwrap();
+                    let smaps_before = read_smaps_entry(current_task, addr);
+                    assert!(
+                        !smaps_has_vm_flag(&smaps_before, "me"),
+                        "{label}: smaps should omit `me`:\n{smaps_before}"
+                    );
+                    assert_eq!(
+                        protect_page(
+                            current_task,
+                            addr,
+                            ProtectionFlags::READ | ProtectionFlags::EXEC,
+                        ),
+                        error!(EACCES),
+                        "{label}: mprotect(READ | EXEC) should fail with EACCES"
+                    );
+                    if flags == MAP_PRIVATE {
+                        assert_eq!(
+                            protect_page(
+                                current_task,
+                                addr,
+                                ProtectionFlags::READ
+                                    | ProtectionFlags::WRITE
+                                    | ProtectionFlags::EXEC,
+                            ),
+                            error!(EACCES),
+                            "{label}: mprotect(READ | WRITE | EXEC) should fail with EACCES"
+                        );
+                        let smaps_after = read_smaps_entry(current_task, addr);
+                        assert_eq!(
+                            smaps_perms(&smaps_after),
+                            "r--p",
+                            "{label}: failed mprotect(READ | WRITE | EXEC) must not mutate lazy private mapping:\n{smaps_after}"
+                        );
+                        assert_eq!(
+                            mm.get_mapping_memory(
+                                addr,
+                                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                            )
+                            .unwrap_err(),
+                            errno!(EACCES),
+                            "{label}: failed mprotect must not make mapping writable"
+                        );
+                    }
+                    unmap_page(current_task, addr);
+                }
+
+                // `READ_IMPLIES_EXEC` must map non-executable rather than failing with `EPERM`.
+                let rie_addr = mmap_page_read_implies_exec(current_task, dm_fd, MAP_PRIVATE)
+                    .unwrap_or_else(|e| panic!("{label}: READ_IMPLIES_EXEC mmap failed: {e:?}"));
+                assert_eq!(
+                    mm.get_mapping_memory(rie_addr, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                        .unwrap_err(),
+                    errno!(EACCES),
+                    "{label}: READ_IMPLIES_EXEC must not imply PROT_EXEC"
+                );
+                let (rie_mem, _) = mm
+                    .get_mapping_memory(rie_addr, ProtectionFlags::READ)
+                    .expect("READ_IMPLIES_EXEC mapping should remain readable");
+                assert!(
+                    !rie_mem.get_rights().contains(zx::Rights::EXECUTE),
+                    "{label}: READ_IMPLIES_EXEC handle must lack EXECUTE right"
+                );
+                let rie_smaps = read_smaps_entry(current_task, rie_addr);
+                assert!(
+                    !smaps_has_vm_flag(&rie_smaps, "me"),
+                    "{label}: READ_IMPLIES_EXEC smaps should omit `me`:\n{rie_smaps}"
+                );
+                unmap_page(current_task, rie_addr);
+            };
+
+            // 1. Backing file on a `NOEXEC` mount blocks `EXEC` through `get_memory()`, `mmap()`,
+            // `mprotect()`, `READ_IMPLIES_EXEC`, and `/proc/self/smaps`.
+            let noexec_backing =
+                new_noexec_tmpfs_file(current_task, "dm_noexec_backing", OpenFlags::RDONLY);
+            let dm_noexec =
+                new_verity_dm_file(current_task, noexec_backing.clone(), OpenFlags::RDONLY);
+            assert_exec_blocked("noexec_mount", &dm_noexec);
+
+            // 2. Backing file whose `FileOps::can_map_executable()` is `false` blocks `EXEC` even
+            // when its `ops().get_memory()` returns a VMO carrying `zx::Rights::EXECUTE`.
+            let non_exec_ops_backing = anon_test_file(
+                current_task,
+                Box::new(
+                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                        .with_can_map_executable(false),
+                ),
+                OpenFlags::RDONLY,
+            );
+            let dm_non_exec =
+                new_verity_dm_file(current_task, non_exec_ops_backing, OpenFlags::RDONLY);
+            let ro_mem = dm_non_exec.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+            assert!(ro_mem.get_rights().contains(zx::Rights::READ));
+            assert!(
+                !ro_mem
+                    .get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            assert_exec_blocked("non_exec_ops", &dm_non_exec);
+
+            // 3. Backing file whose `FileOps::backing_file()` points to a `NOEXEC` `O_RDONLY` leaf
+            // enforces the leaf's open flags and `NOEXEC` restrictions.
+            let passthrough_backing = anon_test_file(
+                current_task,
+                Box::new(
+                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                        .with_backing(Arc::downgrade(&noexec_backing)),
+                ),
+                OpenFlags::RDWR,
+            );
+            let dm_passthrough =
+                new_verity_dm_file(current_task, passthrough_backing, OpenFlags::RDWR);
+            assert_eq!(
+                dm_passthrough.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_exec_blocked("backing_file_chain", &dm_passthrough);
+        })
+        .await;
+    }
+
+    fn unavailable_target_cases(
+        backing: &FileHandle,
+    ) -> [(&'static str, Option<DmDeviceTable>, bool, Errno); 5] {
+        [
+            ("no active table", None, false, errno!(EINVAL)),
+            (
+                "empty targets",
+                Some(DmDeviceTable { targets: vec![], readonly: true }),
+                false,
+                errno!(EINVAL),
+            ),
+            (
+                "suspended device",
+                Some(DmDeviceTable {
+                    targets: vec![new_verity_target(backing.clone())],
+                    readonly: true,
+                }),
+                true,
+                errno!(EINVAL),
+            ),
+            (
+                "multiple targets",
+                Some(DmDeviceTable {
+                    targets: vec![
+                        new_verity_target(backing.clone()),
+                        new_verity_target(backing.clone()),
+                    ],
+                    readonly: true,
+                }),
+                false,
+                errno!(ENOTSUP),
+            ),
+            (
+                "error target",
+                Some(DmDeviceTable { targets: vec![new_error_target()], readonly: true }),
+                false,
+                errno!(EIO),
+            ),
+        ]
+    }
+
+    #[::fuchsia::test]
+    async fn dm_device_backing_file_and_exec_state_transitions() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let backing = Anon::new_file(
+                current_task,
+                Box::new(OverPermissiveBackingOps::new(new_full_rights_memory())),
+                OpenFlags::RDONLY,
+                "[dm_backing]",
+            )
+            .expect("create backing file");
+
+            // Unbacked, empty, multi-target, error-target, and suspended dm devices report no
+            // backing file, `can_map_executable() == false`, and suppress `READ_IMPLIES_EXEC`.
+            for (label, table, suspended, expected_err) in unavailable_target_cases(&backing) {
+                let dm_file = new_dm_device_file(current_task, table, suspended, OpenFlags::RDONLY);
+                assert!(
+                    dm_file.ops().backing_file().is_none(),
+                    "{label}: expected backing_file() == None"
+                );
+                assert!(
+                    !dm_file.ops().can_map_executable(),
+                    "{label}: expected ops().can_map_executable() == false"
+                );
+                assert!(
+                    !dm_file.can_map_executable(),
+                    "{label}: expected FileObject::can_map_executable() == false"
+                );
+                let dm_fd = current_task.add_file(dm_file, FdFlags::empty()).unwrap();
+                let mmap_res = mmap_page_read_implies_exec(current_task, dm_fd, MAP_PRIVATE);
+                assert_eq!(
+                    mmap_res,
+                    Err(expected_err),
+                    "{label}: READ_IMPLIES_EXEC mmap should preserve target error rather than EPERM"
+                );
+            }
+
+            // Active verity device mirrors its backing file lock-free and updates across suspend,
+            // resume (with and without an `inactive_table` swap), and removal.
+            let dm_device = new_verity_dm_device(backing.clone());
+            let dm_file = open_dm_device_file(current_task, &dm_device, OpenFlags::RDONLY);
+            let mirrored = dm_file.ops().backing_file().expect("active backing_file");
+            assert!(Arc::ptr_eq(&mirrored, &backing));
+            assert!(dm_file.ops().can_map_executable());
+            assert!(dm_file.can_map_executable());
+
+            let dm_fd = current_task.add_file(dm_file.clone(), FdFlags::empty()).unwrap();
+
+            // `READ_IMPLIES_EXEC` implies `PROT_EXEC` on an active executable dm-verity device.
+            let rie_addr = mmap_page_read_implies_exec(current_task, dm_fd, MAP_PRIVATE).unwrap();
+            let (rie_mem, _) = mm
+                .get_mapping_memory(rie_addr, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                .expect("READ_IMPLIES_EXEC should imply PROT_EXEC");
+            assert!(rie_mem.get_rights().contains(zx::Rights::EXECUTE));
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, rie_addr), "me"));
+            unmap_page(current_task, rie_addr);
+
+            // Create an active executable mapping and a non-executable mapping, plus an
+            // `ExecMapping` guard on the dm device; verify behavior across suspend -> resume.
+            let active_exec_addr =
+                mmap_page(current_task, dm_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE).unwrap();
+            let non_exec_addr = mmap_page(current_task, dm_fd, PROT_READ, MAP_PRIVATE).unwrap();
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, active_exec_addr), "me"));
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, non_exec_addr), "me"));
+
+            let assert_exec_preserved_and_non_exec_blocked = |label: &str| {
+                assert!(
+                    smaps_has_vm_flag(&read_smaps_entry(current_task, active_exec_addr), "me"),
+                    "{label}: active exec mapping should preserve `me`"
+                );
+                protect_page(current_task, active_exec_addr, ProtectionFlags::READ).unwrap();
+                protect_page(
+                    current_task,
+                    active_exec_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                )
+                .unwrap();
+
+                let non_exec_smaps = read_smaps_entry(current_task, non_exec_addr);
+                assert!(
+                    !smaps_has_vm_flag(&non_exec_smaps, "me"),
+                    "{label}: non-exec mapping should lose `me`:\n{non_exec_smaps}"
+                );
+                assert_eq!(
+                    protect_page(
+                        current_task,
+                        non_exec_addr,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC,
+                    ),
+                    error!(EACCES),
+                    "{label}: mprotect(READ | WRITE | EXEC) should fail with EACCES"
+                );
+                assert_eq!(
+                    smaps_perms(&read_smaps_entry(current_task, non_exec_addr)),
+                    "r--p",
+                    "{label}: failed mprotect must keep non-exec mapping r--p"
+                );
+                assert_eq!(
+                    mm.get_mapping_memory(
+                        non_exec_addr,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    )
+                    .unwrap_err(),
+                    errno!(EACCES),
+                    "{label}: failed mprotect must not make non-exec mapping writable"
+                );
+            };
+
+            let exec_mapping =
+                FileMapping::new(dm_file.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("FileMapping ExecMapping");
+            assert_eq!(
+                backing.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+
+            {
+                let mut state = dm_device.state.lock();
+                dm_device.suspend(&mut state);
+            }
+            assert!(dm_file.ops().backing_file().is_none());
+            assert!(!dm_file.ops().can_map_executable());
+            assert!(!dm_file.can_map_executable());
+
+            // The active executable mapping preserves `me` and allows toggling `PROT_EXEC`, while
+            // the non-executable mapping loses `me` and rejects `mprotect(READ | WRITE | EXEC)`
+            // without mutating it to writable.
+            assert_exec_preserved_and_non_exec_blocked("suspended");
+
+            // `ExecMapping` stays held on the backing node across suspend and releases on drop.
+            assert_eq!(
+                backing.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            drop(exec_mapping);
+            let _write_guard = backing
+                .node()
+                .create_write_guard(FileWriteGuardMode::WriteFile)
+                .expect("WriteFile succeeds once ExecMapping is dropped");
+
+            {
+                let mut state = dm_device.state.lock();
+                dm_device.resume(&mut state);
+            }
+            assert!(Arc::ptr_eq(&dm_file.ops().backing_file().unwrap(), &backing));
+            assert!(dm_file.can_map_executable());
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, non_exec_addr), "me"));
+
+            // Populating `inactive_table` without resuming must not affect the active mirror.
+            let noexec_backing =
+                new_noexec_tmpfs_file(current_task, "dm_swap_noexec", OpenFlags::RDONLY);
+            {
+                let mut state = dm_device.state.lock();
+                state.set_inactive_table(DmDeviceTable {
+                    targets: vec![new_verity_target(noexec_backing.clone())],
+                    readonly: true,
+                });
+            }
+            assert!(Arc::ptr_eq(&dm_file.ops().backing_file().unwrap(), &backing));
+            assert!(dm_file.can_map_executable());
+
+            // Resuming with a `NOEXEC` verity `inactive_table` swaps `active_verity_backing_file`
+            // to `noexec_backing`; existing non-exec mappings lose `me` and reject `mprotect`,
+            // while existing exec mappings preserve `me`, and `READ_IMPLIES_EXEC` maps non-exec.
+            {
+                let mut state = dm_device.state.lock();
+                dm_device.resume(&mut state);
+            }
+            assert!(Arc::ptr_eq(&dm_file.ops().backing_file().unwrap(), &noexec_backing));
+            assert!(dm_file.ops().can_map_executable());
+            assert!(!dm_file.can_map_executable());
+            assert_exec_preserved_and_non_exec_blocked("noexec swap");
+            assert_eq!(
+                mmap_page(current_task, dm_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE),
+                error!(EPERM)
+            );
+            let swapped_rie_addr =
+                mmap_page_read_implies_exec(current_task, dm_fd, MAP_PRIVATE).unwrap();
+            assert!(!smaps_has_vm_flag(&read_smaps_entry(current_task, swapped_rie_addr), "me"));
+            unmap_page(current_task, swapped_rie_addr);
+
+            // Swapping to an error target or a multi-target table clears
+            // `active_verity_backing_file` and updates target errors while preserving active exec
+            // mappings.
+            for (label, replacement_table, expected_err) in [
+                (
+                    "error target swap",
+                    DmDeviceTable { targets: vec![new_error_target()], readonly: true },
+                    errno!(EIO),
+                ),
+                (
+                    "multi-target swap",
+                    DmDeviceTable {
+                        targets: vec![
+                            new_verity_target(backing.clone()),
+                            new_verity_target(backing.clone()),
+                        ],
+                        readonly: true,
+                    },
+                    errno!(ENOTSUP),
+                ),
+            ] {
+                resume_with_table(&dm_device, replacement_table);
+                assert!(
+                    dm_file.ops().backing_file().is_none(),
+                    "{label}: expected backing_file() == None"
+                );
+                assert!(
+                    !dm_file.ops().can_map_executable(),
+                    "{label}: expected ops().can_map_executable() == false"
+                );
+                assert!(
+                    !dm_file.can_map_executable(),
+                    "{label}: expected FileObject::can_map_executable() == false"
+                );
+                assert_eq!(
+                    dm_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                    expected_err,
+                    "{label}: get_memory error mismatch"
+                );
+                assert_exec_preserved_and_non_exec_blocked(label);
+            }
+
+            // Swapping back to the executable verity target restores `backing_file()` and `me`.
+            resume_with_table(
+                &dm_device,
+                DmDeviceTable { targets: vec![new_verity_target(backing.clone())], readonly: true },
+            );
+            assert!(Arc::ptr_eq(&dm_file.ops().backing_file().unwrap(), &backing));
+            assert!(dm_file.can_map_executable());
+            assert!(smaps_has_vm_flag(&read_smaps_entry(current_task, non_exec_addr), "me"));
+
+            unmap_page(current_task, active_exec_addr);
+            unmap_page(current_task, non_exec_addr);
+
+            {
+                let mut state = dm_device.state.lock();
+                dm_device.remove_active_table(&mut state);
+            }
+            assert!(dm_file.ops().backing_file().is_none());
+            assert!(!dm_file.can_map_executable());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn nested_dm_device_releases_state_lock_before_delegation() {
+        spawn_kernel_and_run(async |current_task| {
+            let token_event = zx::Event::create();
+            let expected_koid = token_event.koid().expect("token event koid");
+            let expected_offset = *PAGE_SIZE * 2;
+            let backing = anon_test_file(
+                current_task,
+                Box::new(
+                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                        .with_file_token(token_event, expected_offset),
+                ),
+                OpenFlags::RDONLY,
+            );
+            let inner_device = new_verity_dm_device(backing);
+            let inner_dm = open_dm_device_file(current_task, &inner_device, OpenFlags::RDONLY);
+            let outer_dm = new_verity_dm_file(current_task, inner_dm.clone(), OpenFlags::RDWR);
+
+            let mem = outer_dm.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+            assert!(mem.get_rights().contains(zx::Rights::READ));
+            assert!(
+                !mem.get_rights()
+                    .intersects(zx::Rights::WRITE | zx::Rights::RESIZE | zx::Rights::EXECUTE)
+            );
+            assert_eq!(
+                outer_dm.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+
+            for (label, dm_file) in [("single", &inner_dm), ("nested", &outer_dm)] {
+                let file_token = dm_file
+                    .get_file_token(current_task)
+                    .unwrap_or_else(|e| panic!("{label}: get_file_token failed: {e:?}"));
+                assert_eq!(
+                    file_token.token.koid().expect("returned token koid"),
+                    expected_koid,
+                    "{label}: returned token KOID mismatch"
+                );
+                assert_eq!(
+                    file_token.offset, expected_offset,
+                    "{label}: returned token offset mismatch"
+                );
+            }
+
+            assert!(outer_dm.can_map_executable());
+            {
+                let mut state = inner_device.state.lock();
+                inner_device.suspend(&mut state);
+            }
+            assert!(!outer_dm.can_map_executable());
+            {
+                let mut state = inner_device.state.lock();
+                inner_device.resume(&mut state);
+            }
+            assert!(outer_dm.can_map_executable());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn dm_device_rejects_cyclic_and_overly_deep_backing_chains() {
+        struct LateBoundDelegatingOps {
+            target: Arc<std::sync::OnceLock<FileHandle>>,
+        }
+
+        impl FileOps for LateBoundDelegatingOps {
+            fileops_impl_dataless!();
+            fileops_impl_seekable!();
+            fileops_impl_noop_sync!();
+
+            fn get_memory(
+                &self,
+                _file: &FileObject,
+                current_task: &CurrentTask,
+                length: Option<usize>,
+                prot: ProtectionFlags,
+            ) -> Result<Arc<MemoryObject>, Errno> {
+                self.target.get().ok_or_else(|| errno!(EBADF))?.get_memory(
+                    current_task,
+                    length,
+                    prot,
+                )
+            }
+
+            fn get_file_token(
+                &self,
+                _file: &FileObject,
+                current_task: &CurrentTask,
+            ) -> Result<FileToken, Errno> {
+                self.target.get().ok_or_else(|| errno!(EBADF))?.get_file_token(current_task)
+            }
+        }
+
+        spawn_kernel_and_run(async |current_task| {
+            // 1. Direct self-cycle (`dm -> dm`): rejected by both table-load validation and
+            // runtime delegation guards.
+            let self_device = new_dm_device(None, false);
+            let self_file = open_dm_device_file(current_task, &self_device, OpenFlags::RDONLY);
+            assert_eq!(validate_verity_block_device(&self_device, &self_file), error!(ELOOP));
+            resume_with_table(
+                &self_device,
+                DmDeviceTable {
+                    targets: vec![new_verity_target(self_file.clone())],
+                    readonly: true,
+                },
+            );
+            assert_eq!(
+                self_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(ELOOP)
+            );
+            assert_eq!(self_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+            {
+                let mut state = self_device.state.lock();
+                self_device.remove_active_table(&mut state);
+            }
+
+            // 2. Indirect cycle formed after table load via an opaque wrapper without
+            // `backing_file()` (modeling `dm -> loop -> dm` where `loop` is bound after
+            // `DM_TABLE_LOAD`): rejected at runtime with `ELOOP`.
+            let late_target = Arc::new(std::sync::OnceLock::new());
+            let late_wrapper = anon_test_file(
+                current_task,
+                Box::new(LateBoundDelegatingOps { target: Arc::clone(&late_target) }),
+                OpenFlags::RDONLY,
+            );
+            let cyclic_device = new_verity_dm_device(late_wrapper);
+            let cyclic_file = open_dm_device_file(current_task, &cyclic_device, OpenFlags::RDONLY);
+            late_target.set(cyclic_file.clone()).expect("bind late cycle");
+            assert_eq!(
+                cyclic_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(ELOOP)
+            );
+            assert_eq!(cyclic_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+            {
+                let mut state = cyclic_device.state.lock();
+                cyclic_device.remove_active_table(&mut state);
+            }
+
+            // 3. Indirect 2-device cycle (`dm_a -> dm_b -> dm_a`): rejected by table-load
+            // validation on `dm_b`, by `visited` duplicate detection for an unrelated device, and
+            // by runtime delegation guards.
+            let dm_a = new_dm_device(None, false);
+            let dm_a_file = open_dm_device_file(current_task, &dm_a, OpenFlags::RDONLY);
+            let dm_b = new_verity_dm_device(dm_a_file.clone());
+            let dm_b_file = open_dm_device_file(current_task, &dm_b, OpenFlags::RDONLY);
+            assert_eq!(validate_verity_block_device(&dm_a, &dm_b_file), error!(ELOOP));
+            resume_with_table(
+                &dm_a,
+                DmDeviceTable { targets: vec![new_verity_target(dm_b_file)], readonly: true },
+            );
+            let unrelated_dm = new_dm_device(None, false);
+            assert_eq!(validate_verity_block_device(&unrelated_dm, &dm_a_file), error!(ELOOP));
+            assert_eq!(
+                dm_a_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(ELOOP)
+            );
+            assert_eq!(dm_a_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+            {
+                let mut state = dm_a.state.lock();
+                dm_a.remove_active_table(&mut state);
+            }
+
+            // 4. Bounded nesting depth: `MAX_DM_DELEGATION_DEPTH` nested devices succeed, while
+            // `MAX_DM_DELEGATION_DEPTH + 1` fails both table-load validation and runtime
+            // delegation with `ELOOP`.
+            let token_event = zx::Event::create();
+            let expected_koid = token_event.koid().expect("depth token event koid");
+            let mut chain_file = anon_test_file(
+                current_task,
+                Box::new(
+                    OverPermissiveBackingOps::new(new_full_rights_memory())
+                        .with_file_token(token_event, *PAGE_SIZE),
+                ),
+                OpenFlags::RDONLY,
+            );
+            for _ in 0..MAX_DM_DELEGATION_DEPTH {
+                let next_device = new_dm_device(None, false);
+                assert_eq!(validate_verity_block_device(&next_device, &chain_file), Ok(()));
+                resume_with_table(
+                    &next_device,
+                    DmDeviceTable { targets: vec![new_verity_target(chain_file)], readonly: true },
+                );
+                chain_file = open_dm_device_file(current_task, &next_device, OpenFlags::RDONLY);
+            }
+            let max_depth_mem =
+                chain_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap();
+            assert!(max_depth_mem.get_rights().contains(zx::Rights::READ));
+            let max_depth_token = chain_file.get_file_token(current_task).unwrap();
+            assert_eq!(max_depth_token.token.koid().unwrap(), expected_koid);
+
+            let too_deep_device = new_dm_device(None, false);
+            assert_eq!(validate_verity_block_device(&too_deep_device, &chain_file), error!(ELOOP));
+            resume_with_table(
+                &too_deep_device,
+                DmDeviceTable { targets: vec![new_verity_target(chain_file)], readonly: true },
+            );
+            let too_deep_file =
+                open_dm_device_file(current_task, &too_deep_device, OpenFlags::RDONLY);
+            assert_eq!(
+                too_deep_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                errno!(ELOOP)
+            );
+            assert_eq!(too_deep_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn dm_device_memory_and_token_target_errors() {
+        spawn_kernel_and_run(async |current_task| {
+            let backing = anon_test_file(
+                current_task,
+                Box::new(OverPermissiveBackingOps::new(new_full_rights_memory())),
+                OpenFlags::RDONLY,
+            );
+
+            for (label, table, suspended, expected_err) in unavailable_target_cases(&backing) {
+                let dm_file = new_dm_device_file(current_task, table, suspended, OpenFlags::RDONLY);
+                assert_eq!(
+                    dm_file.get_memory(current_task, None, ProtectionFlags::READ).unwrap_err(),
+                    expected_err,
+                    "{label}: get_memory error mismatch"
+                );
+                assert_eq!(
+                    dm_file.get_file_token(current_task).err(),
+                    Some(expected_err),
+                    "{label}: get_file_token error mismatch"
+                );
+            }
         })
         .await;
     }

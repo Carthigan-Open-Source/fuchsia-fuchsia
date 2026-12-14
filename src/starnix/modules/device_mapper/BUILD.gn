@@ -43,6 +43,7 @@ rustc_library("device_mapper") {
     "//src/starnix/modules:*",
   ]
   deps = [
+    "//src/lib/fuchsia-rcu",
     "//src/lib/mundane",
     "//src/starnix/kernel/core",
     "//src/starnix/lib/linux_uapi",
@@ -61,6 +62,7 @@ rustc_test("device_mapper_test") {
   source_root = "lib.rs"
   edition = "2024"
   deps = [
+           "//src/lib/fuchsia-rcu",
            "//src/lib/mundane",
            "//src/starnix/kernel/core",
            "//src/starnix/lib/linux_uapi",
@@ -71,7 +73,12 @@ rustc_test("device_mapper_test") {
            "//src/starnix/lib/starnix_uapi",
            "//src/storage/lib/dm_verity",
            "//third_party/rust_crates:bitflags",
-         ] + [ "//src/lib/fuchsia" ]
+         ] +
+         [
+           "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+           "//sdk/rust/zx",
+           "//src/lib/fuchsia",
+         ]
   exclude_toolchain_tags = [
     "asan",
     "hwasan",
