@@ -1068,6 +1068,87 @@ def _vendor_prefix_for_dir(raw_dir: str | None) -> str:
     return m.group(1) if m else ""
 
 
+_SIZE_LIMITED_TARGET_RE = re.compile(r'\bgroup\s*\(\s*"size-limited"\s*\)')
+_MISSING_PREBUILT_PATH_RE = re.compile(
+    r'(?:I resolved this to "|")(?:[^"]*/)?prebuilt/[^"]+"'
+)
+
+
+def is_missing_prebuilt_read_file_error(gen_error: str | None) -> bool:
+    """Returns True when `fx gen` failed on a missing prebuilt `read_file(...)`."""
+    if not gen_error:
+        return False
+    return (
+        "Could not read file." in gen_error
+        and bool(re.search(r"\bread_file\s*\(", gen_error))
+        and bool(_MISSING_PREBUILT_PATH_RE.search(gen_error))
+    )
+
+
+def _vendor_core_has_size_limited(workdir: str, vendor_prefix: str) -> bool:
+    """Returns True when `<vendor_prefix>/bundles/buildbot/core/BUILD.gn` defines `group("size-limited")`."""
+    if not workdir or not vendor_prefix:
+        return False
+    core_gn = os.path.join(
+        workdir, vendor_prefix, "bundles", "buildbot", "core", "BUILD.gn"
+    )
+    if not os.path.isfile(core_gn):
+        return False
+    try:
+        with open(core_gn, encoding="utf-8", errors="replace") as fh:
+            clean = _blank_gn_comments(fh.read())
+    except OSError:
+        return False
+    return bool(_SIZE_LIMITED_TARGET_RE.search(clean))
+
+
+def _args_gn_selects_size_limited(args_gn: str, vendor_prefix: str) -> bool:
+    """Returns True when `args_gn` selects `:size-limited` (and not `:core`) for `vendor_prefix`."""
+    if not args_gn or not vendor_prefix:
+        return False
+    clean = _blank_gn_comments(args_gn)
+    core_lbl = f"//{vendor_prefix}/bundles/buildbot/core"
+    sl_lbl = f"{core_lbl}:size-limited"
+    if f'"{sl_lbl}"' not in clean:
+        return False
+    if f'"{core_lbl}"' in clean or f'"{core_lbl}:core"' in clean:
+        return False
+    return True
+
+
+def _replace_vendor_core_with_size_limited(
+    args_gn: str, vendor_prefix: str
+) -> str:
+    """Rewrites `//<vpref>/bundles/buildbot/core[:core]` literals to `:size-limited`."""
+    core_lbl = f"//{vendor_prefix}/bundles/buildbot/core"
+    sl_lbl = f"{core_lbl}:size-limited"
+    pattern = re.compile(rf'"{re.escape(core_lbl)}(?::core)?"')
+    out_lines: list[str] = []
+    for line in args_gn.splitlines(keepends=True):
+        in_str = False
+        esc = False
+        comment_idx = -1
+        for idx, ch in enumerate(line):
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "#":
+                comment_idx = idx
+                break
+        if comment_idx >= 0:
+            code, comment = line[:comment_idx], line[comment_idx:]
+        else:
+            code, comment = line, ""
+        out_lines.append(pattern.sub(f'"{sl_lbl}"', code) + comment)
+    return "".join(out_lines)
+
+
 def _vendor_product_root_available(
     workdir: str, vendor_prefix: str, kind: str
 ) -> bool:
@@ -1087,12 +1168,17 @@ def resolve_product_roots(
     target_dirs: Sequence[str] | None = None,
     repo_prefix: str = "",
     workdir: str = "",
+    original_args: str = "",
+    prefer_size_limited_vendor_core: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Returns `(target_roots, host_roots)` for the active repo/target dirs.
 
     Public `fuchsia.git` targets use `//bundles/buildbot/{core,host}`. Targets
     under a nested `vendor/<name>/` repository with its own buildbot bundles
-    use `//vendor/<name>/bundles/buildbot/{core,host}` as the primary CQ roots.
+    use `//vendor/<name>/bundles/buildbot/{core,host}` as the primary CQ roots,
+    or `:size-limited` when `group("size-limited")` is defined and either
+    `original_args` already selects it or `prefer_size_limited_vendor_core` is
+    enabled as a fallback.
     """
     raw_dirs: list[str] = []
     for d in target_dirs or ():
@@ -1124,7 +1210,17 @@ def resolve_product_roots(
 
     for vpref in vendor_prefixes:
         if _vendor_product_root_available(workdir, vpref, "core"):
-            lbl = f"//{vpref}/bundles/buildbot/core"
+            use_size_limited = _vendor_core_has_size_limited(
+                workdir, vpref
+            ) and (
+                prefer_size_limited_vendor_core
+                or _args_gn_selects_size_limited(original_args, vpref)
+            )
+            lbl = (
+                f"//{vpref}/bundles/buildbot/core:size-limited"
+                if use_size_limited
+                else f"//{vpref}/bundles/buildbot/core"
+            )
             if lbl not in target_roots:
                 target_roots.append(lbl)
         elif PRODUCT_TARGET_ROOT not in target_roots:
@@ -1146,10 +1242,10 @@ def build_product_args_gn(
     target_dirs: Sequence[str] | None = None,
     repo_prefix: str = "",
     workdir: str = "",
+    prefer_size_limited_vendor_core: bool = False,
 ) -> str:
     """Appends true CQ product roots without per-directory `:tests` injection."""
     base_args = sanitize_args_gn(original_args, gn_by_dir=gn_by_dir)
-    clean = _blank_gn_comments(base_args)
     effective_dirs = (
         list(target_dirs)
         if target_dirs is not None
@@ -1163,7 +1259,18 @@ def build_product_args_gn(
         target_dirs=effective_dirs,
         repo_prefix=repo_prefix,
         workdir=workdir,
+        original_args=base_args,
+        prefer_size_limited_vendor_core=prefer_size_limited_vendor_core,
     )
+    if prefer_size_limited_vendor_core:
+        for lbl in target_roots:
+            if lbl.endswith("/bundles/buildbot/core:size-limited"):
+                vpref = _vendor_prefix_for_dir(lbl)
+                if vpref:
+                    base_args = _replace_vendor_core_with_size_limited(
+                        base_args, vpref
+                    )
+    clean = _blank_gn_comments(base_args)
     lines: list[str] = []
     for var, root_lbls in (
         ("target_labels", target_roots),
@@ -1352,6 +1459,15 @@ def _is_stop_climb_label(lbl: str) -> bool:
     )
 
 
+def _is_package_level_root(raw_root: str) -> bool:
+    """Returns True when `raw_root` targets the package's default label."""
+    clean = raw_root.split("(", 1)[0].strip()
+    if ":" not in clean:
+        return True
+    pkg_part, tgt_part = clean.rsplit(":", 1)
+    return tgt_part == os.path.basename(pkg_part.rstrip("/"))
+
+
 def resolve_highest_enclosing_groups(
     uncovered_targets: Sequence[Mapping[str, Any]],
     gn_refs_fn: Callable[[str], Sequence[str]] | None,
@@ -1386,8 +1502,13 @@ def resolve_highest_enclosing_groups(
         t_roots, h_roots = resolve_product_roots(target_dirs=inferred_dirs)
         active_product_roots = t_roots + h_roots
 
-    product_root_pkgs = {
+    all_product_root_pkgs = {
         package_of(r) for r in active_product_roots if package_of(r)
+    }
+    product_root_pkgs = {
+        package_of(r)
+        for r in active_product_roots
+        if package_of(r) and _is_package_level_root(r)
     }
     product_root_labels = {
         normalize_label(r) for r in active_product_roots if r
@@ -1436,7 +1557,7 @@ def resolve_highest_enclosing_groups(
             cur_dir = os.path.dirname(cur_dir)
 
     if read_gn_fn is not None:
-        for root_pkg in sorted(product_root_pkgs):
+        for root_pkg in sorted(all_product_root_pkgs):
             prod_dir = root_pkg[2:].strip("/")
             if prod_dir and prod_dir not in indexed_pkgs:
                 _index_pkg(prod_dir, read_gn_fn(prod_dir))
