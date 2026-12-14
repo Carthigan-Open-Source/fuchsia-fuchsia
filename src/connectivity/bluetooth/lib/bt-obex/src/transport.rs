@@ -6,7 +6,6 @@ use fuchsia_bluetooth::types::Channel;
 use futures::stream::{FusedStream, TryStreamExt};
 use log::{info, trace};
 use packet_encoding::Encodable;
-use std::cell::{RefCell, RefMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -40,24 +39,27 @@ impl TransportType {
     }
 }
 
-/// Holds the underlying RFCOMM or L2CAP transport for an OBEX operation.
+/// Holds the underlying RFCOMM or L2CAP transport for an OBEX session.
 #[derive(Debug)]
-pub struct ObexTransport<'a> {
-    /// A mutable reference to the permit given to the operation.
+pub struct ObexTransport {
     /// The L2CAP or RFCOMM connection to the remote peer.
-    channel: RefMut<'a, Channel>,
+    channel: Channel,
     /// The type of transport used in the OBEX connection.
     type_: TransportType,
 }
 
-impl<'a> ObexTransport<'a> {
-    pub fn new(channel: RefMut<'a, Channel>, type_: TransportType) -> Self {
+impl ObexTransport {
+    pub fn new(channel: Channel, type_: TransportType) -> Self {
         Self { channel, type_ }
     }
 
     /// Returns true if this transport supports the Single Response Mode (SRM) feature.
     pub fn srm_supported(&self) -> bool {
         self.type_.srm_supported()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.channel.is_closed()
     }
 
     /// Attempts to receive and parse an OBEX response packet from the `channel`.
@@ -83,7 +85,7 @@ impl<'a> ObexTransport<'a> {
     }
 }
 
-impl<'a, T> futures::sink::Sink<T> for ObexTransport<'a>
+impl<T> futures::sink::Sink<T> for ObexTransport
 where
     T: Encodable<Error = PacketError>,
 {
@@ -91,58 +93,24 @@ where
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        Pin::new(&mut *this.channel).poll_ready(cx).map_err(Into::into)
+        Pin::new(&mut this.channel).poll_ready(cx).map_err(Into::into)
     }
 
     fn start_send(self: Pin<&mut Self>, data: T) -> Result<(), Self::Error> {
         let mut buf = vec![0; data.encoded_len()];
         data.encode(&mut buf[..])?;
         let this = self.get_mut();
-        Pin::new(&mut *this.channel).start_send(buf).map_err(Into::into)
+        Pin::new(&mut this.channel).start_send(buf).map_err(Into::into)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        Pin::new(&mut *this.channel).poll_flush(cx).map_err(Into::into)
+        Pin::new(&mut this.channel).poll_flush(cx).map_err(Into::into)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.get_mut();
-        Pin::new(&mut *this.channel).poll_close(cx).map_err(Into::into)
-    }
-}
-
-/// Manages the transport connection (L2CAP/RFCOMM) to a remote peer.
-/// Provides a reservation system for acquiring the transport for an in-progress OBEX operation.
-#[derive(Debug)]
-pub struct ObexTransportManager {
-    /// Holds the underlying transport. The type of transport is indicated by the `type_` field.
-    /// There can only be one operation outstanding at any time. A mutable reference to the
-    /// `Channel` will be held by the `ObexTransport` during an ongoing operation and is
-    /// assigned using `ObexTransportManager::try_new_operation`. On operation termination (e.g.
-    /// `ObexTransport` is dropped), the `Channel` will be available for subsequent mutable access.
-    channel: RefCell<Channel>,
-    /// The transport type (L2CAP or RFCOMM) for the `channel`.
-    type_: TransportType,
-}
-
-impl ObexTransportManager {
-    pub fn new(channel: Channel, type_: TransportType) -> Self {
-        Self { channel: RefCell::new(channel), type_ }
-    }
-
-    fn new_permit(&self) -> Result<RefMut<'_, Channel>, Error> {
-        self.channel.try_borrow_mut().map_err(|_| Error::OperationInProgress)
-    }
-
-    pub fn is_transport_closed(&self) -> bool {
-        self.channel.try_borrow().map_or(false, |chan| chan.is_closed())
-    }
-
-    pub fn try_new_operation(&self) -> Result<ObexTransport<'_>, Error> {
-        // Only one operation can be outstanding at a time.
-        let channel = self.new_permit()?;
-        Ok(ObexTransport::new(channel, self.type_))
+        Pin::new(&mut this.channel).poll_close(cx).map_err(Into::into)
     }
 }
 
@@ -159,14 +127,13 @@ pub(crate) mod test_utils {
     use crate::operation::RequestPacket;
 
     /// Set `srm_supported` to true to build a transport that supports the OBEX SRM feature.
-    pub(crate) fn new_manager(
+    pub(crate) fn new_transport(
         transport: Transport,
         srm_supported: bool,
-    ) -> (ObexTransportManager, Channel) {
+    ) -> (ObexTransport, Channel) {
         let (local, remote) = create_test_channels(transport);
         let type_ = if srm_supported { TransportType::L2cap } else { TransportType::Rfcomm };
-        let manager = ObexTransportManager::new(local, type_);
-        (manager, remote)
+        (ObexTransport::new(local, type_), remote)
     }
 
     #[derive(Clone)]
@@ -281,41 +248,15 @@ mod tests {
     use crate::header::HeaderSet;
     use crate::operation::{RequestPacket, ResponseCode};
     use crate::transport::test_utils::{
-        TestPacket, expect_code, expect_request_and_reply, new_manager,
+        TestPacket, expect_code, expect_request_and_reply, new_transport,
     };
-
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
-    #[fuchsia::test]
-    fn transport_manager_new_operation(transport: Transport) {
-        let mut exec = fasync::TestExecutor::new();
-        let (manager, _remote) = new_manager(transport, /* srm_supported */ false);
-
-        // Nothing should be in progress.
-        assert_matches!(manager.new_permit(), Ok(_));
-
-        // Should be able to start a new operation.
-        let transport1 = manager.try_new_operation().expect("can start operation");
-        // Trying to start another should be an Error.
-        assert_matches!(manager.try_new_operation(), Err(Error::OperationInProgress));
-
-        // Once the first finishes, another can be claimed.
-        drop(transport1);
-        let mut transport2 = manager.try_new_operation().expect("can start another operation");
-        let request = RequestPacket::new_connect(100, HeaderSet::new());
-        let mut send_fut = pin!(transport2.send(request));
-        exec.run_until_stalled(&mut send_fut)
-            .expect("send result ready")
-            .expect("can send request");
-    }
 
     #[test_case(Transport::Socket ; "socket")]
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
     fn send_and_receive(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(transport, /* srm_supported */ false);
-        let mut transport = manager.try_new_operation().expect("can start operation");
+        let (mut transport, mut remote) = new_transport(transport, /* srm_supported */ false);
 
         // Local makes a request
         let request = RequestPacket::new_connect(100, HeaderSet::new());
@@ -348,8 +289,7 @@ mod tests {
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
     async fn send_while_channel_closed_is_error(transport: Transport) {
-        let (manager, remote) = new_manager(transport, /* srm_supported */ false);
-        let mut transport = manager.try_new_operation().expect("can start operation");
+        let (mut transport, remote) = new_transport(transport, /* srm_supported */ false);
         drop(remote);
 
         let data = TestPacket(10);
@@ -365,31 +305,19 @@ mod tests {
     #[fuchsia::test]
     fn is_transport_closed(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, remote) = new_manager(transport, /* srm_supported */ false);
-        assert!(!manager.is_transport_closed());
+        let (transport, remote) = new_transport(transport, /* srm_supported */ false);
+        assert!(!transport.is_closed());
 
-        {
-            let _transport = manager.try_new_operation().expect("can start operation");
-            assert!(!manager.is_transport_closed());
-
-            // Even when the remote end is dropped, transport is deemed
-            // as active since there is currently an ongoing operation.
-            drop(remote);
-            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
-            assert!(!manager.is_transport_closed());
-        }
-
-        // When transport goes out of scope, finally transport is
-        // considered fully closed.
-        assert!(manager.is_transport_closed());
+        drop(remote);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(transport.is_closed());
     }
 
     #[test_case(Transport::Socket ; "socket")]
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
     async fn receive_while_channel_closed_is_error(transport: Transport) {
-        let (manager, remote) = new_manager(transport, /* srm_supported */ false);
-        let mut transport = manager.try_new_operation().expect("can start operation");
+        let (mut transport, remote) = new_transport(transport, /* srm_supported */ false);
         drop(remote);
 
         let receive_result = transport.receive_response(OpCode::Connect).await;

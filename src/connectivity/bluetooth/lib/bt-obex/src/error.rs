@@ -23,8 +23,6 @@ pub enum Error {
     IOError(#[from] zx::Status),
     #[error("Invalid OBEX object: {:?}", .0)]
     Object(#[from] ObexObjectError),
-    #[error("Operation is already in progress")]
-    OperationInProgress,
     #[error("Internal error during {:?}: {:?}", .operation, .msg)]
     OperationError { operation: OpCode, msg: String },
     #[error("Single Response Mode is not supported")]
@@ -75,7 +73,6 @@ impl Error {
             Self::AlreadyExists(_) => "Conflicting values for the same header",
             Self::IncompatibleHeaders(..) => "Incompatible request headers",
             Self::Object(_) => "Invalid OBEX object",
-            Self::OperationInProgress => "Operation is already in progress",
             Self::OperationError { .. } => "Request is invalid for the current operation",
             Self::SrmNotSupported => "Single Response Mode is not supported",
             Self::NotImplemented { .. } => "Operation is not implemented",
@@ -145,7 +142,6 @@ mod tests {
     #[fuchsia::test]
     fn protocol_error_descriptions() {
         for (error, expected) in [
-            (Error::OperationInProgress, "Operation is already in progress"),
             (Error::SrmNotSupported, "Single Response Mode is not supported"),
             (Error::not_implemented(OpCode::Put), "Operation is not implemented"),
             (Error::packet_too_large(300, 255), "Packet exceeds the maximum size"),

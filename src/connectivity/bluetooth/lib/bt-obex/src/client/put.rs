@@ -41,7 +41,7 @@ enum Status {
 #[derive(Debug)]
 pub struct PutOperation<'a> {
     /// The L2CAP or RFCOMM connection to the remote peer.
-    transport: ObexTransport<'a>,
+    transport: &'a mut ObexTransport,
     /// Status of the operation.
     status: Status,
     /// The status of SRM for this operation. By default, SRM will be enabled if the transport
@@ -50,7 +50,7 @@ pub struct PutOperation<'a> {
 }
 
 impl<'a> PutOperation<'a> {
-    pub fn new(headers: HeaderSet, transport: ObexTransport<'a>) -> Self {
+    pub(crate) fn new(headers: HeaderSet, transport: &'a mut ObexTransport) -> Self {
         let srm = transport.srm_supported().into();
         Self { transport, status: Status::NotStarted(headers), srm }
     }
@@ -180,7 +180,7 @@ impl<'a> PutOperation<'a> {
     /// Returns the informational headers from the peer response on success, Error otherwise.
     /// If Error is returned, there are no guarantees about the synchronization between the local
     /// OBEX client and remote OBEX server.
-    pub async fn terminate(mut self, headers: HeaderSet) -> Result<HeaderSet, Error> {
+    pub async fn terminate(self, headers: HeaderSet) -> Result<HeaderSet, Error> {
         let opcode = OpCode::Abort;
         if !self.is_started() {
             return Err(Error::operation(opcode, "can't abort PUT that hasn't started"));
@@ -219,16 +219,14 @@ mod tests {
 
     use crate::header::ConnectionIdentifier;
     use crate::operation::ResponsePacket;
-    use crate::transport::ObexTransportManager;
     use crate::transport::test_utils::{
-        expect_code, expect_request, expect_request_and_reply, new_manager,
+        expect_code, expect_request, expect_request_and_reply, new_transport,
     };
 
     fn setup_put_operation(
-        mgr: &ObexTransportManager,
+        transport: &mut ObexTransport,
         initial_headers: Vec<Header>,
     ) -> PutOperation<'_> {
-        let transport = mgr.try_new_operation().expect("can start operation");
         PutOperation::new(HeaderSet::from_headers(initial_headers).unwrap(), transport)
     }
 
@@ -237,9 +235,11 @@ mod tests {
     #[fuchsia::test]
     fn put_operation_single_chunk_is_ok(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(transport, /* srm_supported */ false);
-        let operation =
-            setup_put_operation(&manager, vec![Header::ConnectionId(0x1u32.try_into().unwrap())]);
+        let (mut transport, mut remote) = new_transport(transport, /* srm_supported */ false);
+        let operation = setup_put_operation(
+            &mut transport,
+            vec![Header::ConnectionId(0x1u32.try_into().unwrap())],
+        );
 
         let payload = vec![5, 6, 7, 8, 9];
         let headers =
@@ -270,8 +270,9 @@ mod tests {
     #[fuchsia::test]
     fn put_operation_multiple_chunks_is_ok() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ false);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
 
         let payload: Vec<u8> = (1..100).collect();
         for chunk in payload.chunks(20) {
@@ -311,8 +312,9 @@ mod tests {
     #[fuchsia::test]
     fn put_operation_delete_is_ok() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ false);
-        let operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
+        let operation = setup_put_operation(&mut transport, vec![]);
 
         let headers = HeaderSet::from_headers(vec![
             Header::Description("deleting file".into()),
@@ -339,8 +341,9 @@ mod tests {
     #[fuchsia::test]
     fn put_operation_terminate_success() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ false);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
 
         // Write the first chunk of data to "start" the operation.
         {
@@ -369,8 +372,9 @@ mod tests {
 
     #[fuchsia::test]
     async fn put_with_body_header_is_error() {
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
 
         let payload = vec![1, 2, 3];
         // The payload should only be included as an argument. All other headers must be
@@ -395,11 +399,12 @@ mod tests {
 
     #[fuchsia::test]
     async fn delete_with_body_header_is_error() {
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
 
         let payload = vec![1, 2, 3];
         // Body shouldn't be included in delete.
-        let operation = setup_put_operation(&manager, vec![]);
+        let operation = setup_put_operation(&mut transport, vec![]);
         let body_headers = HeaderSet::from_headers(vec![
             Header::Body(payload.clone()),
             Header::name("foobar.txt"),
@@ -409,7 +414,7 @@ mod tests {
         assert_matches!(result, Err(Error::OperationError { .. }));
 
         // EndOfBody shouldn't be included in delete.
-        let operation = setup_put_operation(&manager, vec![]);
+        let operation = setup_put_operation(&mut transport, vec![]);
         let eob_headers = HeaderSet::from_headers(vec![
             Header::EndOfBody(payload.clone()),
             Header::name("foobar1.txt"),
@@ -421,8 +426,9 @@ mod tests {
 
     #[fuchsia::test]
     async fn put_operation_terminate_before_start_error() {
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
-        let operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
+        let operation = setup_put_operation(&mut transport, vec![]);
 
         // Trying to terminate early doesn't work as the operation has not started.
         let headers = HeaderSet::from_header(Header::Description("terminating test".into()));
@@ -433,8 +439,9 @@ mod tests {
     #[fuchsia::test]
     fn put_operation_srm_enabled_is_ok() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
 
         {
             let first_buf = [1, 2, 3];
@@ -499,8 +506,9 @@ mod tests {
     #[fuchsia::test]
     fn client_disable_srm_mid_operation_is_ignored() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
         // Pretend first write happened already by manually setting the operation as started.
         if let Status::NotStarted(_) = &mut operation.status {
             let _ = operation.set_started().unwrap();
@@ -531,8 +539,9 @@ mod tests {
     #[fuchsia::test]
     fn application_select_srm_success() {
         let _exec = fasync::TestExecutor::new();
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
         assert_eq!(operation.srm, SingleResponseMode::Disable);
         // The application requesting to disable SRM when it isn't supported is OK.
         let mut headers = HeaderSet::from_header(SingleResponseMode::Disable.into());
@@ -540,16 +549,18 @@ mod tests {
         assert_eq!(operation.srm, SingleResponseMode::Disable);
 
         // The application requesting to disable SRM when it is supported is OK.
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
         assert_eq!(operation.srm, SingleResponseMode::Enable);
         let mut headers = HeaderSet::from_header(SingleResponseMode::Disable.into());
         assert_matches!(operation.try_enable_srm(&mut headers), Ok(()));
         assert_eq!(operation.srm, SingleResponseMode::Disable);
 
         // The application requesting to enable SRM when it is supported is OK.
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
         assert_eq!(operation.srm, SingleResponseMode::Enable);
         let mut headers = HeaderSet::from_header(SingleResponseMode::Enable.into());
         assert_matches!(operation.try_enable_srm(&mut headers), Ok(()));
@@ -559,8 +570,9 @@ mod tests {
     #[fuchsia::test]
     fn application_enable_srm_when_not_supported_is_error() {
         let _exec = fasync::TestExecutor::new();
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
         assert_eq!(operation.srm, SingleResponseMode::Disable);
         let mut headers = HeaderSet::from_header(SingleResponseMode::Enable.into());
         assert_matches!(operation.try_enable_srm(&mut headers), Err(Error::SrmNotSupported));
@@ -570,8 +582,9 @@ mod tests {
     #[fuchsia::test]
     fn peer_srm_response() {
         let _exec = fasync::TestExecutor::new();
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
         // An enable response from the peer when SRM is disabled locally should not enable SRM.
         let headers = HeaderSet::from_header(SingleResponseMode::Enable.into());
         operation.check_response_for_srm(&headers);
@@ -581,8 +594,9 @@ mod tests {
         operation.check_response_for_srm(&headers);
         assert_eq!(operation.srm, SingleResponseMode::Disable);
 
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
         // An enable response from the peer when SRM is enable is a no-op.
         let headers = HeaderSet::from_header(SingleResponseMode::Enable.into());
         operation.check_response_for_srm(&headers);
@@ -592,8 +606,9 @@ mod tests {
         operation.check_response_for_srm(&headers);
         assert_eq!(operation.srm, SingleResponseMode::Disable);
 
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let mut operation = setup_put_operation(&manager, vec![]);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_put_operation(&mut transport, vec![]);
         // A response with no SRM header should be treated like a disable request.
         operation.check_response_for_srm(&HeaderSet::new());
         assert_eq!(operation.srm, SingleResponseMode::Disable);
@@ -602,10 +617,13 @@ mod tests {
     #[fuchsia::test]
     fn put_with_connection_id_already_set_is_error() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
         // The initial operation contains a ConnectionId header which was negotiated during CONNECT.
-        let mut operation =
-            setup_put_operation(&manager, vec![Header::ConnectionId(ConnectionIdentifier(5))]);
+        let mut operation = setup_put_operation(
+            &mut transport,
+            vec![Header::ConnectionId(ConnectionIdentifier(5))],
+        );
 
         let write_headers = HeaderSet::from_header(Header::ConnectionId(ConnectionIdentifier(10)));
         let write_fut = operation.write(&[1, 2, 3], write_headers);

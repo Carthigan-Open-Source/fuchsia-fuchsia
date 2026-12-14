@@ -31,7 +31,7 @@ use crate::transport::ObexTransport;
 #[derive(Debug)]
 pub struct GetOperation<'a> {
     /// The L2CAP or RFCOMM connection to the remote peer.
-    transport: ObexTransport<'a>,
+    transport: &'a mut ObexTransport,
     /// The initial set of headers used in the GET operation. This is Some<T> when `is_started` is
     /// false, and None when `is_started` is true.
     headers: Option<HeaderSet>,
@@ -43,7 +43,7 @@ pub struct GetOperation<'a> {
 }
 
 impl<'a> GetOperation<'a> {
-    pub fn new(headers: HeaderSet, transport: ObexTransport<'a>) -> Self {
+    pub(crate) fn new(headers: HeaderSet, transport: &'a mut ObexTransport) -> Self {
         let srm = transport.srm_supported().into();
         Self { transport, headers: Some(headers), is_started: false, srm }
     }
@@ -176,7 +176,7 @@ impl<'a> GetOperation<'a> {
     /// Returns the informational headers from the peer response on success, Error otherwise.
     /// If Error is returned, there are no guarantees about the synchronization between the local
     /// OBEX client and remote OBEX server.
-    pub async fn terminate(mut self, headers: HeaderSet) -> Result<HeaderSet, Error> {
+    pub async fn terminate(self, headers: HeaderSet) -> Result<HeaderSet, Error> {
         let opcode = OpCode::Abort;
         if !self.is_started {
             return Err(Error::operation(opcode, "can't abort when not started"));
@@ -217,13 +217,11 @@ mod tests {
 
     use crate::error::PacketError;
     use crate::header::{Header, HeaderIdentifier};
-    use crate::transport::ObexTransportManager;
     use crate::transport::test_utils::{
-        expect_code, expect_request, expect_request_and_reply, new_manager, reply,
+        expect_code, expect_request, expect_request_and_reply, new_transport, reply,
     };
 
-    fn setup_get_operation(mgr: &ObexTransportManager, initial: HeaderSet) -> GetOperation<'_> {
-        let transport = mgr.try_new_operation().expect("can start operation");
+    fn setup_get_operation(transport: &mut ObexTransport, initial: HeaderSet) -> GetOperation<'_> {
         GetOperation::new(initial, transport)
     }
 
@@ -232,8 +230,8 @@ mod tests {
     #[fuchsia::test]
     fn get_operation(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(transport, /* srm_supported */ false);
-        let mut operation = setup_get_operation(&manager, HeaderSet::new());
+        let (mut transport, mut remote) = new_transport(transport, /* srm_supported */ false);
+        let mut operation = setup_get_operation(&mut transport, HeaderSet::new());
         assert!(!operation.is_started);
 
         // The initial GET request should succeed and return the set of Headers specified by the
@@ -302,9 +300,10 @@ mod tests {
     #[fuchsia::test]
     fn get_operation_terminate_success() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ false);
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
         let initial = HeaderSet::from_header(Header::name("foo"));
-        let mut operation = setup_get_operation(&manager, initial);
+        let mut operation = setup_get_operation(&mut transport, initial);
 
         // Start the GET operation.
         operation.set_started();
@@ -322,8 +321,9 @@ mod tests {
     #[fuchsia::test]
     fn get_operation_srm() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let mut operation = setup_get_operation(&manager, HeaderSet::new());
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = setup_get_operation(&mut transport, HeaderSet::new());
 
         // Making the initial GET request should automatically try to include SRM. Peer responds
         // positively to SRM, so it is enabled hereafter.
@@ -405,9 +405,9 @@ mod tests {
     #[fuchsia::test]
     fn client_disable_srm_mid_get_is_ignored() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let transport = manager.try_new_operation().expect("can start operation");
-        let mut operation = GetOperation::new(HeaderSet::new(), transport);
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let mut operation = GetOperation::new(HeaderSet::new(), &mut transport);
         // Bypass start and enable SRM.
         operation.set_started();
         assert_eq!(operation.srm, SingleResponseMode::Enable);
@@ -431,9 +431,10 @@ mod tests {
     #[fuchsia::test]
     fn get_operation_information_error() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
         let initial = HeaderSet::from_header(Header::name("foo"));
-        let mut operation = setup_get_operation(&manager, initial);
+        let mut operation = setup_get_operation(&mut transport, initial);
 
         // Set started.
         operation.set_started();
@@ -449,9 +450,10 @@ mod tests {
     #[fuchsia::test]
     fn get_operation_data_before_start_is_ok() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ false);
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
         let initial = HeaderSet::from_header(Header::name("foo"));
-        let operation = setup_get_operation(&manager, initial);
+        let operation = setup_get_operation(&mut transport, initial);
 
         // Trying to get the user data directly is OK.
         let get_data_fut = operation.get_data(HeaderSet::new());
@@ -475,8 +477,9 @@ mod tests {
     #[fuchsia::test]
     fn get_operation_data_before_start_with_srm_is_ok() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, mut remote) = new_manager(Transport::Socket, /* srm_supported */ true);
-        let operation = setup_get_operation(&manager, HeaderSet::new());
+        let (mut transport, mut remote) =
+            new_transport(Transport::Socket, /* srm_supported */ true);
+        let operation = setup_get_operation(&mut transport, HeaderSet::new());
 
         // Trying to get the user data directly is OK.
         let get_data_fut = operation.get_data(HeaderSet::new());
@@ -519,9 +522,10 @@ mod tests {
     #[fuchsia::test]
     fn get_operation_data_peer_disconnect_is_error() {
         let mut exec = fasync::TestExecutor::new();
-        let (manager, remote) = new_manager(Transport::Socket, /* srm_supported */ false);
+        let (mut transport, remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
         let initial = HeaderSet::from_header(Header::name("foo"));
-        let mut operation = setup_get_operation(&manager, initial);
+        let mut operation = setup_get_operation(&mut transport, initial);
         // Bypass initial SRM setup by marking this operation as started.
         operation.set_started();
 
@@ -536,9 +540,10 @@ mod tests {
 
     #[fuchsia::test]
     async fn get_operation_terminate_before_start_error() {
-        let (manager, _remote) = new_manager(Transport::Socket, /* srm_supported */ false);
+        let (mut transport, _remote) =
+            new_transport(Transport::Socket, /* srm_supported */ false);
         let initial = HeaderSet::from_header(Header::name("bar"));
-        let operation = setup_get_operation(&manager, initial);
+        let operation = setup_get_operation(&mut transport, initial);
 
         // The GET operation is not in progress yet so trying to terminate will fail.
         let terminate_result = operation.terminate(HeaderSet::new()).await;

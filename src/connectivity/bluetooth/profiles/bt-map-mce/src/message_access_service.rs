@@ -503,8 +503,7 @@ pub(crate) mod tests {
         }
         assert!(mas_instance.notification_registered());
 
-        // Two conflicting concurrent requests (`false` then `true`) serialize in order without
-        // returning `OperationInProgress`.
+        // Two conflicting concurrent requests (`false` then `true`) serialize in order.
         {
             let fut1 = mas_instance.set_register_notification(false);
             let mut fut1 = pin!(fut1);
