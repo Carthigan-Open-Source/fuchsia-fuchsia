@@ -1955,8 +1955,9 @@ pub(crate) struct RunnerState {
     pub(crate) actor_running: bool,
     /// Pending actor commands executed in FIFO order on `port.scope`.
     pub(crate) queue: VecDeque<Command>,
-    /// Test-only [`TypecExt::wait_for_debounce`] waiters woken once [`PortState::is_busy`] becomes
-    /// `false`; kept un-gated so downstream driver unit tests can link the standard crate target.
+    /// Test-only [`crate::testing::TypecTestExt::wait_for_debounce`] waiters woken once
+    /// [`PortState::is_busy`] becomes `false`; kept un-gated so downstream driver unit tests can
+    /// link the standard crate target.
     idle_waiters: Vec<oneshot::Sender<()>>,
 }
 

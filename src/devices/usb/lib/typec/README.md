@@ -195,7 +195,7 @@ impl Typec for MyTcpc {
 | **Port Disable / Enable** | `self.set_enabled(enabled, lease).await?` (cuts VBUS sink and source power when disabled; details below) |
 | **Register Reset** | `self.recover_from_reset(lease).await?` stops sourcing, detaches any partner, runs `on_port_reset`, updates discharge, rewrites `ROLE_CONTROL` (retrying once; `is_role_control_synced()` stays `false` on `Err` so alerts refuse CC decode and self-heal on retry), and starts connection detection / re-samples `CC_STATUS` unless disabled |
 | **State Queries & Diagnostics** | `typec_state()`, `is_connected()`, `attached_power_role()`, `orientation()`, `accessory()`, `sink_rp_level()`, `cc_status()`, `role_control()`, `refresh_role_control()`, `port_type()`, `is_vbus_source_enabled()`, `is_vbus_discharge_armed()`, `is_disabled()`, `is_role_control_synced()`, `is_detection_pending()`, `sample_attachable_role()`, `is_busy()`, `active_debounce_direction()`, and `record_typec_inspect(&node)`. `TypecState` is `#[non_exhaustive]`; use its query methods rather than matching variants |
-| **Unit Tests** | Drive timing boundaries with `fuchsia_async::TestExecutor::new_with_fake_time()`, or configure zero debounce / `tErrorRecovery` durations and `zx::BootDuration::INFINITE` on `with_discharge_timeout` and synchronize via `wait_for_debounce()` |
+| **Unit Tests** | Drive timing boundaries with `fuchsia_async::TestExecutor::new_with_fake_time()`, or configure zero debounce / `tErrorRecovery` durations and `zx::BootDuration::INFINITE` on `with_discharge_timeout` and synchronize via `typec::testing::TypecTestExt::wait_for_debounce()` |
 
 ### Power Path, Discharge, and Recovery Details
 
@@ -288,6 +288,7 @@ cancelled `vSafe0V` or `discharge_timeout` timer lease into `Typec::on_vsafe0v`,
 | `disconnect_count` | uint | Confirmed detaches from an attached state (including disable, port-type, and reset teardown) |
 | `debounce_cancelled_count` | uint | Attach or disconnect debounces cancelled or superseded before committing |
 | `sink_rp_level` | string | `Default`, `1.5A`, or `3.0A`, as the attached Source advertises; absent unless attached as a Sink |
+| `orientation` | string | Committed cable plug orientation (`normal` or `reverse`); absent when unattached or unoriented |
 | `port_type` | string | `PortType` in effect: `sink` or `drp` |
 | `try_role` | string | `TryRole` preference (`none` or `sink`); absent unless `port_type` is `drp` |
 | `vbus_source_enabled` | bool | VBUS sourcing is active, or stopping / confirming VBUS sourcing off through `PortController::write_vbus_source` failed |
@@ -362,9 +363,10 @@ cancelled `vSafe0V` or `discharge_timeout` timer lease into `Typec::on_vsafe0v`,
 - **Source `Rp`:** `PortType::Drp` seeds toggling with `RoleControl::DRP_RD` or `DRP_RP`, which
   advertise default USB current (`RpValue::Default`) when acting as a Source.
 - **Not yet supported:** VCONN, which R2.5 §4.5.2.2.9.1 requires of a Source with USB TX/RX
-  (Source mode is opt-in), `Try.SRC`, Source-only `Unattached.SRC`, and
-  `UnorientedDebugAccessory.SRC` (tracked in https://fxbug.dev/575661321). `SRC.Ra/SRC.Ra` enters
-  `AttachWait.SRC` and never attaches, as in R2.5.
+  (Source mode is opt-in), `Try.SRC`, Source-only `Unattached.SRC`,
+  `UnorientedDebugAccessory.SRC`, and post-attach `DebugAccessory.SNK` orientation updates (tracked
+  in https://fxbug.dev/575661321). `SRC.Ra/SRC.Ra` enters `AttachWait.SRC` and never attaches, as
+  in R2.5.
 
 ## Testing
 

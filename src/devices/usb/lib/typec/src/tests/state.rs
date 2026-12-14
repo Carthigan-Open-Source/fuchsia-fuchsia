@@ -835,6 +835,28 @@ fn test_transition_table_arms() {
         Case {
             initial: Phase::AttachWait {
                 role: PowerRole::Sink,
+                stage: AttachWaitStage::DebouncingSnkExit,
+            },
+            sink_debug: false,
+            event: Event::CcChanged(snk_cc2),
+            next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
+            step: Step::Advanced(None),
+            deltas: Deltas { cancelled: 1, ..Deltas::NONE },
+        },
+        Case {
+            initial: Phase::AttachWait {
+                role: PowerRole::Sink,
+                stage: AttachWaitStage::DebouncingSnkExit,
+            },
+            sink_debug: true,
+            event: Event::CcChanged(snk_dbg),
+            next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
+            step: Step::Advanced(None),
+            deltas: Deltas { cancelled: 1, ..Deltas::NONE },
+        },
+        Case {
+            initial: Phase::AttachWait {
+                role: PowerRole::Sink,
                 stage: AttachWaitStage::Held(HoldReason::UnsupportedAccessory),
             },
             sink_debug: false,

@@ -181,9 +181,9 @@ pub enum DisableReason {
 /// [`Self::on_partner_attached`], rolling back to `AttachWait` on `Err`) and
 /// [`TypecExt::sample_attachable_role`] are safe inside them; awaiting same-port actor commands
 /// (`handle_*`, `sync_initial_state`, `refresh_role_control`, `set_port_type`,
-/// `retry_source_attach`, `set_enabled`, `recover_from_reset`) or [`TypecExt::wait_for_debounce`]
-/// inside a callback (directly or via another task) deadlocks the actor; spawn an independent task
-/// if a follow-up command is needed.
+/// `retry_source_attach`, `set_enabled`, `recover_from_reset`) or
+/// [`crate::testing::TypecTestExt::wait_for_debounce`] inside a callback (directly or via another
+/// task) deadlocks the actor; spawn an independent task if a follow-up command is needed.
 pub trait Typec: PortController {
     /// Returns a reference to the driver's [`TypecPort`] state container.
     fn typec(&self) -> &TypecPort;
@@ -304,25 +304,6 @@ pub trait Typec: PortController {
 /// - **Queries and Inspect (`&self`):** lock-only state snapshots (plus read-only
 ///   [`Self::sample_attachable_role`]), safe from any context including [`Typec`] callbacks.
 pub trait TypecExt: Typec {
-    /// Waits for any in-flight debounce timer or async operation to complete. Intended for
-    /// deterministic synchronization in unit tests rather than production driver control flow.
-    fn wait_for_debounce(self: &Arc<Self>) -> impl Future<Output = ()> + Send + use<Self>
-    where
-        Self: Sized,
-    {
-        let this = Arc::clone(self);
-        async move {
-            loop {
-                let rx = this.typec().state.lock().register_idle_waiter();
-                let Some(rx) = rx else {
-                    break;
-                };
-                // Sender dropped without sending if the port scope closed while waiting.
-                let _ = rx.await;
-            }
-        }
-    }
-
     /// Processes a hardware `CC_STATUS` alert interrupt (first retrying any stuck VBUS source cut
     /// outside `Attached.SRC`, pending `ROLE_CONTROL` sync, or pending `Unattached` connection
     /// detection). Returns `Ok(())` without queueing if the port is currently `Disabled`,
@@ -726,3 +707,28 @@ pub trait TypecExt: Typec {
 }
 
 impl<T: Typec> TypecExt for T {}
+
+/// Test-only extension trait providing deterministic idle synchronization on [`Typec`] ports.
+pub trait TypecTestExt: Typec {
+    /// Waits for any in-flight debounce timer or async operation on this port to complete
+    /// (tracking [`TypecExt::is_busy`], including active `vSafe0V` debounce timers; only
+    /// `discharge_timeout` and backoff retry timers do not block it).
+    fn wait_for_debounce(self: &Arc<Self>) -> impl Future<Output = ()> + Send + use<Self>
+    where
+        Self: Sized,
+    {
+        let this = Arc::clone(self);
+        async move {
+            loop {
+                let rx = this.typec().state.lock().register_idle_waiter();
+                let Some(rx) = rx else {
+                    break;
+                };
+                // Sender dropped without sending if the port scope closed while waiting.
+                let _ = rx.await;
+            }
+        }
+    }
+}
+
+impl<T: Typec> TypecTestExt for T {}

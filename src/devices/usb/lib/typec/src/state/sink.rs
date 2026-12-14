@@ -85,6 +85,10 @@ impl Machine {
             // pin-pair (`tRpValueChange`, R2.5 §4.5.2.3, §B.2.4.2.2.2, §B.2.4.2.4.2) and `Rp`
             // falls monotonically so lower-level steps never postpone `tSinkAdj` (Table 4-32),
             // while keeping the attach-time `committed_cc` (`orientation`) fixed.
+            //
+            // TODO(https://fxbug.dev/575661321): Resolve initially unoriented
+            // `DebugAccessory.SNK` (`Rp/Rp`) orientation after attach when asymmetric `Rp` values
+            // stabilize for `tRpValueChange` (R2.5 §B.2.6.1.1) and notify consumers if needed.
             Event::CcChanged(cc) | Event::DebounceExpired { cc, .. } => {
                 match self.keeps_attached_sink(committed_cc, cc) {
                     Some(new_rp) => match new_rp.cmp(&committed_rp) {
