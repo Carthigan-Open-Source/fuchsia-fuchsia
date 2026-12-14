@@ -61,6 +61,7 @@ source_set("vfs_headers") {
   public = []
   public += [
     "debug.h",
+    "ref_counted.h",
     "shared_mutex.h",
     "vfs.h",
     "vfs_types.h",
@@ -76,7 +77,6 @@ source_set("vfs_headers") {
       "pager_thread_pool.h",
       "pseudo_dir.h",
       "pseudo_file.h",
-      "ref_counted.h",
       "remote_dir.h",
       "service.h",
       "synchronous_vfs.h",

@@ -147,6 +147,7 @@ DATA_ATOMS = [
 BUILD_HOST_TOOLS_ATOMS = [
     # buildifier: keep sorted
     "//src/starnix/tools/gen_android_starnix_container:gen_android_starnix_container_bin_idk",
+    "//src/storage/minfs/tools:minfs_idk",
     "//tools/cmc:cmc_idk",
     "//tools/fidl/fidlc:fidl-format_idk",
     "//tools/fidl/fidlc:fidlc_idk",

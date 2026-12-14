@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/idk:idk_host_tool.bzl", "idk_cc_binary_host_tool")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Host binary and IDK atom are bridged to GN via bazel_host_tool and
+# sdk_host_tool in BUILD.gn.
+idk_cc_binary_host_tool(
+    name = "minfs",
+    srcs = [
+        "main.cc",
+        "minfs.h",
+    ],
+    api_area = "Storage",
+    category = "partner",
+    idk_name = "minfs",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//src/storage/lib/host",
+        "//src/storage/lib/vfs/cpp",
+        "//src/storage/lib/vfs/cpp/journal",
+        "//src/storage/minfs",
+        "//zircon/system/ulib/bitmap",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)

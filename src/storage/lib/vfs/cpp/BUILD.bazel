@@ -10,10 +10,11 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-cc_library(
+fx_cc_library(
     name = "vfs_headers",
     hdrs = [
         "debug.h",
+        "ref_counted.h",
         "shared_mutex.h",
         "vfs.h",
         "vfs_types.h",
@@ -28,7 +29,6 @@ cc_library(
             "pager_thread_pool.h",
             "pseudo_dir.h",
             "pseudo_file.h",
-            "ref_counted.h",
             "remote_dir.h",
             "service.h",
             "synchronous_vfs.h",

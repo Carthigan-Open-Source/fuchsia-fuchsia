@@ -36,6 +36,7 @@ fx_cc_library(
     }),
     implementation_deps = [
         "//sdk/lib/syslog/cpp",
+        "//sdk/lib/zircon-assert",
     ] + select({
         "@platforms//os:fuchsia": [
             "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
