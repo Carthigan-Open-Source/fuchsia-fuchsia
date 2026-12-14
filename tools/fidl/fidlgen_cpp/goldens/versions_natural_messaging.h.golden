@@ -125,10 +125,17 @@ struct ::fidl::internal::NaturalMethodTypes<::test_versions::Protocol::Foo> {
 };
 
 template <>
+struct ::fidl::internal::NaturalMethodTypes<::test_versions::Protocol::RenamedBar> {
+  using Completer = fidl::Completer<>;
+};
+
+template <>
 class ::fidl::internal::NaturalClientImpl<::test_versions::Protocol> final : public ::fidl::internal::NaturalClientBase {
  public:
   using NaturalClientBase::NaturalClientBase;
   ::fit::result<::fidl::OneWayError> Foo() const;
+
+  ::fit::result<::fidl::OneWayError> RenamedBar() const;
 };
 
 template <>
@@ -139,6 +146,11 @@ class ::fidl::internal::NaturalSyncClientImpl<::test_versions::Protocol> final
 
   ::fit::result<::fidl::OneWayError> Foo();
   // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+
+  ::fit::result<::fidl::OneWayError> RenamedBar();
+  // api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 
  private:
   ::fidl::UnownedClientEnd<::test_versions::Protocol> _client_end() const;
@@ -208,6 +220,11 @@ class ::fidl::Server<::test_versions::Protocol> : public ::fidl::internal::Incom
 
   virtual void Foo(
       FooCompleter::Sync& completer) = 0;
+
+  using RenamedBarCompleter = ::fidl::internal::NaturalCompleter<::test_versions::Protocol::RenamedBar>;
+
+  virtual void RenamedBar(
+      RenamedBarCompleter::Sync& completer) = 0;
 
   // |bind_handler| returns a handler that binds incoming connections to this
   // server implementation.

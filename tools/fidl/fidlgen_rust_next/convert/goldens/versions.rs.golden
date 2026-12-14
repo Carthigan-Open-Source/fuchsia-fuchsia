@@ -15,6 +15,8 @@ pub fn enum__from_rust_next(value: fidl_next_test_versions::Enum) -> fidl_test_v
     match value {
         fidl_next_test_versions::Enum::A => fidl_test_versions::Enum::A,
 
+        fidl_next_test_versions::Enum::RenamedB => fidl_test_versions::Enum::RenamedB,
+
         fidl_next_test_versions::Enum::UnknownOrdinal_(unknown_ordinal) => {
             fidl_test_versions::Enum::__SourceBreaking { unknown_ordinal }
         }
@@ -25,8 +27,34 @@ pub fn enum__into_rust_next(value: fidl_test_versions::Enum) -> fidl_next_test_v
     match value {
         fidl_test_versions::Enum::A => fidl_next_test_versions::Enum::A,
 
+        fidl_test_versions::Enum::RenamedB => fidl_next_test_versions::Enum::RenamedB,
+
         fidl_test_versions::Enum::__SourceBreaking { unknown_ordinal } => {
             fidl_next_test_versions::Enum::UnknownOrdinal_(unknown_ordinal)
+        }
+    }
+}
+
+pub fn replacement_enum_from_rust_next(
+    value: fidl_next_test_versions::ReplacementEnum,
+) -> fidl_test_versions::ReplacementEnum {
+    match value {
+        fidl_next_test_versions::ReplacementEnum::A => fidl_test_versions::ReplacementEnum::A,
+
+        fidl_next_test_versions::ReplacementEnum::UnknownOrdinal_(unknown_ordinal) => {
+            fidl_test_versions::ReplacementEnum::__SourceBreaking { unknown_ordinal }
+        }
+    }
+}
+
+pub fn replacement_enum_into_rust_next(
+    value: fidl_test_versions::ReplacementEnum,
+) -> fidl_next_test_versions::ReplacementEnum {
+    match value {
+        fidl_test_versions::ReplacementEnum::A => fidl_next_test_versions::ReplacementEnum::A,
+
+        fidl_test_versions::ReplacementEnum::__SourceBreaking { unknown_ordinal } => {
+            fidl_next_test_versions::ReplacementEnum::UnknownOrdinal_(unknown_ordinal)
         }
     }
 }

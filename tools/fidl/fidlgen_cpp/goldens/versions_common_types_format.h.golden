@@ -31,6 +31,21 @@ struct std::formatter<::test_versions::Bits> {
   }
 };
 template <>
+struct std::formatter<::test_versions::ReplacementEnum> {
+  constexpr auto parse(auto& ctx) { return ctx.begin(); }
+  auto format(const ::test_versions::ReplacementEnum& value, std::format_context& ctx) const {
+    std::string_view output;
+    switch (value) {
+      case ::test_versions::ReplacementEnum::kA:
+        output = "kA";
+        break;
+      default:
+        output = "UNKNOWN";
+    }
+    return std::format_to(ctx.out(), "test_versions::ReplacementEnum::{}", output);
+  }
+};
+template <>
 struct std::formatter<::test_versions::Enum> {
   constexpr auto parse(auto& ctx) { return ctx.begin(); }
   auto format(const ::test_versions::Enum& value, std::format_context& ctx) const {
@@ -38,6 +53,9 @@ struct std::formatter<::test_versions::Enum> {
     switch (value) {
       case ::test_versions::Enum::kA:
         output = "kA";
+        break;
+      case ::test_versions::Enum::kRenamedB:
+        output = "kRenamedB";
         break;
       default:
         output = "UNKNOWN";

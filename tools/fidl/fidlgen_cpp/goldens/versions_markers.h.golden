@@ -43,6 +43,22 @@ class Protocol final {
 
     static constexpr uint64_t kOrdinal = 6231434419097198905;
   };
+  class RenamedBar final {
+    RenamedBar() = delete;
+
+   public:
+    using Protocol = ::test_versions::Protocol;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = false;
+    static constexpr bool kHasServerToClient = false;
+    static constexpr bool kHasServerToClientBody = false;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = false;
+    static constexpr bool kHasDomainError = false;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 1821519276973830236;
+  };
 };
 
 }  // namespace test_versions

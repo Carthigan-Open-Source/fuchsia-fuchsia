@@ -24,6 +24,7 @@ impl fidl::Standalone<fidl::encoding::DefaultFuchsiaResourceDialect> for Struct 
 #[derive(Debug, Default, PartialEq)]
 pub struct Table {
     pub x: Option<u32>,
+    pub replaced_field: Option<u64>,
     #[doc(hidden)]
     pub __source_breaking: fidl::marker::SourceBreaking,
 }
@@ -33,6 +34,7 @@ impl fidl::Standalone<fidl::encoding::DefaultFuchsiaResourceDialect> for Table {
 #[derive(Debug)]
 pub enum Union {
     X(u32),
+    RenamedY(u32),
     #[doc(hidden)]
     __SourceBreaking {
         unknown_ordinal: u64,
@@ -52,6 +54,7 @@ impl PartialEq for Union {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::X(x), Self::X(y)) => *x == *y,
+            (Self::RenamedY(x), Self::RenamedY(y)) => *x == *y,
             _ => false,
         }
     }
@@ -62,6 +65,7 @@ impl Union {
     pub fn ordinal(&self) -> u64 {
         match *self {
             Self::X(_) => 1,
+            Self::RenamedY(_) => 2,
             Self::__SourceBreaking { unknown_ordinal } => unknown_ordinal,
         }
     }
@@ -402,6 +406,7 @@ impl fidl::endpoints::ProtocolMarker for ProtocolMarker {
 
 pub trait ProtocolProxyInterface: Send + Sync {
     fn r#foo(&self) -> Result<(), fidl::Error>;
+    fn r#renamed_bar(&self) -> Result<(), fidl::Error>;
 }
 #[derive(Debug)]
 #[cfg(target_os = "fuchsia")]
@@ -455,6 +460,16 @@ impl ProtocolSynchronousProxy {
         )
     }
     // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+    // api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+    pub fn r#renamed_bar(&self) -> Result<(), fidl::Error> {
+        self.client.send::<fidl::encoding::EmptyPayload>(
+            (),
+            0x19475621af8d305c,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+    // api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 }
 
 #[cfg(target_os = "fuchsia")]
@@ -520,6 +535,10 @@ impl ProtocolProxy {
     pub fn r#foo(&self) -> Result<(), fidl::Error> {
         ProtocolProxyInterface::r#foo(self)
     }
+
+    pub fn r#renamed_bar(&self) -> Result<(), fidl::Error> {
+        ProtocolProxyInterface::r#renamed_bar(self)
+    }
 }
 
 impl ProtocolProxyInterface for ProtocolProxy {
@@ -532,6 +551,16 @@ impl ProtocolProxyInterface for ProtocolProxy {
         )
     }
     // api-coverage-fidl-name:test.versions/Protocol.Foo:end
+
+    // api-coverage-fidl-name:test.versions/Protocol.RenamedBar
+    fn r#renamed_bar(&self) -> Result<(), fidl::Error> {
+        self.client.send::<fidl::encoding::EmptyPayload>(
+            (),
+            0x19475621af8d305c,
+            fidl::encoding::DynamicFlags::empty(),
+        )
+    }
+    // api-coverage-fidl-name:test.versions/Protocol.RenamedBar:end
 }
 
 pub struct ProtocolEventStream {
@@ -678,6 +707,16 @@ impl futures::Stream for ProtocolRequestStream {
                         let control_handle = ProtocolControlHandle { inner: this.inner.clone() };
                         Ok(ProtocolRequest::Foo { control_handle })
                     }
+                    0x19475621af8d305c => {
+                        header.validate_request_tx_id(fidl::MethodType::OneWay)?;
+                        let mut req = fidl::new_empty!(
+                            fidl::encoding::EmptyPayload,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        );
+                        fidl::encoding::Decoder::<fidl::encoding::DefaultFuchsiaResourceDialect>::decode_into::<fidl::encoding::EmptyPayload>(&header, _body_bytes, handles, &mut req)?;
+                        let control_handle = ProtocolControlHandle { inner: this.inner.clone() };
+                        Ok(ProtocolRequest::RenamedBar { control_handle })
+                    }
                     _ if header.tx_id == 0
                         && header
                             .dynamic_flags()
@@ -722,6 +761,9 @@ pub enum ProtocolRequest {
     Foo {
         control_handle: ProtocolControlHandle,
     },
+    RenamedBar {
+        control_handle: ProtocolControlHandle,
+    },
     /// An interaction was received which does not match any known method.
     #[non_exhaustive]
     _UnknownMethod {
@@ -742,10 +784,20 @@ impl ProtocolRequest {
         }
     }
 
+    #[allow(irrefutable_let_patterns)]
+    pub fn into_renamed_bar(self) -> Option<(ProtocolControlHandle)> {
+        if let ProtocolRequest::RenamedBar { control_handle } = self {
+            Some((control_handle))
+        } else {
+            None
+        }
+    }
+
     /// Name of the method defined in FIDL
     pub fn method_name(&self) -> &'static str {
         match *self {
             ProtocolRequest::Foo { .. } => "foo",
+            ProtocolRequest::RenamedBar { .. } => "renamed_bar",
             ProtocolRequest::_UnknownMethod { method_type: fidl::MethodType::OneWay, .. } => {
                 "unknown one-way method"
             }
@@ -983,6 +1035,9 @@ mod internal {
     impl Table {
         #[inline(always)]
         fn max_ordinal_present(&self) -> u64 {
+            if let Some(_) = self.replaced_field {
+                return 3;
+            }
             if let Some(_) = self.x {
                 return 1;
             }
@@ -1060,6 +1115,32 @@ mod internal {
                 fidl::encoding::DefaultFuchsiaResourceDialect,
             >(
                 self.x.as_ref().map(<u32 as fidl::encoding::ValueTypeMarker>::borrow),
+                encoder,
+                offset + cur_offset,
+                depth,
+            )?;
+
+            _prev_end_offset = cur_offset + envelope_size;
+            if 3 > max_ordinal {
+                return Ok(());
+            }
+
+            // Write at offset+(ordinal-1)*envelope_size, since ordinals are one-based and envelopes
+            // are envelope_size bytes.
+            let cur_offset: usize = (3 - 1) * envelope_size;
+
+            // Zero reserved fields.
+            encoder.padding(offset + _prev_end_offset, cur_offset - _prev_end_offset);
+
+            // Safety:
+            // - bytes_len is calculated to fit envelope_size*max(member.ordinal).
+            // - Since cur_offset is envelope_size*(member.ordinal - 1) and the envelope takes
+            //   envelope_size bytes, there is always sufficient room.
+            fidl::encoding::encode_in_envelope_optional::<
+                u64,
+                fidl::encoding::DefaultFuchsiaResourceDialect,
+            >(
+                self.replaced_field.as_ref().map(<u64 as fidl::encoding::ValueTypeMarker>::borrow),
                 encoder,
                 offset + cur_offset,
                 depth,
@@ -1155,6 +1236,58 @@ mod internal {
             }
 
             next_offset += envelope_size;
+            _next_ordinal_to_read += 1;
+
+            // Decode unknown envelopes for gaps in ordinals.
+            while _next_ordinal_to_read < 3 && next_offset < end_offset {
+                fidl::encoding::decode_unknown_envelope(decoder, next_offset, depth)?;
+                _next_ordinal_to_read += 1;
+                next_offset += envelope_size;
+            }
+            if next_offset >= end_offset {
+                return Ok(());
+            }
+
+            let next_out_of_line = decoder.next_out_of_line();
+            let handles_before = decoder.remaining_handles();
+            if let Some((inlined, num_bytes, num_handles)) =
+                fidl::encoding::decode_envelope_header(decoder, next_offset)?
+            {
+                let member_inline_size =
+                    <u64 as fidl::encoding::TypeMarker>::inline_size(decoder.context);
+                if inlined != (member_inline_size <= 4) {
+                    return Err(fidl::Error::InvalidInlineBitInEnvelope);
+                }
+                let inner_offset;
+                let mut inner_depth = depth.clone();
+                if inlined {
+                    decoder.check_inline_envelope_padding(next_offset, member_inline_size)?;
+                    inner_offset = next_offset;
+                } else {
+                    inner_offset = decoder.out_of_line_offset(member_inline_size)?;
+                    inner_depth.increment()?;
+                }
+                let val_ref = self.replaced_field.get_or_insert_with(|| {
+                    fidl::new_empty!(u64, fidl::encoding::DefaultFuchsiaResourceDialect)
+                });
+                fidl::decode!(
+                    u64,
+                    fidl::encoding::DefaultFuchsiaResourceDialect,
+                    val_ref,
+                    decoder,
+                    inner_offset,
+                    inner_depth
+                )?;
+                if !inlined && decoder.next_out_of_line() != next_out_of_line + (num_bytes as usize)
+                {
+                    return Err(fidl::Error::InvalidNumBytesInEnvelope);
+                }
+                if handles_before != decoder.remaining_handles() + (num_handles as usize) {
+                    return Err(fidl::Error::InvalidNumHandlesInEnvelope);
+                }
+            }
+
+            next_offset += envelope_size;
 
             // Decode the remaining unknown envelopes.
             while next_offset < end_offset {
@@ -1215,6 +1348,15 @@ mod internal {
                     offset + 8,
                     _depth,
                 ),
+                Union::RenamedY(ref val) => fidl::encoding::encode_in_envelope::<
+                    u32,
+                    fidl::encoding::DefaultFuchsiaResourceDialect,
+                >(
+                    <u32 as fidl::encoding::ValueTypeMarker>::borrow(val),
+                    encoder,
+                    offset + 8,
+                    _depth,
+                ),
                 Union::__SourceBreaking { .. } => Err(fidl::Error::UnknownUnionTag),
             }
         }
@@ -1245,6 +1387,7 @@ mod internal {
 
             let member_inline_size = match ordinal {
                 1 => <u32 as fidl::encoding::TypeMarker>::inline_size(decoder.context),
+                2 => <u32 as fidl::encoding::TypeMarker>::inline_size(decoder.context),
                 0 => return Err(fidl::Error::UnknownUnionTag),
                 _ => num_bytes as usize,
             };
@@ -1274,6 +1417,31 @@ mod internal {
                     }
                     #[allow(irrefutable_let_patterns)]
                     if let Union::X(ref mut val) = self {
+                        fidl::decode!(
+                            u32,
+                            fidl::encoding::DefaultFuchsiaResourceDialect,
+                            val,
+                            decoder,
+                            _inner_offset,
+                            depth
+                        )?;
+                    } else {
+                        unreachable!()
+                    }
+                }
+                2 => {
+                    #[allow(irrefutable_let_patterns)]
+                    if let Union::RenamedY(_) = self {
+                        // Do nothing, read the value into the object
+                    } else {
+                        // Initialize `self` to the right variant
+                        *self = Union::RenamedY(fidl::new_empty!(
+                            u32,
+                            fidl::encoding::DefaultFuchsiaResourceDialect
+                        ));
+                    }
+                    #[allow(irrefutable_let_patterns)]
+                    if let Union::RenamedY(ref mut val) = self {
                         fidl::decode!(
                             u32,
                             fidl::encoding::DefaultFuchsiaResourceDialect,

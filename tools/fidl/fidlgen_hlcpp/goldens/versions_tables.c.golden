@@ -20,6 +20,14 @@ const struct FidlCodedEnum test_versions_EnumTable = {
     .validate = NULL,
 };
 
+const struct FidlCodedEnum test_versions_ReplacementEnumTable = {
+    .tag = kFidlTypeEnum,
+    .name = "test.versions/ReplacementEnum",
+    .underlying_type = kFidlCodedPrimitiveSubtype_Uint32,
+    .strictness = kFidlStrictness_Flexible,
+    .validate = NULL,
+};
+
 const struct FidlCodedStruct test_versions_StructTable = {
     .tag = kFidlTypeStruct,
     .name = "test.versions/Struct",
@@ -31,16 +39,18 @@ const struct FidlCodedStruct test_versions_StructTable = {
 
 static const struct FidlTableField Fields19test_versions_Table[] = {
     {.ordinal = 1, .type = (const fidl_type_t*)&fidl_internal_kUint32Table},
+    {.ordinal = 3, .type = (const fidl_type_t*)&fidl_internal_kUint64Table},
 };
 const struct FidlCodedTable test_versions_TableTable = {
     .tag = kFidlTypeTable,
     .name = "test.versions/Table",
     .is_resource = kFidlIsResource_Resource,
     .fields = Fields19test_versions_Table,
-    .field_count = 1,
+    .field_count = 2,
 };
 
 static const struct FidlUnionField Fields19test_versions_Union[] = {
+    {.type = (const fidl_type_t*)&fidl_internal_kUint32Table},
     {.type = (const fidl_type_t*)&fidl_internal_kUint32Table},
 };
 const struct FidlCodedUnion test_versions_UnionTable = {
@@ -50,7 +60,7 @@ const struct FidlCodedUnion test_versions_UnionTable = {
     .is_resource = kFidlIsResource_Resource,
     .nullable = kFidlNullability_Nonnullable,
     .fields = Fields19test_versions_Union,
-    .field_count = 1,
+    .field_count = 2,
 };
 const struct FidlCodedUnion test_versions_UnionNullableRefTable = {
     .tag = kFidlTypeUnion,
@@ -59,5 +69,5 @@ const struct FidlCodedUnion test_versions_UnionNullableRefTable = {
     .is_resource = kFidlIsResource_Resource,
     .nullable = kFidlNullability_Nullable,
     .fields = Fields19test_versions_Union,
-    .field_count = 1,
+    .field_count = 2,
 };

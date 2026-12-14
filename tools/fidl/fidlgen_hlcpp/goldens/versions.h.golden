@@ -13,6 +13,41 @@ namespace versions {
 // Domain objects declarations
 //
 
+class ReplacementEnum final {
+ public:
+  constexpr ReplacementEnum() : value_(0) {}
+  constexpr explicit ReplacementEnum(uint32_t value) : value_(value) {}
+  constexpr operator uint32_t() const { return value_; }
+
+  constexpr bool IsUnknown() const {
+    switch (value_) {
+      case 1u:
+
+        return false;
+    }
+    return true;
+  }
+
+  constexpr static ReplacementEnum Unknown() {
+    return ReplacementEnum(0xffffffff);
+  }
+
+  static const ReplacementEnum A;
+
+ private:
+  uint32_t value_;
+};
+
+#if !(__cplusplus < 201703)
+constexpr const ::test::versions::ReplacementEnum ReplacementEnum::A = ::test::versions::ReplacementEnum(1u);
+#endif  // !(__cplusplus < 201703)
+
+inline zx_status_t Clone(::test::versions::ReplacementEnum value,
+                         ::test::versions::ReplacementEnum* result) {
+  *result = value;
+  return ZX_OK;
+}
+
 // |Bits| is flexible, hence may contain unknown members not
 // defined in the FIDL schema.
 class Bits final {
@@ -117,6 +152,8 @@ class Enum final {
     switch (value_) {
       case 1u:
 
+      case 3u:
+
         return false;
     }
     return true;
@@ -128,12 +165,15 @@ class Enum final {
 
   static const Enum A;
 
+  static const Enum RENAMED_B;
+
  private:
   uint32_t value_;
 };
 
 #if !(__cplusplus < 201703)
 constexpr const ::test::versions::Enum Enum::A = ::test::versions::Enum(1u);
+constexpr const ::test::versions::Enum Enum::RENAMED_B = ::test::versions::Enum(3u);
 #endif  // !(__cplusplus < 201703)
 
 inline zx_status_t Clone(::test::versions::Enum value,
@@ -163,6 +203,10 @@ class Service;
 using Alias = ::std::string;
 
 constexpr uint32_t Const = 0u;
+
+constexpr uint64_t ReplacedConst = 20u;
+
+using ReplacedWithAlias = ::test::versions::ReplacementEnum;
 
 #ifdef __Fuchsia__
 
@@ -217,6 +261,30 @@ class Table final {
     Destruct(&x_value_.value);
   }
 
+  const uint64_t& replaced_field() const {
+    ZX_ASSERT(field_presence_.IsSet<2>());
+    return replaced_field_value_.value;
+  }
+  bool has_replaced_field() const {
+    return field_presence_.IsSet<2>();
+  }
+
+  uint64_t* mutable_replaced_field() {
+    if (!field_presence_.IsSet<2>()) {
+      field_presence_.Set<2>();
+      Construct(&replaced_field_value_.value);
+    }
+    return &replaced_field_value_.value;
+  }
+  Table& set_replaced_field(uint64_t _value);
+  void clear_replaced_field() {
+    if (!field_presence_.IsSet<2>()) {
+      return;
+    }
+    field_presence_.Clear<2>();
+    Destruct(&replaced_field_value_.value);
+  }
+
   Table();
   Table(Table&& other);
   ~Table();
@@ -247,13 +315,14 @@ class Table final {
   static bool IsOrdinalKnown(uint64_t ordinal) {
     switch (ordinal) {
       case 1:
+      case 3:
         return true;
       default:
         return false;
     }
   }
 
-  ::fidl::internal::BitSet<1> field_presence_;
+  ::fidl::internal::BitSet<3> field_presence_;
   union ValueUnion_x {
     ValueUnion_x() {}
     ~ValueUnion_x() {}
@@ -261,6 +330,13 @@ class Table final {
     uint32_t value;
   };
   ValueUnion_x x_value_;
+  union ValueUnion_replaced_field {
+    ValueUnion_replaced_field() {}
+    ~ValueUnion_replaced_field() {}
+
+    uint64_t value;
+  };
+  ValueUnion_replaced_field replaced_field_value_;
 };
 
 using TablePtr = ::std::unique_ptr<Table>;
@@ -276,11 +352,13 @@ class Union final {
   Union& operator=(Union&&);
 
   static Union WithX(uint32_t&&);
+  static Union WithRenamedY(uint32_t&&);
 
   enum __attribute__((enum_extensibility(closed))) Tag : fidl_union_tag_t {
     kUnknown = 0,
 
-    kX = 1,  // 0x1
+    kX = 1,         // 0x1
+    kRenamedY = 2,  // 0x2
     Invalid = ::std::numeric_limits<uint32_t>::max(),
   };
 
@@ -307,12 +385,26 @@ class Union final {
     return x_;
   }
   Union& set_x(uint32_t value);
+
+  bool is_renamed_y() const { return tag_ == ::test::versions::Union::Tag::kRenamedY; }
+
+  uint32_t& renamed_y() {
+    EnsureStorageInitialized(::test::versions::Union::Tag::kRenamedY);
+    return renamed_y_;
+  }
+
+  const uint32_t& renamed_y() const {
+    ZX_ASSERT(is_renamed_y());
+    return renamed_y_;
+  }
+  Union& set_renamed_y(uint32_t value);
   Union& SetUnknownData(fidl_union_tag_t ordinal, std::vector<uint8_t> bytes, std::vector<zx::handle> handles);
 
   ::test::versions::Union::Tag Which() const {
     switch (tag_) {
       case ::test::versions::Union::Tag::Invalid:
       case ::test::versions::Union::Tag::kX:
+      case ::test::versions::Union::Tag::kRenamedY:
         return ::test::versions::Union::Tag(tag_);
       default:
         return ::test::versions::Union::Tag::kUnknown;
@@ -346,6 +438,7 @@ class Union final {
   ::fidl_union_tag_t tag_ = static_cast<fidl_union_tag_t>(::test::versions::Union::Tag::Invalid);
   union {
     uint32_t x_;
+    uint32_t renamed_y_;
     ::fidl::UnknownData unknown_data_;
   };
 };
@@ -370,6 +463,9 @@ class Protocol_RequestEncoder {
   static ::fidl::HLCPPOutgoingMessage Foo(::fidl::MessageEncoder* _encoder) {
     return _encoder->GetMessage();
   }
+  static ::fidl::HLCPPOutgoingMessage RenamedBar(::fidl::MessageEncoder* _encoder) {
+    return _encoder->GetMessage();
+  }
 };
 
 class Protocol_ResponseEncoder {
@@ -385,6 +481,33 @@ constexpr bool ADDED_AT_HEAD = true;
 }  // namespace versions
 }  // namespace test
 namespace fidl {
+
+template <>
+struct CodingTraits<::test::versions::ReplacementEnum> {
+  static constexpr size_t kInlineSize = sizeof(::test::versions::ReplacementEnum);
+  static void Encode(Encoder* encoder, ::test::versions::ReplacementEnum* value, size_t offset,
+                     std::optional<::fidl::HandleInformation> maybe_handle_info) {
+    ZX_DEBUG_ASSERT(!maybe_handle_info);
+    uint32_t underlying = static_cast<uint32_t>(*value);
+    ::fidl::Encode(encoder, &underlying, offset);
+  }
+  static void Decode(Decoder* decoder, ::test::versions::ReplacementEnum* value, size_t offset) {
+    uint32_t underlying = {};
+    ::fidl::Decode(decoder, &underlying, offset);
+    *value = static_cast<::test::versions::ReplacementEnum>(underlying);
+  }
+};
+
+inline zx_status_t Clone(::test::versions::ReplacementEnum value,
+                         ::test::versions::ReplacementEnum* result) {
+  return ::test::versions::Clone(value, result);
+}
+template <>
+struct Equality<::test::versions::ReplacementEnum> {
+  bool operator()(const ::test::versions::ReplacementEnum& _lhs, const ::test::versions::ReplacementEnum& _rhs) const {
+    return _lhs == _rhs;
+  }
+};
 
 template <>
 struct CodingTraits<::test::versions::Bits> {
@@ -488,6 +611,16 @@ struct Equality<::test::versions::Table> {
     } else if (_rhs.has_x()) {
       return false;
     }
+    if (_lhs.has_replaced_field()) {
+      if (!_rhs.has_replaced_field()) {
+        return false;
+      }
+      if (!::fidl::Equals(_lhs.replaced_field(), _rhs.replaced_field())) {
+        return false;
+      }
+    } else if (_rhs.has_replaced_field()) {
+      return false;
+    }
     return true;
   }
 };
@@ -541,6 +674,8 @@ struct Equality<::test::versions::Union> {
         return true;
       case ::test::versions::Union::Tag::kX:
         return ::fidl::Equals(_lhs.x_, _rhs.x_);
+      case ::test::versions::Union::Tag::kRenamedY:
+        return ::fidl::Equals(_lhs.renamed_y_, _rhs.renamed_y_);
       default:
         return ::fidl::Equals(_lhs.unknown_data_, _rhs.unknown_data_);
     }
@@ -579,6 +714,10 @@ namespace internal {
 constexpr uint64_t kProtocol_Foo_Ordinal = 0x567a8096af6e6139lu;
 
 constexpr ::fidl::MessageDynamicFlags kProtocol_Foo_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
+
+constexpr uint64_t kProtocol_RenamedBar_Ordinal = 0x19475621af8d305clu;
+
+constexpr ::fidl::MessageDynamicFlags kProtocol_RenamedBar_DynamicFlags = ::fidl::MessageDynamicFlags::kStrictMethod;
 }  // namespace internal
 
 class Service;
@@ -664,6 +803,8 @@ class Protocol {
 
   virtual void Foo() = 0;
 
+  virtual void RenamedBar() = 0;
+
  protected:
   // Allow the stub to access the handle_unknown_method method.
   friend class Protocol_Stub;
@@ -677,6 +818,7 @@ class Protocol_RequestDecoder {
   virtual ~Protocol_RequestDecoder() = default;
   static const fidl_type_t* GetType(uint64_t ordinal, bool* out_needs_response, bool* is_known);
   virtual void Foo() = 0;
+  virtual void RenamedBar() = 0;
 };
 
 class Protocol_ResponseDecoder {
@@ -696,6 +838,7 @@ class Protocol_Sync {
   using Proxy_ = ::test::versions::Protocol_SyncProxy;
   virtual ~Protocol_Sync();
   virtual zx_status_t Foo() = 0;
+  virtual zx_status_t RenamedBar() = 0;
 };
 
 class Protocol_Proxy final : public ::fidl::internal::Proxy, public Protocol {
@@ -706,6 +849,8 @@ class Protocol_Proxy final : public ::fidl::internal::Proxy, public Protocol {
   zx_status_t Dispatch_(::fidl::HLCPPIncomingMessage message) override;
   // cts-coverage-fidl-name:test.versions/Protocol.Foo
   void Foo() override;
+  // cts-coverage-fidl-name:test.versions/Protocol.RenamedBar
+  void RenamedBar() override;
 
   fit::function<void(uint64_t)> handle_unknown_event;
 
@@ -743,6 +888,8 @@ class Protocol_SyncProxy : public ::test::versions::Protocol_Sync {
   ~Protocol_SyncProxy() override;
   // cts-coverage-fidl-name:test.versions/Protocol.Foo
   zx_status_t Foo() override;
+  // cts-coverage-fidl-name:test.versions/Protocol.RenamedBar
+  zx_status_t RenamedBar() override;
 
  private:
   ::fidl::internal::SynchronousProxy proxy_;

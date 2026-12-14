@@ -54,7 +54,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 11,
+        "line": 33,
         "column": 6,
         "length": 4
       },
@@ -78,7 +78,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 10,
+                "line": 32,
                 "column": 12,
                 "length": 7
               }
@@ -98,7 +98,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 10,
+                "line": 32,
                 "column": 21,
                 "length": 12
               }
@@ -106,7 +106,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 10,
+            "line": 32,
             "column": 1,
             "length": 33
           }
@@ -131,7 +131,7 @@
           "name": "A",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 13,
+            "line": 35,
             "column": 5,
             "length": 1
           },
@@ -165,7 +165,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 12,
+                    "line": 34,
                     "column": 16,
                     "length": 7
                   }
@@ -185,7 +185,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 12,
+                    "line": 34,
                     "column": 25,
                     "length": 12
                   }
@@ -193,7 +193,7 @@
               ],
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 12,
+                "line": 34,
                 "column": 5,
                 "length": 33
               }
@@ -209,7 +209,7 @@
       "name": "test.versions/ADDED_AT_HEAD",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 61,
+        "line": 106,
         "column": 7,
         "length": 13
       },
@@ -229,7 +229,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 60,
+                "line": 105,
                 "column": 12,
                 "length": 10
               }
@@ -237,7 +237,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 60,
+            "line": 105,
             "column": 1,
             "length": 22
           }
@@ -271,7 +271,7 @@
       "name": "test.versions/ADDED_AT_NEXT",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 58,
+        "line": 103,
         "column": 7,
         "length": 13
       },
@@ -291,7 +291,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 57,
+                "line": 102,
                 "column": 12,
                 "length": 10
               }
@@ -299,7 +299,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 57,
+            "line": 102,
             "column": 1,
             "length": 22
           }
@@ -381,13 +381,33 @@
                 "column": 21,
                 "length": 12
               }
+            },
+            {
+              "name": "note",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "use ReplacedConst instead",
+                "expression": "\"use ReplacedConst instead\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "use ReplacedConst instead",
+                  "expression": "\"use ReplacedConst instead\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 7,
+                "column": 35,
+                "length": 32
+              }
             }
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
             "line": 7,
             "column": 1,
-            "length": 33
+            "length": 67
           }
         }
       ],
@@ -414,6 +434,72 @@
           "expression": "0"
         }
       }
+    },
+    {
+      "name": "test.versions/ReplacedConst",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+        "line": 17,
+        "column": 7,
+        "length": 13
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "available",
+          "arguments": [
+            {
+              "name": "added",
+              "type": "uint32",
+              "value": {
+                "kind": "literal",
+                "value": "3",
+                "expression": "3",
+                "literal": {
+                  "kind": "numeric",
+                  "value": "3",
+                  "expression": "3"
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 16,
+                "column": 12,
+                "length": 7
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "line": 16,
+            "column": 1,
+            "length": 19
+          }
+        }
+      ],
+      "type": {
+        "kind_v2": "primitive",
+        "subtype": "uint64",
+        "type_shape_v2": {
+          "inline_size": 8,
+          "alignment": 8,
+          "depth": 0,
+          "max_handles": 0,
+          "max_out_of_line": 0,
+          "has_padding": false,
+          "has_flexible_envelope": false
+        }
+      },
+      "value": {
+        "kind": "literal",
+        "value": "20",
+        "expression": "20",
+        "literal": {
+          "kind": "numeric",
+          "value": "20",
+          "expression": "20"
+        }
+      }
     }
   ],
   "enum_declarations": [
@@ -424,7 +510,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 17,
+        "line": 39,
         "column": 6,
         "length": 4
       },
@@ -448,7 +534,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 16,
+                "line": 38,
                 "column": 12,
                 "length": 7
               }
@@ -468,7 +554,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 16,
+                "line": 38,
                 "column": 21,
                 "length": 12
               }
@@ -476,7 +562,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 16,
+            "line": 38,
             "column": 1,
             "length": 33
           }
@@ -488,7 +574,7 @@
           "name": "A",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 19,
+            "line": 41,
             "column": 5,
             "length": 1
           },
@@ -522,7 +608,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 18,
+                    "line": 40,
                     "column": 16,
                     "length": 7
                   }
@@ -542,7 +628,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 18,
+                    "line": 40,
                     "column": 25,
                     "length": 12
                   }
@@ -550,12 +636,136 @@
               ],
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 18,
+                "line": 40,
                 "column": 5,
                 "length": 33
               }
             }
           ]
+        },
+        {
+          "name": "RENAMED_B",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "line": 47,
+            "column": 5,
+            "length": 9
+          },
+          "deprecated": true,
+          "value": {
+            "kind": "literal",
+            "value": "3",
+            "expression": "3",
+            "literal": {
+              "kind": "numeric",
+              "value": "3",
+              "expression": "3"
+            }
+          },
+          "maybe_attributes": [
+            {
+              "name": "available",
+              "arguments": [
+                {
+                  "name": "added",
+                  "type": "uint32",
+                  "value": {
+                    "kind": "literal",
+                    "value": "3",
+                    "expression": "3",
+                    "literal": {
+                      "kind": "numeric",
+                      "value": "3",
+                      "expression": "3"
+                    }
+                  },
+                  "location": {
+                    "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                    "line": 46,
+                    "column": 16,
+                    "length": 7
+                  }
+                }
+              ],
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 46,
+                "column": 5,
+                "length": 19
+              }
+            }
+          ]
+        }
+      ],
+      "strict": false,
+      "maybe_unknown_value": 4294967295
+    },
+    {
+      "name": "test.versions/ReplacementEnum",
+      "naming_context": [
+        "ReplacementEnum"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+        "line": 20,
+        "column": 6,
+        "length": 15
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "available",
+          "arguments": [
+            {
+              "name": "added",
+              "type": "uint32",
+              "value": {
+                "kind": "literal",
+                "value": "3",
+                "expression": "3",
+                "literal": {
+                  "kind": "numeric",
+                  "value": "3",
+                  "expression": "3"
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 19,
+                "column": 12,
+                "length": 7
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "line": 19,
+            "column": 1,
+            "length": 19
+          }
+        }
+      ],
+      "type": "uint32",
+      "members": [
+        {
+          "name": "A",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "line": 21,
+            "column": 5,
+            "length": 1
+          },
+          "deprecated": false,
+          "value": {
+            "kind": "literal",
+            "value": "1",
+            "expression": "1",
+            "literal": {
+              "kind": "numeric",
+              "value": "1",
+              "expression": "1"
+            }
+          }
         }
       ],
       "strict": false,
@@ -568,7 +778,7 @@
       "name": "test.versions/OtherProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 40,
+        "line": 78,
         "column": 17,
         "length": 13
       },
@@ -581,7 +791,7 @@
       "name": "test.versions/Protocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 43,
+        "line": 81,
         "column": 67,
         "length": 8
       },
@@ -605,7 +815,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 42,
+                "line": 80,
                 "column": 12,
                 "length": 7
               }
@@ -625,7 +835,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 42,
+                "line": 80,
                 "column": 21,
                 "length": 12
               }
@@ -633,7 +843,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 42,
+            "line": 80,
             "column": 1,
             "length": 33
           }
@@ -662,7 +872,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 44,
+                    "line": 82,
                     "column": 16,
                     "length": 7
                   }
@@ -682,7 +892,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 44,
+                    "line": 82,
                     "column": 25,
                     "length": 12
                   }
@@ -690,7 +900,7 @@
               ],
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 44,
+                "line": 82,
                 "column": 5,
                 "length": 33
               }
@@ -698,7 +908,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 45,
+            "line": 83,
             "column": 13,
             "length": 13
           },
@@ -713,7 +923,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 48,
+            "line": 86,
             "column": 12,
             "length": 3
           },
@@ -738,7 +948,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 47,
+                    "line": 85,
                     "column": 16,
                     "length": 7
                   }
@@ -758,7 +968,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 47,
+                    "line": 85,
                     "column": 25,
                     "length": 12
                   }
@@ -766,9 +976,90 @@
               ],
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 47,
+                "line": 85,
                 "column": 5,
                 "length": 33
+              }
+            }
+          ],
+          "has_response": false,
+          "is_composed": false,
+          "has_error": false
+        },
+        {
+          "kind": "oneway",
+          "ordinal": 1821519276973830236,
+          "name": "RenamedBar",
+          "strict": true,
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "line": 93,
+            "column": 12,
+            "length": 10
+          },
+          "deprecated": true,
+          "has_request": true,
+          "maybe_attributes": [
+            {
+              "name": "available",
+              "arguments": [
+                {
+                  "name": "added",
+                  "type": "uint32",
+                  "value": {
+                    "kind": "literal",
+                    "value": "3",
+                    "expression": "3",
+                    "literal": {
+                      "kind": "numeric",
+                      "value": "3",
+                      "expression": "3"
+                    }
+                  },
+                  "location": {
+                    "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                    "line": 91,
+                    "column": 16,
+                    "length": 7
+                  }
+                }
+              ],
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 91,
+                "column": 5,
+                "length": 19
+              }
+            },
+            {
+              "name": "selector",
+              "arguments": [
+                {
+                  "name": "value",
+                  "type": "string",
+                  "value": {
+                    "kind": "literal",
+                    "value": "test.versions/Protocol.Bar",
+                    "expression": "\"test.versions/Protocol.Bar\"",
+                    "literal": {
+                      "kind": "string",
+                      "value": "test.versions/Protocol.Bar",
+                      "expression": "\"test.versions/Protocol.Bar\""
+                    }
+                  },
+                  "location": {
+                    "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                    "line": 92,
+                    "column": 15,
+                    "length": 28
+                  }
+                }
+              ],
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 92,
+                "column": 5,
+                "length": 39
               }
             }
           ],
@@ -784,7 +1075,7 @@
       "name": "test.versions/Service",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 52,
+        "line": 97,
         "column": 9,
         "length": 7
       },
@@ -808,7 +1099,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 51,
+                "line": 96,
                 "column": 12,
                 "length": 7
               }
@@ -828,7 +1119,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 51,
+                "line": 96,
                 "column": 21,
                 "length": 12
               }
@@ -836,7 +1127,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 51,
+            "line": 96,
             "column": 1,
             "length": 33
           }
@@ -863,7 +1154,7 @@
           "name": "p",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 54,
+            "line": 99,
             "column": 5,
             "length": 1
           },
@@ -887,7 +1178,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 53,
+                    "line": 98,
                     "column": 16,
                     "length": 7
                   }
@@ -907,7 +1198,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 53,
+                    "line": 98,
                     "column": 25,
                     "length": 12
                   }
@@ -915,7 +1206,7 @@
               ],
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 53,
+                "line": 98,
                 "column": 5,
                 "length": 33
               }
@@ -933,7 +1224,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 23,
+        "line": 51,
         "column": 6,
         "length": 6
       },
@@ -957,7 +1248,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 22,
+                "line": 50,
                 "column": 12,
                 "length": 7
               }
@@ -977,7 +1268,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 22,
+                "line": 50,
                 "column": 21,
                 "length": 12
               }
@@ -985,7 +1276,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 22,
+            "line": 50,
             "column": 1,
             "length": 33
           }
@@ -1009,7 +1300,7 @@
           "name": "x",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 25,
+            "line": 53,
             "column": 5,
             "length": 1
           },
@@ -1033,7 +1324,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 24,
+                    "line": 52,
                     "column": 16,
                     "length": 7
                   }
@@ -1053,7 +1344,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 24,
+                    "line": 52,
                     "column": 25,
                     "length": 12
                   }
@@ -1061,7 +1352,7 @@
               ],
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 24,
+                "line": 52,
                 "column": 5,
                 "length": 33
               }
@@ -1095,7 +1386,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 29,
+        "line": 57,
         "column": 6,
         "length": 5
       },
@@ -1119,7 +1410,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 28,
+                "line": 56,
                 "column": 12,
                 "length": 7
               }
@@ -1139,7 +1430,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 28,
+                "line": 56,
                 "column": 21,
                 "length": 12
               }
@@ -1147,7 +1438,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 28,
+            "line": 56,
             "column": 1,
             "length": 33
           }
@@ -1172,7 +1463,7 @@
           "name": "x",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 31,
+            "line": 59,
             "column": 8,
             "length": 1
           },
@@ -1196,7 +1487,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 30,
+                    "line": 58,
                     "column": 16,
                     "length": 7
                   }
@@ -1216,7 +1507,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 30,
+                    "line": 58,
                     "column": 25,
                     "length": 12
                   }
@@ -1224,9 +1515,66 @@
               ],
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 30,
+                "line": 58,
                 "column": 5,
                 "length": 33
+              }
+            }
+          ]
+        },
+        {
+          "ordinal": 3,
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "uint64",
+            "type_shape_v2": {
+              "inline_size": 8,
+              "alignment": 8,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "replaced_field",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "line": 65,
+            "column": 8,
+            "length": 14
+          },
+          "deprecated": true,
+          "maybe_attributes": [
+            {
+              "name": "available",
+              "arguments": [
+                {
+                  "name": "added",
+                  "type": "uint32",
+                  "value": {
+                    "kind": "literal",
+                    "value": "3",
+                    "expression": "3",
+                    "literal": {
+                      "kind": "numeric",
+                      "value": "3",
+                      "expression": "3"
+                    }
+                  },
+                  "location": {
+                    "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                    "line": 64,
+                    "column": 16,
+                    "length": 7
+                  }
+                }
+              ],
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 64,
+                "column": 5,
+                "length": 19
               }
             }
           ]
@@ -1239,7 +1587,7 @@
         "alignment": 8,
         "depth": 2,
         "max_handles": 0,
-        "max_out_of_line": 8,
+        "max_out_of_line": 32,
         "has_padding": false,
         "has_flexible_envelope": true
       }
@@ -1253,7 +1601,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-        "line": 35,
+        "line": 69,
         "column": 6,
         "length": 5
       },
@@ -1277,7 +1625,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 34,
+                "line": 68,
                 "column": 12,
                 "length": 7
               }
@@ -1297,7 +1645,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 34,
+                "line": 68,
                 "column": 21,
                 "length": 12
               }
@@ -1305,7 +1653,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 34,
+            "line": 68,
             "column": 1,
             "length": 33
           }
@@ -1330,7 +1678,7 @@
           },
           "location": {
             "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-            "line": 37,
+            "line": 71,
             "column": 8,
             "length": 1
           },
@@ -1354,7 +1702,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 36,
+                    "line": 70,
                     "column": 16,
                     "length": 7
                   }
@@ -1374,7 +1722,7 @@
                   },
                   "location": {
                     "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                    "line": 36,
+                    "line": 70,
                     "column": 25,
                     "length": 12
                   }
@@ -1382,9 +1730,66 @@
               ],
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
-                "line": 36,
+                "line": 70,
                 "column": 5,
                 "length": 33
+              }
+            }
+          ]
+        },
+        {
+          "ordinal": 2,
+          "name": "renamed_y",
+          "type": {
+            "kind_v2": "primitive",
+            "subtype": "uint32",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 0,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "line": 75,
+            "column": 8,
+            "length": 9
+          },
+          "deprecated": true,
+          "maybe_attributes": [
+            {
+              "name": "available",
+              "arguments": [
+                {
+                  "name": "added",
+                  "type": "uint32",
+                  "value": {
+                    "kind": "literal",
+                    "value": "3",
+                    "expression": "3",
+                    "literal": {
+                      "kind": "numeric",
+                      "value": "3",
+                      "expression": "3"
+                    }
+                  },
+                  "location": {
+                    "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                    "line": 74,
+                    "column": 16,
+                    "length": 7
+                  }
+                }
+              ],
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 74,
+                "column": 5,
+                "length": 19
               }
             }
           ]
@@ -1485,6 +1890,68 @@
           "has_flexible_envelope": false
         }
       }
+    },
+    {
+      "name": "test.versions/ReplacedWithAlias",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+        "line": 30,
+        "column": 7,
+        "length": 17
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "available",
+          "arguments": [
+            {
+              "name": "added",
+              "type": "uint32",
+              "value": {
+                "kind": "literal",
+                "value": "3",
+                "expression": "3",
+                "literal": {
+                  "kind": "numeric",
+                  "value": "3",
+                  "expression": "3"
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+                "line": 29,
+                "column": 12,
+                "length": 7
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/versions.test.fidl",
+            "line": 29,
+            "column": 1,
+            "length": 19
+          }
+        }
+      ],
+      "partial_type_ctor": {
+        "name": "test.versions/ReplacementEnum",
+        "args": [],
+        "nullable": false
+      },
+      "type": {
+        "kind_v2": "identifier",
+        "identifier": "test.versions/ReplacementEnum",
+        "nullable": false,
+        "type_shape_v2": {
+          "inline_size": 4,
+          "alignment": 4,
+          "depth": 0,
+          "max_handles": 0,
+          "max_out_of_line": 0,
+          "has_padding": false,
+          "has_flexible_envelope": false
+        }
+      }
     }
   ],
   "new_type_declarations": [],
@@ -1497,6 +1964,9 @@
     "test.versions/Enum",
     "test.versions/OtherProtocol",
     "test.versions/Protocol",
+    "test.versions/ReplacedConst",
+    "test.versions/ReplacementEnum",
+    "test.versions/ReplacedWithAlias",
     "test.versions/Service",
     "test.versions/Struct",
     "test.versions/Table",
@@ -1507,13 +1977,16 @@
     "test.versions/ADDED_AT_HEAD": "const",
     "test.versions/ADDED_AT_NEXT": "const",
     "test.versions/Const": "const",
+    "test.versions/ReplacedConst": "const",
     "test.versions/Enum": "enum",
+    "test.versions/ReplacementEnum": "enum",
     "test.versions/OtherProtocol": "protocol",
     "test.versions/Protocol": "protocol",
     "test.versions/Service": "service",
     "test.versions/Struct": "struct",
     "test.versions/Table": "table",
     "test.versions/Union": "union",
-    "test.versions/Alias": "alias"
+    "test.versions/Alias": "alias",
+    "test.versions/ReplacedWithAlias": "alias"
   }
 }

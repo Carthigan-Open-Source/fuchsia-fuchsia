@@ -6,7 +6,8 @@
 # fidl_experiment = output_index_json
 
 include <test/versions/c/fidl.h>
-test_versions_Enum = test_versions_Enum_A, test_versions_Enum__UNKNOWN
+test_versions_Enum = test_versions_Enum_A, test_versions_Enum_RENAMED_B, test_versions_Enum__UNKNOWN
+test_versions_ReplacementEnum = test_versions_ReplacementEnum_A, test_versions_ReplacementEnum__UNKNOWN
 test_versions_Bits = test_versions_Bits_A, test_versions_Bits__UNKNOWN
 test_versions_StructInLine {
     x int32
@@ -19,6 +20,7 @@ test_versions_StructHandles {
 } [packed]
 test_versions_UnionInLine [
     x fidl_union_member[1, int32]
+    renamed_y fidl_union_member[2, int32]
 ]
 test_versions_UnionOutOfLine [
     void void
@@ -42,6 +44,12 @@ test_versions_ProtocolFooRequest {
 test_versions_ProtocolFooRequestHandles {
     void void
 } [packed]
+test_versions_ProtocolRenamedBarRequest {
+    hdr fidl_message_header[1821519276973830236]
+} [packed]
+test_versions_ProtocolRenamedBarRequestHandles {
+    void void
+} [packed]
 
 resource zx_chan_test_versions_Protocol_client[zx_chan]
 resource zx_chan_test_versions_Protocol_server[zx_chan]
@@ -49,4 +57,5 @@ resource zx_chan_test_versions_Protocol_server[zx_chan]
 zx_channel_create$test_versions_Protocol(options const[0], out0 ptr[out, zx_chan_test_versions_Protocol_client], out1 ptr[out, zx_chan_test_versions_Protocol_server])
 fdio_service_connect$test_versions_Protocol(path ptr[in, string["/svc/"]], handle zx_chan_test_versions_Protocol_server)
 zx_channel_write$test_versions_ProtocolFoo(handle zx_chan_test_versions_Protocol_client, options const[0], bytes ptr[in, test_versions_ProtocolFooRequest], num_bytes bytesize[bytes], handles ptr[in, test_versions_ProtocolFooRequestHandles], num_handles bytesize[handles])
+zx_channel_write$test_versions_ProtocolRenamedBar(handle zx_chan_test_versions_Protocol_client, options const[0], bytes ptr[in, test_versions_ProtocolRenamedBarRequest], num_bytes bytesize[bytes], handles ptr[in, test_versions_ProtocolRenamedBarRequestHandles], num_handles bytesize[handles])
 
