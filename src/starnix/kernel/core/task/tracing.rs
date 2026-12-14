@@ -15,17 +15,88 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use zx::Koid;
 
+/// Format version for bulk `starnix:meta` `"dump_bulk"` blob payloads.
+const BULK_META_FORMAT_VERSION: u16 = 1;
+
+/// Byte size of one serialized [`TaskMapping`] entry in a `"dump_bulk"` payload.
+const BULK_META_ENTRY_SIZE: u16 = 24;
+
+/// Byte size of the header at the start of each `"dump_bulk"` payload.
+const BULK_META_HEADER_SIZE: usize = 8;
+
+/// Maximum number of entries emitted in a single `"dump_bulk"` blob event.
+/// Keeps each record under 25 KiB (`8 + 1024 * 24 = 24,584` bytes, ~3,076 words),
+/// staying well below both `TRACE_ENCODED_INLINE_LARGE_RECORD_MAX_SIZE` (256 KiB)
+/// and the 12-bit (4,095-word / 32,760-byte) framing limit of Perfetto's
+/// `FuchsiaTraceTokenizer` when skipping unknown large-blob records.
+const BULK_META_MAX_ENTRIES_PER_BLOB: usize = 1024;
+
+/// A single Linux task-to-Zircon-koid mapping entry emitted in bulk `starnix:meta` dumps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskMapping {
+    /// Linux thread-group ID (TGID / process PID).
+    pub pid: pid_t,
+    /// Linux thread ID (TID).
+    pub tid: tid_t,
+    /// Backing Zircon process and thread KOIDs.
+    pub identity: ZirconIdentity,
+}
+
+/// Encodes a slice of [`TaskMapping`] entries into a binary `"dump_bulk"` payload
+/// using machine byte order, like the rest of the FXT stream.
+///
+/// Layout:
+/// - 8-byte header: `version: u16`, `entry_size: u16`, `count: u32`
+/// - `count` x 24-byte entries: `pid: i32`, `tid: i32`, `thread_koid: u64`, `process_koid: u64`
+///
+/// Precedence: `"dump_bulk"` is a session-start seed snapshot emitted after the PID-table walk,
+/// so concurrent `"new_task"` events may carry earlier timestamps. Consumers maintaining forward
+/// `tid -> koid` tables must not overwrite an already-seen `"new_task"` entry with a `"dump_bulk"`
+/// entry for the same `tid` (mirroring [`PidKoidMap::extend_from`]).
+fn encode_bulk_dump_chunk(entries: &[TaskMapping], out: &mut Vec<u8>) {
+    let count = u32::try_from(entries.len()).expect("chunk length fits in u32");
+    out.clear();
+    out.reserve(BULK_META_HEADER_SIZE + entries.len() * usize::from(BULK_META_ENTRY_SIZE));
+    out.extend_from_slice(&BULK_META_FORMAT_VERSION.to_ne_bytes());
+    out.extend_from_slice(&BULK_META_ENTRY_SIZE.to_ne_bytes());
+    out.extend_from_slice(&count.to_ne_bytes());
+    for entry in entries {
+        out.extend_from_slice(&entry.pid.to_ne_bytes());
+        out.extend_from_slice(&entry.tid.to_ne_bytes());
+        out.extend_from_slice(&entry.identity.thread.raw_koid().to_ne_bytes());
+        out.extend_from_slice(&entry.identity.process.raw_koid().to_ne_bytes());
+    }
+}
+
+/// Encodes `entries` in chunks of at most [`BULK_META_MAX_ENTRIES_PER_BLOB`]
+/// and passes each encoded payload buffer to `emit`.
+fn for_each_bulk_dump_chunk(entries: &[TaskMapping], mut emit: impl FnMut(&[u8])) {
+    if entries.is_empty() {
+        return;
+    }
+    let chunk_cap = entries.len().min(BULK_META_MAX_ENTRIES_PER_BLOB);
+    let mut buf =
+        Vec::with_capacity(BULK_META_HEADER_SIZE + chunk_cap * usize::from(BULK_META_ENTRY_SIZE));
+    for chunk in entries.chunks(BULK_META_MAX_ENTRIES_PER_BLOB) {
+        encode_bulk_dump_chunk(chunk, &mut buf);
+        emit(&buf);
+    }
+}
+
 /// Sink for emitting task attribution events during tracing.
 pub trait TraceEventSink: Send + Sync {
-    /// Emits an association event between Linux pid/tid and Zircon identity.
-    /// `source` is "dump" for existing tasks snapshot, or "new_task" for dynamic spawns.
-    fn emit_association(
-        &self,
-        pid: pid_t,
-        tid: tid_t,
-        identity: ZirconIdentity,
-        source: &'static str,
-    );
+    /// Returns true if the sink will consume a bulk dump of existing tasks.
+    fn wants_bulk_dump(&self) -> bool;
+
+    /// Emits a bulk session-start seed snapshot of existing task mappings.
+    ///
+    /// Because emission happens after `active_sessions` is active and the PID-table scan finishes,
+    /// concurrent `"new_task"` events may have earlier timestamps; consumers must treat `"new_task"`
+    /// as authoritative over `"dump_bulk"` for the same `tid`.
+    fn emit_bulk_associations(&self, entries: &[TaskMapping]);
+
+    /// Emits a single dynamic task mapping (`"new_task"`).
+    fn emit_new_task(&self, pid: pid_t, tid: tid_t, identity: ZirconIdentity);
 
     /// Called after an initial dump of running tasks completes.
     fn on_dump_complete(&self);
@@ -36,16 +107,26 @@ pub trait TraceEventSink: Send + Sync {
 pub struct ProductionTraceEventSink;
 
 impl TraceEventSink for ProductionTraceEventSink {
-    fn emit_association(
-        &self,
-        pid: pid_t,
-        tid: tid_t,
-        identity: ZirconIdentity,
-        source: &'static str,
-    ) {
+    fn wants_bulk_dump(&self) -> bool {
+        fuchsia_trace::category_enabled(c"starnix:meta")
+    }
+
+    fn emit_bulk_associations(&self, entries: &[TaskMapping]) {
+        if entries.is_empty() || !fuchsia_trace::category_enabled(c"starnix:meta") {
+            return;
+        }
+        // Acquire and release the trace context per chunk so trace-engine can run
+        // ServiceBuffers() between chunks and avoid dropping chunks if a rolling
+        // half-buffer fills mid-dump.
+        for_each_bulk_dump_chunk(entries, |buf| {
+            fuchsia_trace::blob!("starnix:meta", "dump_bulk", buf);
+        });
+    }
+
+    fn emit_new_task(&self, pid: pid_t, tid: tid_t, identity: ZirconIdentity) {
         fuchsia_trace::instant!(
             "starnix:meta",
-            source,
+            "new_task",
             fuchsia_trace::Scope::Process,
             "tid" => tid,
             "pid" => pid,
@@ -281,7 +362,7 @@ impl TracePerformanceEventManager {
             return;
         }
         map.insert(pid, tid, identity);
-        self.sink.emit_association(pid, tid, identity, "new_task");
+        self.sink.emit_new_task(pid, tid, identity);
     }
 
     /// Looks up the Zircon koids recorded for a Linux tid.
@@ -368,21 +449,32 @@ impl TracePerformanceEventManager {
     /// are intentionally excluded.
     fn snapshot_existing_tasks(pid_table: &PidTable, sink: &dyn TraceEventSink) -> PidKoidMap {
         let mut pid_map = PidKoidMap::default();
+        let collect_bulk = sink.wants_bulk_dump();
+        let mut bulk_entries =
+            if collect_bulk { Vec::with_capacity(pid_table.num_tasks()) } else { Vec::new() };
 
-        let scope = RcuReadScope::new();
         let mut count = 0;
-        for pid in pid_table.running_task_ids(&scope) {
-            count += 1;
-            // Running `Task`s may exit at any time. Record one only if a snapshot of its
-            // running state can be obtained.
-            let Ok(task) = pid.get_task() else {
-                continue;
-            };
-            if let Some(identity) = task.get_zircon_identity() {
-                let pid_val = task.get_pid();
-                pid_map.insert(pid_val, pid.id, identity);
-                sink.emit_association(pid_val, pid.id, identity, "dump");
+        {
+            let scope = RcuReadScope::new();
+            for pid in pid_table.running_task_ids(&scope) {
+                count += 1;
+                // Running `Task`s may exit at any time. Record one only if a snapshot of its
+                // running state can be obtained.
+                let Ok(task) = pid.get_task() else {
+                    continue;
+                };
+                if let Some(identity) = task.get_zircon_identity() {
+                    let pid_val = task.get_pid();
+                    pid_map.insert(pid_val, pid.id, identity);
+                    if collect_bulk {
+                        bulk_entries.push(TaskMapping { pid: pid_val, tid: pid.id, identity });
+                    }
+                }
             }
+        }
+
+        if !bulk_entries.is_empty() {
+            sink.emit_bulk_associations(&bulk_entries);
         }
 
         log_debug!("Initialized {} pid mappings. From {} ids", pid_map.tid_to_koid.len(), count);
@@ -448,32 +540,42 @@ mod tests {
     }
 
     struct TestTraceEventSink {
-        events: Arc<Mutex<Vec<(pid_t, tid_t, ZirconIdentity, String)>>>,
+        bulk_dumps: Arc<Mutex<Vec<Vec<TaskMapping>>>>,
+        new_tasks: Arc<Mutex<Vec<TaskMapping>>>,
         dump_completed: Arc<Mutex<bool>>,
     }
 
     impl TestTraceEventSink {
-        fn new() -> (Self, Arc<Mutex<Vec<(pid_t, tid_t, ZirconIdentity, String)>>>, Arc<Mutex<bool>>)
+        fn new()
+        -> (Self, Arc<Mutex<Vec<Vec<TaskMapping>>>>, Arc<Mutex<Vec<TaskMapping>>>, Arc<Mutex<bool>>)
         {
-            let events = Arc::new(Mutex::new(Vec::new()));
+            let bulk_dumps = Arc::new(Mutex::new(Vec::new()));
+            let new_tasks = Arc::new(Mutex::new(Vec::new()));
             let dump_completed = Arc::new(Mutex::new(false));
             (
-                Self { events: Arc::clone(&events), dump_completed: Arc::clone(&dump_completed) },
-                events,
+                Self {
+                    bulk_dumps: Arc::clone(&bulk_dumps),
+                    new_tasks: Arc::clone(&new_tasks),
+                    dump_completed: Arc::clone(&dump_completed),
+                },
+                bulk_dumps,
+                new_tasks,
                 dump_completed,
             )
         }
     }
 
     impl TraceEventSink for TestTraceEventSink {
-        fn emit_association(
-            &self,
-            pid: pid_t,
-            tid: tid_t,
-            identity: ZirconIdentity,
-            source: &'static str,
-        ) {
-            self.events.lock().unwrap().push((pid, tid, identity, source.to_string()));
+        fn wants_bulk_dump(&self) -> bool {
+            true
+        }
+
+        fn emit_bulk_associations(&self, entries: &[TaskMapping]) {
+            self.bulk_dumps.lock().unwrap().push(entries.to_vec());
+        }
+
+        fn emit_new_task(&self, pid: pid_t, tid: tid_t, identity: ZirconIdentity) {
+            self.new_tasks.lock().unwrap().push(TaskMapping { pid, tid, identity });
         }
 
         fn on_dump_complete(&self) {
@@ -717,6 +819,133 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn test_encode_bulk_dump_chunk() {
+        let entries = vec![
+            TaskMapping { pid: 1, tid: 1, identity: identity(100, 200) },
+            TaskMapping { pid: 42, tid: 43, identity: identity(0x0102_0304_0506_0708, 999) },
+        ];
+        let mut buf = Vec::new();
+        encode_bulk_dump_chunk(&entries, &mut buf);
+
+        assert_eq!(buf.len(), 56);
+        assert_eq!(u16::from_ne_bytes(buf[0..2].try_into().unwrap()), 1);
+        assert_eq!(u16::from_ne_bytes(buf[2..4].try_into().unwrap()), 24);
+        assert_eq!(u32::from_ne_bytes(buf[4..8].try_into().unwrap()), 2);
+
+        let e0 = &buf[8..32];
+        assert_eq!(i32::from_ne_bytes(e0[0..4].try_into().unwrap()), 1);
+        assert_eq!(i32::from_ne_bytes(e0[4..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_ne_bytes(e0[8..16].try_into().unwrap()), 200);
+        assert_eq!(u64::from_ne_bytes(e0[16..24].try_into().unwrap()), 100);
+
+        let e1 = &buf[32..56];
+        assert_eq!(i32::from_ne_bytes(e1[0..4].try_into().unwrap()), 42);
+        assert_eq!(i32::from_ne_bytes(e1[4..8].try_into().unwrap()), 43);
+        assert_eq!(u64::from_ne_bytes(e1[8..16].try_into().unwrap()), 999);
+        assert_eq!(u64::from_ne_bytes(e1[16..24].try_into().unwrap()), 0x0102_0304_0506_0708);
+    }
+
+    #[fuchsia::test]
+    fn test_for_each_bulk_dump_chunk_splits_large_batches() {
+        let mut empty_chunks = 0;
+        for_each_bulk_dump_chunk(&[], |_| empty_chunks += 1);
+        assert_eq!(empty_chunks, 0);
+
+        let total = BULK_META_MAX_ENTRIES_PER_BLOB + 5;
+        let entries: Vec<TaskMapping> = (0..total)
+            .map(|i| TaskMapping {
+                pid: (i / 4) as pid_t + 1,
+                tid: i as tid_t + 1,
+                identity: identity(10_000 + (i / 4) as u64, 20_000 + i as u64),
+            })
+            .collect();
+
+        let assert_entry = |chunk: &[u8], idx: usize, expected: &TaskMapping| {
+            let offset = 8 + idx * 24;
+            let raw = &chunk[offset..offset + 24];
+            assert_eq!(i32::from_ne_bytes(raw[0..4].try_into().unwrap()), expected.pid);
+            assert_eq!(i32::from_ne_bytes(raw[4..8].try_into().unwrap()), expected.tid);
+            assert_eq!(
+                u64::from_ne_bytes(raw[8..16].try_into().unwrap()),
+                expected.identity.thread.raw_koid()
+            );
+            assert_eq!(
+                u64::from_ne_bytes(raw[16..24].try_into().unwrap()),
+                expected.identity.process.raw_koid()
+            );
+        };
+
+        // Exact chunk capacity must emit a single full chunk well under Perfetto's 32,760-byte
+        // 12-bit FXT record framing limit.
+        let mut exact_chunks = Vec::new();
+        for_each_bulk_dump_chunk(&entries[..BULK_META_MAX_ENTRIES_PER_BLOB], |buf| {
+            exact_chunks.push(buf.to_vec());
+        });
+        assert_eq!(exact_chunks.len(), 1);
+        assert_eq!(exact_chunks[0].len(), 24_584);
+        assert!(exact_chunks[0].len() < 32_760);
+        assert_eq!(u32::from_ne_bytes(exact_chunks[0][4..8].try_into().unwrap()), 1024);
+        assert_entry(&exact_chunks[0], 0, &entries[0]);
+        assert_entry(&exact_chunks[0], 1023, &entries[1023]);
+
+        let mut chunks = Vec::new();
+        for_each_bulk_dump_chunk(&entries, |buf| chunks.push(buf.to_vec()));
+
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 24_584);
+        assert_eq!(u32::from_ne_bytes(chunks[0][4..8].try_into().unwrap()), 1024);
+        assert_eq!(chunks[1].len(), 128);
+        assert_eq!(u32::from_ne_bytes(chunks[1][4..8].try_into().unwrap()), 5);
+
+        assert_entry(&chunks[0], 0, &entries[0]);
+        assert_entry(&chunks[0], 1023, &entries[1023]);
+        assert_entry(&chunks[1], 0, &entries[1024]);
+        assert_entry(&chunks[1], 4, entries.last().unwrap());
+    }
+
+    struct DisabledBulkSink {
+        bulk_called: Arc<Mutex<bool>>,
+    }
+
+    impl TraceEventSink for DisabledBulkSink {
+        fn wants_bulk_dump(&self) -> bool {
+            false
+        }
+
+        fn emit_bulk_associations(&self, _entries: &[TaskMapping]) {
+            *self.bulk_called.lock().unwrap() = true;
+        }
+
+        fn emit_new_task(&self, _pid: pid_t, _tid: tid_t, _identity: ZirconIdentity) {}
+
+        fn on_dump_complete(&self) {}
+    }
+
+    #[fuchsia::test]
+    async fn test_snapshot_skips_bulk_emit_when_disabled() {
+        let (sender, receiver) = oneshot::channel();
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let tid = current_task.task.get_tid();
+            let expected_identity = current_task.task.get_zircon_identity().unwrap();
+
+            let bulk_called = Arc::new(Mutex::new(false));
+            let manager = Arc::new(TracePerformanceEventManager::new_with_sink(
+                Arc::downgrade(&kernel),
+                Arc::new(DisabledBulkSink { bulk_called: Arc::clone(&bulk_called) }),
+            ));
+
+            let session = manager.open();
+            assert!(!*bulk_called.lock().unwrap());
+            assert_eq!(session.resolve_tid_to_koid(tid), Some(expected_identity.thread));
+            drop(session);
+            sender.send(()).unwrap();
+        })
+        .await;
+        receiver.await.unwrap();
+    }
+
+    #[fuchsia::test]
     async fn test_trace_sink_emits_dump_and_new_task() {
         let (sender, receiver) = oneshot::channel();
         spawn_kernel_and_run(async move |current_task| {
@@ -725,7 +954,7 @@ mod tests {
             let tid = current_task.task.get_tid();
             let identity = current_task.task.get_zircon_identity().unwrap();
 
-            let (sink, events, dump_completed) = TestTraceEventSink::new();
+            let (sink, bulk_dumps, new_tasks, dump_completed) = TestTraceEventSink::new();
             let manager = Arc::new(TracePerformanceEventManager::new_with_sink(
                 Arc::downgrade(&kernel),
                 Arc::new(sink),
@@ -733,12 +962,13 @@ mod tests {
 
             let session = manager.open();
 
-            // Initial dump should be completed and include current_task.
+            // Initial dump should be completed as a single bulk call including current_task.
             assert!(*dump_completed.lock().unwrap());
             {
-                let dumped = events.lock().unwrap().clone();
+                let dumped = bulk_dumps.lock().unwrap().clone();
                 assert_eq!(dumped.len(), 1);
-                assert_eq!(dumped[0], (pid, tid, identity, "dump".to_string()));
+                assert_eq!(dumped[0], vec![TaskMapping { pid, tid, identity }]);
+                assert!(new_tasks.lock().unwrap().is_empty());
             }
 
             // Create a new task and associate a thread with it.
@@ -764,11 +994,11 @@ mod tests {
             manager.record(another_pid, another_tid, another_identity);
 
             {
-                let all_events = events.lock().unwrap().clone();
-                assert_eq!(all_events.len(), 2);
+                let recorded = new_tasks.lock().unwrap().clone();
+                assert_eq!(recorded.len(), 1);
                 assert_eq!(
-                    all_events[1],
-                    (another_pid, another_tid, another_identity, "new_task".to_string())
+                    recorded[0],
+                    TaskMapping { pid: another_pid, tid: another_tid, identity: another_identity }
                 );
             }
 
