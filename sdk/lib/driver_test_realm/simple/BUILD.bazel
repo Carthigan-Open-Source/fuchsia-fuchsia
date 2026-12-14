@@ -29,6 +29,7 @@ expect_includes(
     includes = ["meta/client.shard.cml"],
     visibility = [
         "//examples/drivers/driver_test_realm/non_hermetic/simple/cpp:__pkg__",
+        "//examples/drivers/driver_test_realm/non_hermetic/simple/rust:__pkg__",
         "//sdk/lib/fdio/tests:__pkg__",
         "//src/devices/tests/autobind:__pkg__",
         "//src/devices/tests/devfs:__pkg__",
@@ -76,6 +77,7 @@ fx_component(
     compiled_manifest = ":simple_component_manifest",
     visibility = [
         "//examples/drivers/driver_test_realm/non_hermetic/simple/cpp:__pkg__",
+        "//examples/drivers/driver_test_realm/non_hermetic/simple/rust:__pkg__",
         "//sdk/lib/fdio/tests:__pkg__",
         "//src/devices/tests/autobind:__pkg__",
         "//src/devices/tests/devfs:__pkg__",
