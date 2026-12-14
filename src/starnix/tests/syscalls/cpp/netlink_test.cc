@@ -1346,4 +1346,60 @@ TEST(NetlinkSocket, UnsupportedProtocol) {
   }
 }
 
+TEST(NetlinkSocket, GetSetBufOptions) {
+  fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+  for (int opt : {SO_SNDBUF, SO_RCVBUF}) {
+    int default_val = 0;
+    socklen_t len = sizeof(default_val);
+    ASSERT_THAT(getsockopt(fd.get(), SOL_SOCKET, opt, &default_val, &len), SyscallSucceeds());
+    EXPECT_GT(default_val, 0);
+  }
+
+  constexpr int kSndBufSize = 12345;
+  constexpr int kRcvBufSize = 54321;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_SNDBUF, &kSndBufSize, sizeof(kSndBufSize)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_RCVBUF, &kRcvBufSize, sizeof(kRcvBufSize)),
+              SyscallSucceeds());
+
+  int val = 0;
+  socklen_t len = sizeof(val);
+  ASSERT_THAT(getsockopt(fd.get(), SOL_SOCKET, SO_SNDBUF, &val, &len), SyscallSucceeds());
+  EXPECT_EQ(val, kSndBufSize * 2);
+
+  len = sizeof(val);
+  ASSERT_THAT(getsockopt(fd.get(), SOL_SOCKET, SO_RCVBUF, &val, &len), SyscallSucceeds());
+  EXPECT_EQ(val, kRcvBufSize * 2);
+
+  // SO_SNDBUFFORCE and SO_RCVBUFFORCE are write-only on Linux.
+  for (int opt : {SO_SNDBUFFORCE, SO_RCVBUFFORCE}) {
+    SCOPED_TRACE(std::format("opt={}", opt));
+    len = sizeof(val);
+    EXPECT_THAT(getsockopt(fd.get(), SOL_SOCKET, opt, &val, &len),
+                SyscallFailsWithErrno(ENOPROTOOPT));
+  }
+}
+
+TEST(NetlinkSocket, BufForceValidatesInputBeforeCapNetAdmin) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    test_helper::DropAllCapabilities();
+    fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+    int val = 65536;
+    for (int opt : {SO_SNDBUFFORCE, SO_RCVBUFFORCE}) {
+      SCOPED_TRACE(std::format("opt={}", opt));
+      // Linux validates optlen before checking CAP_NET_ADMIN.
+      EXPECT_THAT(setsockopt(fd.get(), SOL_SOCKET, opt, &val, sizeof(val) - 1),
+                  SyscallFailsWithErrno(EINVAL));
+      EXPECT_THAT(setsockopt(fd.get(), SOL_SOCKET, opt, &val, sizeof(val)),
+                  SyscallFailsWithErrno(EPERM));
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 }  // namespace

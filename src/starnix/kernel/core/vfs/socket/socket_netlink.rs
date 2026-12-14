@@ -201,7 +201,7 @@ trait NetlinkSocketOps: Send + Sync + 'static {
         optname: u32,
         optval: SockOptValue,
     ) -> Result<(), Errno> {
-        self.inner().lock().setsockopt(current_task, level, optname, optval)
+        NetlinkSocketInner::setsockopt(self.inner(), current_task, level, optname, optval)
     }
 }
 
@@ -514,12 +514,9 @@ impl NetlinkSocketInner {
             SOL_SOCKET => match optname {
                 SO_PASSCRED => (self.passcred as u32).as_bytes().to_vec(),
                 SO_TIMESTAMP => (self.timestamp as u32).as_bytes().to_vec(),
-                SO_SNDBUF | SO_SNDBUFFORCE => {
-                    (self.send_buf_size as socklen_t).to_ne_bytes().to_vec()
-                }
-                SO_RCVBUF | SO_RCVBUFFORCE => {
-                    (self.receive_buffer.capacity() as socklen_t).to_ne_bytes().to_vec()
-                }
+                SO_SNDBUF => (self.send_buf_size as socklen_t).to_ne_bytes().to_vec(),
+                SO_RCVBUF => (self.receive_buffer.capacity() as socklen_t).to_ne_bytes().to_vec(),
+                SO_SNDBUFFORCE | SO_RCVBUFFORCE => return error!(ENOPROTOOPT),
                 _ => return error!(ENOSYS),
             },
             SOL_NETLINK => match optname {
@@ -544,7 +541,7 @@ impl NetlinkSocketInner {
     }
 
     fn setsockopt(
-        &mut self,
+        inner: &LockDepMutex<Self, NetlinkSocketInnerLock>,
         current_task: &CurrentTask,
         level: u32,
         optname: u32,
@@ -554,40 +551,40 @@ impl NetlinkSocketInner {
             SOL_SOCKET => match optname {
                 SO_SNDBUF => {
                     // TODO(https://fxbug.dev/322907334): Clamp to `wmem_max`.
-                    self.send_buf_size =
-                        Self::read_buf_size(current_task, optval, SOCKET_MAX_SIZE)?;
+                    let capacity = Self::read_buf_size(current_task, optval, SOCKET_MAX_SIZE)?;
+                    inner.lock().send_buf_size = capacity;
                 }
                 SO_SNDBUFFORCE => {
-                    security::check_task_capable(current_task, CAP_NET_ADMIN)?;
                     // Capped to fit in a signed 32-bit int.
-                    self.send_buf_size =
-                        Self::read_buf_size(current_task, optval, i32::MAX as usize)?;
+                    let capacity = Self::read_buf_size(current_task, optval, i32::MAX as usize)?;
+                    security::check_task_capable(current_task, CAP_NET_ADMIN)?;
+                    inner.lock().send_buf_size = capacity;
                 }
                 SO_RCVBUF => {
                     // TODO(https://fxbug.dev/322906968): Clamp to `rmem_max`.
                     let capacity = Self::read_buf_size(current_task, optval, SOCKET_MAX_SIZE)?;
-                    self.receive_buffer.set_capacity(capacity)?;
+                    inner.lock().receive_buffer.set_capacity(capacity)?;
                 }
                 SO_RCVBUFFORCE => {
-                    security::check_task_capable(current_task, CAP_NET_ADMIN)?;
                     // Capped to fit in a signed 32-bit int.
                     let capacity = Self::read_buf_size(current_task, optval, i32::MAX as usize)?;
-                    self.receive_buffer.set_capacity(capacity)?;
+                    security::check_task_capable(current_task, CAP_NET_ADMIN)?;
+                    inner.lock().receive_buffer.set_capacity(capacity)?;
                 }
                 SO_PASSCRED => {
                     let passcred: u32 = optval.read(current_task)?;
-                    self.passcred = passcred != 0;
+                    inner.lock().passcred = passcred != 0;
                 }
                 SO_TIMESTAMP => {
                     let timestamp: u32 = optval.read(current_task)?;
-                    self.timestamp = timestamp != 0;
+                    inner.lock().timestamp = timestamp != 0;
                 }
                 _ => return error!(ENOSYS),
             },
             SOL_NETLINK => match optname {
                 NETLINK_GET_STRICT_CHK => {
                     let strict_chk: u32 = optval.read(current_task)?;
-                    self.strict_chk = strict_chk != 0;
+                    inner.lock().strict_chk = strict_chk != 0;
                 }
                 _ => return error!(ENOSYS),
             },
@@ -1197,7 +1194,7 @@ where
                     .map_err(|InvalidModernGroupError| errno!(EINVAL))?;
                 Ok(())
             }
-            _ => self.inner.lock().setsockopt(current_task, level, optname, optval),
+            _ => NetlinkSocketInner::setsockopt(&self.inner, current_task, level, optname, optval),
         }
     }
 }
@@ -1283,7 +1280,7 @@ impl NetlinkSocketOps for GenericNetlinkSocket {
                 let group_id: u32 = optval.read(current_task)?;
                 self.client.drop_membership(ModernGroup(group_id))
             }
-            _ => self.inner.lock().setsockopt(current_task, level, optname, optval),
+            _ => NetlinkSocketInner::setsockopt(&self.inner, current_task, level, optname, optval),
         }
     }
 }
@@ -1945,12 +1942,6 @@ mod tests {
         assert_eq!(socket_inner.lock().receive_buffer.capacity(), final_queue_size);
     }
 
-    fn getsockopt_u32(socket: &NetlinkSocketInner, level: u32, optname: u32) -> u32 {
-        let byte_vec = socket.getsockopt(level, optname).expect("getsockopt should succeed");
-        let bytes: [u8; 4] = byte_vec.as_slice().try_into().expect("expected 4 bytes");
-        u32::from_ne_bytes(bytes)
-    }
-
     fn sock_opt_value(val: u32) -> SockOptValue {
         SockOptValue::Value(val.to_ne_bytes().to_vec())
     }
@@ -1990,63 +1981,6 @@ mod tests {
         let info = socket.read(current_task, &mut out, SocketMessageFlags::empty())?;
         assert_eq!(info.bytes_read, out.data().len());
         Ok((out.into(), info.address))
-    }
-
-    #[::fuchsia::test]
-    async fn test_set_get_snd_rcv_buf() {
-        crate::testing::spawn_kernel_and_run_sync(|current_task| {
-            let mut socket = NetlinkSocketInner::new();
-
-            // Verify initialization uses the default value.
-            let expected_default = u32::try_from(SOCKET_DEFAULT_SIZE).unwrap();
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_SNDBUF), expected_default);
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_RCVBUF), expected_default);
-
-            // Set new values and observe that they were applied.
-            // Note that applied value is 2 times the requested value.
-            const SNDBUF_SIZE: u32 = 12345;
-            const RCVBUF_SIZE: u32 = 54321;
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, sock_opt_value(SNDBUF_SIZE))
-                .expect("setsockopt should succeed");
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, sock_opt_value(RCVBUF_SIZE))
-                .expect("setsockopt should succeed");
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_SNDBUF), SNDBUF_SIZE * 2);
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_RCVBUF), RCVBUF_SIZE * 2);
-        })
-        .await;
-    }
-
-    #[::fuchsia::test]
-    async fn test_snd_rcv_buf_limits() {
-        crate::testing::spawn_kernel_and_run_sync(|current_task| {
-            let mut socket = NetlinkSocketInner::new();
-            let too_big = u32::try_from(SOCKET_MAX_SIZE).unwrap() + 1;
-
-            // SO_SNDBUF and SO_RCVBUF clamp the size to the limit.
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUF, sock_opt_value(too_big))
-                .expect("setsockopt should succeed");
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUF, sock_opt_value(too_big))
-                .expect("setsockopt should succeed");
-            let expected_max = u32::try_from(SOCKET_MAX_SIZE).unwrap();
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_SNDBUF), expected_max);
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_RCVBUF), expected_max);
-
-            // SO_SNDBUFFORCE and SO_RCVBUFFORCE do not.
-            // Note that the applied value is two times the requested value.
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_SNDBUFFORCE, sock_opt_value(too_big))
-                .expect("setsockopt should succeed");
-            socket
-                .setsockopt(current_task, SOL_SOCKET, SO_RCVBUFFORCE, sock_opt_value(too_big))
-                .expect("setsockopt should succeed");
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_SNDBUF), too_big * 2);
-            assert_eq!(getsockopt_u32(&socket, SOL_SOCKET, SO_RCVBUF), too_big * 2);
-        })
-        .await;
     }
 
     fn noop_handler() -> Arc<dyn CustomNetlinkHandler> {
