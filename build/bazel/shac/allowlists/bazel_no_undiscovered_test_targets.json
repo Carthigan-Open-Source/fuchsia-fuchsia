@@ -9,70 +9,6 @@
             ]
         },
         {
-            "path": "sdk/lib/zircon-assert/test/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //sdk:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "zircon-assert-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/bringup/bin/console-launcher/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/bringup:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "shell-permissions-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/bringup/tests/bootfs_test/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/bringup:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "running-on-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/devices/acpi/bin/acpidump/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/devices:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "acpidump-test-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/devices/board/drivers/x86/test/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/devices:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "x86-board-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/devices/lib/iommu/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/devices:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "iommu-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/devices/tests/devcoordinator-namespace/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/devices:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "devcoordinator-namespace-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/devices/usb/tests/usb/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/devices:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "usb-bootfs-test"
-            ]
-        },
-        {
             "path": "src/media/codec/factory/BUILD.bazel",
             "bug": "https://fxbug.dev/592807889",
             "comment": "Excluded in //src/media:bazel_tests until wired into //bundles/buildbot/media:hardware_encoders.",
@@ -81,115 +17,11 @@
             ]
         },
         {
-            "path": "src/zircon/tests/entropy/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/zircon:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "entropy-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/zircon/tests/exception/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/zircon:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "exception-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/zircon/tests/thread-state/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/zircon:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "thread-state-bootfs-test"
-            ]
-        },
-        {
-            "path": "src/zircon/tests/time/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //src/zircon:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "time-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/ulib/test-utils/test/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/ulib:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "test-utils-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/ulib/zx/test/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/ulib:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "zx-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/utest/debugger/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "debugger-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/utest/namespace/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "namespace-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/utest/paver/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "paver-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/utest/psutils/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "ps-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/utest/race-tests/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "race-tests-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/utest/task-utils/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "task-utils-bootfs-test"
-            ]
-        },
-        {
             "path": "zircon/system/utest/trace/BUILD.bazel",
             "bug": "https://fxbug.dev/590684026",
             "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
             "targets": [
                 "trace-bootfs-test"
-            ]
-        },
-        {
-            "path": "zircon/system/utest/utc-procargs/BUILD.bazel",
-            "bug": "https://fxbug.dev/590684026",
-            "comment": "Bootfs test excluded from //zircon/system/utest:bazel_tests until bringup wires fx_bootfs_test() targets.",
-            "targets": [
-                "utc-procargs-bootfs-test"
             ]
         }
     ]
