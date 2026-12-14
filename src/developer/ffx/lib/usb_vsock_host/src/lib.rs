@@ -26,6 +26,17 @@ const MAGIC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long to wait to re-add a USB device if it breaks.
 const FAIL_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Initial backoff delay when retrying a USB interface scan while the same
+/// device node remains present (for example, during a virtual disconnect where
+/// Linux sysfs `authorized` is toggled to 0 and later restored to 1).
+const SCAN_RETRY_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Maximum backoff delay between USB interface scan retries.
+const SCAN_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Factor by which scan retry backoff grows after each transient failure.
+const SCAN_RETRY_BACKOFF_MULTIPLIER: u32 = 2;
+
 /// How much data to send in a single USB bulk transfer frame.
 const MTU: usize = 1024;
 
@@ -35,6 +46,182 @@ const RANDOM_PORT_RANGE: std::ops::Range<u32> = 32768..u32::MAX;
 
 /// How many URBs to allocate for each device we communicate with.
 const URB_POOL_SIZE: usize = 32;
+
+/// Returns whether a USB interface scan error may be transient while the same
+/// device node remains present on disk.
+fn is_retryable_scan_error(err: &usb_rs::Error) -> bool {
+    match err {
+        usb_rs::Error::InterfaceNotFound => true,
+        usb_rs::Error::IOError(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::WouldBlock
+        ),
+        _ => false,
+    }
+}
+
+/// Scans `device` for the Fuchsia USB VSOCK bridge interface.
+fn scan_vsock_interface(device: &usb_rs::DeviceHandle) -> Result<usb_rs::Interface, usb_rs::Error> {
+    device.scan_interfaces(URB_POOL_SIZE, |device, interface| {
+        let subclass_match = u32::from(device.vendor) == usb::VID::GOOGLE
+            && u32::from(interface.class) == usb::CLASS::VENDOR_SPECIFIC
+            && u32::from(interface.subclass) == usb::GOOGLE_SUBCLASS::VSOCK_BRIDGE;
+        let protocol_match = u32::from(interface.protocol) == usb::GOOGLE_PROTOCOL::VSOCK_BRIDGE;
+        subclass_match && protocol_match
+    })
+}
+
+/// Tracks bounded-backoff retry state when re-scanning a previously connected
+/// USB VSOCK device whose underlying device node remains present (for example,
+/// during a Linux sysfs `authorized` `1 -> 0 -> 1` toggle, where the devnode
+/// path is not unlinked or recreated so `inotify`-based discovery emits no new
+/// `Added` event).
+#[derive(Debug)]
+struct ScanRetry<Id> {
+    device_name: String,
+    initial_device_node_id: Id,
+    backoff: std::time::Duration,
+    logged_warn: bool,
+}
+
+impl<Id: PartialEq> ScanRetry<Id> {
+    fn new(device_name: String, initial_device_node_id: Id) -> Self {
+        Self {
+            device_name,
+            initial_device_node_id,
+            backoff: SCAN_RETRY_INITIAL_BACKOFF,
+            logged_warn: false,
+        }
+    }
+
+    /// Returns `true` if `current_device_node_id` still matches the originally
+    /// connected device node.
+    fn should_attempt_scan(&self, current_device_node_id: Option<Id>) -> bool {
+        if current_device_node_id.as_ref() == Some(&self.initial_device_node_id) {
+            true
+        } else {
+            log::debug!(
+                device = self.device_name.as_str();
+                "USB device node disappeared or changed; stopping reconnect retries"
+            );
+            false
+        }
+    }
+
+    /// Logs recovery if a prior scan attempt failed.
+    fn record_success(&self) {
+        if self.logged_warn {
+            log::info!(
+                device = self.device_name.as_str();
+                "USB device scan recovered after transient disconnect"
+            );
+        }
+    }
+
+    /// Handles a failed scan attempt, returning the delay to wait before the
+    /// next retry or `None` if retries should stop.
+    fn next_retry_delay(
+        &mut self,
+        err: &usb_rs::Error,
+        current_device_node_id: Option<Id>,
+    ) -> Option<std::time::Duration> {
+        if !is_retryable_scan_error(err) {
+            log::warn!(
+                device = self.device_name.as_str(),
+                error:? = err;
+                "Error scanning USB device"
+            );
+            return None;
+        }
+        if current_device_node_id.as_ref() != Some(&self.initial_device_node_id) {
+            log::debug!(
+                device = self.device_name.as_str(),
+                error:? = err;
+                "USB device node disappeared or changed after scan error; stopping retries"
+            );
+            return None;
+        }
+
+        let delay = self.backoff;
+        if !self.logged_warn {
+            log::warn!(
+                device = self.device_name.as_str(),
+                error:? = err;
+                "Error scanning USB device; device node still present, will retry"
+            );
+            self.logged_warn = true;
+        } else if delay < SCAN_RETRY_MAX_BACKOFF {
+            log::debug!(
+                device = self.device_name.as_str(),
+                error:? = err,
+                retry_in:? = delay;
+                "Retrying USB device scan"
+            );
+        } else {
+            log::trace!(
+                device = self.device_name.as_str(),
+                error:? = err,
+                retry_in:? = delay;
+                "Retrying USB device scan"
+            );
+        }
+        self.backoff =
+            self.backoff.saturating_mul(SCAN_RETRY_BACKOFF_MULTIPLIER).min(SCAN_RETRY_MAX_BACKOFF);
+        Some(delay)
+    }
+}
+
+/// Repeatedly tries to re-scan a previously connected USB VSOCK device while
+/// the host is still alive and the underlying device node identity is
+/// unchanged. Blocking devfs syscalls are offloaded via `fasync::unblock`.
+async fn retry_scan_interface<S>(
+    weak_host: &Weak<UsbVsockHost<S>>,
+    device: &Arc<usb_rs::DeviceHandle>,
+    initial_device_node_id: usb_rs::DeviceNodeId,
+) -> Option<usb_rs::Interface> {
+    let mut retry = ScanRetry::new(device.debug_name(), initial_device_node_id);
+
+    loop {
+        if weak_host.strong_count() == 0 {
+            return None;
+        }
+
+        let probe_device = Arc::clone(device);
+        let probe = fasync::unblock(move || {
+            let pre_node_id = probe_device.device_node_id();
+            if pre_node_id != Some(initial_device_node_id) {
+                return Err(pre_node_id);
+            }
+            let result = scan_vsock_interface(&probe_device);
+            let post_node_id = match &result {
+                Ok(interface) => interface.device_node_id(),
+                Err(_) => probe_device.device_node_id(),
+            };
+            Ok((result, post_node_id))
+        })
+        .await;
+
+        match probe {
+            Err(pre_node_id) => {
+                let _ = retry.should_attempt_scan(pre_node_id);
+                return None;
+            }
+            Ok((Ok(interface), post_node_id)) => {
+                if !retry.should_attempt_scan(post_node_id) {
+                    return None;
+                }
+                retry.record_success();
+                return Some(interface);
+            }
+            Ok((Err(err), post_node_id)) => {
+                let delay = retry.next_retry_delay(&err, post_node_id)?;
+                fasync::Timer::new(delay.after_now()).await;
+            }
+        }
+    }
+}
 
 /// Watches the usb devfs for new devices. If `allow_serials` is non-empty, only
 /// devices with a serial number in the list will be detected.
@@ -926,14 +1113,7 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> UsbVsockHost<S> {
     /// Establish a connection with a USB device and assign it a CID. Returns
     /// true if the device was added (see `add_path`).
     fn add_device(self: &Arc<Self>, device: usb_rs::DeviceHandle) -> bool {
-        let interface = match device.scan_interfaces(URB_POOL_SIZE, |device, interface| {
-            let subclass_match = u32::from(device.vendor) == usb::VID::GOOGLE
-                && u32::from(interface.class) == usb::CLASS::VENDOR_SPECIFIC
-                && u32::from(interface.subclass) == usb::GOOGLE_SUBCLASS::VSOCK_BRIDGE;
-            let protocol_match =
-                u32::from(interface.protocol) == usb::GOOGLE_PROTOCOL::VSOCK_BRIDGE;
-            subclass_match && protocol_match
-        }) {
+        let interface = match scan_vsock_interface(&device) {
             Ok(dev) => dev,
             Err(usb_rs::Error::InterfaceNotFound) => {
                 return false;
@@ -945,8 +1125,28 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> UsbVsockHost<S> {
             }
         };
 
+        let initial_device_node_id = interface.device_node_id();
         let weak_this = Arc::downgrade(self);
-        self.scope.spawn(async move {
+        self.scope.spawn(Self::run_device_loop(
+            weak_this,
+            Arc::new(device),
+            interface,
+            initial_device_node_id,
+        ));
+
+        true
+    }
+
+    /// Runs the USB VSOCK link for a discovered device, cleaning up its CID on
+    /// disconnect and re-scanning with backoff while the same device node
+    /// remains present on disk.
+    async fn run_device_loop(
+        weak_this: Weak<Self>,
+        device: Arc<usb_rs::DeviceHandle>,
+        mut interface: usb_rs::Interface,
+        initial_device_node_id: Option<usb_rs::DeviceNodeId>,
+    ) {
+        loop {
             // This timer will expire N seconds after the instant it was
             // created. If it's not used until N or more seconds after its
             // creation, it will return immediately on await.
@@ -966,16 +1166,27 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> UsbVsockHost<S> {
                 log::info!("Shut down USB link for {}", device.debug_name())
             }
 
-            if let Some(this) = weak_this.upgrade() {
-                if let Some(cid) = cid {
-                    this.remove_device(cid);
-                }
-                retry_timer.await;
-                let _: bool = this.add_device(device);
+            let Some(this) = weak_this.upgrade() else {
+                break;
+            };
+            if let Some(cid) = cid {
+                this.remove_device(cid);
             }
-        });
+            std::mem::drop(this);
 
-        true
+            let Some(initial_device_node_id) = initial_device_node_id else {
+                break;
+            };
+
+            retry_timer.await;
+
+            let Some(next_interface) =
+                retry_scan_interface(&weak_this, &device, initial_device_node_id).await
+            else {
+                break;
+            };
+            interface = next_interface;
+        }
     }
 
     /// Remove a device by CID from the connected devices list and shut down all
@@ -1859,5 +2070,44 @@ mod test {
         assert_eq!(info.protocol_version, ProtocolVersion::V2);
         assert_eq!(info.sync_magic, expected_magic);
         assert_eq!(info.requested_cid, 3);
+    }
+
+    #[fuchsia::test]
+    fn test_scan_retry_backoff_and_recovery() {
+        let mut retry = ScanRetry::new("/dev/bus/usb/003/020".to_string(), 1u64);
+        let enoent = usb_rs::Error::IOError(std::io::Error::from(std::io::ErrorKind::NotFound));
+
+        assert!(retry.should_attempt_scan(Some(1)));
+        assert_eq!(
+            retry.next_retry_delay(&enoent, Some(1)),
+            Some(std::time::Duration::from_millis(500)),
+        );
+        assert_eq!(
+            retry.next_retry_delay(&enoent, Some(1)),
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(
+            retry.next_retry_delay(&enoent, Some(1)),
+            Some(std::time::Duration::from_secs(2))
+        );
+        assert_eq!(
+            retry.next_retry_delay(&usb_rs::Error::InterfaceNotFound, Some(1)),
+            Some(std::time::Duration::from_secs(2)),
+        );
+        retry.record_success();
+    }
+
+    #[fuchsia::test]
+    fn test_scan_retry_stops_on_missing_changed_or_fatal_error() {
+        let mut retry = ScanRetry::new("/dev/bus/usb/003/020".to_string(), 1u64);
+        let enoent = usb_rs::Error::IOError(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let eacces =
+            usb_rs::Error::IOError(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+
+        assert!(!retry.should_attempt_scan(None));
+        assert!(!retry.should_attempt_scan(Some(2)));
+        assert_eq!(retry.next_retry_delay(&enoent, None), None);
+        assert_eq!(retry.next_retry_delay(&enoent, Some(2)), None);
+        assert_eq!(retry.next_retry_delay(&eacces, Some(1)), None);
     }
 }
