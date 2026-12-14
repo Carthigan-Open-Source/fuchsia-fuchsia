@@ -4,7 +4,7 @@
 
 use crate::device::DeviceMode;
 use crate::device::kobject::{Bus, Class, Device, DeviceMetadata, Subsystem};
-use crate::fs::sysfs::{build_device_directory, get_sysfs, register_cpu_devices};
+use crate::fs::sysfs::{build_device_directory, get_sysfs};
 use crate::task::Kernel;
 use crate::vfs::pseudo::simple_directory::{SimpleDirectory, SimpleDirectoryMutator};
 use crate::vfs::{FileSystemHandle, FsStr, FsString};
@@ -39,12 +39,11 @@ pub struct KObjectStore {
 impl KObjectStore {
     pub fn init(&self, kernel: &Kernel) {
         self.fs.set(get_sysfs(kernel)).unwrap();
-        self.register_initial_devices(kernel);
+        self.register_initial_devices();
     }
 
-    fn register_initial_devices(&self, kernel: &Kernel) {
-        // Generic Linux device and class registrations.
-        register_cpu_devices(kernel);
+    fn register_initial_devices(&self) {
+        // Generic Linux class registrations.
         let _ = self.bdi_class();
         let _ = self.net_class();
         let _ = self.power_supply_class();

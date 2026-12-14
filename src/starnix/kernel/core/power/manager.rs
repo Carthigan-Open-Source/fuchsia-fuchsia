@@ -2,9 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::fs::sysfs::sample_cpu_c2_residency;
 use crate::power::{SuspendState, SuspendStats};
-use crate::task::{CurrentTask, Kernel};
+use crate::task::CurrentTask;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -152,6 +151,9 @@ pub struct SuspendResumeManagerInner {
 
     /// The external wake sources that are registered with the runner.
     external_wake_sources: HashMap<zx::Koid, ExternalWakeSource>,
+
+    /// Callbacks invoked immediately before and after container suspension.
+    suspend_callbacks: Vec<Arc<dyn SuspendCallbacks>>,
 }
 
 #[derive(Debug)]
@@ -265,6 +267,7 @@ impl Default for SuspendResumeManagerInner {
             active_wakeup_source_count: 0,
             total_wakeup_source_event_count: 0,
             external_wake_sources: Default::default(),
+            suspend_callbacks: Default::default(),
         }
     }
 }
@@ -592,7 +595,27 @@ impl SuspendResumeManager {
         HashSet::from([SuspendState::Idle])
     }
 
-    pub fn suspend(&self, kernel: &Kernel, suspend_state: SuspendState) -> Result<(), Errno> {
+    /// Registers callbacks to be invoked immediately before and after container suspension.
+    ///
+    /// `before_suspend` hooks run in registration order and `after_suspend` hooks run in reverse
+    /// registration order.
+    pub fn register_suspend_callbacks(&self, callbacks: Arc<dyn SuspendCallbacks>) {
+        self.lock().suspend_callbacks.push(callbacks);
+    }
+
+    fn with_suspend_callbacks<R>(&self, suspend_fn: impl FnOnce() -> R) -> R {
+        let callbacks = self.lock().suspend_callbacks.clone();
+        for callback in &callbacks {
+            callback.before_suspend();
+        }
+        let result = suspend_fn();
+        for callback in callbacks.iter().rev() {
+            callback.after_suspend();
+        }
+        result
+    }
+
+    pub fn suspend(&self, suspend_state: SuspendState) -> Result<(), Errno> {
         let suspend_start_time = zx::BootInstant::get();
         let mut state = self.lock();
         state.add_suspend_event(SuspendEvent::Attempt {
@@ -642,18 +665,16 @@ impl SuspendResumeManager {
 
         log_info!("Requesting container suspension.");
 
-        // Bracket the container suspension with C2 residency samples so per-core C2 residency
-        // accrued while suspended is excluded from awake C2 residency.
-        sample_cpu_c2_residency(kernel);
-        let suspend_result = manager.suspend_container(
-            frunner::ManagerSuspendContainerRequest {
-                container_job,
-                wake_locks: wake_lock_event,
-                ..Default::default()
-            },
-            zx::Instant::INFINITE,
-        );
-        sample_cpu_c2_residency(kernel);
+        let suspend_result = self.with_suspend_callbacks(|| {
+            manager.suspend_container(
+                frunner::ManagerSuspendContainerRequest {
+                    container_job,
+                    wake_locks: wake_lock_event,
+                    ..Default::default()
+                },
+                zx::Instant::INFINITE,
+            )
+        });
 
         match suspend_result {
             Ok(Ok(res)) => {
@@ -745,6 +766,25 @@ impl SuspendResumeManager {
     pub fn acquire_ebpf_suspend_lock<'a>(&'a self) -> EbpfSuspendGuard<'a> {
         EbpfSuspendGuard { _guard: self.ebpf_suspend_lock.read() }
     }
+}
+
+/// Callbacks invoked immediately before and after container suspension.
+///
+/// `before_suspend` hooks run in registration order and `after_suspend` hooks run in reverse
+/// registration order.
+///
+/// # Locking
+///
+/// Callbacks run without holding the `SuspendResumeManager` state lock, but while holding
+/// `ebpf_suspend_lock.write()`. Implementors must only acquire locks ordered after
+/// `EbpfSuspendLock` (such as `Terminal` locks).
+pub trait SuspendCallbacks: Send + Sync + 'static {
+    /// Called immediately before requesting container suspension from the runner.
+    fn before_suspend(&self) {}
+
+    /// Called immediately after container suspension returns from the runner, regardless of
+    /// whether suspension succeeded.
+    fn after_suspend(&self) {}
 }
 
 /// Called when a wake happens resulting from a timer going off.
@@ -1037,6 +1077,7 @@ mod test {
     use fuchsia_async as fasync;
     use fuchsia_inspect as inspect;
     use futures::StreamExt;
+    use futures::channel::mpsc;
 
     #[::fuchsia::test]
     fn test_format_resume_reason_single() {
@@ -1266,5 +1307,57 @@ mod test {
 
         let state = manager.lock();
         assert!(state.external_wake_sources.contains_key(&event.koid().unwrap()));
+    }
+
+    #[::fuchsia::test]
+    fn test_suspend_callbacks() {
+        struct RecordingCallback {
+            name: &'static str,
+            manager: Weak<SuspendResumeManager>,
+            events: mpsc::UnboundedSender<String>,
+        }
+
+        impl SuspendCallbacks for RecordingCallback {
+            fn before_suspend(&self) {
+                // Verify the manager state lock is not held while callbacks execute.
+                let manager = self.manager.upgrade().unwrap();
+                let _guard = manager.lock();
+                self.events.unbounded_send(format!("before:{}", self.name)).unwrap();
+            }
+
+            fn after_suspend(&self) {
+                let manager = self.manager.upgrade().unwrap();
+                let _guard = manager.lock();
+                self.events.unbounded_send(format!("after:{}", self.name)).unwrap();
+            }
+        }
+
+        let manager = Arc::new(SuspendResumeManager::default());
+        let (tx, mut rx) = mpsc::unbounded();
+        manager.register_suspend_callbacks(Arc::new(RecordingCallback {
+            name: "first",
+            manager: Arc::downgrade(&manager),
+            events: tx.clone(),
+        }));
+        manager.register_suspend_callbacks(Arc::new(RecordingCallback {
+            name: "second",
+            manager: Arc::downgrade(&manager),
+            events: tx.clone(),
+        }));
+
+        let result = manager.with_suspend_callbacks(|| {
+            tx.unbounded_send("suspend".to_string()).unwrap();
+            42
+        });
+
+        assert_eq!(result, 42);
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            vec!["before:first", "before:second", "suspend", "after:second", "after:first"]
+        );
     }
 }

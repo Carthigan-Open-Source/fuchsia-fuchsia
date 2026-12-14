@@ -26,6 +26,7 @@ use starnix_core::fs::tmpfs::tmp_fs;
 use starnix_core::task::{Kernel, ThreadLockupDetector};
 use starnix_core::vfs::fs_registry::FsRegistry;
 use starnix_core::vfs::pipe::register_pipe_fs;
+use starnix_cpu_class::register_cpu_devices;
 use starnix_logging::log_error;
 pub use starnix_module_registry::{FnModule, ModuleRegistry, Modules, StarnixModule};
 use starnix_modules_android_usb::usb_device_init;
@@ -388,6 +389,7 @@ pub fn init_common_devices(kernel: &Kernel) -> Result<(), Errno> {
     )?;
     mem_device_init(kernel)?;
     tty_device_init(kernel)?;
+    register_cpu_devices(kernel);
     Ok(())
 }
 

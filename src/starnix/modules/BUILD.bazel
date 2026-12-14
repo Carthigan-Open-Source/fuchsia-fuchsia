@@ -36,6 +36,7 @@ rustc_library(
         "//src/lib/fuchsia-component",
         "//src/lib/ui/fuchsia-scenic",
         "//src/starnix/kernel/core",
+        "//src/starnix/kernel/cpu_class",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_uapi",
         "//src/starnix/modules/android_usb",

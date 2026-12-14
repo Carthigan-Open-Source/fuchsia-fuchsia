@@ -2,21 +2,30 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::fs::sysfs::build_device_directory;
-use crate::power::suspended_time;
-use crate::task::{CurrentTask, Kernel};
-use crate::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
-use crate::vfs::pseudo::simple_file::{
-    BytesFile, BytesFileOps, SimpleFileNode, parse_unsigned_file,
-};
-use crate::vfs::pseudo::stub_bytes_file::StubBytesFile;
-use crate::vfs::{FsNodeOps, FsString};
+//! Sysfs `/sys/devices/system/cpu` directory, `cpufreq` domain management, and CPU C2 (`cpuidle`)
+//! residency accounting for Starnix.
+//!
+//! Entry points:
+//! - [`register_cpu_devices`]: registers `/sys/devices/system/cpu`, per-core `cpuN` bus devices,
+//!   and the C2 suspend-residency accounting callbacks on `SuspendResumeManager`.
+//! - [`get_cpu_freq_domains`] / [`CpuFreqDomain`]: returns the per-kernel CPU frequency domains
+//!   shared between sysfs `cpufreq` nodes and thermal cooling devices.
+
 use fidl_fuchsia_hardware_cpu_ctrl as fcpuctrl;
 use fidl_fuchsia_hardware_power_stats as fpowerstats;
 use fidl_fuchsia_power_broker as fbroker;
 use fidl_fuchsia_power_cpu as fcpu;
 use fuchsia_component::client::connect_to_protocol_sync;
 use itertools::Itertools;
+use starnix_core::fs::sysfs::build_device_directory;
+use starnix_core::power::{SuspendCallbacks, suspended_time};
+use starnix_core::task::{CurrentTask, Kernel};
+use starnix_core::vfs::pseudo::simple_directory::SimpleDirectoryMutator;
+use starnix_core::vfs::pseudo::simple_file::{
+    BytesFile, BytesFileOps, SimpleFileNode, parse_unsigned_file,
+};
+use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
+use starnix_core::vfs::{FsNodeOps, FsString};
 use starnix_logging::{bug_ref, log_warn};
 use starnix_sync::{
     CpuC2ProxyCacheLock, CpuC2SuspendAccountingLock, CpuFreqProxyCacheLock, LockDepMutex,
@@ -39,7 +48,8 @@ pub fn get_cpu_freq_domains(kernel: &Kernel) -> Arc<[Arc<CpuFreqDomain>]> {
     kernel.expando.get_or_init(|| CpuFreqDomains(get_cpu_domains().into())).0.clone()
 }
 
-/// Registers `/sys/devices/system/cpu` and the per-core `cpuN` bus devices beneath it.
+/// Registers `/sys/devices/system/cpu`, the per-core `cpuN` bus devices beneath it, and the C2
+/// suspend-residency accounting callbacks on `SuspendResumeManager`.
 pub fn register_cpu_devices(kernel: &Kernel) {
     // Each domain is wrapped once and shared across `cpuN/cpufreq`, `cpufreq/policyN`, and
     // thermal `cooling_device*` nodes so all voters aggregate on the same domain state.
@@ -63,7 +73,8 @@ pub fn register_cpu_devices(kernel: &Kernel) {
         .expect("can add cpu root device");
 
     let cpu_bus = registry.objects.get_or_create_bus("cpu".into());
-    let c2_provider = kernel.expando.get::<CpuC2Provider>();
+    let c2_provider = Arc::new(CpuC2Provider::default());
+    kernel.suspend_resume_manager.register_suspend_callbacks(c2_provider.clone());
     for (core_id, domain) in &core_to_domain_map {
         let name: FsString = format!("cpu{}", core_id).into();
         let c2_provider = c2_provider.clone();
@@ -1069,8 +1080,8 @@ struct CoreC2Accounting {
 /// `awake_c2`, whereas cores whose firmware does not count it retain their awake C2 growth outside
 /// the suspend window.
 ///
-/// Sampling immediately before and after container suspension (see
-/// [`sample_cpu_c2_residency`]) keeps the window around each suspend tight, so little awake C2
+/// Sampling immediately before and after container suspension (via [`SuspendCallbacks`] registered
+/// by [`register_cpu_devices`]) keeps the window around each suspend tight, so little awake C2
 /// time is lost on cores that do not count suspend as C2.
 #[derive(Default)]
 struct C2SuspendAccounting {
@@ -1341,13 +1352,14 @@ impl CpuC2Provider {
     }
 }
 
-/// Samples per-core CPU C2 residency so that C2 residency accrued during system suspend is
-/// excluded from awake C2 residency rather than subtracted from C1 idle time.
-///
-/// Call immediately before and after suspending the container so the sampling window tightly
-/// brackets each suspend.
-pub fn sample_cpu_c2_residency(kernel: &Kernel) {
-    kernel.expando.get::<CpuC2Provider>().sample_all();
+impl SuspendCallbacks for CpuC2Provider {
+    fn before_suspend(&self) {
+        self.sample_all();
+    }
+
+    fn after_suspend(&self) {
+        self.sample_all();
+    }
 }
 
 /// Backing [`BytesFileOps`] implementation for `/sys/devices/system/cpu/cpuN/cpuidle/state1/time`
@@ -1781,5 +1793,30 @@ mod tests {
 
         drop(domain);
         server_thread.join().expect("server thread panicked");
+    }
+
+    #[::fuchsia::test]
+    async fn register_cpu_devices_populates_sysfs_and_domains() {
+        starnix_core::testing::spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            register_cpu_devices(kernel);
+
+            let root = &kernel.device_registry.objects.root;
+            assert!(root.lookup("devices/system/cpu/online".into()).is_some());
+            assert!(root.lookup("devices/system/cpu/possible".into()).is_some());
+            assert!(root.lookup("devices/system/cpu/vulnerabilities/meltdown".into()).is_some());
+            assert!(
+                root.lookup("devices/system/cpu/cpufreq/policy0/scaling_governor".into()).is_some()
+            );
+            assert!(root.lookup("devices/system/cpu/cpu0/cpuidle/state0/time".into()).is_some());
+            assert!(root.lookup("devices/system/cpu/cpu0/cpuidle/state1/time".into()).is_some());
+            assert!(
+                root.lookup("devices/system/cpu/cpu0/cpufreq/scaling_governor".into()).is_some()
+            );
+            assert!(root.lookup("devices/system/cpu/cpu0/topology/cluster_id".into()).is_some());
+            assert!(root.lookup("bus/cpu/devices/cpu0".into()).is_some());
+            assert!(!get_cpu_freq_domains(kernel).is_empty());
+        })
+        .await;
     }
 }
