@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 use bitflags::bitflags;
+use fuchsia_rcu::RcuArc;
 use starnix_core::device::DeviceMode;
 use starnix_core::device::kobject::{Device, DeviceMetadata};
 use starnix_core::fs::sysfs::{BlockDeviceInfo, build_block_device_directory, get_sysfs};
@@ -17,14 +18,14 @@ use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps};
 use starnix_core::vfs::{
-    Buffer, FdNumber, FileHandle, FileObject, FileOps, FileToken, FsNodeOps, FsString,
-    InputBufferCallback, NamespaceNode, PeekBufferSegmentsCallback, fileops_impl_dataless,
-    fileops_impl_noop_sync, fileops_impl_seekable, fileops_impl_seekless,
+    Buffer, FdNumber, FileHandle, FileObject, FileOps, FileReleaser, FileToken, FsNodeOps,
+    FsString, InputBufferCallback, NamespaceNode, PeekBufferSegmentsCallback,
+    fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekable, fileops_impl_seekless,
 };
 use starnix_ext::map_ext::EntryExt;
 use starnix_logging::track_stub;
 use starnix_sync::{
-    LockDepGuard, LockDepMutex, LoopDeviceStateLock, LoopDevicesLock, allow_subclass,
+    LockDepGuard, LockDepMutex, LockGuarded, LoopDeviceStateLock, LoopDevicesLock, allow_subclass,
 };
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::user_buffer::UserBuffer;
@@ -64,7 +65,6 @@ bitflags! {
 
 #[derive(Debug)]
 struct LoopDeviceState {
-    backing_file: Option<FileHandle>,
     block_size: u32,
     k_device: Option<Device>,
 
@@ -82,7 +82,6 @@ struct LoopDeviceState {
 impl Default for LoopDeviceState {
     fn default() -> Self {
         LoopDeviceState {
-            backing_file: Default::default(),
             block_size: MIN_BLOCK_SIZE,
             k_device: Default::default(),
             offset: Default::default(),
@@ -96,37 +95,6 @@ impl Default for LoopDeviceState {
 }
 
 impl LoopDeviceState {
-    fn check_bound(&self) -> Result<(), Errno> {
-        if self.backing_file.is_none() { error!(ENXIO) } else { Ok(()) }
-    }
-
-    fn set_backing_file(
-        &mut self,
-        current_task: &CurrentTask,
-        device: &Arc<LoopDevice>,
-        backing_file: FileHandle,
-        backing_size: u64,
-    ) -> Result<(), Errno> {
-        if self.backing_file.is_some() {
-            return error!(EBUSY);
-        }
-        self.backing_file = Some(backing_file);
-        self.size_limit = backing_size;
-        if let Some(sysfs_dir) = self.k_device.as_ref().and_then(Device::dir) {
-            let device_weak = Arc::downgrade(device);
-            sysfs_dir.edit(&get_sysfs(current_task.kernel()), |dir| {
-                dir.subdir("loop", 0o755, |dir| {
-                    dir.entry(
-                        "backing_file",
-                        LoopDeviceBackingFile::new_node(device_weak),
-                        mode!(IFREG, 0o644),
-                    );
-                });
-            });
-        }
-        Ok(())
-    }
-
     fn set_info(&mut self, info: &uapi::loop_info64) {
         let encrypt_key_size = info.lo_encrypt_key_size.clamp(0, LO_KEY_SIZE);
         self.offset = info.lo_offset;
@@ -137,23 +105,8 @@ impl LoopDeviceState {
         self.init = info.lo_init;
     }
 
-    fn update_size_limit(&mut self, current_task: &CurrentTask) -> Result<(), Errno> {
-        if let Some(backing_file) = &self.backing_file {
-            let backing_stat = backing_file.node().stat(current_task)?;
-            self.size_limit = backing_stat.st_size as u64;
-        }
-        Ok(())
-    }
-
     fn set_k_device(&mut self, k_device: Device) {
         self.k_device = Some(k_device);
-    }
-
-    fn clear(&mut self) {
-        if let Some(sysfs_dir) = self.k_device.as_ref().and_then(Device::dir) {
-            sysfs_dir.remove(b"loop".into());
-        }
-        *self = Self { k_device: self.k_device.take(), ..Default::default() };
     }
 
     fn offset_for_backing_file(&self, offset: usize) -> usize {
@@ -165,6 +118,10 @@ impl LoopDeviceState {
 struct LoopDevice {
     number: u32,
     state: LockDepMutex<LoopDeviceState, LoopDeviceStateLock>,
+    /// Current backing file handle, mutated only under `self.state.lock()` so lock-free readers
+    /// (`can_map_executable`, `supports_shared_mmap_write_upgrade`, `backing_file`, `is_bound`)
+    /// can read it without acquiring `LoopDeviceStateLock`.
+    backing_file: LockGuarded<RcuArc<FileReleaser>, LoopDeviceState>,
 }
 
 struct LoopDeviceBackingFile(Weak<LoopDevice>);
@@ -181,10 +138,7 @@ impl BytesFileOps for LoopDeviceBackingFile {
             .0
             .upgrade()
             .ok_or_else(|| errno!(EINVAL))?
-            .state
-            .lock()
-            .backing_file
-            .as_ref()
+            .backing_file()
             .ok_or_else(|| errno!(EINVAL))
             .map(|file| file.name.to_passive().path(&current_task.fs()))?;
         path.push(b'\n');
@@ -197,7 +151,7 @@ impl LoopDevice {
         let registry = &kernel.device_registry;
         let loop_device_name = FsString::from(format!("loop{minor}"));
         let block_class = registry.objects.block_class();
-        let device = Arc::new(Self { number: minor, state: Default::default() });
+        let device = Arc::new(Self { number: minor, ..Default::default() });
         let device_weak = Arc::<LoopDevice>::downgrade(&device);
         let k_device = registry.add_major_device(
             kernel,
@@ -226,11 +180,64 @@ impl LoopDevice {
     }
 
     fn backing_file(&self) -> Option<FileHandle> {
-        self.state.lock().backing_file.clone()
+        self.backing_file.upgrade()
     }
 
     fn is_bound(&self) -> bool {
-        self.state.lock().backing_file.is_some()
+        self.backing_file.is_some()
+    }
+
+    fn check_bound(&self, _state: &LoopDeviceState) -> Result<(), Errno> {
+        if self.backing_file.is_none() { error!(ENXIO) } else { Ok(()) }
+    }
+
+    fn set_backing_file(
+        self: &Arc<Self>,
+        state: &mut LockDepGuard<'_, LoopDeviceState>,
+        current_task: &CurrentTask,
+        backing_file: FileHandle,
+        backing_size: u64,
+    ) -> Result<(), Errno> {
+        if self.backing_file.is_some() {
+            return error!(EBUSY);
+        }
+        state.size_limit = backing_size;
+        let prev = self.backing_file.write(&*state).swap(Some(backing_file));
+        debug_assert!(prev.is_none());
+        if let Some(sysfs_dir) = state.k_device.as_ref().and_then(Device::dir) {
+            let device_weak = Arc::downgrade(self);
+            sysfs_dir.edit(&get_sysfs(current_task.kernel()), |dir| {
+                dir.subdir("loop", 0o755, |dir| {
+                    dir.entry(
+                        "backing_file",
+                        LoopDeviceBackingFile::new_node(device_weak),
+                        mode!(IFREG, 0o644),
+                    );
+                });
+            });
+        }
+        Ok(())
+    }
+
+    fn update_size_limit(
+        &self,
+        state: &mut LockDepGuard<'_, LoopDeviceState>,
+        current_task: &CurrentTask,
+    ) -> Result<(), Errno> {
+        if let Some(backing_file) = self.backing_file() {
+            let backing_stat = backing_file.node().stat(current_task)?;
+            state.size_limit = backing_stat.st_size as u64;
+        }
+        Ok(())
+    }
+
+    fn clear(&self, state: &mut LockDepGuard<'_, LoopDeviceState>) -> Option<FileHandle> {
+        if let Some(sysfs_dir) = state.k_device.as_ref().and_then(Device::dir) {
+            sysfs_dir.remove(b"loop".into());
+        }
+        let prev = self.backing_file.write(&*state).swap(None);
+        **state = LoopDeviceState { k_device: state.k_device.take(), ..Default::default() };
+        prev
     }
 
     /// Resolves `backing_file`'s size before acquiring loop locks, validates loop nesting/cycle
@@ -249,7 +256,7 @@ impl LoopDevice {
         let registry = current_task.kernel().expando.get::<LoopDeviceRegistry>();
         let _devices = self.lock_and_validate_backing_file(&registry, &backing_file)?;
         let mut state = self.state.lock();
-        state.set_backing_file(current_task, self, backing_file, backing_size)?;
+        self.set_backing_file(&mut state, current_task, backing_file, backing_size)?;
         on_bound(&mut state);
         Ok(())
     }
@@ -288,8 +295,7 @@ impl LoopDevice {
     /// `registry.devices` already stacked above `self`). Returns `Ok(None)` without locking for
     /// non-loop backing files.
     ///
-    /// Must be called without holding `self.state` so that inspecting `LoopDevice::state` along
-    /// the backing chain does not violate lock ordering or self-deadlock.
+    /// Backing links along the chain are read lock-free via RCU (`backing_file()`).
     fn lock_and_validate_backing_file<'a>(
         self: &Arc<Self>,
         registry: &'a LoopDeviceRegistry,
@@ -470,6 +476,18 @@ struct LoopDeviceFile {
     device: Arc<LoopDevice>,
 }
 
+impl LoopDeviceFile {
+    fn check_backing_capability(&self, check: impl FnOnce(&FileObject) -> bool) -> bool {
+        let Some(backing_file) = self.device.backing_file() else {
+            return false;
+        };
+        let Some(_guard) = LoopDelegationGuard::enter(&self.device) else {
+            return false;
+        };
+        check(&backing_file)
+    }
+}
+
 impl FileOps for LoopDeviceFile {
     fileops_impl_seekable!();
 
@@ -482,7 +500,7 @@ impl FileOps for LoopDeviceFile {
     ) -> Result<usize, Errno> {
         let Some((backing_file, backing_offset)) = ({
             let state = self.device.state.lock();
-            state.backing_file.clone().map(|f| (f, state.offset_for_backing_file(offset)))
+            self.device.backing_file().map(|f| (f, state.offset_for_backing_file(offset)))
         }) else {
             return Ok(0);
         };
@@ -499,7 +517,7 @@ impl FileOps for LoopDeviceFile {
     ) -> Result<usize, Errno> {
         let (backing_file, limit, backing_offset) = {
             let state = self.device.state.lock();
-            let backing_file = state.backing_file.clone().ok_or_else(|| errno!(ENOSPC))?;
+            let backing_file = self.device.backing_file().ok_or_else(|| errno!(ENOSPC))?;
             (backing_file, state.size_limit as usize, state.offset_for_backing_file(offset))
         };
         let _guard = LoopDelegationGuard::enter(&self.device).ok_or_else(|| errno!(ELOOP))?;
@@ -525,14 +543,12 @@ impl FileOps for LoopDeviceFile {
         r
     }
 
+    fn can_map_executable(&self) -> bool {
+        self.check_backing_capability(FileObject::can_map_executable)
+    }
+
     fn supports_shared_mmap_write_upgrade(&self) -> bool {
-        let Some(backing_file) = self.device.backing_file() else {
-            return false;
-        };
-        let Some(_guard) = LoopDelegationGuard::enter(&self.device) else {
-            return false;
-        };
-        backing_file.supports_shared_mmap_write_upgrade()
+        self.check_backing_capability(FileObject::supports_shared_mmap_write_upgrade)
     }
 
     fn get_memory(
@@ -544,7 +560,7 @@ impl FileOps for LoopDeviceFile {
     ) -> Result<Arc<MemoryObject>, Errno> {
         let (backing_file, configured_offset, configured_size_limit) = {
             let state = self.device.state.lock();
-            let backing_file = state.backing_file.clone().ok_or_else(|| errno!(EBADF))?;
+            let backing_file = self.device.backing_file().ok_or_else(|| errno!(EBADF))?;
             let configured_size_limit = match state.size_limit {
                 // If the size limit is 0, use all available bytes from the backing file.
                 0 => None,
@@ -634,7 +650,7 @@ impl FileOps for LoopDeviceFile {
     ) -> Result<FileToken, Errno> {
         let (backing_file, configured_offset) = {
             let state = self.device.state.lock();
-            let backing_file = state.backing_file.clone().ok_or_else(|| errno!(EBADF))?;
+            let backing_file = self.device.backing_file().ok_or_else(|| errno!(EBADF))?;
             (backing_file, state.offset)
         };
         let _guard = LoopDelegationGuard::enter(&self.device).ok_or_else(|| errno!(ELOOP))?;
@@ -661,7 +677,7 @@ impl FileOps for LoopDeviceFile {
             BLKGETSIZE => {
                 let user_size = UserRef::<u64>::from(arg);
                 let state = self.device.state.lock();
-                state.check_bound()?;
+                self.device.check_bound(&state)?;
                 let size = state.size_limit / (state.block_size as u64);
                 std::mem::drop(state);
                 current_task.write_object(user_size, &size)?;
@@ -670,7 +686,7 @@ impl FileOps for LoopDeviceFile {
             BLKGETSIZE64 => {
                 let user_size = UserRef::<u64>::from(arg);
                 let state = self.device.state.lock();
-                state.check_bound()?;
+                self.device.check_bound(&state)?;
                 let size = state.size_limit;
                 std::mem::drop(state);
                 current_task.write_object(user_size, &size)?;
@@ -692,8 +708,10 @@ impl FileOps for LoopDeviceFile {
             }
             LOOP_CLR_FD => {
                 let mut state = self.device.state.lock();
-                state.check_bound()?;
-                state.clear();
+                self.device.check_bound(&state)?;
+                let prev = self.device.clear(&mut state);
+                std::mem::drop(state);
+                std::mem::drop(prev);
                 Ok(SUCCESS)
             }
             LOOP_SET_STATUS => {
@@ -704,7 +722,7 @@ impl FileOps for LoopDeviceFile {
                 let flags = LoopDeviceFlags::from_bits_truncate(info.lo_flags as u32);
                 let encrypt_key_size = info.lo_encrypt_key_size.clamp(0, LO_KEY_SIZE as i32);
                 let mut state = self.device.state.lock();
-                state.check_bound()?;
+                self.device.check_bound(&state)?;
                 state.flags = (state.flags & !modifiable_flags) | (flags & modifiable_flags);
                 state.encrypt_type = info.lo_encrypt_type as u32;
                 state.encrypt_key = info.lo_encrypt_key[0..(encrypt_key_size as usize)].to_owned();
@@ -718,7 +736,7 @@ impl FileOps for LoopDeviceFile {
                 let node = file.node();
                 let rdev = node.info().rdev;
                 let state = self.device.state.lock();
-                state.check_bound()?;
+                self.device.check_bound(&state)?;
                 let info = loop_info {
                     lo_number: self.device.number as i32,
                     lo_device: node.dev().bits() as __kernel_old_dev_t,
@@ -738,10 +756,10 @@ impl FileOps for LoopDeviceFile {
                 let fd = arg.into();
                 let backing_file = current_task.files().get(fd)?;
                 let registry = current_task.kernel().expando.get::<LoopDeviceRegistry>();
-                let _devices =
+                let devices =
                     self.device.lock_and_validate_backing_file(&registry, &backing_file)?;
-                let mut state = self.device.state.lock();
-                if let Some(_existing_file) = &state.backing_file {
+                let state = self.device.state.lock();
+                if self.device.is_bound() {
                     // https://man7.org/linux/man-pages/man4/loop.4.html says:
                     //
                     //   This operation is possible only if the loop device is read-only and the
@@ -753,7 +771,10 @@ impl FileOps for LoopDeviceFile {
                         TODO("https://fxbug.dev/322874313"),
                         "check backing store size before change loop fd"
                     );
-                    state.backing_file = Some(backing_file);
+                    let prev = self.device.backing_file.write(&state).swap(Some(backing_file));
+                    std::mem::drop(state);
+                    std::mem::drop(devices);
+                    std::mem::drop(prev);
                     Ok(SUCCESS)
                 } else {
                     error!(EINVAL)
@@ -761,8 +782,8 @@ impl FileOps for LoopDeviceFile {
             }
             LOOP_SET_CAPACITY => {
                 let mut state = self.device.state.lock();
-                state.check_bound()?;
-                state.update_size_limit(current_task)?;
+                self.device.check_bound(&state)?;
+                self.device.update_size_limit(&mut state, current_task)?;
                 Ok(SUCCESS)
             }
             LOOP_SET_DIRECT_IO => {
@@ -773,7 +794,7 @@ impl FileOps for LoopDeviceFile {
                 let block_size = arg.into();
                 check_block_size(block_size)?;
                 let mut state = self.device.state.lock();
-                state.check_bound()?;
+                self.device.check_bound(&state)?;
                 state.block_size = block_size;
                 Ok(SUCCESS)
             }
@@ -798,7 +819,7 @@ impl FileOps for LoopDeviceFile {
                 let user_info = UserRef::<uapi::loop_info64>::from(arg);
                 let info = current_task.read_object(user_info)?;
                 let mut state = self.device.state.lock();
-                state.check_bound()?;
+                self.device.check_bound(&state)?;
                 state.set_info(&info);
                 std::mem::drop(state);
                 Ok(SUCCESS)
@@ -808,7 +829,7 @@ impl FileOps for LoopDeviceFile {
                 let node = file.node();
                 let rdev = node.info().rdev;
                 let state = self.device.state.lock();
-                state.check_bound()?;
+                self.device.check_bound(&state)?;
                 let info = loop_info64 {
                     lo_device: node.dev().bits(),
                     lo_inode: node.ino,
@@ -907,7 +928,7 @@ impl LoopDeviceRegistry {
                     // Reject removal while the device is bound or still referenced by open handles
                     // (matching loop(4) and ensuring live devices stay visible in `self.devices`
                     // for `MAX_LOOP_BACKING_DEPTH` checks).
-                    if state.backing_file.is_some() || Arc::strong_count(e.get()) > 1 {
+                    if e.get().is_bound() || Arc::strong_count(e.get()) > 1 {
                         return error!(EBUSY);
                     }
                     state.k_device.take().ok_or_else(|| errno!(EINVAL))?
@@ -1000,16 +1021,22 @@ mod tests {
     use fidl::endpoints::Proxy;
     use fidl_fuchsia_io as fio;
     use starnix_core::fs::fuchsia::new_remote_file;
+    use starnix_core::fs::tmpfs::TmpFs;
+    use starnix_core::mm::ProcSmapsFile;
     use starnix_core::mm::syscalls::do_mmap;
+    use starnix_core::task::TaskContainer;
     use starnix_core::testing::*;
     use starnix_core::vfs::buffers::*;
     use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
     use starnix_core::vfs::{
-        Anon, FdFlags, FdNumber, FileReleaser, FsNodeInfo, FsNodeOps, MemoryRegularFile, new_memfd,
+        Anon, DirEntry, FdFlags, FdNumber, FsNodeInfo, FsNodeOps, MemoryRegularFile, Mount,
+        WhatToMount, new_memfd,
     };
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::personality::PersonalityFlags;
     use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::user_address::UserAddress;
-    use starnix_uapi::{MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
+    use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
     use std::sync::OnceLock;
 
     #[derive(Clone)]
@@ -1032,30 +1059,37 @@ mod tests {
         }
     }
 
+    fn bind_loop_device_with_flags(
+        current_task: &CurrentTask,
+        backing_file: FileHandle,
+        open_flags: OpenFlags,
+        lo_flags: u32,
+    ) -> FileHandle {
+        let backing_fd = current_task.add_file(backing_file, FdFlags::empty()).unwrap();
+        let loop_file = anon_test_file(
+            current_task,
+            Box::new(LoopDeviceFile { device: Arc::new(LoopDevice::default()) }),
+            open_flags,
+        );
+        let config_addr = map_object_anywhere(
+            current_task,
+            &uapi::loop_config {
+                block_size: MIN_BLOCK_SIZE,
+                fd: backing_fd.raw() as u32,
+                info: uapi::loop_info64 { lo_flags, ..Default::default() },
+                ..Default::default()
+            },
+        );
+        loop_file.ioctl(current_task, LOOP_CONFIGURE, config_addr.into()).unwrap();
+        loop_file
+    }
+
     fn bind_simple_loop_device(
         current_task: &CurrentTask,
         backing_file: FileHandle,
         open_flags: OpenFlags,
     ) -> FileHandle {
-        let backing_fd = current_task.add_file(backing_file, FdFlags::empty()).unwrap();
-
-        let loop_file = anon_test_file(
-            &current_task,
-            Box::new(LoopDeviceFile { device: Arc::new(LoopDevice::default()) }),
-            open_flags,
-        );
-
-        let config_addr = map_object_anywhere(
-            &current_task,
-            &uapi::loop_config {
-                block_size: MIN_BLOCK_SIZE,
-                fd: backing_fd.raw() as u32,
-                ..Default::default()
-            },
-        );
-        loop_file.ioctl(&current_task, LOOP_CONFIGURE, config_addr.into()).unwrap();
-
-        loop_file
+        bind_loop_device_with_flags(current_task, backing_file, open_flags, 0)
     }
 
     fn mmap_page(
@@ -1707,10 +1741,364 @@ mod tests {
             registry
                 .devices
                 .lock()
-                .insert(minor, Arc::new(LoopDevice { number: minor, state: Default::default() }));
+                .insert(minor, Arc::new(LoopDevice { number: minor, ..Default::default() }));
 
             assert_eq!(registry.remove(current_task, minor), error!(EINVAL));
             assert!(registry.get(minor).is_ok());
+        })
+        .await;
+    }
+
+    fn smaps_entry_for_addr(
+        current_task: &CurrentTask,
+        addr: UserAddress,
+    ) -> (String, Vec<String>) {
+        let mm = current_task.mm().expect("mm");
+        let smaps_file = Anon::new_private_file(
+            current_task,
+            Box::new(ProcSmapsFile::new(
+                Arc::downgrade(&mm),
+                TaskContainer::from_task(&current_task.task),
+            )),
+            OpenFlags::RDONLY,
+            "smaps",
+        );
+        let mut output = VecOutputBuffer::new(64 * 1024);
+        smaps_file.read(current_task, &mut output).expect("read smaps");
+        let smaps = String::from_utf8(output.into()).expect("utf8 smaps");
+
+        let mut current_perms: Option<String> = None;
+        for line in smaps.lines() {
+            if let Some((range, rest)) = line.split_once(' ')
+                && let Some((start_hex, end_hex)) = range.split_once('-')
+                && let (Ok(start), Ok(end)) =
+                    (usize::from_str_radix(start_hex, 16), usize::from_str_radix(end_hex, 16))
+            {
+                if addr.ptr() >= start && addr.ptr() < end {
+                    current_perms = rest.split_whitespace().next().map(str::to_owned);
+                } else {
+                    current_perms = None;
+                }
+            } else if let Some(perms) = current_perms.as_ref()
+                && let Some(flags_str) = line.strip_prefix("VmFlags:")
+            {
+                let flags = flags_str.split_whitespace().map(str::to_owned).collect();
+                return (perms.clone(), flags);
+            }
+        }
+        panic!("mapping at {addr:?} not found in smaps:\n{smaps}");
+    }
+
+    struct NonExecutableMemoryOps(Arc<MemoryObject>);
+    impl FileOps for NonExecutableMemoryOps {
+        fileops_impl_dataless!();
+        fileops_impl_seekable!();
+        fileops_impl_noop_sync!();
+
+        fn can_map_executable(&self) -> bool {
+            false
+        }
+
+        fn get_memory(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _length: Option<usize>,
+            _prot: ProtectionFlags,
+        ) -> Result<Arc<MemoryObject>, Errno> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    fn make_mounted_exec_backing(
+        current_task: &CurrentTask,
+        name: &str,
+        flags: MountpointFlags,
+    ) -> (Arc<Mount>, impl Fn(&CurrentTask) -> FileHandle) {
+        let page_size = *PAGE_SIZE;
+        let fs = TmpFs::new_fs(current_task.kernel());
+        let mount = {
+            let mounts = current_task.kernel().mounts_lock();
+            Mount::new(&mounts, WhatToMount::Fs(fs.clone()), flags).expect("mount tmpfs")
+        };
+        let vmo = zx::Vmo::create(page_size)
+            .expect("create vmo")
+            .replace_as_executable(&VMEX_RESOURCE)
+            .expect("replace_as_executable");
+        vmo.set_content_size(&page_size).expect("set_content_size");
+        let memory = Arc::new(MemoryObject::from(vmo));
+        let node = create_fs_node_for_testing(&fs, PassthroughTestFile::new_node(&[]));
+        let dir_entry = DirEntry::new(node, Some(fs.root().clone()), name.into());
+        let namespace_node = NamespaceNode::new(mount.clone(), dir_entry);
+        let open_ro = move |task: &CurrentTask| {
+            FileObject::new(
+                task,
+                Box::new(SubPageBackingOps(Arc::clone(&memory))),
+                namespace_node.clone(),
+                OpenFlags::RDONLY,
+            )
+            .expect("FileObject::new backing")
+        };
+        (mount, open_ro)
+    }
+
+    #[::fuchsia::test]
+    async fn unbound_loop_device_cannot_map_executable() {
+        spawn_kernel_and_run(async move |current_task| {
+            let unbound_loop = anon_test_file(
+                current_task,
+                Box::new(LoopDeviceFile { device: Arc::new(LoopDevice::default()) }),
+                OpenFlags::RDWR,
+            );
+            assert!(unbound_loop.can_exec());
+            assert!(!unbound_loop.ops().can_map_executable());
+            assert!(!unbound_loop.can_map_executable());
+            assert!(!unbound_loop.supports_shared_mmap_write_upgrade());
+
+            let unbound_fd =
+                current_task.add_file(unbound_loop, FdFlags::empty()).expect("add unbound loop");
+            current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+            assert_eq!(mmap_page(current_task, unbound_fd, PROT_READ, MAP_SHARED), error!(EBADF));
+            current_task.write().personality.remove(PersonalityFlags::READ_IMPLIES_EXEC);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn can_map_executable_tracks_backing_mount_noexec() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (backing_mount, open_backing_ro) =
+                make_mounted_exec_backing(current_task, "loop_img", MountpointFlags::NOEXEC);
+            let backing_ro = open_backing_ro(current_task);
+            assert!(!backing_ro.can_exec());
+
+            let loop_file = bind_loop_device_with_flags(
+                current_task,
+                backing_ro,
+                OpenFlags::RDONLY,
+                LO_FLAGS_READ_ONLY,
+            );
+            assert!(loop_file.can_exec());
+            assert!(!loop_file.can_map_executable());
+            let loop_fd =
+                current_task.add_file(loop_file.clone(), FdFlags::empty()).expect("add loop");
+            assert_eq!(
+                mmap_page(current_task, loop_fd, PROT_READ | PROT_EXEC, MAP_SHARED),
+                error!(EPERM)
+            );
+
+            for (flags, expected_perms) in [(MAP_SHARED, "r--s"), (MAP_PRIVATE, "r--p")] {
+                let addr = mmap_page(current_task, loop_fd, PROT_READ, flags)
+                    .expect("PROT_READ mmap over NOEXEC backing");
+                let (perms, vm_flags) = smaps_entry_for_addr(current_task, addr);
+                assert_eq!(perms, expected_perms);
+                assert!(!vm_flags.iter().any(|f| f == "me"), "expected no me: {vm_flags:?}");
+                assert_eq!(
+                    protect_page(current_task, addr, ProtectionFlags::READ | ProtectionFlags::EXEC),
+                    error!(EACCES)
+                );
+                unmap_page(current_task, addr);
+            }
+
+            current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+            let rie_noexec_addr = mmap_page(current_task, loop_fd, PROT_READ, MAP_SHARED)
+                .expect("READ_IMPLIES_EXEC mmap(PROT_READ) must succeed without PROT_EXEC");
+            let (perms, vm_flags) = smaps_entry_for_addr(current_task, rie_noexec_addr);
+            assert_eq!(perms, "r--s");
+            assert!(!vm_flags.iter().any(|f| f == "me"), "expected no me under RIE: {vm_flags:?}");
+            unmap_page(current_task, rie_noexec_addr);
+            current_task.write().personality.remove(PersonalityFlags::READ_IMPLIES_EXEC);
+
+            // Clearing `NOEXEC` on the backing mount dynamically enables `can_map_executable()`.
+            backing_mount
+                .update_flags(MountpointFlags::empty())
+                .expect("clear NOEXEC on backing mount");
+            assert!(loop_file.can_map_executable());
+            let ro_addr = mmap_page(current_task, loop_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ mmap on exec backing");
+            let active_exec_addr =
+                mmap_page(current_task, loop_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE)
+                    .expect("PROT_READ | PROT_EXEC mmap on exec backing");
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, ro_addr);
+            assert!(vm_flags.iter().any(|f| f == "me"), "expected me on exec backing");
+
+            current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+            let rie_exec_addr = mmap_page(current_task, loop_fd, PROT_READ, MAP_SHARED)
+                .expect("READ_IMPLIES_EXEC mmap(PROT_READ) on exec backing");
+            let (perms, vm_flags) = smaps_entry_for_addr(current_task, rie_exec_addr);
+            assert_eq!(perms, "r-xs");
+            assert!(vm_flags.iter().any(|f| f == "me"), "expected me under RIE on exec backing");
+            unmap_page(current_task, rie_exec_addr);
+            current_task.write().personality.remove(PersonalityFlags::READ_IMPLIES_EXEC);
+
+            // Remounting the backing mount `NOEXEC` drops `me` on the non-exec mapping while
+            // preserving `me` on the already-active executable mapping.
+            backing_mount
+                .update_flags(MountpointFlags::NOEXEC)
+                .expect("remount backing mount NOEXEC");
+            assert!(!loop_file.can_map_executable());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, ro_addr);
+            assert!(!vm_flags.iter().any(|f| f == "me"), "expected no me after remount NOEXEC");
+            assert_eq!(
+                protect_page(current_task, ro_addr, ProtectionFlags::READ | ProtectionFlags::EXEC),
+                error!(EACCES)
+            );
+            let (perms, vm_flags) = smaps_entry_for_addr(current_task, active_exec_addr);
+            assert_eq!(perms, "r-xp");
+            assert!(vm_flags.iter().any(|f| f == "me"), "active exec mapping must preserve me");
+            protect_page(current_task, active_exec_addr, ProtectionFlags::READ)
+                .expect("mprotect active exec down to PROT_READ");
+            protect_page(
+                current_task,
+                active_exec_addr,
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+            )
+            .expect("mprotect active exec back to PROT_READ | PROT_EXEC");
+
+            unmap_page(current_task, ro_addr);
+            unmap_page(current_task, active_exec_addr);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn can_map_executable_tracks_loop_change_fd_and_clr_fd() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (_noexec_mount, open_noexec_ro) =
+                make_mounted_exec_backing(current_task, "noexec_img", MountpointFlags::NOEXEC);
+            let (_exec_mount, open_exec_ro) =
+                make_mounted_exec_backing(current_task, "exec_img", MountpointFlags::empty());
+
+            let loop_file = bind_loop_device_with_flags(
+                current_task,
+                open_exec_ro(current_task),
+                OpenFlags::RDONLY,
+                LO_FLAGS_READ_ONLY,
+            );
+            let loop_fd =
+                current_task.add_file(loop_file.clone(), FdFlags::empty()).expect("add loop");
+            let ro_addr = mmap_page(current_task, loop_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ mmap on exec backing");
+            let active_exec_addr =
+                mmap_page(current_task, loop_fd, PROT_READ | PROT_EXEC, MAP_PRIVATE)
+                    .expect("PROT_READ | PROT_EXEC mmap on exec backing");
+            assert!(loop_file.can_map_executable());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, ro_addr);
+            assert!(vm_flags.iter().any(|f| f == "me"), "expected me on exec backing");
+
+            let noexec_ro_fd = current_task
+                .add_file(open_noexec_ro(current_task), FdFlags::empty())
+                .expect("add noexec_ro fd");
+            loop_file
+                .ioctl(current_task, LOOP_CHANGE_FD, (noexec_ro_fd.raw() as u64).into())
+                .expect("LOOP_CHANGE_FD to NOEXEC backing");
+            assert!(!loop_file.can_map_executable());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, ro_addr);
+            assert!(!vm_flags.iter().any(|f| f == "me"), "expected no me after swap to NOEXEC");
+
+            let exec_ro_fd = current_task
+                .add_file(open_exec_ro(current_task), FdFlags::empty())
+                .expect("add exec_ro fd");
+            loop_file
+                .ioctl(current_task, LOOP_CHANGE_FD, (exec_ro_fd.raw() as u64).into())
+                .expect("LOOP_CHANGE_FD back to exec backing");
+            assert!(loop_file.can_map_executable());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, ro_addr);
+            assert!(vm_flags.iter().any(|f| f == "me"), "expected me after LOOP_CHANGE_FD to exec");
+
+            loop_file.ioctl(current_task, LOOP_CLR_FD, 0u64.into()).expect("LOOP_CLR_FD");
+            assert!(!loop_file.can_map_executable());
+            assert!(!loop_file.supports_shared_mmap_write_upgrade());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, ro_addr);
+            assert!(!vm_flags.iter().any(|f| f == "me"), "expected no me after LOOP_CLR_FD");
+            assert_eq!(
+                protect_page(current_task, ro_addr, ProtectionFlags::READ | ProtectionFlags::EXEC),
+                error!(EACCES)
+            );
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, active_exec_addr);
+            assert!(vm_flags.iter().any(|f| f == "me"), "active exec must preserve me after clear");
+            protect_page(current_task, active_exec_addr, ProtectionFlags::READ)
+                .expect("mprotect active exec down after clear");
+            protect_page(
+                current_task,
+                active_exec_addr,
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+            )
+            .expect("mprotect active exec back after clear");
+
+            unmap_page(current_task, ro_addr);
+            unmap_page(current_task, active_exec_addr);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn can_map_executable_propagates_non_executable_backing_ops() {
+        spawn_kernel_and_run(async move |current_task| {
+            let page_size = *PAGE_SIZE;
+            let non_exec_vmo = zx::Vmo::create(page_size)
+                .expect("create vmo")
+                .replace_as_executable(&VMEX_RESOURCE)
+                .expect("replace_as_executable");
+            non_exec_vmo.set_content_size(&page_size).expect("set_content_size");
+            let non_exec_ops_backing = anon_test_file(
+                current_task,
+                Box::new(NonExecutableMemoryOps(Arc::new(MemoryObject::from(non_exec_vmo)))),
+                OpenFlags::RDONLY,
+            );
+            assert!(non_exec_ops_backing.can_exec());
+            assert!(!non_exec_ops_backing.ops().can_map_executable());
+
+            let loop_non_exec_ops =
+                bind_simple_loop_device(current_task, non_exec_ops_backing, OpenFlags::RDONLY);
+            assert!(!loop_non_exec_ops.can_map_executable());
+            let loop_non_exec_fd =
+                current_task.add_file(loop_non_exec_ops, FdFlags::empty()).expect("add");
+            assert_eq!(
+                mmap_page(current_task, loop_non_exec_fd, PROT_READ | PROT_EXEC, MAP_SHARED),
+                error!(EPERM)
+            );
+            current_task.write().personality.insert(PersonalityFlags::READ_IMPLIES_EXEC);
+            let addr = mmap_page(current_task, loop_non_exec_fd, PROT_READ, MAP_SHARED)
+                .expect("READ_IMPLIES_EXEC mmap over non-exec FileOps");
+            let (perms, vm_flags) = smaps_entry_for_addr(current_task, addr);
+            assert_eq!(perms, "r--s");
+            assert!(!vm_flags.iter().any(|f| f == "me"));
+            unmap_page(current_task, addr);
+            current_task.write().personality.remove(PersonalityFlags::READ_IMPLIES_EXEC);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn nested_loop_devices_propagate_can_map_executable_lock_free() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (backing_mount, open_backing_ro) =
+                make_mounted_exec_backing(current_task, "nested_img", MountpointFlags::NOEXEC);
+            let nested_leaf = open_backing_ro(current_task);
+            let inner_loop = bind_simple_loop_device(current_task, nested_leaf, OpenFlags::RDONLY);
+            let outer_loop =
+                bind_simple_loop_device(current_task, inner_loop.clone(), OpenFlags::RDONLY);
+            assert!(!outer_loop.can_map_executable());
+            let outer_fd =
+                current_task.add_file(outer_loop.clone(), FdFlags::empty()).expect("add");
+            let nested_addr = mmap_page(current_task, outer_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ mmap on nested loop");
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, nested_addr);
+            assert!(!vm_flags.iter().any(|f| f == "me"));
+
+            backing_mount
+                .update_flags(MountpointFlags::empty())
+                .expect("clear NOEXEC on nested backing mount");
+            assert!(outer_loop.can_map_executable());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, nested_addr);
+            assert!(vm_flags.iter().any(|f| f == "me"));
+
+            inner_loop.ioctl(current_task, LOOP_CLR_FD, 0u64.into()).expect("clear inner loop");
+            assert!(!outer_loop.can_map_executable());
+            let (_, vm_flags) = smaps_entry_for_addr(current_task, nested_addr);
+            assert!(!vm_flags.iter().any(|f| f == "me"));
+            unmap_page(current_task, nested_addr);
         })
         .await;
     }
@@ -1851,6 +2239,7 @@ mod tests {
                 .get_memory(current_task, None, ProtectionFlags::READ)
                 .expect("get_memory across max depth");
             assert_eq!(memory.read_to_vec(0, payload.len() as u64).expect("read memory"), payload);
+            assert!(top.can_map_executable());
             assert!(top.supports_shared_mmap_write_upgrade());
 
             // Rebinding an already-bound device fails with `EBUSY` before stat/validation.
@@ -1871,6 +2260,7 @@ mod tests {
             );
             assert_eq!(configure_readonly_loop(current_task, &extra_loop, *top_fd), error!(ELOOP));
             assert!(!registry.get(extra_minor).expect("extra device").is_bound());
+            assert!(!extra_loop.can_map_executable());
 
             // A cycle at `MAX_LOOP_BACKING_DEPTH` still fails with `EBADF` rather than `ELOOP`.
             chain[0].0.ioctl(current_task, LOOP_CLR_FD, 0u64.into()).expect("LOOP_CLR_FD");
@@ -2100,6 +2490,10 @@ mod tests {
                 self.target().ok_or_else(|| errno!(EBADF))?.sync(current_task)
             }
 
+            fn can_map_executable(&self) -> bool {
+                self.target().is_some_and(|f| f.can_map_executable())
+            }
+
             fn supports_shared_mmap_write_upgrade(&self) -> bool {
                 self.target().is_some_and(|f| f.supports_shared_mmap_write_upgrade())
             }
@@ -2118,6 +2512,10 @@ mod tests {
 
             fn backing_file(&self) -> Option<FileHandle> {
                 self.target()
+            }
+
+            fn can_map_executable(&self) -> bool {
+                self.target().is_some()
             }
 
             fn supports_shared_mmap_write_upgrade(&self) -> bool {
@@ -2154,6 +2552,7 @@ mod tests {
                 );
                 assert_eq!(loop_file.get_file_token(current_task).err(), Some(errno!(ELOOP)));
                 assert_eq!(loop_file.sync(current_task), error!(ELOOP));
+                assert!(!loop_file.can_map_executable());
                 assert!(!loop_file.supports_shared_mmap_write_upgrade());
             };
 
@@ -2189,6 +2588,7 @@ mod tests {
             passthrough_target
                 .set(Arc::downgrade(&passthrough_cycle_loop))
                 .expect("set passthrough target");
+            assert!(!passthrough_cycle_loop.can_map_executable());
             assert!(!passthrough_cycle_loop.supports_shared_mmap_write_upgrade());
 
             // 3. Alternating `loop -> wrapper -> loop` chain bypassing
@@ -2234,6 +2634,7 @@ mod tests {
             assert_eq!(mem.read_to_vec(0, payload.len() as u64).expect("read memory"), payload);
             assert!(exact_limit.get_file_token(current_task).is_ok());
             assert_eq!(exact_limit.sync(current_task), Ok(()));
+            assert!(exact_limit.can_map_executable());
             assert!(exact_limit.supports_shared_mmap_write_upgrade());
 
             let over_wrapper = anon_test_file(
@@ -2250,6 +2651,7 @@ mod tests {
             let mut verify_buf = VecOutputBuffer::new(payload.len());
             assert_eq!(exact_limit.read_at(current_task, 0, &mut verify_buf), Ok(payload.len()));
             assert_eq!(verify_buf.data(), payload);
+            assert!(exact_limit.can_map_executable());
             assert!(exact_limit.supports_shared_mmap_write_upgrade());
             drop(keep_alive);
         })

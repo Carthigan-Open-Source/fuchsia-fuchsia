@@ -7,9 +7,13 @@
 #include <ftw.h>
 #include <lib/fit/defer.h>
 #include <lib/stdcompat/string_view.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/personality.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -21,6 +25,7 @@
 #include <linux/fs.h>
 #include <linux/loop.h>
 
+#include "src/lib/files/file.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
@@ -563,6 +568,68 @@ TEST_F(LoopTest, CycleBetweenBoundLoopDevicesFailsWithEbadf) {
   ASSERT_TRUE(loop1.is_valid());
 
   EXPECT_THAT(ioctl(loop0.fd(), LOOP_CHANGE_FD, loop1.fd()), SyscallFailsWithErrno(EBADF));
+}
+
+TEST_F(LoopTest, ReadImpliesExecAndSmapsOverNoExecBacking) {
+  if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Not running with sysadmin capabilities, skipping test.";
+  }
+  ASSERT_TRUE(test_helper::HasSysAdmin());
+
+  const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
+  test_helper::ScopedTempDir temp_dir;
+  ASSERT_FALSE(temp_dir.path().empty());
+
+  // Use our own executable as the backing file: it exceeds one page and is backed by an immutable
+  // non-resizable VMO on Starnix. Bind-mount its parent directory with `MS_NOEXEC` to open it via
+  // a `noexec` mount.
+  std::string exe_buf(PATH_MAX, '\0');
+  ssize_t exe_len = readlink("/proc/self/exe", exe_buf.data(), exe_buf.size());
+  ASSERT_THAT(exe_len, SyscallSucceeds());
+  ASSERT_LT(exe_len, static_cast<ssize_t>(exe_buf.size()));
+  exe_buf.resize(static_cast<size_t>(exe_len));
+  size_t slash = exe_buf.rfind('/');
+  ASSERT_NE(slash, std::string::npos);
+  std::string exe_dir = slash == 0 ? "/" : exe_buf.substr(0, slash);
+  std::string exe_name = exe_buf.substr(slash + 1);
+
+  std::string noexec_dir = temp_dir.path() + "/noexec_bind";
+  auto noexec_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::CreateDirAndMount(exe_dir, noexec_dir, "", MS_BIND));
+  ASSERT_THAT(mount(nullptr, noexec_dir.c_str(), nullptr,
+                    MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOEXEC, nullptr),
+              SyscallSucceeds());
+
+  fbl::unique_fd noexec_backing(open((noexec_dir + "/" + exe_name).c_str(), O_RDONLY));
+  ASSERT_TRUE(noexec_backing.is_valid()) << strerror(errno);
+
+  ActiveLoopDevice device(*this, noexec_backing.get(), static_cast<uint32_t>(page_size), 0, 0,
+                          LO_FLAGS_READ_ONLY);
+  ASSERT_TRUE(device.is_valid());
+
+  fbl::unique_fd loop_ro_fd(open(device.path().c_str(), O_RDONLY));
+  ASSERT_TRUE(loop_ro_fd.is_valid()) << strerror(errno);
+
+  // Under `READ_IMPLIES_EXEC`, `mmap(PROT_READ)` on a loop device over an `MS_NOEXEC` backing
+  // file must succeed and remain readable via `/proc/self/smaps` on both Linux and Starnix.
+  int orig_pers = personality(0xffffffff);
+  ASSERT_THAT(orig_pers, SyscallSucceeds());
+  ASSERT_THAT(personality(static_cast<unsigned long>(orig_pers) | READ_IMPLIES_EXEC),
+              SyscallSucceeds());
+  auto restore_pers = fit::defer([orig_pers] {
+    EXPECT_THAT(personality(static_cast<unsigned long>(orig_pers)), SyscallSucceeds());
+  });
+
+  for (int flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, flags, loop_ro_fd.get(), 0));
+    std::string smaps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+    ASSERT_TRUE(
+        test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(mapped.mapping()), smaps)
+            .has_value());
+  }
 }
 
 }  // namespace
