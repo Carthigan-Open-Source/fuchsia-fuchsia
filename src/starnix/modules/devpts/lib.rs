@@ -91,8 +91,7 @@ pub fn new_pts_fs_with_state(
 
     let dev_pts_fs = DevPtsFs { state: state.clone(), uid, gid, mode, ptmxmode };
 
-    let fs = FileSystem::new(kernel, CacheMode::Uncached, dev_pts_fs, options)
-        .expect("devpts filesystem constructed with valid options");
+    let fs = FileSystem::new(kernel, CacheMode::Uncached, dev_pts_fs, options)?;
     fs.create_root(ROOT_NODE_ID, DevPtsRootDir { state });
     Ok(fs)
 }

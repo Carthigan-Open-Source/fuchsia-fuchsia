@@ -349,8 +349,11 @@ pub fn binder_get_context(current_task: &CurrentTask, source_creds: &Credentials
     )
 }
 
-/// Consumes the mount options from the supplied `MountParams` and returns the security mount
-/// options for the given `MountParams`.
+/// Consumes the LSM mount options from `mount_params` and returns the parsed security mount
+/// options.
+///
+/// Returns `EINVAL` if conflicting options (such as `context=` combined with `defcontext=` or
+/// `rootcontext=`) are specified.
 /// Corresponds to the `sb_eat_lsm_opts` hook.
 pub fn sb_eat_lsm_opts(
     kernel: &Kernel,
@@ -361,6 +364,19 @@ pub fn sb_eat_lsm_opts(
         return selinux_hooks::superblock::sb_eat_lsm_opts(mount_params);
     }
     Ok(FileSystemMountOptions::default())
+}
+
+/// Returns `EINVAL` if the LSM mount options associated with `fs` differ from `mount_options`.
+pub fn file_system_check_mount_options(
+    kernel: &Kernel,
+    fs: &FileSystem,
+    mount_options: &FileSystemMountOptions,
+) -> Result<(), Errno> {
+    track_hook_duration!("security.hooks.file_system_check_mount_options");
+    if kernel.security_state.state.is_some() {
+        return selinux_hooks::superblock::file_system_check_mount_options(fs, mount_options);
+    }
+    Ok(())
 }
 
 /// Returns security state to associate with a filesystem based on the supplied mount options.

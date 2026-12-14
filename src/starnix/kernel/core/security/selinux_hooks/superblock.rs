@@ -214,11 +214,16 @@ pub(super) fn label_from_mount_options_and_name(
     }
 }
 
-/// Consumes the SELinux mount options from the supplied `MountParams` and returns the security
-/// mount options for the given `MountParams`.
+/// Consumes SELinux mount options from `mount_params` and returns the parsed security mount
+/// options.
+///
+/// Returns `EINVAL` if `context=` is combined with `defcontext=` or `rootcontext=`.
 pub(in crate::security) fn sb_eat_lsm_opts(
     mount_params: &mut MountParams,
 ) -> Result<FileSystemMountOptions, Errno> {
+    if mount_params.is_empty() {
+        return Ok(FileSystemMountOptions::default());
+    }
     let context = mount_params.remove(FsStr::new(b"context"));
     let def_context = mount_params.remove(FsStr::new(b"defcontext"));
     let fs_context = mount_params.remove(FsStr::new(b"fscontext"));
@@ -235,6 +240,18 @@ pub(in crate::security) fn sb_eat_lsm_opts(
         fs_context: fs_context.map(Into::into),
         root_context: root_context.map(Into::into),
     })
+}
+
+/// Validates that `mount_options` match the SELinux mount options already associated with `fs`,
+/// returning `EINVAL` if they differ.
+pub(in crate::security) fn file_system_check_mount_options(
+    fs: &FileSystem,
+    mount_options: &FileSystemMountOptions,
+) -> Result<(), Errno> {
+    if fs.security_state.state.mount_options != *mount_options {
+        return error!(EINVAL);
+    }
+    Ok(())
 }
 
 /// Checks if `current_task` has the permission to mount `fs`.

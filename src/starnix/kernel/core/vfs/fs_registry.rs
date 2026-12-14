@@ -34,26 +34,26 @@ struct FsRegistryEntry {
 }
 
 impl FsRegistryEntry {
-    fn create_instance(
-        &self,
-        current_task: &CurrentTask,
-        fs_type: &FsStr,
-        options: FileSystemOptions,
-    ) -> Result<FileSystemHandle, Errno> {
-        let fs = (self.create_fs)(current_task, options)?;
-        assert_eq!(fs_type, fs.name(), "FileSystem::name() must match the registered name.");
-        security::file_system_resolve_security(current_task, &fs)?;
-        Ok(fs)
-    }
-
     fn create(
         &self,
         current_task: &CurrentTask,
         fs_type: &FsStr,
         options: FileSystemOptions,
     ) -> Result<FileSystemHandle, Errno> {
+        let kernel = current_task.kernel();
+        // Parse LSM mount options upfront so cached or option-ignoring filesystems
+        // (e.g., `sysfs`, `selinuxfs`, or cached singletons) cannot bypass option validation
+        // or superblock-compatibility checks.
+        let mount_options = security::sb_eat_lsm_opts(kernel, &mut options.params.clone())?;
+        let create_instance = |options| -> Result<FileSystemHandle, Errno> {
+            let fs = (self.create_fs)(current_task, options)?;
+            assert_eq!(fs_type, fs.name(), "FileSystem::name() must match the registered name.");
+            security::file_system_check_mount_options(kernel, &fs, &mount_options)?;
+            security::file_system_resolve_security(current_task, &fs)?;
+            Ok(fs)
+        };
         let Some(singleton) = &self.singleton else {
-            return self.create_instance(current_task, fs_type, options);
+            return create_instance(options);
         };
 
         loop {
@@ -62,19 +62,28 @@ impl FsRegistryEntry {
                 (cached.fs.upgrade(), cached.generation)
             };
             if let Some(existing) = existing {
+                security::file_system_check_mount_options(kernel, &existing, &mount_options)?;
+                security::file_system_resolve_security(current_task, &existing)?;
                 return Ok(existing);
             }
 
-            let fs = self.create_instance(current_task, fs_type, options.clone())?;
+            let fs = create_instance(options.clone())?;
 
-            let mut cached = singleton.lock();
-            if let Some(existing) = cached.fs.upgrade() {
+            let existing = {
+                let mut cached = singleton.lock();
+                if let Some(existing) = cached.fs.upgrade() {
+                    Some(existing)
+                } else if cached.generation == expected_generation {
+                    cached.fs = Arc::downgrade(&fs);
+                    cached.generation = cached.generation.wrapping_add(1);
+                    return Ok(fs);
+                } else {
+                    None
+                }
+            };
+            if let Some(existing) = existing {
+                security::file_system_check_mount_options(kernel, &existing, &mount_options)?;
                 return Ok(existing);
-            }
-            if cached.generation == expected_generation {
-                cached.fs = Arc::downgrade(&fs);
-                cached.generation = cached.generation.wrapping_add(1);
-                return Ok(fs);
             }
             // Another mount superseded `expected_generation` and was unmounted before this
             // constructor returned, so `fs` may hold stale state; discard it and retry.
@@ -150,24 +159,13 @@ impl FsRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
+    use crate::testing::{create_testfs, spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
     use crate::vfs::{CacheMode, FileSystemOps};
     use assert_matches::assert_matches;
     use fs_args::MountParams;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::{errno, statfs};
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct TestSingletonFs;
-
-    impl FileSystemOps for TestSingletonFs {
-        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
-            Ok(default_statfs(0))
-        }
-        fn name(&self) -> &'static FsStr {
-            "test".into()
-        }
-    }
 
     #[test]
     fn test_fs_registry_list_all_flags() {
@@ -193,6 +191,17 @@ mod tests {
         );
     }
 
+    struct TestSingletonFs;
+
+    impl FileSystemOps for TestSingletonFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(default_statfs(0))
+        }
+        fn name(&self) -> &'static FsStr {
+            "test".into()
+        }
+    }
+
     #[::fuchsia::test]
     async fn test_fs_registry_singleton_weak_cache() {
         const TEST_SELINUX_POLICY: &[u8] = include_bytes!(
@@ -215,6 +224,20 @@ mod tests {
                 },
             );
 
+            // Conflicting SELinux options must fail upfront before calling `create_fs`.
+            let mut conflicting = FileSystemOptions::default();
+            conflicting.params = MountParams::parse(
+                "context=system_u:object_r:unconfined_t:s0,\
+                 defcontext=system_u:object_r:unconfined_t:s0"
+                    .into(),
+            )
+            .expect("parse conflicting mount params");
+            assert_matches!(
+                registry.create(current_task, b"test".into(), conflicting),
+                Some(Err(e)) if e == errno!(EINVAL)
+            );
+            assert_eq!(create_calls.load(Ordering::Relaxed), 0);
+
             // Failed security resolution (invalid context) must fail without caching `fs`.
             let mut invalid = FileSystemOptions::default();
             invalid.params =
@@ -236,6 +259,18 @@ mod tests {
                 .expect("registered")
                 .expect("create fs2");
             assert!(Arc::ptr_eq(&fs1, &fs2));
+            assert_eq!(create_calls.load(Ordering::Relaxed), 2);
+
+            // Mismatched SELinux options on a live singleton must be rejected without calling
+            // `create_fs`.
+            let mut mismatched = FileSystemOptions::default();
+            mismatched.params =
+                MountParams::parse("context=system_u:object_r:unconfined_t:s0".into())
+                    .expect("parse mismatched mount params");
+            assert_matches!(
+                registry.create(current_task, b"test".into(), mismatched),
+                Some(Err(e)) if e == errno!(EINVAL)
+            );
             assert_eq!(create_calls.load(Ordering::Relaxed), 2);
 
             // Dropping all live handles releases the cached weak superblock so the next mount
@@ -316,6 +351,64 @@ mod tests {
                 .expect("reuse retried fs");
             assert!(Arc::ptr_eq(&fs, &cached));
             assert_eq!(create_calls.load(Ordering::SeqCst), 3);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fs_registry_validates_selinux_options_for_cached_fs() {
+        const TEST_SELINUX_POLICY: &[u8] = include_bytes!(
+            "../../../lib/selinux/testdata/policies/prebuilt/bounded_transition_policy"
+        );
+
+        spawn_kernel_with_selinux_and_run(async |current_task, _security_server| {
+            security::selinuxfs_load_policy(current_task, TEST_SELINUX_POLICY.to_vec())
+                .expect("load policy");
+
+            let cached_fs = create_testfs(current_task.kernel());
+            let fs_name = cached_fs.name();
+            security::file_system_resolve_security(current_task, &cached_fs)
+                .expect("resolve cached fs security");
+            let create_calls = Arc::new(AtomicUsize::new(0));
+            let create_calls_clone = Arc::clone(&create_calls);
+            let registry = FsRegistry::default();
+            registry.register(fs_name, FileSystemTypeFlags::empty(), move |_task, _options| {
+                create_calls_clone.fetch_add(1, Ordering::Relaxed);
+                Ok(cached_fs.clone())
+            });
+
+            // Conflicting SELinux options must be rejected upfront before invoking `create_fs`.
+            let mut conflicting = FileSystemOptions::default();
+            conflicting.params = MountParams::parse(
+                "context=system_u:object_r:unconfined_t:s0,\
+                 defcontext=system_u:object_r:unconfined_t:s0"
+                    .into(),
+            )
+            .expect("parse conflicting mount params");
+            assert_matches!(
+                registry.create(current_task, fs_name, conflicting),
+                Some(Err(e)) if e == errno!(EINVAL)
+            );
+            assert_eq!(create_calls.load(Ordering::Relaxed), 0);
+
+            // Non-conflicting SELinux options that differ from the cached superblock's options
+            // must be rejected after `create_fs` returns the cached handle.
+            let mut mismatched = FileSystemOptions::default();
+            mismatched.params =
+                MountParams::parse("context=system_u:object_r:unconfined_t:s0".into())
+                    .expect("parse mismatched mount params");
+            assert_matches!(
+                registry.create(current_task, fs_name, mismatched),
+                Some(Err(e)) if e == errno!(EINVAL)
+            );
+            assert_eq!(create_calls.load(Ordering::Relaxed), 1);
+
+            // Matching (empty) SELinux mount options succeed on the cached filesystem.
+            assert_matches!(
+                registry.create(current_task, fs_name, FileSystemOptions::default()),
+                Some(Ok(_))
+            );
+            assert_eq!(create_calls.load(Ordering::Relaxed), 2);
         })
         .await;
     }
