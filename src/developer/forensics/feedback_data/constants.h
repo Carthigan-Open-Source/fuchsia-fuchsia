@@ -28,6 +28,7 @@ constexpr char kAttachmentLogSystem[] = "log.system.txt";
 constexpr char kAttachmentLogSystemPrevious[] = "log.system.previous_boot.txt";
 constexpr char kAttachmentMetadata[] = "metadata.json";
 constexpr char kAttachmentProcessTree[] = "process_tree.txt";
+constexpr char kAttachmentStarnixZxdump[] = "starnix_zxdump.zst";
 
 // Attachment metadata.
 constexpr char kAttachmentMetadataBootIdKey[] = "boot_id";

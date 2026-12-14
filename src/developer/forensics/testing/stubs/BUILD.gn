@@ -302,3 +302,23 @@ source_set("utc_clock_ready_watcher") {
   ]
   public_deps = [ "//src/developer/forensics/utils:utc_clock_ready_watcher" ]
 }
+
+source_set("zxdump_collector") {
+  testonly = true
+  sources = [ "zxdump_collector.cc" ]
+  public = [ "zxdump_collector.h" ]
+  deps = [
+    "//sdk/lib/syslog/cpp",
+    "//zircon/system/ulib/zx",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    ":fidl_server",
+    "//sdk/lib/async",
+    "//sdk/lib/vfs/cpp",
+    "//src/developer/debug/zxdump_collector/fidl:fuchsia.debugger.internal_cpp_testing",
+  ]
+}

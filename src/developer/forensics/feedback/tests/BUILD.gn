@@ -622,6 +622,29 @@ cc_test_executable("ui_state_provider_unittest_exe") {
   ]
 }
 
+cc_test_executable("zxdump_unittest_exe") {
+  testonly = true
+
+  sources = [ "zxdump_unittest.cc" ]
+
+  deps = [
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fit-promise",
+    "//src/developer/debug/zxdump_collector/fidl:fuchsia.debugger.internal_cpp",
+    "//src/developer/forensics/feedback/attachments",
+    "//src/developer/forensics/feedback/attachments:zxdump",
+    "//src/developer/forensics/feedback_data:constants",
+    "//src/developer/forensics/testing:gmatchers",
+    "//src/developer/forensics/testing:gpretty_printers",
+    "//src/developer/forensics/testing:gtest_with_syslog_main",
+    "//src/developer/forensics/testing:unit_test_fixture",
+    "//src/developer/forensics/testing/stubs:zxdump_collector",
+    "//src/developer/forensics/utils:errors",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+  ]
+}
+
 ###############################################################################
 # RESOURCES
 ###############################################################################
@@ -807,6 +830,13 @@ fuchsia_unittest_component("ui_state_provider_unittest") {
   deps = [ ":ui_state_provider_unittest_exe" ]
 }
 
+fuchsia_unittest_component("zxdump_unittest") {
+  deps = [
+    ":zxdump_unittest_exe",
+    "//src/sys/test_runners/gtest:death_test",
+  ]
+}
+
 ###############################################################################
 # PACKAGES
 ###############################################################################
@@ -843,6 +873,7 @@ fuchsia_test_package("feedback-tests") {
     ":target_channel_provider_unittest",
     ":time_provider_unittest",
     ":ui_state_provider_unittest",
+    ":zxdump_unittest",
   ]
 
   test_specs = {
