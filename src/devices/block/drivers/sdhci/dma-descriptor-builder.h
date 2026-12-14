@@ -19,6 +19,7 @@
 #include <zircon/types.h>
 
 #include <array>
+#include <limits>
 #include <span>
 
 #include <fbl/algorithm.h>
@@ -130,6 +131,13 @@ zx_status_t DmaDescriptorBuilder<VmoInfoType>::BuildDmaDescriptors(
       return ZX_ERR_OUT_OF_RANGE;
     }
 
+    // ADMA2 data addresses must be 4-byte aligned. Reject the request rather than let the
+    // controller fail the transfer or start it before the buffer.
+    if (region.phys_addr % sizeof(uint32_t) != 0) {
+      fdf::error("DMA buffer address is not 4-byte aligned");
+      return ZX_ERR_INVALID_ARGS;
+    }
+
     if constexpr (sizeof(desc_it->address) == sizeof(uint32_t)) {
       if (Hi32(region.phys_addr) != 0) {
         fdf::error("64-bit physical address supplied for 32-bit DMA");
@@ -215,6 +223,15 @@ zx::result<size_t> DmaDescriptorBuilder<VmoInfoType>::GetPinnedRegions(
     return zx::error(ZX_ERR_ACCESS_DENIED);
   }
 
+  // The registered offset and size were validated against the VMO size by RegisterVmo(). Make sure
+  // that the requested range lies within the registered range so that the offset calculation below
+  // cannot overflow or reach outside of it.
+  if (buffer.offset > stored_vmo->meta().size ||
+      buffer.size > (stored_vmo->meta().size - buffer.offset)) {
+    fdf::error("Buffer size and offset out of range of the VMO");
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
+
   size_t region_count = 0;
   const zx_status_t status =
       stored_vmo->GetPinnedRegions(buffer.offset + stored_vmo->meta().offset, buffer.size,
@@ -240,6 +257,11 @@ zx::result<size_t> DmaDescriptorBuilder<VmoInfoType>::GetPinnedRegions(
   }
 
   const uint64_t page_offset = buffer.offset & kPageMask;
+  // Make sure that adding the page offset and rounding up to a whole page below cannot overflow.
+  if (buffer.size > std::numeric_limits<uint64_t>::max() - page_offset - kPageMask) {
+    fdf::error("Buffer size {} is too large", buffer.size);
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
   const uint64_t page_count = fbl::round_up(buffer.size + page_offset, kPageSize) / kPageSize;
 
   const uint32_t options =

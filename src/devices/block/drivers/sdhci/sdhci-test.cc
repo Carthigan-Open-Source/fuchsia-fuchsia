@@ -19,8 +19,10 @@
 #include <lib/zircon-internal/thread_annotations.h>
 
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1259,6 +1261,233 @@ TEST_F(SdhciTest, DmaRequest64Bit) {
   EXPECT_EQ(descriptors[4].attr, 0b100'011);
   EXPECT_EQ(address, FAKE_BTI_PHYS_ADDR + 208);
   EXPECT_EQ(descriptors[4].length, 512 * 7);
+
+  ASSERT_OK(StopDriver());
+}
+
+TEST_F(SdhciTest, DmaRequestOutOfRange) {
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    Capabilities0::Get()
+        .FromValue(0)
+        .set_adma2_support(1)
+        .set_v3_64_bit_system_address_support(1)
+        .WriteTo(&env.mmio());
+  });
+
+  ASSERT_OK(StartDriver());
+
+  fdf::Arena arena('TEST');
+
+  // Zero-sized VMOs are rejected.
+  {
+    zx::vmo vmo;
+    ASSERT_OK(zx::vmo::create(0, 0, &vmo));
+    client_.buffer(arena)
+        ->RegisterVmo(0, 0, std::move(vmo), 0, 0, fuchsia_hardware_sdmmc::SdmmcVmoRight::kRead)
+        .ThenExactlyOnce([](auto& result) {
+          ASSERT_TRUE(result.ok());
+          ASSERT_TRUE(result->is_error());
+          EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+        });
+    driver_test().runtime().RunUntilIdle();
+  }
+
+  // The registered range must lie within the VMO.
+  {
+    zx::vmo vmo;
+    ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+    client_.buffer(arena)
+        ->RegisterVmo(0, 0, std::move(vmo), 0, zx_system_get_page_size() + 512,
+                      fuchsia_hardware_sdmmc::SdmmcVmoRight::kRead)
+        .ThenExactlyOnce([](auto& result) {
+          ASSERT_TRUE(result.ok());
+          ASSERT_TRUE(result->is_error());
+          EXPECT_EQ(result->error_value(), ZX_ERR_OUT_OF_RANGE);
+        });
+    driver_test().runtime().RunUntilIdle();
+  }
+  {
+    zx::vmo vmo;
+    ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+    client_.buffer(arena)
+        ->RegisterVmo(0, 0, std::move(vmo), zx_system_get_page_size() - 512, 1024,
+                      fuchsia_hardware_sdmmc::SdmmcVmoRight::kRead)
+        .ThenExactlyOnce([](auto& result) {
+          ASSERT_TRUE(result.ok());
+          ASSERT_TRUE(result->is_error());
+          EXPECT_EQ(result->error_value(), ZX_ERR_OUT_OF_RANGE);
+        });
+    driver_test().runtime().RunUntilIdle();
+  }
+  {
+    zx::vmo vmo;
+    ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+    client_.buffer(arena)
+        ->RegisterVmo(0, 0, std::move(vmo), std::numeric_limits<uint64_t>::max() - 511, 1024,
+                      fuchsia_hardware_sdmmc::SdmmcVmoRight::kRead)
+        .ThenExactlyOnce([](auto& result) {
+          ASSERT_TRUE(result.ok());
+          ASSERT_TRUE(result->is_error());
+          EXPECT_EQ(result->error_value(), ZX_ERR_OUT_OF_RANGE);
+        });
+    driver_test().runtime().RunUntilIdle();
+  }
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  client_.buffer(arena)
+      ->RegisterVmo(0, 0, std::move(vmo), 512, 512 * 4,
+                    fuchsia_hardware_sdmmc::SdmmcVmoRight::kRead)
+      .ThenExactlyOnce([](auto& result) {
+        ASSERT_TRUE(result.ok());
+        EXPECT_TRUE(result->is_ok());
+      });
+  driver_test().runtime().RunUntilIdle();
+
+  // The buffer offset is added to the registered offset; values that would wrap around or extend
+  // past the registered range must be rejected.
+  constexpr std::pair<uint64_t, uint64_t> kBadRanges[] = {
+      {std::numeric_limits<uint64_t>::max() - 511, 1024},
+      {std::numeric_limits<uint64_t>::max() - 511, 512},
+      {512 * 3, 1024},
+      {0, 512 * 5},
+  };
+  for (const auto& [offset, size] : kBadRanges) {
+    fuchsia_hardware_sdmmc::wire::SdmmcBufferRegion buffer = {
+        .buffer = fuchsia_hardware_sdmmc::wire::SdmmcBuffer::WithVmoId(0),
+        .offset = offset,
+        .size = size,
+    };
+    fuchsia_hardware_sdmmc::wire::SdmmcReq request = {
+        .cmd_idx = SDMMC_WRITE_MULTIPLE_BLOCK,
+        .cmd_flags = SDMMC_WRITE_MULTIPLE_BLOCK_FLAGS,
+        .arg = 0x1234abcd,
+        .blocksize = 512,
+        .suppress_error_messages = false,
+        .client_id = 0,
+        .buffers = fidl::VectorView<fuchsia_hardware_sdmmc::wire::SdmmcBufferRegion>::FromExternal(
+            &buffer, 1),
+    };
+    client_.buffer(arena)
+        ->Request(
+            fidl::VectorView<fuchsia_hardware_sdmmc::wire::SdmmcReq>::FromExternal(&request, 1))
+        .ThenExactlyOnce([](auto& result) {
+          ASSERT_TRUE(result.ok());
+          ASSERT_TRUE(result->is_error());
+          EXPECT_EQ(result->error_value(), ZX_ERR_OUT_OF_RANGE);
+        });
+    driver_test().runtime().RunUntilIdle();
+  }
+
+  // A buffer whose DMA address isn't 4-byte aligned is rejected before it reaches the controller.
+  fuchsia_hardware_sdmmc::wire::SdmmcBufferRegion unaligned_buffer = {
+      .buffer = fuchsia_hardware_sdmmc::wire::SdmmcBuffer::WithVmoId(0),
+      .offset = 2,
+      .size = 512,
+  };
+  fuchsia_hardware_sdmmc::wire::SdmmcReq unaligned_request = {
+      .cmd_idx = SDMMC_WRITE_MULTIPLE_BLOCK,
+      .cmd_flags = SDMMC_WRITE_MULTIPLE_BLOCK_FLAGS,
+      .arg = 0x1234abcd,
+      .blocksize = 512,
+      .suppress_error_messages = false,
+      .client_id = 0,
+      .buffers = fidl::VectorView<fuchsia_hardware_sdmmc::wire::SdmmcBufferRegion>::FromExternal(
+          &unaligned_buffer, 1),
+  };
+  client_.buffer(arena)
+      ->Request(fidl::VectorView<fuchsia_hardware_sdmmc::wire::SdmmcReq>::FromExternal(
+          &unaligned_request, 1))
+      .ThenExactlyOnce([](auto& result) {
+        ASSERT_TRUE(result.ok());
+        ASSERT_TRUE(result->is_error());
+        EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+      });
+  driver_test().runtime().RunUntilIdle();
+
+  // A buffer that ends exactly at the end of the registered range is still accepted, and its DMA
+  // address includes both the registered offset and the buffer offset.
+  fuchsia_hardware_sdmmc::wire::SdmmcBufferRegion buffer = {
+      .buffer = fuchsia_hardware_sdmmc::wire::SdmmcBuffer::WithVmoId(0),
+      .offset = 512 * 3,
+      .size = 512,
+  };
+  fuchsia_hardware_sdmmc::wire::SdmmcReq request = {
+      .cmd_idx = SDMMC_WRITE_MULTIPLE_BLOCK,
+      .cmd_flags = SDMMC_WRITE_MULTIPLE_BLOCK_FLAGS,
+      .arg = 0x1234abcd,
+      .blocksize = 512,
+      .suppress_error_messages = false,
+      .client_id = 0,
+      .buffers = fidl::VectorView<fuchsia_hardware_sdmmc::wire::SdmmcBufferRegion>::FromExternal(
+          &buffer, 1),
+  };
+  client_.buffer(arena)
+      ->Request(fidl::VectorView<fuchsia_hardware_sdmmc::wire::SdmmcReq>::FromExternal(&request, 1))
+      .ThenExactlyOnce([](auto& result) {
+        ASSERT_TRUE(result.ok());
+        EXPECT_TRUE(result->is_ok());
+      });
+  driver_test().runtime().RunUntilIdle();
+
+  const auto* const descriptors =
+      reinterpret_cast<Sdhci::AdmaDescriptor96*>(driver_test().driver()->iobuf_virt());
+  uint64_t address;
+  memcpy(&address, &descriptors[0].address, sizeof(address));
+  EXPECT_EQ(descriptors[0].attr, 0b100'011);
+  EXPECT_EQ(address, FAKE_BTI_PHYS_ADDR + 512 + (512 * 3));
+  EXPECT_EQ(descriptors[0].length, 512u);
+
+  ASSERT_OK(StopDriver());
+}
+
+TEST_F(SdhciTest, DmaRequestUnownedVmoSizeOverflow) {
+  driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
+    Capabilities0::Get()
+        .FromValue(0)
+        .set_adma2_support(1)
+        .set_v3_64_bit_system_address_support(1)
+        .WriteTo(&env.mmio());
+  });
+
+  ASSERT_OK(StartDriver());
+
+  fdf::Arena arena('TEST');
+
+  // Sizes for which adding the offset into the first page, or rounding up to a whole page, would
+  // wrap around are rejected.
+  constexpr std::pair<uint64_t, uint64_t> kBadRanges[] = {
+      {512, std::numeric_limits<uint64_t>::max() - 255},
+      {0, std::numeric_limits<uint64_t>::max()},
+  };
+  for (const auto& [offset, size] : kBadRanges) {
+    zx::vmo vmo;
+    ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+    fuchsia_hardware_sdmmc::wire::SdmmcBufferRegion buffer = {
+        .buffer = fuchsia_hardware_sdmmc::wire::SdmmcBuffer::WithVmo(std::move(vmo)),
+        .offset = offset,
+        .size = size,
+    };
+    fuchsia_hardware_sdmmc::wire::SdmmcReq request = {
+        .cmd_idx = SDMMC_WRITE_MULTIPLE_BLOCK,
+        .cmd_flags = SDMMC_WRITE_MULTIPLE_BLOCK_FLAGS,
+        .arg = 0x1234abcd,
+        .blocksize = 512,
+        .suppress_error_messages = false,
+        .client_id = 0,
+        .buffers = fidl::VectorView<fuchsia_hardware_sdmmc::wire::SdmmcBufferRegion>::FromExternal(
+            &buffer, 1),
+    };
+    client_.buffer(arena)
+        ->Request(
+            fidl::VectorView<fuchsia_hardware_sdmmc::wire::SdmmcReq>::FromExternal(&request, 1))
+        .ThenExactlyOnce([](auto& result) {
+          ASSERT_TRUE(result.ok());
+          ASSERT_TRUE(result->is_error());
+          EXPECT_EQ(result->error_value(), ZX_ERR_OUT_OF_RANGE);
+        });
+    driver_test().runtime().RunUntilIdle();
+  }
 
   ASSERT_OK(StopDriver());
 }
