@@ -9,18 +9,13 @@ load("//build/vx:lean_library.bzl", "lean_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-# All targets are tagged manual while `//build/prebuilt/third_party/lean` is gated
-# behind the optional `formal_verification` Jiri attribute.
-
 lean_library(
     name = "lower_to_table",
     src = "LowerToTable.lean",
     role = "proof",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
-        "//sdk/vx/specs/fidl:coding_table",
         "//sdk/vx/tcb/fidl:schema",
         "//tools/fidl/fidlgen_curry/schema:lower",
     ],
@@ -30,12 +25,10 @@ lean_library(
     name = "emit_rust_table",
     src = "EmitRustTable.lean",
     role = "proof",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
         ":lower_to_table",
-        "//sdk/vx/specs/fidl:coding_table",
     ],
 )
 
@@ -43,11 +36,9 @@ lean_library(
     name = "emit_lean_table",
     src = "EmitLeanTable.lean",
     role = "proof",
-    tags = ["manual"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
     deps = [
         ":lower_to_table",
-        "//sdk/vx/specs/fidl:coding_table",
     ],
 )

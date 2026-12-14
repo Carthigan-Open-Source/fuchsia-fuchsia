@@ -11,7 +11,6 @@ wrappers (`role = "proof"`, untrusted).
 
 See `//tools/fidl/fidlgen_curry/README.md`.
 -/
-import sdk.vx.specs.fidl.CodingTable
 import tools.fidl.fidlgen_curry.codegen.coding_table.LowerToTable
 
 namespace FidlgenCurry.Codegen.CodingTable

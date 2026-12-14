@@ -16,7 +16,7 @@ import sdk.vx.tcb.fidl.Ir
 import sdk.vx.tcb.fidl.Persist
 import sdk.vx.tcb.fidl.Transport
 import sdk.vx.specs.fidl.WirePredicates
-import sdk.vx.specs.fidl.CodingTable
+import sdk.vx.specs.fidl.Encoder
 import sdk.vx.specs.fidl.ValidatorContract
 import sdk.vx.specs.fidl.PersistSpec
 import tools.fidl.fidlgen_curry.Main

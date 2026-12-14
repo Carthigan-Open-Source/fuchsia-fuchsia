@@ -57,7 +57,7 @@ targets, and `proof`/`test` code can never leak into the TCB or specs.
 | Trust Tier | Package(s) | Role in VX |
 | :--- | :--- | :--- |
 | **`trusted` (TCB)** | `//sdk/vx/tcb/fidl/` (`Wire`, `Schema`, `Ir`, `Persist`, `Transport`) | Definitions-only formal model of the FIDL v2 wire format, generic schema interpreter, minimal JSON IR model, RFC-0120 persistence framing, and channel transport rules (epitaphs, RFC-0138 openness, RFC-0028 handle rights). Built on `//sdk/vx/tcb/unicode:utf8` and `//sdk/vx/tcb/zircon/types:bytes`. |
-| **`spec`** | `//sdk/vx/specs/fidl/` (`WirePredicates`, `CodingTable`, `ValidatorContract`, `PersistSpec`) + generated per-library `Schema.lean` / `Decoders.lean` | Definitions-only bridge between the FIDL TCB and component/binding proofs. Describes the `.rodata` coding-table format consumed by `vx_fidl_walk` and per-protocol typed ADTs so humans can audit component contracts without reading proofs. |
+| **`spec`** | `//sdk/vx/specs/fidl/` (`WirePredicates`, `Encoder`, `ValidatorContract`, `PersistSpec`) + generated per-library `Schema.lean` / `Decoders.lean` | Definitions-only bridge between the FIDL TCB and component/binding proofs. Provides the reference FIDL v2 encoder, validator contracts, and per-protocol typed ADTs so humans can audit component contracts without reading proofs. |
 | **`proof` (untrusted)** | `//tools/fidl/fidlgen_curry/...`, generated Rust crates, generated `CodingTable.lean` / `CleanProof.lean` / `Arm64E2E.lean` | Untrusted code generator, compiled Rust bindings, and machine-checked proofs. Checked by Lean's kernel; a bug here fails the build rather than weakening VX guarantees. |
 | **`test`** | `//sdk/vx/tcb/fidl/tests/`, `//tools/fidl/fidlgen_curry/tests/`, `//tools/fidl/fidlgen_curry/verify/` | Conformance tests, differential tests, axiom audits, and generator self-verification suites. |
 
@@ -105,10 +105,10 @@ and therefore require very different levels of human review scrutiny:
   cross-check against `*.fidl.json`. Handwritten component `Spec.lean` files are
   pressured by human review and positive/negative refutation tests.
 * **Intermediate bridge specs (`//sdk/vx/specs/fidl/`, `CleanSpec.lean`, `Arm64.lean` -- `spec`):**
-  These definitions (`CodingTable`, `WirePredicates`, `ValidatorContract`,
+  These definitions (`WirePredicates`, `Encoder`, `ValidatorContract`,
   `PersistSpec`) form the compositional bridge shaped so automated/agent proof
   generation stays tractable. In end-to-end component proofs they are
-  **sandwiched**: `CodingTable.denote` and `LibraryValidatorSpec` are proved
+  **sandwiched**: `CodingTable.denoteType` and `PureLibraryValidatorContract` are proved
   equivalent to `Sdk.Vx.Tcb.Fidl.Schema` on one side and proved satisfied by the
   compiled binary on the other, so a mis-shaped bridge helper fails proof
   compilation rather than weakening binary guarantees. They still carry
@@ -250,7 +250,7 @@ library `specs/` packages have `role = "spec"`.
 | Path | Trust Role | Responsibility |
 | :--- | :--- | :--- |
 | `//sdk/vx/tcb/fidl/` | `trusted` | Trusted FIDL v2 wire format (`Wire`), generic schema interpreter (`Schema`), IR model (`Ir`), RFC-0120 persistence (`Persist`), and channel transport (`Transport`). |
-| `//sdk/vx/specs/fidl/` | `spec` | Shared bridge specifications connecting the generated coding-table format to the FIDL TCB: struct-padding and type-shape helpers (`WirePredicates`), the `[u32]` coding-table format and its meaning in terms of `Schema` (`CodingTable`), and reusable contracts for generated message validators (`ValidatorContract`) and RFC-0120 persistence functions (`PersistSpec`). |
+| `//sdk/vx/specs/fidl/` | `spec` | Definitions-only specifications outside the TCB: reference FIDL v2 & RFC-0120 encoder (`Encoder`), struct-padding and type-shape predicates (`WirePredicates`), and reusable contracts for generated message validators (`ValidatorContract`) and RFC-0120 persistence (`PersistSpec`). |
 | `ir/` | `proof` | Pure total parser from `fidlc` `*.fidl.json` into `IrLibrary` (plus `--protocols` filtering). |
 | `schema/` | `proof` | Generator modules lowering `IrLibrary` to `Schema` descriptors, translation-validating `fidlc` layout hints, and rendering `Schema.lean` (emitted into `specs/` packages) and `IrConformance.lean`. |
 | `arch/` | `proof` | Target ABI configuration (`arm64`, `x86_64`, `riscv64`) isolating arch-specific details from the core generator. |
