@@ -368,6 +368,195 @@ class FinalizeRustDepfileTest(unittest.TestCase):
                     )
                 )
 
+    def test_main_cleans_up_empty_temps_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            depfile = root / "bin.d"
+            depfile.write_text("bin: main.rs\n", encoding="utf-8")
+            temps_dir = root / "bin.rustc_temps"
+            temps_dir.mkdir()
+
+            rc = finalize_rust_depfile.main(
+                (
+                    "--label",
+                    "//src/foo:bin",
+                    "--depfile",
+                    str(depfile),
+                    "--cleanup-temps-dir",
+                    str(temps_dir),
+                    "main.rs",
+                )
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(temps_dir.exists())
+
+    def test_main_cleans_up_temps_dir_when_exempt_or_verify_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            exempt_temps_dir = root / "exempt.rustc_temps"
+            exempt_temps_dir.mkdir()
+            rc_exempt = finalize_rust_depfile.main(
+                (
+                    "--label",
+                    "//third_party/rust_crates:foo",
+                    "--depfile",
+                    str(root / "unused.d"),
+                    "--cleanup-temps-dir",
+                    str(exempt_temps_dir),
+                )
+            )
+            self.assertEqual(rc_exempt, 0)
+            self.assertFalse(exempt_temps_dir.exists())
+
+            depfile = root / "bin.d"
+            depfile.write_text("bin: main.rs extra.rs\n", encoding="utf-8")
+            fail_temps_dir = root / "fail.rustc_temps"
+            fail_temps_dir.mkdir()
+            rc_fail = finalize_rust_depfile.main(
+                (
+                    "--label",
+                    "//src/foo:bin",
+                    "--depfile",
+                    str(depfile),
+                    "--cleanup-temps-dir",
+                    str(fail_temps_dir),
+                    "main.rs",
+                )
+            )
+            self.assertEqual(rc_fail, 1)
+            self.assertFalse(fail_temps_dir.exists())
+
+    def test_main_cleanup_temps_dir_ignores_missing_and_nonempty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            depfile = root / "bin.d"
+            depfile.write_text("bin: main.rs\n", encoding="utf-8")
+
+            rc_missing = finalize_rust_depfile.main(
+                (
+                    "--label",
+                    "//src/foo:bin",
+                    "--depfile",
+                    str(depfile),
+                    "--cleanup-temps-dir",
+                    str(root / "missing.rustc_temps"),
+                    "main.rs",
+                )
+            )
+            self.assertEqual(rc_missing, 0)
+
+            nonempty_dir = root / "saved.rustc_temps"
+            nonempty_dir.mkdir()
+            saved_obj = nonempty_dir / "foo.rcgu.o"
+            saved_obj.write_bytes(b"obj")
+            rc_nonempty = finalize_rust_depfile.main(
+                (
+                    "--label",
+                    "//src/foo:bin",
+                    "--depfile",
+                    str(depfile),
+                    "--cleanup-temps-dir",
+                    str(nonempty_dir),
+                    "main.rs",
+                )
+            )
+            self.assertEqual(rc_nonempty, 0)
+            self.assertTrue(saved_obj.exists())
+
+    def test_rustflags_enable_save_temps(self) -> None:
+        enabled_cases: tuple[tuple[str, ...], ...] = (
+            ("-Csave-temps",),
+            ("-C", "save-temps"),
+            ("-Csave_temps",),
+            ("-C", "save_temps=yes"),
+            ("-Csave-temps=true",),
+            ("-Csave-temps=y",),
+            ("-Csave-temps=on",),
+            ("--codegen=save-temps",),
+            ("--codegen", "save-temps=yes"),
+            ("-Csave-temps=no", "-C", "save-temps"),
+        )
+        for flags in enabled_cases:
+            with self.subTest(enabled=flags):
+                self.assertTrue(
+                    finalize_rust_depfile._rustflags_enable_save_temps(flags)
+                )
+
+        disabled_cases: tuple[tuple[str, ...], ...] = (
+            (),
+            ("--save-temps",),
+            ("-Clink-arg=--save-temps",),
+            ("-Cmetadata=save-temps",),
+            ("-Csave-temps=no",),
+            ("-Csave-temps=false",),
+            ("-C", "save-temps=n"),
+            ("-C", "save-temps=off"),
+            ("--codegen=save_temps=false",),
+            ("-C", "save-temps", "-Csave-temps=no"),
+            ("--", "-C", "save-temps"),
+            ("-C",),
+        )
+        for flags in disabled_cases:
+            with self.subTest(disabled=flags):
+                self.assertFalse(
+                    finalize_rust_depfile._rustflags_enable_save_temps(flags)
+                )
+
+    def test_main_cleanup_temps_on_failure_removes_unless_save_temps(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            # Missing directory is ignored cleanly.
+            rc_missing = finalize_rust_depfile.main(
+                (
+                    "--cleanup-temps-on-failure",
+                    str(root / "missing.rustc_temps"),
+                    "--",
+                    "-Copt-level=2",
+                )
+            )
+            self.assertEqual(rc_missing, 0)
+
+            # Non-empty directory with leftover CGUs is removed when
+            # `-C save-temps` is not enabled.
+            stale_dir = root / "stale.rustc_temps"
+            nested = stale_dir / "nested"
+            nested.mkdir(parents=True)
+            (nested / "foo.rcgu.o").write_bytes(b"obj")
+            rc_removed = finalize_rust_depfile.main(
+                (
+                    "--cleanup-temps-on-failure",
+                    str(stale_dir),
+                    "--",
+                    "--remote-flag=--label='//src/foo:bin'",
+                    "-Copt-level=2",
+                    "-Csave-temps=no",
+                )
+            )
+            self.assertEqual(rc_removed, 0)
+            self.assertFalse(stale_dir.exists())
+
+            # Non-empty directory is preserved when `-C save-temps` is enabled.
+            saved_dir = root / "saved.rustc_temps"
+            saved_dir.mkdir()
+            saved_obj = saved_dir / "foo.rcgu.o"
+            saved_obj.write_bytes(b"obj")
+            rc_preserved = finalize_rust_depfile.main(
+                (
+                    "--cleanup-temps-on-failure",
+                    str(saved_dir),
+                    "--",
+                    "-Copt-level=2",
+                    "-C",
+                    "save-temps",
+                    "--help",
+                )
+            )
+            self.assertEqual(rc_preserved, 0)
+            self.assertTrue(saved_obj.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

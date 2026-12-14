@@ -4,9 +4,11 @@
 # found in the LICENSE file.
 
 import argparse
+import errno
 import os
 import pathlib
 import re
+import shutil
 import sys
 from collections.abc import Collection, Iterator, Sequence
 
@@ -346,13 +348,73 @@ def _merge_link_depfile_text(
     return f"{prefix}{escaped_target}: {escaped_deps}\n"
 
 
+_RUSTC_BOOL_TRUE = frozenset({"y", "yes", "on", "true"})
+_RUSTC_BOOL_FALSE = frozenset({"n", "no", "off", "false"})
+
+
+def _rustflags_enable_save_temps(rustflags: Sequence[str]) -> bool:
+    """Returns whether rustflags enable rustc's `-C save-temps` option."""
+    enabled = False
+    i = 0
+    n = len(rustflags)
+    while i < n:
+        arg = rustflags[i]
+        i += 1
+        if arg == "--":
+            break
+        if arg in ("-C", "--codegen"):
+            if i >= n:
+                break
+            opt = rustflags[i]
+            i += 1
+        elif arg.startswith("-C"):
+            opt = arg[2:]
+        elif arg.startswith("--codegen="):
+            opt = arg[len("--codegen=") :]
+        else:
+            continue
+        key, sep, value = opt.partition("=")
+        if key.replace("_", "-") != "save-temps":
+            continue
+        if not sep or value in _RUSTC_BOOL_TRUE:
+            enabled = True
+        elif value in _RUSTC_BOOL_FALSE:
+            enabled = False
+    return enabled
+
+
+def _cleanup_temps_dir(
+    temps_dir: pathlib.Path, *, recursive: bool = False
+) -> None:
+    """Removes a rustc -Ztemps-dir directory if it exists.
+
+    When recursive is False, only an empty directory is removed; missing
+    directories (such as on remote RBE builds where rustc only created the
+    directory on the worker) and non-empty directories (such as when
+    `-C save-temps` intentionally retains intermediate files) are left alone.
+    When recursive is True, leftover files inside the directory are removed too.
+    """
+    if recursive:
+        try:
+            shutil.rmtree(temps_dir)
+        except FileNotFoundError:
+            pass
+        return
+    try:
+        temps_dir.rmdir()
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+            raise
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Verify rustc-emitted depfile sources against BUILD.gn declarations\n"
             "and optionally merge persistent linker dependencies from a linker\n"
-            "--dependency-file into the depfile (removing the linker depfile).\n\n"
+            "--dependency-file into the depfile (removing the linker depfile)\n"
+            "and remove an empty rustc -Ztemps-dir directory.\n\n"
             "Verification runs against the pre-merge rustc depfile. When\n"
             "--link-depfile is given, ephemeral rustc .rcgu.o objects, linker\n"
             "inputs that no longer exist on disk (such as temporary version\n"
@@ -361,14 +423,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--label",
-        required=True,
-        help="GN target label being checked.",
+        default=None,
+        help="GN target label being checked (required unless --cleanup-temps-on-failure is set).",
     )
     parser.add_argument(
         "--depfile",
-        required=True,
+        default=None,
         type=pathlib.Path,
-        help="Path to the rustc-emitted depfile to verify and finalize.",
+        help=(
+            "Path to the rustc-emitted depfile to verify and finalize "
+            "(required unless --cleanup-temps-on-failure is set)."
+        ),
     )
     parser.add_argument(
         "--ignore-prefix",
@@ -404,63 +469,100 @@ def main(argv: Sequence[str] | None = None) -> int:
             "relative to the current working directory."
         ),
     )
+    temps_group = parser.add_mutually_exclusive_group()
+    temps_group.add_argument(
+        "--cleanup-temps-dir",
+        type=pathlib.Path,
+        default=None,
+        help=(
+            "Optional rustc -Ztemps-dir directory to remove if empty after "
+            "finalization."
+        ),
+    )
+    temps_group.add_argument(
+        "--cleanup-temps-on-failure",
+        type=pathlib.Path,
+        default=None,
+        help=(
+            "Failure-only mode: recursively remove this rustc -Ztemps-dir "
+            "directory unless the positional rustflags after `--` enable "
+            "`-C save-temps`, then exit 0 without depfile finalization."
+        ),
+    )
     parser.add_argument(
         "expected_sources",
         nargs="*",
-        help="Paths to the expected list of source files.",
+        help=(
+            "Paths to the expected list of source files, or rustflags after "
+            "`--` with --cleanup-temps-on-failure."
+        ),
     )
     args = parser.parse_args(argv)
 
-    label_or_arg_exempt = any(
-        args.label.startswith(prefix) for prefix in _EXEMPTION_PREFIXES
-    ) or _has_skip_sentinel(args.expected_sources)
-    file_sources = (
-        tuple(args.sources_file.read_text(encoding="utf-8").splitlines())
-        if not label_or_arg_exempt and args.sources_file is not None
-        else ()
-    )
-    verify_exempt = label_or_arg_exempt or _has_skip_sentinel(file_sources)
-
-    if verify_exempt and args.link_depfile is None:
+    if args.cleanup_temps_on_failure is not None:
+        if not _rustflags_enable_save_temps(args.expected_sources):
+            _cleanup_temps_dir(args.cleanup_temps_on_failure, recursive=True)
         return 0
 
-    depfile_text = args.depfile.read_text(
-        encoding="utf-8", errors="surrogateescape"
-    )
-    depfile_rules = _parse_depfile_rules(
-        depfile_text,
-        stop_after_first_non_phony=(args.link_depfile is None),
-    )
-
-    if not verify_exempt:
-        verify_rc = _verify_sources(
-            label=args.label,
-            depfile_path=args.depfile,
-            depfile_rules=depfile_rules,
-            expected_sources=(*args.expected_sources, *file_sources),
-            ignore_prefixes=args.ignore_prefix,
-            ignore_rspfiles=args.ignore_rspfile,
+    if args.label is None or args.depfile is None:
+        parser.error(
+            "--label and --depfile are required unless --cleanup-temps-on-failure is set"
         )
-        if verify_rc != 0:
-            return verify_rc
 
-    if args.link_depfile is not None:
-        link_depfile_text = args.link_depfile.read_text(
+    try:
+        label_or_arg_exempt = any(
+            args.label.startswith(prefix) for prefix in _EXEMPTION_PREFIXES
+        ) or _has_skip_sentinel(args.expected_sources)
+        file_sources = (
+            tuple(args.sources_file.read_text(encoding="utf-8").splitlines())
+            if not label_or_arg_exempt and args.sources_file is not None
+            else ()
+        )
+        verify_exempt = label_or_arg_exempt or _has_skip_sentinel(file_sources)
+
+        if verify_exempt and args.link_depfile is None:
+            return 0
+
+        depfile_text = args.depfile.read_text(
             encoding="utf-8", errors="surrogateescape"
         )
-        merged = _merge_link_depfile_text(
+        depfile_rules = _parse_depfile_rules(
             depfile_text,
-            link_depfile_text,
-            depfile_rules=depfile_rules,
-            source_root=args.source_root,
+            stop_after_first_non_phony=(args.link_depfile is None),
         )
-        if merged != depfile_text:
-            args.depfile.write_text(
-                merged, encoding="utf-8", errors="surrogateescape"
-            )
-        args.link_depfile.unlink()
 
-    return 0
+        if not verify_exempt:
+            verify_rc = _verify_sources(
+                label=args.label,
+                depfile_path=args.depfile,
+                depfile_rules=depfile_rules,
+                expected_sources=(*args.expected_sources, *file_sources),
+                ignore_prefixes=args.ignore_prefix,
+                ignore_rspfiles=args.ignore_rspfile,
+            )
+            if verify_rc != 0:
+                return verify_rc
+
+        if args.link_depfile is not None:
+            link_depfile_text = args.link_depfile.read_text(
+                encoding="utf-8", errors="surrogateescape"
+            )
+            merged = _merge_link_depfile_text(
+                depfile_text,
+                link_depfile_text,
+                depfile_rules=depfile_rules,
+                source_root=args.source_root,
+            )
+            if merged != depfile_text:
+                args.depfile.write_text(
+                    merged, encoding="utf-8", errors="surrogateescape"
+                )
+            args.link_depfile.unlink()
+
+        return 0
+    finally:
+        if args.cleanup_temps_dir is not None:
+            _cleanup_temps_dir(args.cleanup_temps_dir)
 
 
 if __name__ == "__main__":

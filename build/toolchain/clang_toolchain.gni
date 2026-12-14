@@ -170,7 +170,8 @@ template("clang_toolchain") {
     ar = "${prefix}/llvm-ar"
     ld = cxx
 
-    rust_depfile_finalizer = string_join(
+    _rust_depfile_finalizer_tool =
+        string_join(
             " ",
             [
                   rebase_path(python_exe_src, root_build_dir),
@@ -178,13 +179,17 @@ template("clang_toolchain") {
                   # Speed up startup time by not searching for
                   # site packages.
                   "-S",
-                ] + python_forkserver_client_args + [
-                  rebase_path("//build/toolchain/finalize_rust_depfile.py",
-                              root_build_dir),
-                  "--ignore-prefix=$rebased_rustc_prefix",
-                  "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
-                  "--source-root=" + rebase_path("//", root_build_dir),
-                ])
+                ] + python_forkserver_client_args +
+                [ rebase_path("//build/toolchain/finalize_rust_depfile.py",
+                              root_build_dir) ])
+    rust_depfile_finalizer = string_join(
+            " ",
+            [
+              _rust_depfile_finalizer_tool,
+              "--ignore-prefix=$rebased_rustc_prefix",
+              "--ignore-rspfile=${rbe_toolchain_vars.rust_compilation_deps_path}",
+              "--source-root=" + rebase_path("//", root_build_dir),
+            ])
 
     # TODO(https://fxbug.dev/594049387): lld-link has no equivalent to
     # --dependency-file.
@@ -558,11 +563,21 @@ template("clang_toolchain") {
             [ "${_link_depfile_arg_prefix}\"$_link_depfile\"" ]
       }
 
+      # Isolate per-target rustc link temporaries (such as
+      # *.rustc_link_symbols.rcgu.o) so targets sharing a dotted stem prefix in
+      # the same output directory cannot collide on disk or in linker depfiles.
+      # Clear any stale directory before invoking rustc (chained with `&&` so
+      # Beads command extraction still locates rustc), and remove non-empty
+      # directories on failure unless `-C save-temps` is enabled.
+      _rust_temps_dir = "{{UNSTRIPPED_OUTFILE}}.rustc_temps"
+
+      command += "rm -rf \"$_rust_temps_dir\" && "
       command +=
           string_join(" ",
                       _rust_command_prefix + [
                             "--emit=dep-info=$depfile,link{{EMIT_RMETA}}",
                             "-Zdep-info-omit-d-target",
+                            "-Ztemps-dir=\"$_rust_temps_dir\"",
                             link_map_arg,
                           ] + _link_depfile_args +
                           [
@@ -577,7 +592,8 @@ template("clang_toolchain") {
       } else {
         command += " {{rustdeps}} {{externs}}"
       }
-      command += " && $rust_depfile_finalizer --label='{{label}}' --depfile=\"$depfile\""
+      command += " || { _rc=\$?; $_rust_depfile_finalizer_tool --cleanup-temps-on-failure=\"$_rust_temps_dir\" -- {{rustflags}} ; exit \$_rc; }"
+      command += " && $rust_depfile_finalizer --label='{{label}}' --depfile=\"$depfile\" --cleanup-temps-dir=\"$_rust_temps_dir\""
       if (defined(_link_depfile)) {
         command += " --link-depfile=\"$_link_depfile\""
       }
@@ -856,11 +872,15 @@ template("clang_toolchain") {
             [ "${_link_depfile_arg_prefix}\"$_link_depfile\"" ]
       }
 
-      command =
+      _rust_temps_dir = "$_main_output.rustc_temps"
+
+      command = "rm -rf \"$_rust_temps_dir\" && "
+      command +=
           string_join(" ",
                       _rust_command_prefix + [
                             "--emit=dep-info=$depfile,link,metadata=${rmeta}",
                             "-Zdep-info-omit-d-target",
+                            "-Ztemps-dir=\"$_rust_temps_dir\"",
                           ] + _link_depfile_args +
                           [
                             "{{rustflags}}",
@@ -877,7 +897,8 @@ template("clang_toolchain") {
       } else {
         command += " {{rustdeps}} {{externs}}"
       }
-      command += " && $rust_depfile_finalizer --label='{{label}}' --depfile=\"$depfile\""
+      command += " || { _rc=\$?; $_rust_depfile_finalizer_tool --cleanup-temps-on-failure=\"$_rust_temps_dir\" -- {{rustflags}} ; exit \$_rc; }"
+      command += " && $rust_depfile_finalizer --label='{{label}}' --depfile=\"$depfile\" --cleanup-temps-dir=\"$_rust_temps_dir\""
       if (defined(_link_depfile)) {
         command += " --link-depfile=\"$_link_depfile\""
       }

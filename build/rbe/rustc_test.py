@@ -1120,6 +1120,45 @@ class RustActionTests(unittest.TestCase):
                 ],
             )
 
+    def test_dep_only_command_strips_temps_dir(self):
+        new_depfile = "some/where/new-foo.d.other"
+        for temps_args in (
+            ("-Ztemps-dir=exe.unstripped/foo.rustc_temps",),
+            ("-Z", "temps-dir=exe.unstripped/foo.rustc_temps"),
+        ):
+            r = rustc.RustAction(
+                (
+                    "../tools/rustc",
+                    "--emit=link",
+                    "-Zdep-info-omit-d-target",
+                    "-Z",
+                    "threads=4",
+                    *temps_args,
+                    "../foo/main.rs",
+                    "-o",
+                    "exe.unstripped/foo",
+                )
+            )
+            dep_command, aux_rspfiles = r.dep_only_command_with_rspfiles(
+                new_depfile
+            )
+            self.assertSequenceEqual(aux_rspfiles, ())
+            self.assertSequenceEqual(
+                dep_command,
+                (
+                    "../tools/rustc",
+                    f"--emit=dep-info={new_depfile}",
+                    "-Z",
+                    "binary-dep-depinfo",
+                    "-Zdep-info-omit-d-target",
+                    "-Z",
+                    "threads=4",
+                    "../foo/main.rs",
+                    "-o",
+                    "exe.unstripped/foo",
+                ),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

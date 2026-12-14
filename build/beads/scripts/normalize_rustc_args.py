@@ -24,6 +24,8 @@ _ARGS_TO_IGNORE = (
     # rmeta files, which Bazel doesn't need for now.
     "--emit=",
     "-Zdep-info-omit-d-target",
+    # GN isolates per-target rustc link temporaries in a build-dir subdirectory.
+    "-Ztemps-dir=",
     # This is the default value, which Bazel sets explicitly, and GN omits.
     "--error-format=human",
     # GN and Bazel writes outputs to different locations, so ignore output flags.
