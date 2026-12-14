@@ -248,6 +248,7 @@ class DebugAdapterContext : public ThreadObserver,  // NOLINT(misc-multiple-inhe
   debug::StreamBuffer* stream_ = nullptr;
 
   void Init();
+  void SendInitialProcessEvents();
 
   fxl::WeakPtrFactory<DebugAdapterContext> weak_factory_{this};
 };
