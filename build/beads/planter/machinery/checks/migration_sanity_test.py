@@ -1966,6 +1966,221 @@ class MigrationSanityDisconnectedPkgTest(unittest.TestCase):
                 "disconnected_zero_rdep_package_migrated", cats, findings
             )
 
+    def _run_nested_migration_sanity(
+        self,
+        tmpdir: str,
+        sub_repo: str,
+        sub_base: str,
+        target_dir: str,
+        target_dirs: list[str] | None = None,
+    ) -> list[dict[str, object]]:
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        env.update(
+            {
+                "PLANTER_WORKDIR": tmpdir,
+                "PLANTER_GIT_ROOT": sub_repo,
+                "PLANTER_TARGET_DIR": target_dir,
+                "PLANTER_TARGET_DIRS": " ".join(target_dirs or [target_dir]),
+                "PLANTER_CHANGE_BASE": sub_base,
+            }
+        )
+        out = subprocess.run(
+            ["bash", SCRIPT],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(out.stdout)
+
+    def test_nested_repo_deleted_parent_build_gn_not_flagged_disconnected(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    ".gitignore": "/subrepos/\n",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                },
+            )
+            sub_repo = os.path.join(tmpdir, "subrepos", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "scripts/BUILD.gn": HEADER
+                    + 'group("host_tests") {\n  testonly = true\n  deps = [ "intl:tests" ]\n}\n',
+                    "scripts/intl/BUILD.gn": HEADER
+                    + 'group("tests") {\n  testonly = true\n  deps = [ "upload:tests" ]\n}\n',
+                    "scripts/intl/upload/BUILD.gn": HEADER
+                    + 'group("tests") {\n  testonly = true\n  deps = [ ":upload_test" ]\n}\n\n'
+                    + 'python_host_test("upload_test") {\n'
+                    + '  main_source = "upload_test.py"\n'
+                    + "}\n",
+                },
+            )
+            os.unlink(os.path.join(sub_repo, "scripts/intl/upload/BUILD.gn"))
+            os.unlink(os.path.join(sub_repo, "scripts/intl/BUILD.gn"))
+            _write_file(
+                sub_repo,
+                "scripts/BUILD.gn",
+                HEADER
+                + 'import("//build/bazel/bazel_test_suite.gni")\n\n'
+                + 'bazel_test_suite("bazel_tests") {\n'
+                + '  tests = [ "//subrepos/acme/scripts/..." ]\n'
+                + "}\n\n"
+                + 'group("host_tests") {\n  testonly = true\n  deps = [ ":bazel_tests" ]\n}\n',
+            )
+            _write_file(
+                sub_repo,
+                "scripts/intl/upload/BUILD.bazel",
+                HEADER
+                + 'load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")\n\n'
+                + 'host_py_test(\n    name = "upload_test",\n    srcs = ["upload_test.py"],\n)\n',
+            )
+            findings = self._run_nested_migration_sanity(
+                tmpdir,
+                sub_repo,
+                sub_base,
+                "subrepos/acme/scripts/intl/upload",
+                [
+                    "subrepos/acme/scripts/intl/upload",
+                    "subrepos/acme/scripts/intl",
+                    "subrepos/acme/scripts",
+                ],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
+    def test_nested_repo_sibling_caller_removed_in_cl_not_flagged_disconnected(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    ".gitignore": "/subrepos/\n",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                },
+            )
+            sub_repo = os.path.join(tmpdir, "subrepos", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "caller/BUILD.gn": HEADER
+                    + 'group("caller") {\n  deps = [ "//subrepos/acme/live:live" ]\n}\n',
+                    "live/BUILD.gn": HEADER
+                    + 'source_set("live") {\n  sources = [ "live.cc" ]\n}\n',
+                },
+            )
+            os.unlink(os.path.join(sub_repo, "caller/BUILD.gn"))
+            os.unlink(os.path.join(sub_repo, "live/BUILD.gn"))
+            _write_file(
+                sub_repo,
+                "live/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                + 'cc_library(name = "live", srcs = ["live.cc"])\n',
+            )
+            findings = self._run_nested_migration_sanity(
+                tmpdir,
+                sub_repo,
+                sub_base,
+                "subrepos/acme/live",
+                ["subrepos/acme/live", "subrepos/acme/caller"],
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
+    def test_nested_repo_deleted_child_pkg_not_flagged_disconnected(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    ".gitignore": "/subrepos/\n",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                },
+            )
+            sub_repo = os.path.join(tmpdir, "subrepos", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "parent_pkg/BUILD.gn": HEADER
+                    + 'source_set("parent_pkg") {\n  sources = [ "p.cc" ]\n}\n',
+                    "parent_pkg/sub/BUILD.gn": HEADER
+                    + 'source_set("sub") {\n  sources = [ "s.cc" ]\n}\n',
+                },
+            )
+            os.unlink(os.path.join(sub_repo, "parent_pkg/sub/BUILD.gn"))
+            _write_file(
+                sub_repo,
+                "parent_pkg/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                + 'cc_library(name = "parent_pkg", srcs = ["p.cc"])\n',
+            )
+            findings = self._run_nested_migration_sanity(
+                tmpdir,
+                sub_repo,
+                sub_base,
+                "subrepos/acme/parent_pkg",
+            )
+            cats = [f["category"] for f in findings]
+            self.assertNotIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
+    def test_nested_repo_truly_disconnected_pkg_still_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _init_repo(
+                tmpdir,
+                {
+                    ".gn": "",
+                    ".gitignore": "/subrepos/\n",
+                    "bundles/BUILD.gn": HEADER + 'group("bundles") {}\n',
+                },
+            )
+            sub_repo = os.path.join(tmpdir, "subrepos", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "dead/BUILD.gn": HEADER
+                    + 'source_set("dead") {\n  sources = [ "dead.cc" ]\n}\n',
+                },
+            )
+            _write_file(
+                sub_repo,
+                "dead/BUILD.bazel",
+                HEADER
+                + 'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                + 'cc_library(name = "dead", srcs = ["dead.cc"])\n',
+            )
+            findings = self._run_nested_migration_sanity(
+                tmpdir,
+                sub_repo,
+                sub_base,
+                "subrepos/acme/dead",
+            )
+            cats = [f["category"] for f in findings]
+            self.assertIn(
+                "disconnected_zero_rdep_package_migrated", cats, findings
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
