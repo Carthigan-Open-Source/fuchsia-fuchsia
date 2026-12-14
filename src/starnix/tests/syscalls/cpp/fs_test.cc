@@ -1927,41 +1927,71 @@ TEST_P(FsMountTest, ChownOnSGIDFileDropsSGIDBit) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
-// Verify that no-op `fchown()` (all combinations of `-1` and current UID/GID) and same-mode
-// `fchmod()` advance `st_ctim`.
-// Regression test for https://fxbug.dev/591938580.
-TEST_P(FsMountTest, NoOpChownAndChmodUpdateCtime) {
-  std::string path = files::JoinPath(mount_path_, "noop_ctime_file");
+void VerifyNoOpChownAndChmodUpdateCtime(const std::string &path, bool require_minus_one_ctime) {
   fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644));
   ASSERT_TRUE(fd.is_valid()) << "open: " << std::strerror(errno);
 
   struct stat prev{};
   ASSERT_THAT(fstat(fd.get(), &prev), SyscallSucceeds());
 
-  auto expect_ctime_advances = [&](auto op) {
+  auto check_ctime = [&](auto op, bool require_advance) {
     ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
     ASSERT_THAT(op(), SyscallSucceeds());
     struct stat after{};
     ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
-    EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
-              std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    if (require_advance) {
+      EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+                std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    } else {
+      EXPECT_GE(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+                std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    }
     prev = after;
   };
 
+  {
+    SCOPED_TRACE("fchown(-1, -1)");
+    ASSERT_NO_FATAL_FAILURE(check_ctime(
+        [&] { return fchown(fd.get(), static_cast<uid_t>(-1), static_cast<gid_t>(-1)); },
+        require_minus_one_ctime));
+  }
+
   const std::pair<uid_t, gid_t> noop_chown_cases[] = {
-      {static_cast<uid_t>(-1), static_cast<gid_t>(-1)},
       {prev.st_uid, static_cast<gid_t>(-1)},
       {static_cast<uid_t>(-1), prev.st_gid},
       {prev.st_uid, prev.st_gid},
   };
   for (const auto [uid, gid] : noop_chown_cases) {
     SCOPED_TRACE(fxl::StringPrintf("fchown(%d, %d)", static_cast<int>(uid), static_cast<int>(gid)));
-    ASSERT_NO_FATAL_FAILURE(expect_ctime_advances([&] { return fchown(fd.get(), uid, gid); }));
+    ASSERT_NO_FATAL_FAILURE(check_ctime([&] { return fchown(fd.get(), uid, gid); }, true));
   }
 
   SCOPED_TRACE("fchmod(same_mode)");
-  ASSERT_NO_FATAL_FAILURE(expect_ctime_advances(
-      [&] { return fchmod(fd.get(), prev.st_mode & static_cast<mode_t>(07777)); }));
+  ASSERT_NO_FATAL_FAILURE(check_ctime(
+      [&] { return fchmod(fd.get(), prev.st_mode & static_cast<mode_t>(07777)); }, true));
+}
+
+// Verify that no-op `fchown()` (all combinations of `-1` and current UID/GID) and same-mode
+// `fchmod()` advance `st_ctim`.
+// Regression test for https://fxbug.dev/591938580.
+TEST_P(FsMountTest, NoOpChownAndChmodUpdateCtime) {
+  VerifyNoOpChownAndChmodUpdateCtime(files::JoinPath(mount_path_, "noop_ctime_file"),
+                                     /*require_minus_one_ctime=*/true);
+}
+
+// Verify that POSIX-required no-op `fchown()` (at least one of current UID/GID specified) and
+// same-mode `fchmod()` advance `st_ctim` on mutable storage (Fxfs-backed `RemoteFs` on Starnix).
+// POSIX permits leaving `st_ctim` unchanged when both owner and group are `-1`.
+// Regression test for https://fxbug.dev/591938580.
+TEST(FsTest, NoOpChownAndChmodUpdateCtimeOnMutableStorage) {
+  const char *dir = getenv("MUTABLE_STORAGE");
+  if (test_helper::IsStarnix()) {
+    ASSERT_NE(dir, nullptr) << "MUTABLE_STORAGE environment variable is not set.";
+  }
+  test_helper::ScopedTempDir temp_dir(dir == nullptr ? "/tmp" : dir);
+  ASSERT_FALSE(temp_dir.path().empty());
+  VerifyNoOpChownAndChmodUpdateCtime(files::JoinPath(temp_dir.path(), "noop_ctime_file"),
+                                     /*require_minus_one_ctime=*/false);
 }
 
 // Verify that repeating identical explicit timestamps via `utimensat()` still advances `st_ctim`,
