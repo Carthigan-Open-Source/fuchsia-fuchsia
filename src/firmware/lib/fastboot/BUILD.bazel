@@ -75,3 +75,13 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "test-transport-headers",
+    hdrs = ["include/lib/fastboot/test/test-transport.h"],
+    includes = ["include"],
+    public_configs = [":include"],
+    visibility = ["//src/firmware/lib/fastboot/test:__pkg__"],
+    deps = [":fastboot-base"],
+    alwayslink = True,
+)

@@ -99,3 +99,13 @@ source_set("lib") {
     "//zircon/system/ulib/zx",
   ]
 }
+
+source_set("test-transport-headers") {
+  public = [ "include/lib/fastboot/test/test-transport.h" ]
+  public_configs = [ ":include" ]
+  visibility = [
+    ":*",
+    "//src/firmware/lib/fastboot/test:*",
+  ]
+  public_deps = [ ":fastboot-base" ]
+}
