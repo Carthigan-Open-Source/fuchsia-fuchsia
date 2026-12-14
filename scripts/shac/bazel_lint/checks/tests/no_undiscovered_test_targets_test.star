@@ -254,8 +254,7 @@ bazel_test_suite("bazel_tests") {
             affected = False,
         ),
         # Co-editing BUILD.gn and an unrelated line of a descendant BUILD.bazel
-        # reports the untouched test line as a warning during
-        # unchanged_lines_warning_only rollout.
+        # reports the untouched test line as an error under full enforcement.
         "src/coedited/BUILD.gn": """
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/coedited/..." ]
@@ -280,7 +279,7 @@ fx_test(name = "undiscovered_after_gn_delete_test", package = ":pkg")
     })
     asserts.eq(res.findings, (
         testing.finding(
-            level = "warning",
+            level = "error",
             message = _expected_msg("//src/coedited/child:coedited_excluded_test", "host"),
             filepath = "src/coedited/child/BUILD.bazel",
             line = 2,
@@ -288,7 +287,7 @@ fx_test(name = "undiscovered_after_gn_delete_test", package = ":pkg")
             end_col = 60,
         ),
         testing.finding(
-            level = "warning",
+            level = "error",
             message = _expected_msg("//src/deleted_gn/child:undiscovered_after_gn_delete_test", "device"),
             filepath = "src/deleted_gn/child/BUILD.bazel",
             line = 3,
@@ -296,7 +295,7 @@ fx_test(name = "undiscovered_after_gn_delete_test", package = ":pkg")
             end_col = 70,
         ),
         testing.finding(
-            level = "warning",
+            level = "error",
             message = _expected_msg("//src/edited_gn:same_dir_excluded_test", "host"),
             filepath = "src/edited_gn/BUILD.bazel",
             line = 2,
@@ -304,7 +303,7 @@ fx_test(name = "undiscovered_after_gn_delete_test", package = ":pkg")
             end_col = 60,
         ),
         testing.finding(
-            level = "warning",
+            level = "error",
             message = _expected_msg("//src/edited_gn/child:newly_excluded_test", "host"),
             filepath = "src/edited_gn/child/BUILD.bazel",
             line = 2,
@@ -313,7 +312,7 @@ fx_test(name = "undiscovered_after_gn_delete_test", package = ":pkg")
         ),
     ))
 
-def test_unchanged_lines_warning_only():
+def test_partially_changed_file_enforces_all_lines():
     res = _run_no_undiscovered_tests_test({
         "src/partial/BUILD.bazel": testing.file(
             content = _LOAD_HOST_TEST + """host_test(name = "preexisting_undiscovered_test", binary = ":bin")
@@ -324,7 +323,7 @@ host_test(name = "added_undiscovered_test", binary = ":bin")
     })
     asserts.eq(res.findings, (
         testing.finding(
-            level = "warning",
+            level = "error",
             message = _expected_msg("//src/partial:preexisting_undiscovered_test", "host"),
             filepath = "src/partial/BUILD.bazel",
             line = 2,
