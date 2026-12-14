@@ -6,10 +6,10 @@
 //! implementations should be placed in this module.
 
 use super::{
-    AttributeId, AttributeKeyV32, BytesAndNodes, CasefoldString, ChildValue, DirTypeV59,
-    EncryptedCasefoldChild, EncryptedChild, EncryptionKeyV59, EncryptionKeysV59,
+    AttributeId, AttributeKeyV32, BytesAndNodes, CasefoldString, ChildValue, ChildValueV32,
+    DirTypeV59, EncryptedCasefoldChild, EncryptedChild, EncryptionKeyV69, EncryptionKeysV69,
     ExtendedAttributeValueV32, ExtentValueV38, ExtentValueV65, FsverityMetadataV50, Item,
-    ObjectAttributesV68, ObjectKeyDataV68, ObjectKeyV68, ObjectKindV62, ObjectValueV68,
+    ObjectAttributesV68, ObjectKeyDataV68, ObjectKeyV68, ObjectKindV62, ObjectValueV69,
     PosixAttributesV32, ProjectId, ProjectPropertyV32, TimestampV49,
 };
 use crate::serialized_types::{Migrate, Versioned, migrate_nodefault, migrate_to_version};
@@ -136,6 +136,75 @@ impl From<EncryptionKeysV56> for EncryptionKeysV59 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum EncryptionKeyV59 {
+    LegacyFxfs(#[serde(deserialize_with = "reject_legacy_key")] fxfs_crypto::FxfsKey),
+    FscryptInoLblk32File { key_identifier: [u8; 16] },
+    FscryptInoLblk32Dir { key_identifier: [u8; 16], nonce: [u8; 16] },
+    Fxfs(fxfs_crypto::FxfsKey),
+    FscryptInoLblk64File { key_identifier: [u8; 16] },
+    FscryptInoLblk64Dir { key_identifier: [u8; 16], nonce: [u8; 16] },
+}
+
+impl From<EncryptionKeyV59> for EncryptionKeyV69 {
+    fn from(old: EncryptionKeyV59) -> Self {
+        match old {
+            EncryptionKeyV59::LegacyFxfs(key) => EncryptionKeyV69::LegacyFxfs(key),
+            EncryptionKeyV59::FscryptInoLblk32File { key_identifier } => {
+                EncryptionKeyV69::FscryptInoLblk32File { key_identifier }
+            }
+            EncryptionKeyV59::FscryptInoLblk32Dir { key_identifier, nonce } => {
+                EncryptionKeyV69::FscryptInoLblk32Dir { key_identifier, nonce }
+            }
+            EncryptionKeyV59::Fxfs(key) => EncryptionKeyV69::FxfsSingleKey(key),
+            EncryptionKeyV59::FscryptInoLblk64File { key_identifier } => {
+                EncryptionKeyV69::FscryptInoLblk64File { key_identifier }
+            }
+            EncryptionKeyV59::FscryptInoLblk64Dir { key_identifier, nonce } => {
+                EncryptionKeyV69::FscryptInoLblk64Dir { key_identifier, nonce }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub struct EncryptionKeysV59(Vec<(u64, EncryptionKeyV59)>);
+
+impl From<EncryptionKeysV59> for EncryptionKeysV69 {
+    fn from(old: EncryptionKeysV59) -> Self {
+        Self(old.0.into_iter().map(|(id, key)| (id, key.into())).collect())
+    }
+}
+
+#[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(ObjectValueV69)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum ObjectValueV68 {
+    None,
+    Some,
+    Object { kind: ObjectKindV62, attributes: ObjectAttributesV68, legacy_allocated_size: u64 },
+    Keys(EncryptionKeysV59),
+    Attribute { size: u64, has_overwrite_extents: bool },
+    Extent(ExtentValueV65),
+    Child(ChildValue),
+    Trim,
+    BytesAndNodes(BytesAndNodes),
+    ExtendedAttribute(ExtendedAttributeValueV32),
+    VerifiedAttribute { size: u64, fsverity_metadata: FsverityMetadataV50 },
+    BlobMetadataAttribute { size: u64, uncompressed_size: u64 },
+    AllocatedSize(u64),
+}
+
+pub type ObjectItemV68 = Item<ObjectKeyV68, ObjectValueV68>;
+
+impl From<ObjectItemV68> for super::ObjectItemV69 {
+    fn from(item: ObjectItemV68) -> Self {
+        Self { key: item.key, value: item.value.into() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
 pub enum ObjectValueV66 {
@@ -191,7 +260,7 @@ impl From<ObjectValueV66> for ObjectValueV68 {
 
 pub type ObjectItemV66 = Item<ObjectKeyV63, ObjectValueV66>;
 
-impl From<ObjectItemV66> for super::ObjectItemV68 {
+impl From<ObjectItemV66> for ObjectItemV68 {
     fn from(item: ObjectItemV66) -> Self {
         Self { key: item.key.into(), value: item.value.into() }
     }
@@ -220,7 +289,7 @@ pub enum ObjectValueV65 {
     Keys(EncryptionKeysV59),
     Attribute { size: u64, has_overwrite_extents: bool },
     Extent(ExtentValueV65),
-    Child(ChildValue),
+    Child(ChildValueV32),
     Trim,
     BytesAndNodes(BytesAndNodes),
     ExtendedAttribute(ExtendedAttributeValueV32),
@@ -458,4 +527,57 @@ pub enum ObjectKeyDataV54 {
 pub struct ObjectKeyV54 {
     pub object_id: u64,
     pub data: ObjectKeyDataV54,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EncryptionKeyV59, EncryptionKeysV59, ObjectValueV68};
+    use crate::object_store::object_record::{EncryptionKeys, ObjectValue};
+    use crate::serialized_types::{Version, Versioned, VersionedLatest};
+    use fxfs_crypto::{EncryptionKey, FXFS_WRAPPED_KEY_SIZE, FxfsKey, WrappedKeyBytes};
+
+    fn key() -> FxfsKey {
+        FxfsKey { wrapping_key_id: [1; 16], key: WrappedKeyBytes([2; FXFS_WRAPPED_KEY_SIZE]) }
+    }
+
+    fn decode_v68_keys(keys: Vec<(u64, EncryptionKeyV59)>) -> anyhow::Result<ObjectValue> {
+        let mut buf = Vec::new();
+        ObjectValueV68::Keys(EncryptionKeysV59(keys))
+            .serialize_into(&mut buf)
+            .expect("serialize failed");
+        ObjectValue::deserialize_from_version(
+            &mut std::io::Cursor::new(&buf),
+            Version { major: 68, minor: 0 },
+        )
+    }
+
+    // Pre-v69 keys keep their type when migrated, except for `Fxfs` keys, which were used for
+    // single-key AES-256-XTS and so become `FxfsSingleKey`.
+    #[fuchsia::test]
+    fn test_v68_encryption_keys_migration() {
+        let key_identifier = [3; 16];
+        let nonce = [4; 16];
+        assert_eq!(
+            decode_v68_keys(vec![
+                (0, EncryptionKeyV59::Fxfs(key())),
+                (1, EncryptionKeyV59::FscryptInoLblk32File { key_identifier }),
+                (2, EncryptionKeyV59::FscryptInoLblk32Dir { key_identifier, nonce }),
+                (3, EncryptionKeyV59::FscryptInoLblk64File { key_identifier }),
+                (4, EncryptionKeyV59::FscryptInoLblk64Dir { key_identifier, nonce }),
+            ])
+            .expect("deserialize failed"),
+            ObjectValue::Keys(EncryptionKeys::from(vec![
+                (0, EncryptionKey::FxfsSingleKey(key())),
+                (1, EncryptionKey::FscryptInoLblk32File { key_identifier }),
+                (2, EncryptionKey::FscryptInoLblk32Dir { key_identifier, nonce }),
+                (3, EncryptionKey::FscryptInoLblk64File { key_identifier }),
+                (4, EncryptionKey::FscryptInoLblk64Dir { key_identifier, nonce }),
+            ]))
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_v68_legacy_fxfs_key_decoding_fails() {
+        assert!(decode_v68_keys(vec![(0, EncryptionKeyV59::LegacyFxfs(key()))]).is_err());
+    }
 }

@@ -56,13 +56,14 @@ use crate::object_store::graveyard::Graveyard;
 use crate::object_store::journal::{JournalCheckpoint, JournalCheckpointV32, JournaledTransaction};
 use crate::object_store::transaction::{
     AssocObj, AssociatedObject, LockKey, LockKeys, MutationV57, MutationV59, MutationV61,
-    MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, ObjectMutationIterator,
-    ObjectStoreMutation, Operation, Options, ReservationOptions, Transaction, WriteGuard,
-    lock_keys,
+    MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, MutationV69,
+    ObjectMutationIterator, ObjectStoreMutation, Operation, Options, ReservationOptions,
+    Transaction, WriteGuard, lock_keys,
 };
 use crate::serialized_types::{
-    AES_JOURNAL_ENCRYPTION_VERSION, DEFAULT_MAX_SERIALIZED_RECORD_SIZE, Version, Versioned,
-    VersionedLatest,
+    AES_JOURNAL_ENCRYPTION_VERSION, DEFAULT_MAX_SERIALIZED_RECORD_SIZE, Migrate,
+    TWO_KEY_XTS_VERSION, Version, Versioned, VersionedLatest, migrate_nodefault,
+    migrate_to_version,
 };
 use anyhow::{Context, Error, anyhow, bail, ensure};
 use async_trait::async_trait;
@@ -72,8 +73,8 @@ use fscrypt::proxy_filename::ProxyFilename;
 use fuchsia_sync::Mutex;
 use fxfs_crypto::ff1::Ff1;
 use fxfs_crypto::{
-    CipherHolder, Crypt, JournalCipher, JournalXtsCipher, KeyPurpose, ObjectType, StreamCipher,
-    UnwrappedKey, key_to_cipher,
+    CipherHolder, Crypt, FXFS_KEY_SIZE, JournalCipher, JournalXtsCipher, KeyPurpose, ObjectType,
+    StreamCipher, UnwrappedKey, WrappedKey, XtsKey, key_to_cipher,
 };
 use scopeguard::ScopeGuard;
 use serde::{Deserialize, Serialize};
@@ -148,10 +149,10 @@ impl<T: HandleOwner<Store = ObjectStore> + ?Sized> LocalHandleOwner for T {}
 
 /// StoreInfo stores information about the object store.  This is stored within the parent object
 /// store, and is used, for example, to get the persistent layer objects.
-pub type StoreInfo = StoreInfoV52;
+pub type StoreInfo = StoreInfoV69;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
-pub struct StoreInfoV52 {
+pub struct StoreInfoV69 {
     /// The globally unique identifier for the associated object store. If unset, will be all zero.
     guid: [u8; 16],
 
@@ -160,7 +161,7 @@ pub struct StoreInfoV52 {
     /// last object ID used for the latest transaction that created an object because we use this at
     /// the point of creating the object but before we commit the transaction.  Transactions can
     /// then get committed in an arbitrary order (or not at all).
-    last_object_id: LastObjectIdInfo,
+    last_object_id: LastObjectIdInfoV69,
 
     /// Object ids for layers.  TODO(https://fxbug.dev/294077471): need a layer of indirection here
     /// so we can support snapshots.
@@ -192,22 +193,65 @@ pub struct StoreInfoV52 {
     internal_directory_object_id: u64,
 }
 
+#[derive(Migrate, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(StoreInfoV69)]
+#[migrate_nodefault]
+pub struct StoreInfoV52 {
+    guid: [u8; 16],
+    last_object_id: LastObjectIdInfoV52,
+    layers: Vec<u64>,
+    root_directory_object_id: u64,
+    graveyard_directory_object_id: u64,
+    object_count: u64,
+    mutations_key: Option<FxfsKeyV49>,
+    mutations_cipher_offset: u64,
+    encrypted_mutations_object_id: u64,
+    internal_directory_object_id: u64,
+}
+
+type LastObjectIdInfo = LastObjectIdInfoV69;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint)]
-enum LastObjectIdInfo {
+enum LastObjectIdInfoV69 {
     Unencrypted {
         id: u64,
     },
-    Encrypted {
-        /// The *unencrypted* value of the last object ID.
+    /// Legacy 32-byte raw key (unwrapped via `WrappedKey::FxfsSingleKey`).
+    LegacyEncrypted {
         id: u64,
-
-        /// Object IDs are encrypted to reduce the amount of information that sequential object IDs
-        /// reveal (such as the number of files in the system and the ordering of their creation in
-        /// time).  Only the bottom 32 bits of the object ID are encrypted whilst the top 32 bits
-        /// will increment after 2^32 object IDs have been used and this allows us to roll the key.
         key: FxfsKeyV49,
     },
     Low32Bit,
+    /// Object IDs are encrypted to reduce the amount of information that sequential object IDs
+    /// reveal (such as the number of files in the system and the ordering of their creation in
+    /// time).  Only the bottom 32 bits of the object ID are encrypted whilst the top 32 bits
+    /// will increment after 2^32 object IDs have been used and this allows us to roll the key.
+    /// The key is unwrapped via `WrappedKey::Fxfs` (64 bytes derived by the Crypt service) and
+    /// the first 32 bytes are used for FF1.
+    Encrypted {
+        /// The *unencrypted* value of the last object ID.
+        id: u64,
+        key: FxfsKeyV49,
+    },
+}
+
+#[derive(Serialize, Deserialize, TypeFingerprint)]
+enum LastObjectIdInfoV52 {
+    Unencrypted { id: u64 },
+    Encrypted { id: u64, key: FxfsKeyV49 },
+    Low32Bit,
+}
+
+impl From<LastObjectIdInfoV52> for LastObjectIdInfoV69 {
+    fn from(old: LastObjectIdInfoV52) -> Self {
+        match old {
+            LastObjectIdInfoV52::Unencrypted { id } => LastObjectIdInfoV69::Unencrypted { id },
+            LastObjectIdInfoV52::Encrypted { id, key } => {
+                LastObjectIdInfoV69::LegacyEncrypted { id, key }
+            }
+            LastObjectIdInfoV52::Low32Bit => LastObjectIdInfoV69::Low32Bit,
+        }
+    }
 }
 
 impl Default for LastObjectIdInfo {
@@ -1013,9 +1057,14 @@ impl ObjectStore {
         } else if let Some(crypt) = &options.options.crypt {
             let (object_id_wrapped, object_id_unwrapped) =
                 crypt.create_key(handle.object_id(), KeyPurpose::Metadata).await?;
+            let object_id_key =
+                XtsKey::try_from(&object_id_unwrapped).map_err(|_| FxfsError::Inconsistent)?;
             (
                 LastObjectIdInfo::Encrypted { id, key: object_id_wrapped },
-                LastObjectId::Encrypted { id, cipher: Box::new(Ff1::new(&object_id_unwrapped)) },
+                LastObjectId::Encrypted {
+                    id,
+                    cipher: Box::new(Ff1::new(object_id_key.data_key())),
+                },
             )
         } else {
             (LastObjectIdInfo::Unencrypted { id }, LastObjectId::Unencrypted { id })
@@ -1023,6 +1072,8 @@ impl ObjectStore {
         let store = if let Some(crypt) = options.options.crypt {
             let (wrapped_key, unwrapped_key) =
                 crypt.create_key(handle.object_id(), KeyPurpose::Metadata).await?;
+            let mutations_cipher = JournalCipher::try_new_aes256_xts(&unwrapped_key, 0)
+                .map_err(|_| FxfsError::Inconsistent)?;
             Self::new(
                 Some(self.clone()),
                 handle.object_id(),
@@ -1034,11 +1085,7 @@ impl ObjectStore {
                     ..Default::default()
                 }),
                 object_cache,
-                LockState::Unlocked {
-                    crypt,
-                    cached_keys: Vec::new(),
-                    mutations_cipher: JournalCipher::new_aes256_xts(&unwrapped_key, 0),
-                },
+                LockState::Unlocked { crypt, cached_keys: Vec::new(), mutations_cipher },
                 last_object_id_in_memory,
             )
         } else {
@@ -2279,7 +2326,9 @@ impl ObjectStore {
             ensure!(
                 matches!(
                     info.last_object_id,
-                    LastObjectIdInfo::Encrypted { .. } | LastObjectIdInfo::Low32Bit { .. }
+                    LastObjectIdInfo::LegacyEncrypted { .. }
+                        | LastObjectIdInfo::Encrypted { .. }
+                        | LastObjectIdInfo::Low32Bit { .. }
                 ),
                 FxfsError::Inconsistent
             );
@@ -2461,23 +2510,85 @@ impl ObjectStore {
         .await
         .context("Failed to read object tree layer file contents")?;
 
-        // Unwrap mutations key.
-        let wrapped_key =
-            fxfs_crypto::WrappedKey::Fxfs(store_info.mutations_key.clone().unwrap().into());
-        let unwrapped_key = crypt
-            .unwrap_key(&wrapped_key, self.store_object_id)
-            .await
-            .context("Failed to unwrap mutations keys")?;
+        let EncryptedMutations { transactions, mut data, mutations_key_roll } = mutations;
+
+        // Transactions are chronologically ordered by version across up to three journal
+        // encryption eras:
+        //   - `< AES_JOURNAL_ENCRYPTION_VERSION` (v56): ChaCha20 with 32-byte raw key
+        //   - `< TWO_KEY_XTS_VERSION` (v57..v69): single-key AES-256-XTS with 32-byte raw key
+        //   - `>= TWO_KEY_XTS_VERSION` (v69+): two-key AES-256-XTS with 64-byte derived key
+        let chacha_split_idx = transactions
+            .partition_point(|(checkpoint, _)| checkpoint.version < AES_JOURNAL_ENCRYPTION_VERSION);
+        let (chacha_transactions, aes_transactions) = transactions.split_at(chacha_split_idx);
+        let two_key_split_idx = aes_transactions
+            .partition_point(|(checkpoint, _)| checkpoint.version < TWO_KEY_XTS_VERSION);
+        let (single_key_aes_transactions, two_key_aes_transactions) =
+            aes_transactions.split_at(two_key_split_idx);
+
+        let single_key_aes_len = single_key_aes_transactions
+            .iter()
+            .try_fold(0usize, |total, (_, next)| total.checked_add(*next as usize))
+            .ok_or(FxfsError::Inconsistent)?;
+        let two_key_aes_len = two_key_aes_transactions
+            .iter()
+            .try_fold(0usize, |total, (_, next)| total.checked_add(*next as usize))
+            .ok_or(FxfsError::Inconsistent)?;
+        let total_aes_len =
+            single_key_aes_len.checked_add(two_key_aes_len).ok_or(FxfsError::Inconsistent)?;
+        ensure!(total_aes_len <= data.len(), FxfsError::Inconsistent);
+
+        let chacha_data_end =
+            if chacha_transactions.is_empty() { 0 } else { data.len() - total_aes_len };
+        let single_key_aes_end = chacha_data_end + single_key_aes_len;
+
+        // Unwrap mutations key for whichever era(s) need it (always unwrapping at least once to
+        // authenticate the wrapping key even when `transactions` is empty).
+        let mutations_key = store_info.mutations_key.clone().unwrap();
+        let legacy_unwrapped_key =
+            if !chacha_transactions.is_empty() || !single_key_aes_transactions.is_empty() {
+                let wrapped_key = WrappedKey::FxfsSingleKey(mutations_key.clone().into());
+                Some(
+                    crypt
+                        .unwrap_key(&wrapped_key, self.store_object_id)
+                        .await
+                        .context("Failed to unwrap legacy mutations key")?,
+                )
+            } else {
+                None
+            };
+        let two_key_unwrapped_key =
+            if !two_key_aes_transactions.is_empty() || legacy_unwrapped_key.is_none() {
+                let wrapped_key = WrappedKey::Fxfs(mutations_key.into());
+                Some(
+                    crypt
+                        .unwrap_key(&wrapped_key, self.store_object_id)
+                        .await
+                        .context("Failed to unwrap mutations key")?,
+                )
+            } else {
+                None
+            };
 
         // Unwrap last object ID key.
         let last_object_id_cipher = match &store_info.last_object_id {
+            LastObjectIdInfo::LegacyEncrypted { id: _, key } => {
+                let wrapped_key = WrappedKey::FxfsSingleKey(key.clone().into());
+                let unwrapped = crypt
+                    .unwrap_key(&wrapped_key, self.store_object_id)
+                    .await
+                    .context("Failed to unwrap legacy last object ID key")?;
+                let ff1_key: &[u8; FXFS_KEY_SIZE] =
+                    unwrapped.as_slice().try_into().map_err(|_| FxfsError::Inconsistent)?;
+                Some(Box::new(Ff1::new(ff1_key)))
+            }
             LastObjectIdInfo::Encrypted { id: _, key } => {
-                let wrapped_key = fxfs_crypto::WrappedKey::Fxfs(key.clone().into());
+                let wrapped_key = WrappedKey::Fxfs(key.clone().into());
                 let unwrapped = crypt
                     .unwrap_key(&wrapped_key, self.store_object_id)
                     .await
                     .context("Failed to unwrap last object ID key")?;
-                Some(Box::new(Ff1::new(&unwrapped)))
+                let xts_key = XtsKey::try_from(&unwrapped).map_err(|_| FxfsError::Inconsistent)?;
+                Some(Box::new(Ff1::new(xts_key.data_key())))
             }
             _ => None,
         };
@@ -2505,54 +2616,46 @@ impl ObjectStore {
             }
         }
 
-        let EncryptedMutations { transactions, mut data, mutations_key_roll } = mutations;
-
-        let mut unwrapped_key_rolls = Vec::with_capacity(mutations_key_roll.len());
+        let mut chacha_key_rolls = Vec::new();
+        let mut single_key_aes_key_rolls = Vec::new();
+        let mut two_key_aes_key_rolls = Vec::new();
         for (offset, key) in mutations_key_roll {
-            let unwrapped = crypt
-                .unwrap_key(&fxfs_crypto::WrappedKey::Fxfs(key.into()), self.store_object_id)
-                .await
-                .context("Failed to unwrap mutations keys")?;
-            unwrapped_key_rolls.push((offset, unwrapped));
+            if offset < chacha_data_end {
+                let unwrapped = crypt
+                    .unwrap_key(&WrappedKey::FxfsSingleKey(key.into()), self.store_object_id)
+                    .await
+                    .context("Failed to unwrap mutations key roll")?;
+                chacha_key_rolls.push((offset, unwrapped));
+            } else if offset < single_key_aes_end {
+                let unwrapped = crypt
+                    .unwrap_key(&WrappedKey::FxfsSingleKey(key.into()), self.store_object_id)
+                    .await
+                    .context("Failed to unwrap mutations key roll")?;
+                single_key_aes_key_rolls.push((offset - chacha_data_end, unwrapped));
+            } else {
+                let unwrapped = crypt
+                    .unwrap_key(&WrappedKey::Fxfs(key.into()), self.store_object_id)
+                    .await
+                    .context("Failed to unwrap mutations key roll")?;
+                two_key_aes_key_rolls.push((offset - single_key_aes_end, unwrapped));
+            }
         }
 
         self.filesystem().hooks().on_unlock_resources_acquired();
 
         let mut mutations_to_apply = Vec::new();
-
-        // All the data, transactions and keyrolls will be split with the first half being in the
-        // older version and the rest in the new. Find that split so that they can work separately
-        // from each other. Though it is very likely that they're all in one version or the other.
-        let split_idx = transactions
-            .partition_point(|(checkpoint, _)| checkpoint.version < AES_JOURNAL_ENCRYPTION_VERSION);
-        let (chacha_transactions, aes_transactions) = transactions.split_at(split_idx);
-        let data_offset = if chacha_transactions.is_empty() {
-            0
-        } else {
-            let aes_len = aes_transactions
-                .iter()
-                .try_fold(0usize, |total, (_, next)| total.checked_add(*next as usize))
-                .ok_or(FxfsError::Inconsistent)?;
-            ensure!(aes_len <= data.len(), FxfsError::Inconsistent);
-            data.len() - aes_len
-        };
-        let (chacha_data, aes_data) = data.split_at_mut(data_offset);
-
-        // Split the keyrolls based on the data offset found above, remap AES rolls based on the
-        // partial data set it receives.
-        let split_key_idx =
-            unwrapped_key_rolls.partition_point(|(offset, _)| *offset < data_offset);
-        let aes_key_rolls: Vec<(usize, UnwrappedKey)> = unwrapped_key_rolls
-            .split_off(split_key_idx)
-            .into_iter()
-            .map(|(offset, key)| (offset - data_offset, key))
-            .collect();
-        let chacha_key_rolls = unwrapped_key_rolls;
+        let (chacha_data, rest) = data.split_at_mut(chacha_data_end);
+        let (single_key_aes_data, two_key_aes_data) =
+            rest.split_at_mut(single_key_aes_end - chacha_data_end);
         let mut cipher_sequence_number = store_info.mutations_cipher_offset;
 
         if !chacha_transactions.is_empty() {
             ensure!(store_info.mutations_cipher_offset <= u32::MAX as u64, FxfsError::Inconsistent);
-            let mut cipher = StreamCipher::new(&unwrapped_key, cipher_sequence_number);
+            let mut cipher = StreamCipher::try_new(
+                legacy_unwrapped_key.as_ref().unwrap(),
+                cipher_sequence_number,
+            )
+            .map_err(|_| FxfsError::Inconsistent)?;
             mutations_to_apply.append(&mut Self::decrypt_mutations_chacha20(
                 &mut cipher,
                 chacha_transactions,
@@ -2562,16 +2665,49 @@ impl ObjectStore {
             cipher_sequence_number = cipher.offset();
         }
 
-        if !aes_transactions.is_empty() {
-            let mut cipher = JournalXtsCipher::new(&unwrapped_key, cipher_sequence_number);
+        if !single_key_aes_transactions.is_empty() {
+            let mut cipher = JournalXtsCipher::try_new_single_key(
+                legacy_unwrapped_key.as_ref().unwrap(),
+                cipher_sequence_number,
+            )
+            .map_err(|_| FxfsError::Inconsistent)?;
             mutations_to_apply.append(&mut Self::decrypt_mutations_aes256_xts(
                 &mut cipher,
-                aes_transactions,
-                aes_data,
-                &aes_key_rolls,
+                single_key_aes_transactions,
+                single_key_aes_data,
+                &single_key_aes_key_rolls,
+                JournalXtsCipher::try_new_single_key,
             )?);
             cipher_sequence_number = cipher.current_tweak();
         }
+
+        if !two_key_aes_transactions.is_empty() {
+            let mut cipher = JournalXtsCipher::try_new(
+                two_key_unwrapped_key.as_ref().unwrap(),
+                cipher_sequence_number,
+            )
+            .map_err(|_| FxfsError::Inconsistent)?;
+            mutations_to_apply.append(&mut Self::decrypt_mutations_aes256_xts(
+                &mut cipher,
+                two_key_aes_transactions,
+                two_key_aes_data,
+                &two_key_aes_key_rolls,
+                JournalXtsCipher::try_new,
+            )?);
+            cipher_sequence_number = cipher.current_tweak();
+        }
+
+        let new_mutations_cipher = if read_only {
+            None
+        } else {
+            Some(
+                JournalCipher::try_new_aes256_xts(
+                    &new_unwrapped_mutations_key,
+                    cipher_sequence_number,
+                )
+                .map_err(|_| FxfsError::Inconsistent)?,
+            )
+        };
 
         // --- PHASE 3: Re-acquire the flush lock and apply changes ---
 
@@ -2615,7 +2751,8 @@ impl ObjectStore {
 
         // Set last object ID.
         match &store_info.last_object_id {
-            LastObjectIdInfo::Encrypted { id, .. } => {
+            LastObjectIdInfo::LegacyEncrypted { id, .. }
+            | LastObjectIdInfo::Encrypted { id, .. } => {
                 *self.last_object_id.lock() =
                     LastObjectId::Encrypted { id: *id, cipher: last_object_id_cipher.unwrap() };
             }
@@ -2634,17 +2771,14 @@ impl ObjectStore {
         }
 
         // Transition to Unlocked.
-        *self.lock_state.lock() = if read_only {
-            LockState::UnlockedReadOnly(do_not_use_crypt)
-        } else {
+        *self.lock_state.lock() = if let Some(mutations_cipher) = new_mutations_cipher {
             LockState::Unlocked {
                 crypt: do_not_use_crypt,
                 cached_keys: keys_to_cache,
-                mutations_cipher: JournalCipher::new_aes256_xts(
-                    &new_unwrapped_mutations_key,
-                    cipher_sequence_number,
-                ),
+                mutations_cipher,
             }
+        } else {
+            LockState::UnlockedReadOnly(do_not_use_crypt)
         };
 
         // To avoid unbounded memory growth, we should flush the encrypted mutations now. Otherwise
@@ -2665,11 +2799,12 @@ impl ObjectStore {
         Ok(ScopeGuard::into_inner(clean_up))
     }
 
-    fn decrypt_mutations_aes256_xts(
+    fn decrypt_mutations_aes256_xts<E>(
         cipher: &mut JournalXtsCipher,
         transactions: &[(JournalCheckpoint, u64)],
         data: &mut [u8],
         key_rolls: &[(usize, UnwrappedKey)],
+        make_cipher: impl Fn(&UnwrappedKey, u64) -> Result<JournalXtsCipher, E>,
     ) -> Result<Vec<(JournalCheckpoint, Mutation)>, Error> {
         let mut mutations_to_apply = Vec::new();
         let mut key_roll_iter = key_rolls.iter().peekable();
@@ -2680,7 +2815,8 @@ impl ObjectStore {
             while let Some((roll_offset, unwrapped_key)) = key_roll_iter.peek() {
                 if offset >= *roll_offset {
                     key_roll_iter.next();
-                    *cipher = JournalXtsCipher::new(unwrapped_key, cipher.current_tweak());
+                    *cipher = make_cipher(unwrapped_key, cipher.current_tweak())
+                        .map_err(|_| FxfsError::Inconsistent)?;
                 } else {
                     break;
                 }
@@ -2713,7 +2849,8 @@ impl ObjectStore {
             last_offset = *offset;
             let (old, new) = slice.split_at_mut(split_offset);
             cipher.decrypt(old);
-            *cipher = StreamCipher::new(unwrapped_key, 0);
+            *cipher =
+                StreamCipher::try_new(unwrapped_key, 0).map_err(|_| FxfsError::Inconsistent)?;
             slice = new;
         }
         cipher.decrypt(slice);
@@ -2917,6 +3054,8 @@ impl ObjectStore {
         // Create a key.
         let (object_id_wrapped, object_id_unwrapped) =
             crypt.create_key(self.store_object_id, KeyPurpose::Metadata).await?;
+        let object_id_key =
+            XtsKey::try_from(&object_id_unwrapped).map_err(|_| FxfsError::Inconsistent)?;
 
         // Normally we would use a mutation to note the updated key, but that would complicate
         // replay.  During replay, we need to keep track of the highest used object ID and this
@@ -2950,7 +3089,7 @@ impl ObjectStore {
                     new_store_info.last_object_id;
                 match &mut *self.last_object_id.lock() {
                     LastObjectId::Encrypted { id, cipher } => {
-                        **cipher = Ff1::new(&object_id_unwrapped);
+                        **cipher = Ff1::new(object_id_key.data_key());
                         *id = next_id_hi;
                         ReservedId::new(
                             self,
@@ -3402,7 +3541,7 @@ impl ObjectStore {
         }
 
         for key in keys.iter() {
-            if !matches!(key.1, EncryptionKey::Fxfs(_)) {
+            if !matches!(key.1, EncryptionKey::Fxfs(_) | EncryptionKey::FxfsSingleKey(_)) {
                 return Err(
                     anyhow!(FxfsError::IntegrityError).context("Illegal key type in root store")
                 );
@@ -4041,7 +4180,7 @@ impl JournalingObject for ObjectStore {
 
 /// The plaintext serialization of the mutations for a transaction that are encrypted then wrapped
 /// in `Mutation::EncryptedObjectStore`.
-pub type EncryptedTransaction = EncryptedTransactionV68;
+pub type EncryptedTransaction = EncryptedTransactionV69;
 
 static_assertions::const_assert!(EncryptedTransaction::MAX_CHUNK_SIZE % 16 == 0);
 impl EncryptedTransaction {
@@ -4091,24 +4230,49 @@ impl EncryptedTransaction {
 // wrapped in Mutation and the version associated with it will come from some parent type above
 // Mutation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct EncryptedTransactionV69(pub Vec<MutationV69>);
+
+impl TypeFingerprint for EncryptedTransactionV69 {
+    fn fingerprint() -> String {
+        format!(
+            "struct{{MAX_CHUNK_SIZE: {}, {}}}",
+            // The MAX_CHUNK_SIZE is an important part of the format.
+            Self::MAX_CHUNK_SIZE,
+            Vec::<MutationV69>::fingerprint()
+        )
+    }
+}
+
+impl Versioned for EncryptedTransactionV69 {
+    // This can serialize much larger sizes. They will be broken up before being wrapped in
+    // EncryptedObjectStore.
+    fn max_serialized_size() -> Option<u64> {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncryptedTransactionV68(pub Vec<MutationV68>);
 
 impl TypeFingerprint for EncryptedTransactionV68 {
     fn fingerprint() -> String {
         format!(
             "struct{{MAX_CHUNK_SIZE: {}, {}}}",
-            // The MAX_CHUNK_SIZE is an important part of the format.
-            Self::MAX_CHUNK_SIZE,
+            EncryptedTransaction::MAX_CHUNK_SIZE,
             Vec::<MutationV68>::fingerprint()
         )
     }
 }
 
 impl Versioned for EncryptedTransactionV68 {
-    // This can serialize much larger sizes. They will be broken up before being wrapped in
-    // EncryptedObjectStore.
     fn max_serialized_size() -> Option<u64> {
         None
+    }
+}
+
+impl From<EncryptedTransactionV68> for EncryptedTransactionV69 {
+    fn from(old: EncryptedTransactionV68) -> Self {
+        Self(old.0.into_iter().map(Into::into).collect())
     }
 }
 
@@ -4119,7 +4283,6 @@ impl TypeFingerprint for EncryptedTransactionV66 {
     fn fingerprint() -> String {
         format!(
             "struct{{MAX_CHUNK_SIZE: {}, {}}}",
-            // The MAX_CHUNK_SIZE is an important part of the format.
             EncryptedTransaction::MAX_CHUNK_SIZE,
             Vec::<MutationV66>::fingerprint()
         )
@@ -4379,11 +4542,12 @@ async fn load_store_info_from_handle(
 #[cfg(test)]
 mod tests {
     use super::{
-        AttributeId, DirectWriter, EncryptedMutations, FsverityMetadata, HandleOptions,
-        LastObjectId, LastObjectIdInfo, LockKey, LockState, MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS,
-        MAX_FAST_LOW_32_BIT_ID_ATTEMPTS, MAX_STORE_INFO_SERIALIZED_SIZE, Mutation,
-        NewChildStoreOptions, OBJECT_ID_HI_MASK, ObjectEncryptionOptions, ObjectStore,
-        ObjectStoreTrait, ProjectId, RootDigest, StoreInfo, StoreOptions, VOLUME_DATA_KEY_ID,
+        AttributeId, DirectWriter, EncryptedMutations, EncryptedTransaction, FsverityMetadata,
+        HandleOptions, LastObjectId, LastObjectIdInfo, LockKey, LockState,
+        MAX_EXACT_LOW_32_BIT_ID_ATTEMPTS, MAX_FAST_LOW_32_BIT_ID_ATTEMPTS,
+        MAX_STORE_INFO_SERIALIZED_SIZE, Mutation, NewChildStoreOptions, OBJECT_ID_HI_MASK,
+        ObjectEncryptionOptions, ObjectStore, ObjectStoreMutation, ObjectStoreTrait, ProjectId,
+        RootDigest, StoreInfo, StoreOptions, VOLUME_DATA_KEY_ID,
     };
     use crate::drop_event::DropEvent;
     use crate::errors::FxfsError;
@@ -4404,9 +4568,9 @@ mod tests {
     use crate::object_store::journal::{JournalCheckpoint, JournalOptions};
     use crate::object_store::object_record::{
         AttributeKey, BytesAndNodes, DirTypeV54, EncryptionKeyV56, EncryptionKeysV56,
-        ObjectAttributes, ObjectAttributesV49, ObjectDescriptor, ObjectItemV56, ObjectKey,
-        ObjectKeyData, ObjectKeyDataV54, ObjectKeyV54, ObjectKind, ObjectKindV54, ObjectValue,
-        ObjectValueV56, ObjectValueV65, ObjectValueV66, Timestamp,
+        ObjectAttributes, ObjectAttributesV49, ObjectDescriptor, ObjectItem, ObjectItemV56,
+        ObjectKey, ObjectKeyData, ObjectKeyDataV54, ObjectKeyV54, ObjectKind, ObjectKindV54,
+        ObjectValue, ObjectValueV56, ObjectValueV65, ObjectValueV66, ObjectValueV68, Timestamp,
     };
     use crate::object_store::store_object_handle::{
         MAX_INLINE_XATTR_SIZE, SetExtendedAttributeMode,
@@ -4428,8 +4592,8 @@ mod tests {
     use fxfs_crypto::ff1::Ff1;
     use fxfs_crypto::{
         Crypt, EncryptionKey, FXFS_KEY_SIZE, FXFS_WRAPPED_KEY_SIZE, FxfsKey, JournalCipher,
-        KeyPurpose, ObjectType, StreamCipher, UnwrappedKey, WrappedKey, WrappedKeyBytes,
-        WrappingKeyId,
+        JournalXtsCipher, KeyPurpose, ObjectType, StreamCipher, UnwrappedKey, WrappedKey,
+        WrappedKeyBytes, WrappingKeyId,
     };
     use fxfs_insecure_crypto::new_insecure_crypt;
     use std::ops::Bound;
@@ -5582,7 +5746,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_object_id_is_not_invalid_object_id() {
-        let key = UnwrappedKey::new(vec![0; FXFS_KEY_SIZE]);
+        let key = [0; FXFS_KEY_SIZE];
         // 1106634048 results in INVALID_OBJECT_ID with this key.
         let mut last_object_id =
             LastObjectId::Encrypted { id: 1106634047, cipher: Box::new(Ff1::new(&key)) };
@@ -7728,7 +7892,7 @@ mod tests {
             let store_info = store.store_info().unwrap();
             let key = store_info.mutations_key.as_ref().unwrap().clone();
             let unwrapped_key = crypt
-                .unwrap_key(&fxfs_crypto::WrappedKey::Fxfs(key.into()), store_object_id)
+                .unwrap_key(&WrappedKey::FxfsSingleKey(key.into()), store_object_id)
                 .await
                 .expect("unwrap_key failed");
 
@@ -7761,78 +7925,12 @@ mod tests {
             let oid = old_file.object_id();
 
             let mutations = transaction.take_mutations();
-            let convert_kind = |kind: ObjectKind| -> ObjectKindV54 {
-                match kind {
-                    ObjectKind::File { refs } => ObjectKindV54::File { refs },
-                    ObjectKind::Directory { sub_dirs, dir_type: super::DirType::Normal } => {
-                        ObjectKindV54::Directory { sub_dirs, dir_type: DirTypeV54::Normal }
-                    }
-                    other => panic!("Unexpected ObjectKind in test: {other:?}"),
-                }
-            };
-            let to_v49_attrs = |attrs: ObjectAttributes, allocated_size| -> ObjectAttributesV49 {
-                ObjectAttributesV49 {
-                    creation_time: attrs.creation_time,
-                    modification_time: attrs.modification_time,
-                    project_id: attrs.project_id,
-                    posix_attributes: attrs.posix_attributes,
-                    allocated_size,
-                    access_time: attrs.access_time,
-                    change_time: attrs.change_time,
-                }
-            };
+            let num_mutations = mutations.len() as u64;
             let mut old_data = Vec::new();
             for item in &mutations {
-                let Mutation::ObjectStore(osm) = &item.mutation else {
-                    panic!("Unexpected mutation in test: {:?}", item.mutation);
-                };
-                let key_v54 = ObjectKeyV54 {
-                    object_id: osm.item.key.object_id,
-                    data: match &osm.item.key.data {
-                        ObjectKeyData::Object => ObjectKeyDataV54::Object,
-                        ObjectKeyData::Keys => ObjectKeyDataV54::Keys,
-                        ObjectKeyData::Attribute(id, k) => {
-                            ObjectKeyDataV54::Attribute(*id, k.clone())
-                        }
-                        ObjectKeyData::Child { name } => {
-                            ObjectKeyDataV54::Child { name: name.clone() }
-                        }
-                        other => panic!("Unexpected ObjectKeyData in test: {other:?}"),
-                    },
-                };
-                let value_v56 = match &osm.item.value {
-                    ObjectValue::Object { kind, attributes, legacy_allocated_size } => {
-                        ObjectValueV56::Object {
-                            kind: convert_kind(kind.clone()),
-                            attributes: to_v49_attrs(attributes.clone(), *legacy_allocated_size),
-                        }
-                    }
-                    ObjectValue::Keys(keys) => {
-                        let keys_v56 = keys
-                            .iter()
-                            .map(|(id, k)| {
-                                let EncryptionKey::Fxfs(fxfs_key) = k else {
-                                    panic!("Unexpected EncryptionKey in test: {k:?}");
-                                };
-                                (*id, EncryptionKeyV56::Fxfs(fxfs_key.clone()))
-                            })
-                            .collect();
-                        ObjectValueV56::Keys(EncryptionKeysV56::new(keys_v56))
-                    }
-                    ObjectValue::Attribute { size, has_overwrite_extents } => {
-                        ObjectValueV56::Attribute {
-                            size: *size,
-                            has_overwrite_extents: *has_overwrite_extents,
-                        }
-                    }
-                    ObjectValue::Child(c) => ObjectValueV56::Child(c.clone()),
-                    other => panic!("Unexpected ObjectValue in test: {other:?}"),
-                };
-                let mutation_v56 = MutationV56::ObjectStore(ObjectStoreMutationV56 {
-                    item: ObjectItemV56 { key: key_v54, value: value_v56 },
-                    op: osm.op.clone(),
-                });
-                mutation_v56.serialize_into(&mut old_data).expect("serialize failed");
+                to_v56_mutation(&item.mutation)
+                    .serialize_into(&mut old_data)
+                    .expect("serialize failed");
             }
 
             let mut stream_cipher = StreamCipher::new(&unwrapped_key, 0);
@@ -7842,7 +7940,7 @@ mod tests {
             let encrypted_mutations = EncryptedMutations {
                 transactions: vec![(
                     JournalCheckpoint { file_offset: 0, checksum: 0, version: old_version },
-                    mutations.len() as u64,
+                    num_mutations,
                 )],
                 data: old_data,
                 mutations_key_roll: Vec::new(),
@@ -7960,6 +8058,592 @@ mod tests {
             .await
             .expect("open new_file failed");
         assert_eq!(new_file.object_id(), new_file_oid);
+    }
+
+    // Tests mixing v68 single-key AES-256-XTS journal mutations with v69 two-key AES-256-XTS
+    // journal mutations across a key roll.
+    #[fuchsia::test]
+    async fn test_encrypted_mutations_single_key_to_two_key_xts_migration() {
+        let fs = test_filesystem().await;
+        let crypt = Arc::new(new_insecure_crypt());
+
+        let (store_object_id, root_dir_id, legacy_unwrapped_key) = {
+            let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store = root_volume
+                .new_volume(
+                    "test",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone()),
+                            ..StoreOptions::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed");
+            let store_object_id = store.store_object_id();
+            let root_dir_id = store.root_directory_object_id();
+            let store_info = store.store_info().unwrap();
+            let key = store_info.mutations_key.as_ref().unwrap().clone();
+            let legacy_unwrapped_key = crypt
+                .unwrap_key(&WrappedKey::FxfsSingleKey(key.into()), store_object_id)
+                .await
+                .expect("unwrap_key failed");
+
+            fs.object_manager()
+                .flush(FlushReason::Journal(ForceMajor::False))
+                .await
+                .expect("flush failed");
+
+            (store_object_id, root_dir_id, legacy_unwrapped_key)
+        };
+
+        let store = fs.object_manager().store(store_object_id).unwrap();
+        let (old_file_oid, next_tweak) = {
+            let (oid, v68_mutations) = legacy_create_file_mutations(&store, "v68_file").await;
+            let enc_txn = EncryptedTransaction { 0: v68_mutations };
+            let mut plain_buf = Vec::new();
+            enc_txn.serialize_into(&mut plain_buf).expect("serialize failed");
+
+            let mut legacy_cipher = JournalXtsCipher::new_single_key(&legacy_unwrapped_key, 0);
+            let old_data = legacy_cipher.encrypt(&plain_buf);
+            let next_tweak = legacy_cipher.current_tweak();
+
+            let old_version = Version { major: 68, minor: 0 };
+            attach_encrypted_mutations(
+                &store,
+                EncryptedMutations {
+                    transactions: vec![(
+                        JournalCheckpoint { file_offset: 0, checksum: 0, version: old_version },
+                        old_data.len() as u64,
+                    )],
+                    data: old_data,
+                    mutations_key_roll: Vec::new(),
+                },
+                0,
+            )
+            .await;
+
+            (oid, next_tweak)
+        };
+
+        // Roll to a v69 two-key AES-256-XTS journal cipher and write a new file.
+        let (new_wrapped_key, new_unwrapped_key) = crypt
+            .create_key(store_object_id, KeyPurpose::Metadata)
+            .await
+            .expect("create_key failed");
+        if let LockState::Unlocked { mutations_cipher, .. } = &mut *store.lock_state.lock() {
+            *mutations_cipher = JournalCipher::new_aes256_xts(&new_unwrapped_key, next_tweak);
+        } else {
+            panic!("Unexpected lock state");
+        }
+        store.store_info.lock().as_mut().unwrap().mutations_key = Some(new_wrapped_key);
+
+        let new_file_oid = {
+            let mut transaction = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_object_id, root_dir_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let root_directory =
+                Directory::open(&store, root_dir_id).await.expect("open root dir failed");
+            let new_file = root_directory
+                .create_child_file(&mut transaction, "v69_file")
+                .await
+                .expect("create_child_file failed");
+            transaction.commit().await.expect("commit failed");
+            new_file.object_id()
+        };
+
+        fs.close().await.expect("close failed");
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("FS open failed");
+
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let volume = root_volume
+            .volume("test", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
+            .await
+            .expect("volume failed");
+
+        let root_directory =
+            Directory::open(&volume, root_dir_id).await.expect("open root dir failed");
+
+        assert_eq!(
+            root_directory.lookup("v68_file").await.expect("lookup v68_file failed"),
+            Some((old_file_oid, ObjectDescriptor::File, false))
+        );
+        assert_eq!(
+            root_directory.lookup("v69_file").await.expect("lookup v69_file failed"),
+            Some((new_file_oid, ObjectDescriptor::File, false))
+        );
+    }
+
+    // Converts a current-format file-creation mutation to the v56 wire format for testing
+    // ChaCha20 (pre-v57) encrypted mutations replay.
+    fn to_v56_mutation(mutation: &Mutation) -> MutationV56 {
+        let Mutation::ObjectStore(osm) = mutation else {
+            panic!("Unexpected mutation in test: {mutation:?}");
+        };
+        let key_v54 = ObjectKeyV54 {
+            object_id: osm.item.key.object_id,
+            data: match &osm.item.key.data {
+                ObjectKeyData::Object => ObjectKeyDataV54::Object,
+                ObjectKeyData::Keys => ObjectKeyDataV54::Keys,
+                ObjectKeyData::Attribute(id, k) => ObjectKeyDataV54::Attribute(*id, k.clone()),
+                ObjectKeyData::Child { name } => ObjectKeyDataV54::Child { name: name.clone() },
+                other => panic!("Unexpected ObjectKeyData in test: {other:?}"),
+            },
+        };
+        let value_v56 = match &osm.item.value {
+            ObjectValue::Object { kind, attributes, legacy_allocated_size } => {
+                let kind_v54 = match kind {
+                    ObjectKind::File { refs } => ObjectKindV54::File { refs: *refs },
+                    ObjectKind::Directory { sub_dirs, dir_type: super::DirType::Normal } => {
+                        ObjectKindV54::Directory {
+                            sub_dirs: *sub_dirs,
+                            dir_type: DirTypeV54::Normal,
+                        }
+                    }
+                    other => panic!("Unexpected ObjectKind in test: {other:?}"),
+                };
+                ObjectValueV56::Object {
+                    kind: kind_v54,
+                    attributes: ObjectAttributesV49 {
+                        creation_time: attributes.creation_time,
+                        modification_time: attributes.modification_time,
+                        project_id: attributes.project_id,
+                        posix_attributes: attributes.posix_attributes,
+                        allocated_size: *legacy_allocated_size,
+                        access_time: attributes.access_time,
+                        change_time: attributes.change_time,
+                    },
+                }
+            }
+            ObjectValue::Keys(keys) => {
+                let keys_v56 = keys
+                    .iter()
+                    .map(|(id, k)| match k {
+                        EncryptionKey::Fxfs(fxfs_key) | EncryptionKey::FxfsSingleKey(fxfs_key) => {
+                            (*id, EncryptionKeyV56::Fxfs(fxfs_key.clone()))
+                        }
+                        other => panic!("Unexpected EncryptionKey in test: {other:?}"),
+                    })
+                    .collect();
+                ObjectValueV56::Keys(EncryptionKeysV56::new(keys_v56))
+            }
+            ObjectValue::Attribute { size, has_overwrite_extents } => ObjectValueV56::Attribute {
+                size: *size,
+                has_overwrite_extents: *has_overwrite_extents,
+            },
+            ObjectValue::Child(c) => ObjectValueV56::Child(c.clone()),
+            other => panic!("Unexpected ObjectValue in test: {other:?}"),
+        };
+        MutationV56::ObjectStore(ObjectStoreMutationV56 {
+            item: ObjectItemV56 { key: key_v54, value: value_v56 },
+            op: osm.op.clone(),
+        })
+    }
+
+    // Returns the ID of a new file `name` in the root directory of `store` along with the
+    // mutations that create it, which are not committed.  File keys are rewritten to the key type
+    // that pre-v69 builds wrote (variant 3, now `FxfsSingleKey`).
+    async fn legacy_create_file_mutations(
+        store: &Arc<ObjectStore>,
+        name: &str,
+    ) -> (u64, Vec<Mutation>) {
+        let root_dir_id = store.root_directory_object_id();
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let root_directory =
+            Directory::open(store, root_dir_id).await.expect("open root dir failed");
+        let file = root_directory
+            .create_child_file(&mut transaction, name)
+            .await
+            .expect("create_child_file failed");
+        let mutations = transaction
+            .take_mutations()
+            .into_iter()
+            .map(|item| {
+                let mut mutation = item.mutation;
+                if let Mutation::ObjectStore(ObjectStoreMutation {
+                    item: ObjectItem { value: ObjectValue::Keys(keys), .. },
+                    ..
+                }) = &mut mutation
+                {
+                    for (_, key) in &mut keys.0 {
+                        if let EncryptionKey::Fxfs(k) = key {
+                            *key = EncryptionKey::FxfsSingleKey(k.clone());
+                        }
+                    }
+                }
+                mutation
+            })
+            .collect();
+        (file.object_id(), mutations)
+    }
+
+    // Writes `encrypted_mutations` to a new object and attaches it to `store` as its encrypted
+    // mutations file, to be replayed from `cipher_offset` the next time the store is unlocked.
+    async fn attach_encrypted_mutations(
+        store: &Arc<ObjectStore>,
+        encrypted_mutations: EncryptedMutations,
+        cipher_offset: u64,
+    ) {
+        let parent_store = store.parent_store().unwrap();
+        let mut transaction = parent_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let handle = ObjectStore::create_object(
+            &parent_store,
+            &mut transaction,
+            HandleOptions::default(),
+            None,
+        )
+        .await
+        .expect("create_object failed");
+        transaction.commit().await.expect("commit failed");
+
+        let mut writer = DirectWriter::new(&handle, Options::default()).await;
+        let mut buffer = Vec::new();
+        encrypted_mutations.serialize_with_version(&mut buffer).expect("serialize failed");
+        writer.write_bytes(&buffer).await.expect("write_bytes failed");
+        writer.complete().await.expect("writer complete failed");
+
+        let mut store_info = store.load_store_info().await.unwrap();
+        store_info.encrypted_mutations_object_id = handle.object_id();
+        store_info.mutations_cipher_offset = cipher_offset;
+
+        let mut transaction = parent_store
+            .new_transaction(
+                lock_keys![LockKey::object(
+                    parent_store.store_object_id(),
+                    store.store_info_handle_object_id().unwrap(),
+                )],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        store
+            .write_store_info(&mut transaction, &store_info)
+            .await
+            .expect("write_store_info failed");
+        *store.store_info.lock() = Some(store_info);
+        transaction.commit().await.expect("commit failed");
+    }
+
+    // Tests replaying pre-v69 single-key AES-256-XTS mutations that contain mutations key rolls.
+    // A pre-v69 build leaves a volume like this if it wrote to it after unlocking it (which rolls
+    // the key) and the volume was not flushed afterwards: the first roll is at the very start, so
+    // none of the mutations use the key that is recorded in the store info.
+    #[fuchsia::test]
+    async fn test_encrypted_mutations_single_key_with_key_rolls() {
+        const CIPHER_OFFSET: u64 = 7;
+
+        let fs = test_filesystem().await;
+        let crypt = Arc::new(new_insecure_crypt());
+
+        let (store_object_id, root_dir_id) = {
+            let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store = root_volume
+                .new_volume(
+                    "test",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone()),
+                            ..StoreOptions::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed");
+            let ids = (store.store_object_id(), store.root_directory_object_id());
+
+            fs.object_manager()
+                .flush(FlushReason::Journal(ForceMajor::False))
+                .await
+                .expect("flush failed");
+
+            ids
+        };
+        let store = fs.object_manager().store(store_object_id).unwrap();
+
+        // The keys that a pre-v69 build rolled to.
+        let mut wrapped_keys = Vec::new();
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let (wrapped_key, _) = crypt
+                .create_key(store_object_id, KeyPurpose::Metadata)
+                .await
+                .expect("create_key failed");
+            keys.push(
+                crypt
+                    .unwrap_key(
+                        &WrappedKey::FxfsSingleKey(wrapped_key.clone().into()),
+                        store_object_id,
+                    )
+                    .await
+                    .expect("unwrap_key failed"),
+            );
+            wrapped_keys.push(wrapped_key);
+        }
+
+        let checkpoint = JournalCheckpoint {
+            file_offset: 0,
+            checksum: 0,
+            version: Version { major: 68, minor: 0 },
+        };
+
+        let (first_oid, mutations) = legacy_create_file_mutations(&store, "first").await;
+        let mut plaintext = Vec::new();
+        EncryptedTransaction { 0: mutations }
+            .serialize_into(&mut plaintext)
+            .expect("serialize failed");
+        let mut cipher = JournalXtsCipher::new_single_key(&keys[0], CIPHER_OFFSET);
+        let mut data = cipher.encrypt(&plaintext);
+        let first_len = data.len();
+
+        let (second_oid, mutations) = legacy_create_file_mutations(&store, "second").await;
+        assert_ne!(first_oid, second_oid);
+        let mut plaintext = Vec::new();
+        EncryptedTransaction { 0: mutations }
+            .serialize_into(&mut plaintext)
+            .expect("serialize failed");
+        // A new key carries on from the tweak that the previous key reached.
+        let mut cipher = JournalXtsCipher::new_single_key(&keys[1], cipher.current_tweak());
+        data.extend_from_slice(&cipher.encrypt(&plaintext));
+        let second_len = data.len() - first_len;
+
+        attach_encrypted_mutations(
+            &store,
+            EncryptedMutations {
+                transactions: vec![
+                    (checkpoint.clone(), first_len as u64),
+                    (checkpoint, second_len as u64),
+                ],
+                data,
+                mutations_key_roll: vec![
+                    (0, wrapped_keys[0].clone()),
+                    (first_len, wrapped_keys[1].clone()),
+                ],
+            },
+            CIPHER_OFFSET,
+        )
+        .await;
+
+        fs.close().await.expect("close failed");
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("FS open failed");
+
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let volume = root_volume
+            .volume("test", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
+            .await
+            .expect("volume failed");
+        let root_directory =
+            Directory::open(&volume, root_dir_id).await.expect("open root dir failed");
+        assert_eq!(
+            root_directory.lookup("first").await.expect("lookup failed"),
+            Some((first_oid, ObjectDescriptor::File, false))
+        );
+        assert_eq!(
+            root_directory.lookup("second").await.expect("lookup failed"),
+            Some((second_oid, ObjectDescriptor::File, false))
+        );
+    }
+
+    // Tests replaying ChaCha20 (pre-v57) mutations that contain a mutations key roll, followed by
+    // single-key AES-256-XTS (pre-v69) mutations written with a third key.
+    #[fuchsia::test]
+    async fn test_encrypted_mutations_chacha20_with_key_roll_then_single_key() {
+        let fs = test_filesystem().await;
+        let crypt = Arc::new(new_insecure_crypt());
+
+        let (store_object_id, root_dir_id, first_key) = {
+            let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+            let store = root_volume
+                .new_volume(
+                    "test",
+                    NewChildStoreOptions {
+                        options: StoreOptions {
+                            crypt: Some(crypt.clone()),
+                            ..StoreOptions::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("new_volume failed");
+            let store_object_id = store.store_object_id();
+            let root_dir_id = store.root_directory_object_id();
+            let key = store.store_info().unwrap().mutations_key.as_ref().unwrap().clone();
+            let first_key = crypt
+                .unwrap_key(&WrappedKey::FxfsSingleKey(key.into()), store_object_id)
+                .await
+                .expect("unwrap_key failed");
+
+            fs.object_manager()
+                .flush(FlushReason::Journal(ForceMajor::False))
+                .await
+                .expect("flush failed");
+
+            (store_object_id, root_dir_id, first_key)
+        };
+        let store = fs.object_manager().store(store_object_id).unwrap();
+
+        // The keys that older builds rolled to: one whilst still using ChaCha20 and one when
+        // switching to AES-256-XTS.
+        let mut wrapped_keys = Vec::new();
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let (wrapped_key, _) = crypt
+                .create_key(store_object_id, KeyPurpose::Metadata)
+                .await
+                .expect("create_key failed");
+            keys.push(
+                crypt
+                    .unwrap_key(
+                        &WrappedKey::FxfsSingleKey(wrapped_key.clone().into()),
+                        store_object_id,
+                    )
+                    .await
+                    .expect("unwrap_key failed"),
+            );
+            wrapped_keys.push(wrapped_key);
+        }
+
+        let chacha_checkpoint = JournalCheckpoint {
+            file_offset: 0,
+            checksum: 0,
+            version: Version { major: 56, minor: 0 },
+        };
+        let aes_checkpoint = JournalCheckpoint {
+            file_offset: 0,
+            checksum: 0,
+            version: Version { major: 68, minor: 0 },
+        };
+
+        // With ChaCha20, mutations are serialized one after another and each key starts a new
+        // stream.
+        let (first_oid, mutations) = legacy_create_file_mutations(&store, "first").await;
+        let first_count = mutations.len() as u64;
+        let mut data = Vec::new();
+        for mutation in &mutations {
+            to_v56_mutation(mutation).serialize_into(&mut data).expect("serialize failed");
+        }
+        StreamCipher::new(&first_key, 0).encrypt(&mut data);
+        let first_len = data.len();
+
+        let (second_oid, mutations) = legacy_create_file_mutations(&store, "second").await;
+        let second_count = mutations.len() as u64;
+        let mut second_data = Vec::new();
+        for mutation in &mutations {
+            to_v56_mutation(mutation).serialize_into(&mut second_data).expect("serialize failed");
+        }
+        let mut stream_cipher = StreamCipher::new(&keys[0], 0);
+        stream_cipher.encrypt(&mut second_data);
+        data.extend_from_slice(&second_data);
+        let chacha_len = data.len();
+
+        // The AES-256-XTS tweak carries on from the offset that the ChaCha20 stream reached.
+        let (third_oid, mutations) = legacy_create_file_mutations(&store, "third").await;
+        let mut plaintext = Vec::new();
+        EncryptedTransaction { 0: mutations }
+            .serialize_into(&mut plaintext)
+            .expect("serialize failed");
+        let aes_data =
+            JournalXtsCipher::new_single_key(&keys[1], stream_cipher.offset()).encrypt(&plaintext);
+        data.extend_from_slice(&aes_data);
+
+        attach_encrypted_mutations(
+            &store,
+            EncryptedMutations {
+                transactions: vec![
+                    (chacha_checkpoint.clone(), first_count),
+                    (chacha_checkpoint, second_count),
+                    (aes_checkpoint, aes_data.len() as u64),
+                ],
+                data,
+                mutations_key_roll: vec![
+                    (first_len, wrapped_keys[0].clone()),
+                    (chacha_len, wrapped_keys[1].clone()),
+                ],
+            },
+            0,
+        )
+        .await;
+
+        fs.close().await.expect("close failed");
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("FS open failed");
+
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let volume = root_volume
+            .volume("test", StoreOptions { crypt: Some(crypt.clone()), ..StoreOptions::default() })
+            .await
+            .expect("volume failed");
+        let root_directory =
+            Directory::open(&volume, root_dir_id).await.expect("open root dir failed");
+        for (name, oid) in [("first", first_oid), ("second", second_oid), ("third", third_oid)] {
+            assert_eq!(
+                root_directory.lookup(name).await.expect("lookup failed"),
+                Some((oid, ObjectDescriptor::File, false))
+            );
+        }
+    }
+
+    // A pre-v69 store keeps using its object ID key as a single (legacy) key after migration.
+    #[fuchsia::test]
+    fn test_v68_store_info_last_object_id_migration() {
+        let key = super::FxfsKeyV49 {
+            wrapping_key_id: [1; 16],
+            key: WrappedKeyBytes([2; FXFS_WRAPPED_KEY_SIZE]),
+        };
+        for (old, new) in [
+            (
+                super::LastObjectIdInfoV52::Unencrypted { id: 5 },
+                super::LastObjectIdInfo::Unencrypted { id: 5 },
+            ),
+            (
+                super::LastObjectIdInfoV52::Encrypted { id: 5, key: key.clone() },
+                super::LastObjectIdInfo::LegacyEncrypted { id: 5, key: key.clone() },
+            ),
+            (super::LastObjectIdInfoV52::Low32Bit, super::LastObjectIdInfo::Low32Bit),
+        ] {
+            let mut buf = Vec::new();
+            super::StoreInfoV52 {
+                guid: [0; 16],
+                last_object_id: old,
+                layers: vec![],
+                root_directory_object_id: 1,
+                graveyard_directory_object_id: 2,
+                object_count: 3,
+                mutations_key: None,
+                mutations_cipher_offset: 0,
+                encrypted_mutations_object_id: 0,
+                internal_directory_object_id: 0,
+            }
+            .serialize_into(&mut buf)
+            .expect("serialize failed");
+            let store_info = super::StoreInfo::deserialize_from_version(
+                &mut std::io::Cursor::new(&buf),
+                Version { major: 68, minor: 0 },
+            )
+            .expect("deserialize failed");
+            assert_eq!(store_info.last_object_id, new);
+        }
     }
 
     #[test_case(false; "unencrypted")]
@@ -8861,9 +9545,10 @@ mod tests {
             attributes: attrs_v49.clone(),
         };
         let v66: ObjectValueV66 = v65.into();
-        let v67: ObjectValue = v66.into();
+        let v68: ObjectValueV68 = v66.into();
+        let v69: ObjectValue = v68.into();
         assert_eq!(
-            v67,
+            v69,
             ObjectValue::Object {
                 kind: ObjectKind::File { refs: 3 },
                 attributes: ObjectAttributes {

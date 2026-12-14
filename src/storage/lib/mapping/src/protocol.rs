@@ -38,8 +38,8 @@ const OPCODE_MASK: u32 = 0xffff;
 /// Flag indicating that the mapping payload contains an encryption key.
 pub const MAPPINGS_FLAG_ENCRYPTED: u32 = 1 << 16;
 
-/// Size of the encryption key in bytes (256 bits).
-pub const ENCRYPTION_KEY_SIZE: usize = 32;
+/// Size of the encryption key in bytes (512 bits for two-key AES-256-XTS).
+pub const ENCRYPTION_KEY_SIZE: usize = fxfs_crypto::FXFS_XTS_KEY_SIZE;
 
 // The `vmo-fifo` divides the VMO into two regions: a fixed-size command slots region, and a
 // dynamically allocated payload region where the actual extents are written.
@@ -89,7 +89,7 @@ impl RawMappingCommand {
 pub enum MappingCommand {
     /// Informs the driver of the extent mappings for a file.
     /// The VMO payload contains `extent_count` data extent mappings followed by `metadata_count`
-    /// Merkle extent mappings, and optionally a 32-byte encryption key if `encrypted` is true.
+    /// Merkle extent mappings, and optionally a 64-byte encryption key if `encrypted` is true.
     Mappings {
         /// Session-unique identifier for the file.
         key: u64,
@@ -105,7 +105,7 @@ pub enum MappingCommand {
         metadata_count: u32,
         /// Number of file data extent mappings.
         extent_count: u32,
-        /// Whether the file is encrypted. If true, the payload contains a 32-byte key following
+        /// Whether the file is encrypted. If true, the payload contains a 64-byte key following
         /// the extent descriptors.
         encrypted: bool,
     },
@@ -132,7 +132,7 @@ pub enum MappingCommand {
     },
     /// Informs the driver of the extent mappings for an fsverity-enabled file.
     /// The VMO payload contains `extent_count` data extent mappings followed by `metadata_count`
-    /// fsverity Merkle extent mappings (`AttributeId::FSVERITY_MERKLE`), and optionally a 32-byte
+    /// fsverity Merkle extent mappings (`AttributeId::FSVERITY_MERKLE`), and optionally a 64-byte
     /// encryption key if `encrypted` is true.
     FsverityMappings {
         /// Session-unique identifier for the file.
@@ -148,7 +148,7 @@ pub enum MappingCommand {
         metadata_count: u32,
         /// Number of file data extent mappings.
         extent_count: u32,
-        /// Whether the file is encrypted. If true, the payload contains a 32-byte key following
+        /// Whether the file is encrypted. If true, the payload contains a 64-byte key following
         /// the extent descriptors.
         encrypted: bool,
     },

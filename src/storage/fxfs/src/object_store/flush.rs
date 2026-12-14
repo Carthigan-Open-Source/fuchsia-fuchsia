@@ -217,7 +217,11 @@ impl ObjectStore {
                     .await?;
             (handle, None)
         };
-        let cipher = unwrapped_key.as_ref().map(FxfsCipher::new);
+        let cipher = unwrapped_key
+            .as_ref()
+            .map(FxfsCipher::try_new)
+            .transpose()
+            .map_err(|_| FxfsError::Inconsistent)?;
         let writer = DirectWriter::new_with_cipher(
             &new_object_tree_layer,
             txn_options,
@@ -293,6 +297,7 @@ impl ObjectStore {
         //
         // This might capture object IDs that might be in transactions not yet committed.  In
         // theory, we could do better than this but it's not worth the effort.
+        let mut updated_last_object_id = None;
         match &mut new_store_info.last_object_id {
             LastObjectIdInfo::Unencrypted { id } => {
                 let LastObjectId::Unencrypted { id: in_memory_value } =
@@ -302,23 +307,28 @@ impl ObjectStore {
                 };
                 *id = *in_memory_value;
             }
-            LastObjectIdInfo::Encrypted { id, key } => {
+            LastObjectIdInfo::LegacyEncrypted { .. } | LastObjectIdInfo::Encrypted { .. } => {
                 let LastObjectId::Encrypted { id: in_memory_value, .. } =
                     &*self.last_object_id.lock()
                 else {
                     unreachable!()
                 };
-                *id = *in_memory_value;
                 let guard = self.store_info.lock();
                 let current_store_info = guard.as_ref().unwrap();
-                let LastObjectIdInfo::Encrypted { key: in_memory_value, .. } =
-                    &current_store_info.last_object_id
-                else {
-                    unreachable!()
-                };
-                *key = in_memory_value.clone();
+                updated_last_object_id = Some(match &current_store_info.last_object_id {
+                    LastObjectIdInfo::LegacyEncrypted { key, .. } => {
+                        LastObjectIdInfo::LegacyEncrypted { id: *in_memory_value, key: key.clone() }
+                    }
+                    LastObjectIdInfo::Encrypted { key, .. } => {
+                        LastObjectIdInfo::Encrypted { id: *in_memory_value, key: key.clone() }
+                    }
+                    _ => unreachable!(),
+                });
             }
             LastObjectIdInfo::Low32Bit => {}
+        }
+        if let Some(last_object_id) = updated_last_object_id {
+            new_store_info.last_object_id = last_object_id;
         }
 
         self.write_store_info(&mut end_transaction, &new_store_info).await?;

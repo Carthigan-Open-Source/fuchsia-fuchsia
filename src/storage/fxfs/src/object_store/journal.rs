@@ -48,9 +48,9 @@ use crate::object_store::object_manager::ObjectManager;
 use crate::object_store::object_record::{AttributeKey, ObjectKey, ObjectKeyData, ObjectValue};
 use crate::object_store::transaction::{
     AllocatorMutation, LockKey, Mutation, MutationV56, MutationV57, MutationV59, MutationV61,
-    MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, ObjectMutationIterator,
-    ObjectStoreMutation, Options, ReservationOptions, TRANSACTION_MAX_JOURNAL_USAGE, Transaction,
-    lock_keys,
+    MutationV62, MutationV63, MutationV65, MutationV66, MutationV68, MutationV69,
+    ObjectMutationIterator, ObjectStoreMutation, Options, ReservationOptions,
+    TRANSACTION_MAX_JOURNAL_USAGE, Transaction, lock_keys,
 };
 use crate::object_store::{
     AssocObj, AttributeId, DataObjectHandle, Extent, HandleOptions, INVALID_OBJECT_ID, Item,
@@ -174,16 +174,16 @@ pub struct JournalCheckpointV32 {
     pub version: Version,
 }
 
-pub type JournalRecord = JournalRecordV68;
+pub type JournalRecord = JournalRecordV69;
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum JournalRecordV68 {
+pub enum JournalRecordV69 {
     EndBlock,
     Mutation {
         object_id: u64,
-        mutation: MutationV68,
+        mutation: MutationV69,
     },
 
     /// Commits records in the transaction.
@@ -219,6 +219,20 @@ pub enum JournalRecordV68 {
 }
 
 #[allow(clippy::large_enum_variant)]
+#[derive(Migrate, Serialize, Deserialize, TypeFingerprint, Versioned)]
+#[migrate_to_version(JournalRecordV69)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum JournalRecordV68 {
+    EndBlock,
+    Mutation { object_id: u64, mutation: MutationV68 },
+    Commit,
+    Discard(u64),
+    DidFlushDevice(u64),
+    DataChecksums(u64, Range<u64>, crate::checksum::ChecksumsV38, bool),
+    CommitBorrowed(u64),
+}
+
+#[allow(clippy::large_enum_variant)]
 #[derive(Migrate, Clone, Debug, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[migrate_to_version(JournalRecordV68)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
@@ -235,7 +249,6 @@ pub enum JournalRecordV66 {
 #[allow(clippy::large_enum_variant)]
 #[derive(Migrate, Clone, Debug, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[migrate_to_version(JournalRecordV66)]
-#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
 pub enum JournalRecordV65 {
     EndBlock,
     Mutation { object_id: u64, mutation: MutationV65 },

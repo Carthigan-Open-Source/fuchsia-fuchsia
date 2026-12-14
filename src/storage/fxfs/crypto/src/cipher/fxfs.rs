@@ -2,20 +2,59 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 use super::{Cipher, SECTOR_SIZE, Tweak, UnwrappedKey, XtsInPlaceProcessor, XtsProcessor};
-use aes::Aes256;
+use crate::{FXFS_KEY_SIZE, XtsKey};
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::{Aes256, Aes256Enc};
 use anyhow::Error;
 use log::warn;
 pub use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
 use zerocopy::IntoBytes;
+use zx_status as zx;
 
 #[derive(Debug)]
 pub struct FxfsCipher {
-    key: Aes256,
+    data_key: Aes256,
+    tweak_key: Aes256Enc,
 }
+
+impl From<&XtsKey> for FxfsCipher {
+    fn from(key: &XtsKey) -> Self {
+        Self {
+            data_key: Aes256::new(key.data_key().into()),
+            tweak_key: Aes256Enc::new(key.tweak_key().into()),
+        }
+    }
+}
+
 impl FxfsCipher {
+    /// Creates a two-key AES-256-XTS cipher from a 64-byte key (`data_key || tweak_key`).
+    /// Rejects keys with the wrong length or identical halves per FIPS 140-3 IG C.I.
+    pub fn try_new(key: &UnwrappedKey) -> Result<Self, zx::Status> {
+        Ok(Self::from(&XtsKey::try_from(key)?))
+    }
+
+    /// Creates a two-key AES-256-XTS cipher from a 64-byte key (`data_key || tweak_key`).
+    /// Panics if the key length is not 64 bytes or if the two 32-byte halves are equal.
     pub fn new(key: &UnwrappedKey) -> Self {
-        Self { key: Aes256::new(key.as_slice().try_into().unwrap()) }
+        Self::try_new(key).expect("Invalid two-key AES-256-XTS key")
+    }
+
+    /// Creates a legacy single-key AES-256-XTS cipher from a 32-byte key.
+    /// Only for decrypting/reading legacy `FxfsSingleKey` files and layers.
+    pub fn try_new_single_key(key: &UnwrappedKey) -> Result<Self, zx::Status> {
+        if key.len() != FXFS_KEY_SIZE {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        let tweak_key = Aes256Enc::new(key.as_slice().try_into().unwrap());
+        let data_key = Aes256::from(&tweak_key);
+        Ok(Self { data_key, tweak_key })
+    }
+
+    /// Creates a legacy single-key AES-256-XTS cipher from a 32-byte key.
+    /// Panics if the key length is not 32 bytes.
+    #[cfg(test)]
+    pub fn new_single_key(key: &UnwrappedKey) -> Self {
+        Self::try_new_single_key(key).expect("Invalid single-key AES-256-XTS key")
     }
 }
 impl Cipher for FxfsCipher {
@@ -36,9 +75,8 @@ impl Cipher for FxfsCipher {
         while offset < buffer.len() {
             let sector = buffer.reborrow().subslice_mut(offset..offset + SECTOR_SIZE as usize);
             let mut tweak = Tweak(upper_tweak | (sector_offset as u128));
-            // The same key is used for encrypting the data and computing the tweak.
-            self.key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
-            self.key.encrypt_with_backend(XtsInPlaceProcessor::new(tweak, sector));
+            self.tweak_key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
+            self.data_key.encrypt_with_backend(XtsInPlaceProcessor::new(tweak, sector));
             sector_offset += 1;
             offset += SECTOR_SIZE as usize;
         }
@@ -62,9 +100,8 @@ impl Cipher for FxfsCipher {
         while offset < buffer.len() {
             let sector = buffer.reborrow().subslice_mut(offset..offset + SECTOR_SIZE as usize);
             let mut tweak = Tweak(upper_tweak | (sector_offset as u128));
-            // The same key is used for encrypting the data and computing the tweak.
-            self.key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
-            self.key.decrypt_with_backend(XtsInPlaceProcessor::new(tweak, sector));
+            self.tweak_key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
+            self.data_key.decrypt_with_backend(XtsInPlaceProcessor::new(tweak, sector));
             sector_offset += 1;
             offset += SECTOR_SIZE as usize;
         }
@@ -91,10 +128,9 @@ impl Cipher for FxfsCipher {
             let src_sector = src.subslice(offset..offset + SECTOR_SIZE as usize);
             let dst_sector = dst.reborrow().subslice_mut(offset..offset + SECTOR_SIZE as usize);
             let mut tweak = Tweak(upper_tweak | (sector_offset as u128));
-            // The same key is used for encrypting the data and computing the tweak.
-            self.key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
+            self.tweak_key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
             // Both src and destination should be aligned to 64 bytes.
-            self.key.decrypt_with_backend(XtsProcessor::new(tweak, src_sector, dst_sector));
+            self.data_key.decrypt_with_backend(XtsProcessor::new(tweak, src_sector, dst_sector));
             sector_offset += 1;
             offset += SECTOR_SIZE as usize;
         }
@@ -134,12 +170,36 @@ impl Cipher for FxfsCipher {
 #[cfg(test)]
 mod tests {
     use super::{Cipher, FxfsCipher, SECTOR_SIZE};
-    use crate::UnwrappedKey;
+    use crate::{FXFS_KEY_SIZE, FXFS_XTS_KEY_SIZE, UnwrappedKey, derive_xts_key};
+    use aes::Aes256;
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
     use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
+    use zx_status as zx;
+
+    fn test_xts_key(seed: u8) -> UnwrappedKey {
+        UnwrappedKey::new(derive_xts_key(&[seed; FXFS_KEY_SIZE]).expect("derive_xts_key").to_vec())
+    }
+
+    #[test]
+    fn test_fxfs_cipher_rejects_invalid_keys() {
+        assert_eq!(
+            FxfsCipher::try_new(&UnwrappedKey::new(vec![0x42; FXFS_KEY_SIZE])).unwrap_err(),
+            zx::Status::INVALID_ARGS
+        );
+        assert_eq!(
+            FxfsCipher::try_new(&UnwrappedKey::new(vec![0x42; FXFS_XTS_KEY_SIZE])).unwrap_err(),
+            zx::Status::INVALID_ARGS
+        );
+        assert_eq!(
+            FxfsCipher::try_new_single_key(&UnwrappedKey::new(vec![0x42; FXFS_XTS_KEY_SIZE]))
+                .unwrap_err(),
+            zx::Status::INVALID_ARGS
+        );
+    }
 
     #[test]
     fn test_fxfs_cipher_domain_separates_attribute_id() {
-        let key = UnwrappedKey::new(vec![0x42; 32]);
+        let key = test_xts_key(0x42);
         let cipher = FxfsCipher::new(&key);
         let mut buf0 = vec![0x12; SECTOR_SIZE as usize];
         let mut buf1 = vec![0x12; SECTOR_SIZE as usize];
@@ -158,7 +218,7 @@ mod tests {
 
     #[test]
     fn test_fxfs_cipher_decrypt_to() {
-        let key = UnwrappedKey::new(vec![0x42; 32]);
+        let key = test_xts_key(0x42);
         let cipher = FxfsCipher::new(&key);
         #[derive(Clone, Copy)]
         #[repr(align(64))]
@@ -179,5 +239,32 @@ mod tests {
             )
             .expect("decrypt_to");
         assert_eq!(decrypted.0, plaintext.0);
+    }
+
+    #[test]
+    fn test_fxfs_cipher_two_key_prevents_zero_ciphertext_tweak_leak() {
+        // Under single-key XTS with j = 0, decrypting C_0 = 0 at tweak i = 0 yields
+        // D_K(E_K(0)) ^ E_K(0) = E_K(0). Verify two-key XTS does not exhibit this cancellation.
+        let key = test_xts_key(0x42);
+        let cipher = FxfsCipher::new(&key);
+        let tweak_aes = Aes256::new(key[FXFS_KEY_SIZE..FXFS_XTS_KEY_SIZE].try_into().unwrap());
+        let mut expected_tweak = [0u8; 16];
+        tweak_aes.encrypt_block((&mut expected_tweak).into());
+
+        let mut buf = vec![0u8; SECTOR_SIZE as usize];
+        cipher.decrypt(1, 0, 0, 0, MutPtrByteSlice::from(&mut buf[..])).expect("decrypt");
+        assert_ne!(&buf[..16], &expected_tweak);
+
+        // Contrast with legacy single-key mode, which does cancel out at j = 0.
+        let single_key = UnwrappedKey::new(vec![0x42; FXFS_KEY_SIZE]);
+        let legacy_cipher = FxfsCipher::new_single_key(&single_key);
+        let legacy_aes = Aes256::new(single_key.as_slice().try_into().unwrap());
+        let mut legacy_tweak = [0u8; 16];
+        legacy_aes.encrypt_block((&mut legacy_tweak).into());
+        let mut legacy_buf = vec![0u8; SECTOR_SIZE as usize];
+        legacy_cipher
+            .decrypt(1, 0, 0, 0, MutPtrByteSlice::from(&mut legacy_buf[..]))
+            .expect("decrypt");
+        assert_eq!(&legacy_buf[..16], &legacy_tweak);
     }
 }

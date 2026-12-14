@@ -34,7 +34,7 @@ use fuchsia_sync::Mutex;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream};
-use fxfs_crypto::{Crypt, UnwrappedKey};
+use fxfs_crypto::{Crypt, XtsKey};
 use fxfs_trace::{TraceFutureExt, trace_future_args};
 use static_assertions::const_assert;
 use std::any::Any;
@@ -111,7 +111,7 @@ pub trait DriverPager: Any + Send + Sync + 'static {
     async fn open_layer(
         &self,
         handle: &DataObjectHandle<ObjectStore>,
-        unwrapped_key: Option<&UnwrappedKey>,
+        unwrapped_key: Option<&XtsKey>,
     ) -> Result<Option<Arc<dyn LayerObject>>, Error>;
 
     async fn close(&self) {}

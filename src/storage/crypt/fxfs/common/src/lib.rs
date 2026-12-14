@@ -161,16 +161,16 @@ impl Crypt for CryptBase {
 
         let nonce = zero_extended_nonce(owner);
 
-        let mut uwnrapped_key = [0u8; 32];
-        rand::make_rng::<StdRng>().fill(&mut uwnrapped_key);
+        let (seed, unwrapped_key) =
+            fxfs_crypto::generate_xts_key(|seed| rand::make_rng::<StdRng>().fill(seed));
 
-        let wrapped_key = cipher.encrypt(&nonce, &uwnrapped_key[..])?;
+        let wrapped_key = cipher.encrypt(&nonce, &seed[..])?;
         Ok((
             fxfs_crypto::FxfsKey {
                 wrapping_key_id,
                 key: wrapped_key.try_into().map_err(|_| zx::Status::INTERNAL)?,
             },
-            UnwrappedKey::new(uwnrapped_key.to_vec()),
+            UnwrappedKey::new(unwrapped_key.to_vec()),
         ))
     }
 
@@ -202,9 +202,9 @@ impl Crypt for CryptBase {
                 let inner = self.inner.lock();
                 let cipher = inner.ciphers.get(&wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
                 let nonce = zero_extended_nonce(owner);
-                let mut unwrapped_key = [0u8; 32];
-                rand::make_rng::<StdRng>().fill(&mut unwrapped_key);
-                let wrapped = cipher.encrypt(&nonce, &unwrapped_key[..])?;
+                let (seed, unwrapped_key) =
+                    fxfs_crypto::generate_xts_key(|seed| rand::make_rng::<StdRng>().fill(seed));
+                let wrapped = cipher.encrypt(&nonce, &seed[..])?;
                 Ok((
                     EncryptionKey::Fxfs(fxfs_crypto::FxfsKey {
                         wrapping_key_id,
@@ -237,12 +237,24 @@ impl Crypt for CryptBase {
                 fscrypt::hkdf::hkdf(&cipher.wrapping_key, nonce, &mut unwrapped_key);
                 Ok(UnwrappedKey::new(unwrapped_key.to_vec()))
             }
+            WrappedKey::FxfsSingleKey(fidl_fuchsia_fxfs::FxfsKey {
+                wrapping_key_id,
+                wrapped_key,
+            }) => {
+                let inner = self.inner.lock();
+                let cipher = inner.ciphers.get(wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
+                let nonce = zero_extended_nonce(owner);
+                Ok(UnwrappedKey::new(cipher.decrypt(&nonce, wrapped_key)?))
+            }
             WrappedKey::Fxfs(fidl_fuchsia_fxfs::FxfsKey { wrapping_key_id, wrapped_key }) => {
                 let inner = self.inner.lock();
                 let cipher = inner.ciphers.get(wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
-                let mut nonce = Nonce::default();
-                nonce.as_mut_slice()[..8].copy_from_slice(&owner.to_le_bytes());
-                Ok(UnwrappedKey::new(cipher.decrypt(&nonce, wrapped_key)?))
+                let nonce = zero_extended_nonce(owner);
+                let seed: [u8; fxfs_crypto::FXFS_KEY_SIZE] = cipher
+                    .decrypt(&nonce, wrapped_key)?
+                    .try_into()
+                    .map_err(|_| zx::Status::INTERNAL)?;
+                Ok(UnwrappedKey::new(fxfs_crypto::derive_xts_key(&seed)?.to_vec()))
             }
             _ => Err(zx::Status::NOT_SUPPORTED),
         }
@@ -263,13 +275,30 @@ mod tests {
         let (fxfs_key, unwrapped_key) =
             crypt.create_key(0, KeyPurpose::Data).await.expect("create_key failed");
         assert_eq!(fxfs_key.wrapping_key_id, id);
-        assert_eq!(unwrapped_key.len(), 32);
+        assert_eq!(unwrapped_key.len(), fxfs_crypto::FXFS_XTS_KEY_SIZE);
+        assert_ne!(
+            &unwrapped_key[..fxfs_crypto::FXFS_KEY_SIZE],
+            &unwrapped_key[fxfs_crypto::FXFS_KEY_SIZE..]
+        );
 
         let unwrapped_back = crypt
-            .unwrap_key(&WrappedKey::Fxfs(fxfs_key.into()), 0)
+            .unwrap_key(&WrappedKey::Fxfs(fxfs_key.clone().into()), 0)
             .await
             .expect("unwrap_key failed");
         assert_eq!(*unwrapped_key, *unwrapped_back);
+
+        // Legacy single-key unwrap returns the raw 32-byte seed, which expands to `unwrapped_key`.
+        let raw_seed = crypt
+            .unwrap_key(&WrappedKey::FxfsSingleKey(fxfs_key.into()), 0)
+            .await
+            .expect("unwrap_key single_key failed");
+        assert_eq!(raw_seed.len(), fxfs_crypto::FXFS_KEY_SIZE);
+        assert_eq!(
+            fxfs_crypto::derive_xts_key(raw_seed.as_slice().try_into().unwrap())
+                .unwrap()
+                .as_slice(),
+            unwrapped_key.as_slice()
+        );
     }
 
     #[fuchsia::test]

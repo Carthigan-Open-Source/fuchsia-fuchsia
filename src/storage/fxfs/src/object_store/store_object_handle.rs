@@ -35,13 +35,12 @@ use futures::future::try_join_all;
 use futures::stream::{FuturesOrdered, FuturesUnordered, unfold};
 use futures::{Stream, TryStreamExt, try_join};
 use fxfs_crypto::{
-    Cipher, CipherHolder, CipherSet, EncryptionKey, FXFS_KEY_SIZE, FindKeyResult, FxfsCipher,
-    KeyPurpose, MutPtrByteSlice, WrappedKey,
+    Cipher, CipherHolder, CipherSet, EncryptionKey, FindKeyResult, FxfsCipher, KeyPurpose,
+    MutPtrByteSlice, WrappedKey, XtsKey,
 };
 use fxfs_trace::{TraceFutureExt, trace, trace_future_args};
 use static_assertions::const_assert;
 use std::cmp::min;
-use std::fmt;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
@@ -106,38 +105,17 @@ impl MaybeChecksums {
 }
 
 /// Result of [`StoreObjectHandle::unwrap_fxfs_data_key`].
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum FxfsDataKey {
     /// The object is unencrypted (extents use `VOLUME_DATA_KEY_ID`).
     Unencrypted,
 
-    /// The object is encrypted with a software-unwrapped 32-byte `FxfsCipher` key.
-    Encrypted { key_id: u64, key: [u8; FXFS_KEY_SIZE] },
+    /// The object is encrypted with a software-unwrapped 64-byte two-key `FxfsCipher` key.
+    Encrypted { key_id: u64, key: XtsKey },
 
     /// The object uses an encryption scheme that cannot be represented as a raw `FxfsCipher`
     /// key (e.g. `FscryptInoLblk32File` or inline hardware key slots).
     Unsupported,
-}
-
-impl Drop for FxfsDataKey {
-    fn drop(&mut self) {
-        if let Self::Encrypted { key, .. } = self {
-            key.fill(0);
-            std::hint::black_box(key);
-        }
-    }
-}
-
-impl fmt::Debug for FxfsDataKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unencrypted => f.write_str("Unencrypted"),
-            Self::Encrypted { key_id, .. } => {
-                f.debug_struct("Encrypted").field("key_id", key_id).finish_non_exhaustive()
-            }
-            Self::Unsupported => f.write_str("Unsupported"),
-        }
-    }
 }
 
 /// The mode of operation when setting extended attributes. This is the same as the fidl definition
@@ -948,8 +926,8 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         Ok(result)
     }
 
-    /// Unwraps the raw 32-byte `Fxfs` encryption key for the object's data (`FSCRYPT_KEY_ID` if
-    /// present, otherwise `VOLUME_DATA_KEY_ID`) directly via `Crypt` without caching a cipher in
+    /// Unwraps the raw 64-byte two-key `Fxfs` encryption key for the object's data (`FSCRYPT_KEY_ID`
+    /// if present, otherwise `VOLUME_DATA_KEY_ID`) directly via `Crypt` without caching a cipher in
     /// `KeyManager`.
     pub async fn unwrap_fxfs_data_key(&self) -> Result<FxfsDataKey, Error> {
         if !self.is_encrypted {
@@ -982,8 +960,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         if unwrapped.slot().is_some() {
             return Ok(FxfsDataKey::Unsupported);
         }
-        let key: [u8; FXFS_KEY_SIZE] =
-            unwrapped.as_slice().try_into().map_err(|_| FxfsError::Inconsistent)?;
+        let key = XtsKey::try_from(&unwrapped).map_err(|_| FxfsError::Inconsistent)?;
         Ok(FxfsDataKey::Encrypted { key_id, key })
     }
 
@@ -1101,7 +1078,8 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
 
         // Proceed to create the key.  The transaction holds the required locks.
         let (key, unwrapped_key) = crypt.create_key(self.object_id, KeyPurpose::Data).await?;
-        let cipher: Arc<dyn Cipher> = Arc::new(FxfsCipher::new(&unwrapped_key));
+        let cipher: Arc<dyn Cipher> =
+            Arc::new(FxfsCipher::try_new(&unwrapped_key).map_err(|_| FxfsError::Inconsistent)?);
 
         // Add new cipher to cloned cipher set. This will replace existing one
         // if transaction is successful.
@@ -2170,11 +2148,11 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
 
     /// Writes an attribute that should not already exist and therefore does not require trimming.
     ///
-    /// For encrypted objects whose `FSCRYPT_KEY_ID` is `EncryptionKey::Fxfs` (which domain-
-    /// separates tweaks by `attribute_id`), this encrypts using `FSCRYPT_KEY_ID` so the attribute
-    /// shares the file's data key. Otherwise (including `FscryptInoLblk32File` and
-    /// `FscryptInoLblk64File`, whose tweaks ignore `attribute_id`), this writes using
-    /// `VOLUME_DATA_KEY_ID`.
+    /// For encrypted objects whose `FSCRYPT_KEY_ID` is `EncryptionKey::Fxfs` or
+    /// `EncryptionKey::FxfsSingleKey` (which domain-separate tweaks by `attribute_id`), this
+    /// encrypts using `FSCRYPT_KEY_ID` so the attribute shares the file's data key. Otherwise
+    /// (including `FscryptInoLblk32File` and `FscryptInoLblk64File`, whose tweaks ignore
+    /// `attribute_id`), this writes using `VOLUME_DATA_KEY_ID`.
     ///
     /// If `data.len() <= WRITE_ATTR_BATCH_SIZE`, everything is added to `transaction` without
     /// committing and returned to the caller.
@@ -2217,7 +2195,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             let keys = self.store().get_keys(self.object_id).await?;
             if matches!(
                 keys.iter().find(|(id, _)| *id == FSCRYPT_KEY_ID),
-                Some((_, EncryptionKey::Fxfs(_)))
+                Some((_, EncryptionKey::Fxfs(_) | EncryptionKey::FxfsSingleKey(_)))
             ) {
                 FSCRYPT_KEY_ID
             } else {
@@ -4574,12 +4552,20 @@ mod tests {
     #[fuchsia::test]
     async fn test_unwrap_fxfs_data_key_and_write_new_attr_key_selection() {
         use super::FxfsDataKey;
-        use fxfs_crypto::{Crypt, EncryptionKey, FXFS_KEY_SIZE, KeyPurpose, WrappedKey};
+        use fxfs_crypto::{
+            Crypt, EncryptionKey, FXFS_KEY_SIZE, FXFS_XTS_KEY_SIZE, KeyPurpose, WrappedKey, XtsKey,
+        };
 
         // `FxfsDataKey`'s `Debug` impl must redact key material.
-        let dbg = format!("{:?}", FxfsDataKey::Encrypted { key_id: 1, key: [0xAB; FXFS_KEY_SIZE] });
+        let mut raw = [0xABu8; FXFS_XTS_KEY_SIZE];
+        raw[FXFS_KEY_SIZE..].fill(0xCD);
+        let dbg = format!(
+            "{:?}",
+            FxfsDataKey::Encrypted { key_id: 1, key: XtsKey::try_from(raw).unwrap() }
+        );
         assert!(!dbg.contains("171"), "raw key bytes leaked in Debug output: {dbg}");
         assert!(!dbg.contains("ab") && !dbg.contains("AB"), "raw key leaked: {dbg}");
+        assert!(!dbg.contains("205") && !dbg.contains("cd") && !dbg.contains("CD"), "{dbg}");
 
         let fs = test_filesystem().await;
         let crypt = Arc::new(new_insecure_crypt());
@@ -4639,7 +4625,7 @@ mod tests {
             vol_obj.unwrap_fxfs_data_key().await.unwrap(),
             FxfsDataKey::Encrypted {
                 key_id: VOLUME_DATA_KEY_ID,
-                key: expected_vol_key.as_slice().try_into().unwrap(),
+                key: XtsKey::try_from(&expected_vol_key).unwrap(),
             }
         );
         assert!(store.key_manager().get(vol_obj.object_id()).await.unwrap().is_none());
@@ -4674,7 +4660,7 @@ mod tests {
                 obj.unwrap_fxfs_data_key().await.unwrap(),
                 FxfsDataKey::Encrypted {
                     key_id: FSCRYPT_KEY_ID,
-                    key: expected_fscrypt_key.as_slice().try_into().unwrap(),
+                    key: XtsKey::try_from(&expected_fscrypt_key).unwrap(),
                 }
             );
             assert!(store.key_manager().get(obj.object_id()).await.unwrap().is_none());
@@ -4718,6 +4704,42 @@ mod tests {
             lblk32_obj.write_new_attr(txn, AttributeId::TEST_ID, b"lblk32 merkle").await.unwrap();
         txn.commit().await.unwrap();
         assert_eq!(attr_key_id(&lblk32_obj, AttributeId::TEST_ID).await, VOLUME_DATA_KEY_ID);
+
+        // 4. Legacy single-key file (`EncryptionKey::FxfsSingleKey`): `unwrap_fxfs_data_key`
+        //    returns `Unsupported` (falls back to Fxfs software pager), while `write_new_attr`
+        //    still uses `FSCRYPT_KEY_ID` since single-key `FxfsCipher` domain-separates tweaks by
+        //    `attribute_id`.
+        let legacy_single_key_obj = {
+            let mut txn = store.new_transaction(lock_keys![], Options::default()).await.unwrap();
+            let obj = ObjectStore::create_object(&store, &mut txn, HandleOptions::default(), None)
+                .await
+                .unwrap();
+            let (wrapped_fxfs, _) =
+                crypt.create_key(obj.object_id(), KeyPurpose::Data).await.unwrap();
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    ObjectKey::keys(obj.object_id()),
+                    ObjectValue::keys(
+                        vec![(FSCRYPT_KEY_ID, EncryptionKey::FxfsSingleKey(wrapped_fxfs))].into(),
+                    ),
+                ),
+            );
+            txn.commit().await.unwrap();
+            store.key_manager().clear();
+            obj
+        };
+        assert_eq!(
+            legacy_single_key_obj.unwrap_fxfs_data_key().await.unwrap(),
+            FxfsDataKey::Unsupported
+        );
+        let txn = legacy_single_key_obj.new_transaction().await.unwrap();
+        let txn = legacy_single_key_obj
+            .write_new_attr(txn, AttributeId::TEST_ID, b"legacy single key merkle")
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        assert_eq!(attr_key_id(&legacy_single_key_obj, AttributeId::TEST_ID).await, FSCRYPT_KEY_ID);
 
         fs.close().await.expect("close failed");
     }

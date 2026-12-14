@@ -407,10 +407,9 @@ impl CryptService {
         let cipher = get_fxfs_cipher(key);
         let nonce = zero_extended_nonce(owner);
 
-        let mut key = [0u8; 32];
-        rand::fill(&mut key[..]);
+        let (seed, unwrapped) = fxfs_crypto::generate_xts_key(|seed| rand::fill(&mut seed[..]));
 
-        let wrapped = cipher.encrypt(&nonce, &key[..]).map_err(|error| {
+        let wrapped = cipher.encrypt(&nonce, &seed[..]).map_err(|error| {
             log::error!(error:?; "Failed to wrap key");
             zx::Status::INTERNAL
         })?;
@@ -425,7 +424,7 @@ impl CryptService {
                 // Unwrap safety: we debug asserted the size is correct above.
                 key: wrapped.try_into().unwrap(),
             },
-            UnwrappedKey::new(key.into()),
+            UnwrappedKey::new(unwrapped.into()),
         ))
     }
 
@@ -483,10 +482,10 @@ impl CryptService {
                     let cipher = get_fxfs_cipher(&key_info.key);
                     let nonce = zero_extended_nonce(owner);
 
-                    let mut key = [0u8; 32];
-                    rand::fill(&mut key[..]);
+                    let (seed, unwrapped) =
+                        fxfs_crypto::generate_xts_key(|seed| rand::fill(&mut seed[..]));
 
-                    let wrapped = cipher.encrypt(&nonce, &key[..]).map_err(|error| {
+                    let wrapped = cipher.encrypt(&nonce, &seed[..]).map_err(|error| {
                         log::error!(error:?; "Failed to wrap key");
                         zx::Status::INTERNAL
                     })?;
@@ -501,7 +500,7 @@ impl CryptService {
                             // Unwrap safety: we debug asserted the size is correct above.
                             key: wrapped.try_into().unwrap(),
                         }),
-                        UnwrappedKey::new(key.into()),
+                        UnwrappedKey::new(unwrapped.into()),
                         None,
                     ))
                 }
@@ -516,10 +515,14 @@ impl CryptService {
         owner: u64,
     ) -> Result<(UnwrappedKey, Option<zx::EventPair>), zx::Status> {
         match wrapped_key {
-            WrappedKey::Fxfs(ffxfs::FxfsKey { wrapping_key_id, wrapped_key }) => {
-                // `WrappedKey::Fxfs` is shared by Fxfs volume keys (`create_key`) and
-                // `FscryptMode::Standard` file keys, so `volume_key` takes precedence to keep
-                // volume unwrapping available independently of `user_keys`.
+            WrappedKey::FxfsSingleKey(ffxfs::FxfsKey {
+                wrapping_key_id,
+                wrapped_key: wrapped_bytes,
+            })
+            | WrappedKey::Fxfs(ffxfs::FxfsKey { wrapping_key_id, wrapped_key: wrapped_bytes }) => {
+                // `WrappedKey::Fxfs` / `FxfsSingleKey` are shared by Fxfs volume keys
+                // (`create_key`) and `FscryptMode::Standard` file keys, so `volume_key` takes
+                // precedence to keep volume unwrapping available independently of `user_keys`.
                 let cipher = if let Some(volume_key) = self.volume_key(wrapping_key_id) {
                     get_fxfs_cipher(volume_key)
                 } else {
@@ -529,15 +532,17 @@ impl CryptService {
                     get_fxfs_cipher(&key_info.key)
                 };
                 let nonce = zero_extended_nonce(owner);
-
-                Ok((
-                    UnwrappedKey::new(
-                        cipher
-                            .decrypt(&nonce, &wrapped_key[..])
-                            .map_err(|_| zx::Status::IO_DATA_INTEGRITY)?,
-                    ),
-                    None,
-                ))
+                let decrypted = cipher
+                    .decrypt(&nonce, &wrapped_bytes[..])
+                    .map_err(|_| zx::Status::IO_DATA_INTEGRITY)?;
+                let unwrapped = if matches!(wrapped_key, WrappedKey::Fxfs(_)) {
+                    let seed: [u8; fxfs_crypto::FXFS_KEY_SIZE] =
+                        decrypted.try_into().map_err(|_| zx::Status::IO_DATA_INTEGRITY)?;
+                    fxfs_crypto::derive_xts_key(&seed)?.to_vec()
+                } else {
+                    decrypted
+                };
+                Ok((UnwrappedKey::new(unwrapped), None))
             }
             WrappedKey::FscryptInoLblk32File(FscryptKeyIdentifier { key_identifier }) => {
                 let inner = self.inner.lock();
@@ -991,10 +996,24 @@ mod tests {
 
         let (fxfs_key, unwrapped_key) =
             service.create_key(0, ffxfs::KeyPurpose::Data).expect("create_key failed");
+        assert_eq!(unwrapped_key.len(), fxfs_crypto::FXFS_XTS_KEY_SIZE);
         let (unwrap_result, _) = service
             .unwrap_key(&WrappedKey::Fxfs(fxfs_key.clone().into()), 0)
             .expect("unwrap_key failed");
         assert_eq!(*unwrap_result, *unwrapped_key);
+
+        // Legacy single-key unwrap returns the raw 32-byte seed, which derives to `unwrapped_key`.
+        let (raw_seed, token) = service
+            .unwrap_key(&WrappedKey::FxfsSingleKey(fxfs_key.into()), 0)
+            .expect("unwrap_key single_key failed");
+        assert!(token.is_none());
+        assert_eq!(raw_seed.len(), fxfs_crypto::FXFS_KEY_SIZE);
+        assert_eq!(
+            fxfs_crypto::derive_xts_key(raw_seed.as_slice().try_into().unwrap())
+                .unwrap()
+                .as_slice(),
+            unwrapped_key.as_slice()
+        );
 
         // Do it twice to make sure the service can use the same key repeatedly.
         let (fxfs_key, unwrapped_key) =
@@ -1197,7 +1216,7 @@ mod tests {
         assert_eq!(unwrapped_dir64.len(), 48);
         assert!(token_dir64.is_none());
 
-        // 3. Standard policy (PAD_16 only, no IV_INO_LBLK_*) uses per-file WrappedKey::Fxfs (32B).
+        // 3. Standard policy (PAD_16 only, no IV_INO_LBLK_*) uses per-file WrappedKey::Fxfs (64B).
         assert!(service.contains_key(key_id));
         let (wrapped_std, unwrapped_std, token_std) = service
             .create_key_with_id(
@@ -1208,7 +1227,7 @@ mod tests {
             )
             .expect("create_key failed");
         assert!(matches!(wrapped_std, EncryptionKey::Fxfs(_)));
-        assert_eq!(unwrapped_std.len(), 32);
+        assert_eq!(unwrapped_std.len(), fxfs_crypto::FXFS_XTS_KEY_SIZE);
         assert!(token_std.is_none());
 
         // 4. Verify all three modes coexist under the same main key and unwrap deterministically.
@@ -1225,9 +1244,24 @@ mod tests {
         assert_eq!(*unwrapped, *unwrapped_dir64);
         assert!(token.is_none());
         let (unwrapped, token) =
-            service.unwrap_key(&wrapped_std.into(), 42).expect("unwrap failed");
+            service.unwrap_key(&wrapped_std.clone().into(), 42).expect("unwrap failed");
         assert_eq!(*unwrapped, *unwrapped_std);
         assert!(token.is_none());
+        if let EncryptionKey::Fxfs(fxfs_key) = wrapped_std {
+            let (raw_seed, token) = service
+                .unwrap_key(&WrappedKey::FxfsSingleKey(fxfs_key.into()), 42)
+                .expect("legacy single-key unwrap failed");
+            assert!(token.is_none());
+            assert_eq!(raw_seed.len(), fxfs_crypto::FXFS_KEY_SIZE);
+            assert_eq!(
+                fxfs_crypto::derive_xts_key(raw_seed.as_slice().try_into().unwrap())
+                    .unwrap()
+                    .as_slice(),
+                unwrapped_std.as_slice()
+            );
+        } else {
+            panic!("Expected EncryptionKey::Fxfs");
+        }
     }
 
     #[fuchsia::test]

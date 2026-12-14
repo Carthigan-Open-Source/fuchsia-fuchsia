@@ -70,8 +70,10 @@ rustc_library("crypto") {
     "//third_party/rust_crates:byteorder",
     "//third_party/rust_crates:chacha20",
     "//third_party/rust_crates:futures",
+    "//third_party/rust_crates:hkdf",
     "//third_party/rust_crates:log",
     "//third_party/rust_crates:serde",
+    "//third_party/rust_crates:sha2",
     "//third_party/rust_crates:siphasher",
     "//third_party/rust_crates:zerocopy",
   ]

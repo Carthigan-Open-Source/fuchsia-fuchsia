@@ -4407,19 +4407,38 @@ mod tests {
                         request = stream.try_next() => {
                             match request {
                                 Ok(Some(CryptRequest::CreateKey { responder, .. })) => {
-                                    responder.send(Ok((&[0; 16], &[0; 48], &[0; 32]))).unwrap();
+                                    let key = fxfs_crypto::derive_xts_key(&[0; 32]).unwrap();
+                                    responder
+                                        .send(Ok((&[0; 16], &[0; 48], key.as_slice())))
+                                        .unwrap();
                                 }
                                 Ok(Some(CryptRequest::CreateKeyWithId {
-                                        wrapping_key_id, responder, .. })) => {
+                                    wrapping_key_id,
+                                    responder,
+                                    ..
+                                })) => {
                                     let key = WrappedKey::Fxfs(FxfsKey {
-                                         wrapping_key_id,
-                                         wrapped_key: [0u8; 48],
-                                     });
-                                     responder.send(Ok((&key, &[0; 32], None))).unwrap();
-                                 }
-                                 Ok(Some(CryptRequest::UnwrapKey { responder, .. })) => {
-                                     responder.send(Ok((&vec![0; 32], None))).unwrap();
-                                 }
+                                        wrapping_key_id,
+                                        wrapped_key: [0u8; 48],
+                                    });
+                                    let unwrapped = fxfs_crypto::derive_xts_key(&[0; 32]).unwrap();
+                                    responder
+                                        .send(Ok((&key, unwrapped.as_slice(), None)))
+                                        .unwrap();
+                                }
+                                Ok(Some(CryptRequest::UnwrapKey {
+                                    wrapped_key,
+                                    responder,
+                                    ..
+                                })) => {
+                                    if matches!(wrapped_key, WrappedKey::FxfsSingleKey(_)) {
+                                        responder.send(Ok((&[0; 32], None))).unwrap();
+                                    } else {
+                                        let unwrapped =
+                                            fxfs_crypto::derive_xts_key(&[0; 32]).unwrap();
+                                        responder.send(Ok((unwrapped.as_slice(), None))).unwrap();
+                                    }
+                                }
                                 _ => return,
                             }
                         }

@@ -275,7 +275,7 @@ impl<K: Copy + Ord> UsageTracker<K> {
 /// a hardware key token is absent even if the wrapping key is loaded for directories.
 fn dir_wrapping_key_id(key: &WrappedKey) -> Option<WrappingKeyId> {
     match key {
-        WrappedKey::Fxfs(key) => Some(key.wrapping_key_id),
+        WrappedKey::Fxfs(key) | WrappedKey::FxfsSingleKey(key) => Some(key.wrapping_key_id),
         WrappedKey::FscryptInoLblk32Dir(key) | WrappedKey::FscryptInoLblk64Dir(key) => {
             Some(key.key_identifier)
         }
@@ -566,7 +566,9 @@ impl<'a> ScannedStore<'a> {
                                     *key_id,
                                 ))?;
                             }
-                            if self.is_root_store && key_type != KeyType::Fxfs {
+                            if self.is_root_store
+                                && !matches!(key_type, KeyType::Fxfs | KeyType::FxfsSingleKey)
+                            {
                                 self.fsck.error(FsckError::IllegalKeyInRootStore(
                                     self.store_id,
                                     key.object_id,
@@ -599,7 +601,7 @@ impl<'a> ScannedStore<'a> {
                                         ))?;
                                     }
                                 }
-                                KeyType::Fxfs => {}
+                                KeyType::Fxfs | KeyType::FxfsSingleKey => {}
                             }
                             if *key_id == FSCRYPT_KEY_ID {
                                 let wrapping_key_id = encryption_key.wrapping_key_id();

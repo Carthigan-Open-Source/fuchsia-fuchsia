@@ -407,7 +407,7 @@ mod tests {
             for (owner, object_type, expected_len) in [
                 (0, ObjectType::Directory, 64),
                 (1, ObjectType::Symlink, 64),
-                (2, ObjectType::File, 32),
+                (2, ObjectType::File, 64),
             ] {
                 let (wrapped_key, unwrapped_key, key_token) = proxy
                     .create_key_with_id(

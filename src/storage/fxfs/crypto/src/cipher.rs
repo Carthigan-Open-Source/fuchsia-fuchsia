@@ -105,6 +105,7 @@ pub trait Cipher: std::fmt::Debug + Send + Sync {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyType {
+    FxfsSingleKey,
     Fxfs,
     FscryptInoLblk32Dir,
     FscryptInoLblk32File,
@@ -119,6 +120,7 @@ pub trait ToKeyType {
 impl ToKeyType for WrappedKey {
     fn to_key_type(&self) -> Option<KeyType> {
         match self {
+            WrappedKey::FxfsSingleKey(_) => Some(KeyType::FxfsSingleKey),
             WrappedKey::Fxfs(_) => Some(KeyType::Fxfs),
             WrappedKey::FscryptInoLblk32Dir { .. } => Some(KeyType::FscryptInoLblk32Dir),
             WrappedKey::FscryptInoLblk32File { .. } => Some(KeyType::FscryptInoLblk32File),
@@ -133,6 +135,7 @@ impl ToKeyType for EncryptionKey {
     fn to_key_type(&self) -> Option<KeyType> {
         match self {
             EncryptionKey::LegacyFxfs(_) => unreachable!(),
+            EncryptionKey::FxfsSingleKey(_) => Some(KeyType::FxfsSingleKey),
             EncryptionKey::Fxfs(_) => Some(KeyType::Fxfs),
             EncryptionKey::FscryptInoLblk32Dir { .. } => Some(KeyType::FscryptInoLblk32Dir),
             EncryptionKey::FscryptInoLblk32File { .. } => Some(KeyType::FscryptInoLblk32File),
@@ -157,7 +160,10 @@ pub fn key_to_cipher(
     unwrapped_key: &UnwrappedKey,
 ) -> Result<Arc<dyn Cipher>, zx::Status> {
     match key_type.to_key_type().ok_or(zx::Status::NOT_SUPPORTED)? {
-        KeyType::Fxfs => Ok(Arc::new(fxfs::FxfsCipher::new(unwrapped_key))),
+        KeyType::FxfsSingleKey => {
+            Ok(Arc::new(fxfs::FxfsCipher::try_new_single_key(unwrapped_key)?))
+        }
+        KeyType::Fxfs => Ok(Arc::new(fxfs::FxfsCipher::try_new(unwrapped_key)?)),
         KeyType::FscryptInoLblk32Dir => {
             Ok(Arc::new(fscrypt_ino_lblk32::FscryptInoLblk32DirCipher::new(unwrapped_key)?))
         }

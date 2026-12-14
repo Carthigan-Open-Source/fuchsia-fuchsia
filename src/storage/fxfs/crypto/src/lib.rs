@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use aes::Aes256;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::{Aes256, Aes256Enc};
 use anyhow::anyhow;
 use async_trait::async_trait;
 use chacha20::cipher::{KeyIvInit, StreamCipher as _, StreamCipherSeek};
@@ -13,8 +13,10 @@ use fidl_fuchsia_io_common as fidl_fuchsia_io;
 use fprint::TypeFingerprint;
 use futures::TryStreamExt as _;
 use futures::stream::FuturesUnordered;
+use hkdf::Hkdf;
 use serde::de::{Error as SerdeError, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::Sha512;
 use std::collections::BTreeMap;
 use storage_xts::{Tweak, XtsCtsProcessor};
 use zerocopy::IntoBytes;
@@ -38,7 +40,117 @@ pub use fidl_fuchsia_fxfs::{
 
 pub use cipher::{FSCRYPT_PADDING, MAX_SYMLINK_LEN};
 pub const FXFS_KEY_SIZE: usize = 256 / 8;
+pub const FXFS_XTS_KEY_SIZE: usize = 512 / 8;
 pub const FXFS_WRAPPED_KEY_SIZE: usize = FXFS_KEY_SIZE + 16;
+
+const FXFS_XTS_HKDF_INFO: &[u8] = b"fxfs-aes-256-xts";
+
+/// A validated 64-byte AES-256-XTS key (`data_key || tweak_key`), guaranteed to have distinct
+/// 32-byte data and tweak halves per FIPS 140-3 IG C.I.
+#[derive(Clone, PartialEq, Eq)]
+pub struct XtsKey([u8; FXFS_XTS_KEY_SIZE]);
+
+impl XtsKey {
+    pub fn data_key(&self) -> &[u8; FXFS_KEY_SIZE] {
+        self.0[..FXFS_KEY_SIZE].try_into().unwrap()
+    }
+
+    pub fn tweak_key(&self) -> &[u8; FXFS_KEY_SIZE] {
+        self.0[FXFS_KEY_SIZE..].try_into().unwrap()
+    }
+
+    pub fn as_bytes(&self) -> &[u8; FXFS_XTS_KEY_SIZE] {
+        &self.0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+impl AsRef<[u8]> for XtsKey {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TryFrom<[u8; FXFS_XTS_KEY_SIZE]> for XtsKey {
+    type Error = zx::Status;
+
+    fn try_from(bytes: [u8; FXFS_XTS_KEY_SIZE]) -> Result<Self, Self::Error> {
+        if bytes[..FXFS_KEY_SIZE] == bytes[FXFS_KEY_SIZE..] {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        Ok(Self(bytes))
+    }
+}
+
+impl TryFrom<&[u8]> for XtsKey {
+    type Error = zx::Status;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let array: [u8; FXFS_XTS_KEY_SIZE] =
+            bytes.try_into().map_err(|_| zx::Status::INVALID_ARGS)?;
+        Self::try_from(array)
+    }
+}
+
+impl TryFrom<&UnwrappedKey> for XtsKey {
+    type Error = zx::Status;
+
+    fn try_from(key: &UnwrappedKey) -> Result<Self, Self::Error> {
+        Self::try_from(key.as_slice())
+    }
+}
+
+impl From<XtsKey> for Vec<u8> {
+    fn from(key: XtsKey) -> Self {
+        key.to_vec()
+    }
+}
+
+impl Drop for XtsKey {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for XtsKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("XtsKey(<redacted>)")
+    }
+}
+
+/// Expands a 32-byte key seed into a 64-byte AES-256-XTS key (`data_key || tweak_key`) using
+/// HKDF-SHA512 (RFC 5869, all-zero salt), verifying per FIPS 140-3 IG C.I that the two 256-bit
+/// halves are distinct.
+pub fn derive_xts_key(seed: &[u8; FXFS_KEY_SIZE]) -> Result<XtsKey, zx::Status> {
+    let hkdf = Hkdf::<Sha512>::new(None, seed);
+    let mut out = [0u8; FXFS_XTS_KEY_SIZE];
+    hkdf.expand(FXFS_XTS_HKDF_INFO, &mut out).map_err(|_| zx::Status::INTERNAL)?;
+    XtsKey::try_from(out).map_err(|_| zx::Status::INTERNAL)
+}
+
+/// Generates a new key seed together with the AES-256-XTS key that [`derive_xts_key`] expands it
+/// to.  `fill_random` must fill the seed with cryptographically secure random bytes.  A seed whose
+/// derived halves are equal (which is vanishingly unlikely) is discarded and another one is tried,
+/// so creating a key never fails on that check.
+pub fn generate_xts_key(
+    mut fill_random: impl FnMut(&mut [u8; FXFS_KEY_SIZE]),
+) -> ([u8; FXFS_KEY_SIZE], XtsKey) {
+    let mut seed = [0u8; FXFS_KEY_SIZE];
+    loop {
+        fill_random(&mut seed);
+        if let Ok(key) = derive_xts_key(&seed) {
+            return (seed, key);
+        }
+    }
+}
 
 /// Essentially just a vector by another name to indicate that it holds unwrapped key material.
 /// The length of an unwrapped key depends on the type of key that is wrapped.
@@ -180,8 +292,9 @@ pub enum EncryptionKey {
         key_identifier: [u8; 16],
         nonce: [u8; 16],
     },
-    /// Fxfs key that domain-separates XTS tweaks using `(attribute_id << 64) | sector_offset`.
-    Fxfs(FxfsKey),
+    /// Legacy Fxfs key that domain-separates XTS tweaks using `(attribute_id << 64) |
+    /// sector_offset`, but reuses a single 32-byte key for both data and tweak encryption.
+    FxfsSingleKey(FxfsKey),
     FscryptInoLblk64File {
         key_identifier: [u8; 16],
     },
@@ -189,13 +302,19 @@ pub enum EncryptionKey {
         key_identifier: [u8; 16],
         nonce: [u8; 16],
     },
+    /// Fxfs key that domain-separates XTS tweaks using `(attribute_id << 64) | sector_offset`
+    /// and uses two independent 256-bit keys (data key || tweak key, derived by the Crypt
+    /// service).
+    Fxfs(FxfsKey),
 }
 
 impl EncryptionKey {
     pub fn wrapping_key_id(&self) -> Option<WrappingKeyId> {
         match self {
             EncryptionKey::LegacyFxfs(_) => unreachable!(),
-            EncryptionKey::Fxfs(key) => Some(key.wrapping_key_id),
+            EncryptionKey::FxfsSingleKey(key) | EncryptionKey::Fxfs(key) => {
+                Some(key.wrapping_key_id)
+            }
             EncryptionKey::FscryptInoLblk32File { key_identifier }
             | EncryptionKey::FscryptInoLblk32Dir { key_identifier, .. }
             | EncryptionKey::FscryptInoLblk64File { key_identifier }
@@ -206,18 +325,19 @@ impl EncryptionKey {
 
 impl<'a> arbitrary::Arbitrary<'a> for EncryptionKey {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(match u.int_in_range(0..=4)? {
+        Ok(match u.int_in_range(0..=5)? {
             0 => EncryptionKey::FscryptInoLblk32File { key_identifier: u.arbitrary()? },
             1 => EncryptionKey::FscryptInoLblk32Dir {
                 key_identifier: u.arbitrary()?,
                 nonce: u.arbitrary()?,
             },
-            2 => EncryptionKey::Fxfs(u.arbitrary()?),
+            2 => EncryptionKey::FxfsSingleKey(u.arbitrary()?),
             3 => EncryptionKey::FscryptInoLblk64File { key_identifier: u.arbitrary()? },
             4 => EncryptionKey::FscryptInoLblk64Dir {
                 key_identifier: u.arbitrary()?,
                 nonce: u.arbitrary()?,
             },
+            5 => EncryptionKey::Fxfs(u.arbitrary()?),
             _ => unreachable!(),
         })
     }
@@ -227,6 +347,7 @@ impl From<EncryptionKey> for WrappedKey {
     fn from(value: EncryptionKey) -> Self {
         match value {
             EncryptionKey::LegacyFxfs(_) => unreachable!(),
+            EncryptionKey::FxfsSingleKey(key) => WrappedKey::FxfsSingleKey(key.into()),
             EncryptionKey::Fxfs(key) => WrappedKey::Fxfs(key.into()),
             EncryptionKey::FscryptInoLblk32File { key_identifier } => {
                 WrappedKey::FscryptInoLblk32File(FscryptKeyIdentifier { key_identifier })
@@ -254,6 +375,7 @@ impl From<&EncryptionKey> for KeyType {
     fn from(value: &EncryptionKey) -> Self {
         match value {
             EncryptionKey::LegacyFxfs(_) => unreachable!(),
+            EncryptionKey::FxfsSingleKey(_) => KeyType::FxfsSingleKey,
             EncryptionKey::Fxfs(_) => KeyType::Fxfs,
             EncryptionKey::FscryptInoLblk32File { .. } => KeyType::FscryptInoLblk32File,
             EncryptionKey::FscryptInoLblk32Dir { .. } => KeyType::FscryptInoLblk32Dir,
@@ -268,6 +390,13 @@ impl TryFrom<WrappedKey> for EncryptionKey {
 
     fn try_from(value: WrappedKey) -> Result<Self, Self::Error> {
         Ok(match value {
+            WrappedKey::FxfsSingleKey(fidl_fuchsia_fxfs::FxfsKey {
+                wrapping_key_id,
+                wrapped_key,
+            }) => EncryptionKey::FxfsSingleKey(FxfsKey {
+                wrapping_key_id,
+                key: WrappedKeyBytes(wrapped_key),
+            }),
             WrappedKey::Fxfs(fidl_fuchsia_fxfs::FxfsKey { wrapping_key_id, wrapped_key }) => {
                 EncryptionKey::Fxfs(FxfsKey { wrapping_key_id, key: WrappedKeyBytes(wrapped_key) })
             }
@@ -297,11 +426,10 @@ pub struct FxfsKey {
     /// The identifier of the wrapping key.  The identifier has meaning to whatever is doing the
     /// unwrapping.
     pub wrapping_key_id: WrappingKeyId,
-    /// AES 256 requires a 512 bit key, which is made of two 256 bit keys, one for the data and one
-    /// for the tweak.  It is safe to use the same 256 bit key for both (see
-    /// https://csrc.nist.gov/CSRC/media/Projects/Block-Cipher-Techniques/documents/BCM/Comments/XTS/follow-up_XTS_comments-Ball.pdf)
-    /// which is what we do here.  Since the key is wrapped with AES-GCM-SIV, there are an
-    /// additional 16 bytes paid per key (so the actual key material is 32 bytes once unwrapped).
+    /// AES-256-XTS requires a 512-bit key made of two independent 256-bit keys (one for data and
+    /// one for the tweak). Both keys are derived by the Crypt service from this 32-byte key seed
+    /// via HKDF-SHA512. Since the seed is wrapped with AES-256-GCM-SIV, 16 bytes of tag are added
+    /// (48 bytes total wrapped).
     pub key: WrappedKeyBytes,
 }
 
@@ -329,13 +457,15 @@ impl<'a> arbitrary::Arbitrary<'a> for FxfsKey {
 pub struct StreamCipher(ChaCha20);
 
 impl StreamCipher {
-    pub fn new(key: &UnwrappedKey, offset: u64) -> Self {
-        let mut cipher = Self(ChaCha20::new(
-            &chacha20::Key::try_from(&key[..]).expect("Invalid StreamCipher key length"),
-            /* nonce: */ &[0; 12].into(),
-        ));
+    pub fn try_new(key: &UnwrappedKey, offset: u64) -> Result<Self, zx::Status> {
+        let key = chacha20::Key::try_from(&key[..]).map_err(|_| zx::Status::INVALID_ARGS)?;
+        let mut cipher = Self(ChaCha20::new(&key, /* nonce: */ &[0; 12].into()));
         cipher.0.seek(offset);
-        cipher
+        Ok(cipher)
+    }
+
+    pub fn new(key: &UnwrappedKey, offset: u64) -> Self {
+        Self::try_new(key, offset).expect("Invalid StreamCipher key length")
     }
 
     pub fn encrypt(&mut self, buffer: &mut [u8]) {
@@ -359,7 +489,8 @@ impl StreamCipher {
 
 /// Cipher used for encrypting and decrypting journal mutations with AES-256-XTS and CTS.
 pub struct JournalXtsCipher {
-    key: Aes256,
+    data_key: Aes256,
+    tweak_key: Aes256Enc,
     // Used to prevent reallocations when we need to move into an aligned pointer.
     aligned_buf: Vec<u128>,
     tweak: u64,
@@ -367,13 +498,45 @@ pub struct JournalXtsCipher {
 }
 
 impl JournalXtsCipher {
-    pub fn new(key: &UnwrappedKey, tweak: u64) -> Self {
-        Self {
-            key: Aes256::new(key.as_slice().try_into().expect("Invalid key length")),
+    /// Creates a two-key AES-256-XTS journal cipher from a 64-byte key (`data_key || tweak_key`).
+    /// Rejects keys with the wrong length or identical halves per FIPS 140-3 IG C.I.
+    pub fn try_new(key: &UnwrappedKey, tweak: u64) -> Result<Self, zx::Status> {
+        let xts_key = XtsKey::try_from(key)?;
+        Ok(Self {
+            data_key: Aes256::new(xts_key.data_key().into()),
+            tweak_key: Aes256Enc::new(xts_key.tweak_key().into()),
             aligned_buf: Vec::new(),
             tweak,
             key_start_tweak: tweak,
+        })
+    }
+
+    /// Creates a two-key AES-256-XTS journal cipher from a 64-byte key (`data_key || tweak_key`).
+    ///
+    /// # Panics
+    /// Panics if the key length is not 64 bytes or if the two 32-byte halves are equal.
+    pub fn new(key: &UnwrappedKey, tweak: u64) -> Self {
+        Self::try_new(key, tweak).expect("Invalid two-key AES-256-XTS journal key")
+    }
+
+    /// Creates a legacy single-key AES-256-XTS journal cipher from a 32-byte key.
+    /// Only for replaying pre-v69 journal mutations.
+    pub fn try_new_single_key(key: &UnwrappedKey, tweak: u64) -> Result<Self, zx::Status> {
+        if key.len() != FXFS_KEY_SIZE {
+            return Err(zx::Status::INVALID_ARGS);
         }
+        let tweak_key = Aes256Enc::new(key.as_slice().try_into().unwrap());
+        let data_key = Aes256::from(&tweak_key);
+        Ok(Self { data_key, tweak_key, aligned_buf: Vec::new(), tweak, key_start_tweak: tweak })
+    }
+
+    /// Creates a legacy single-key AES-256-XTS journal cipher from a 32-byte key.
+    /// Only for replaying pre-v69 journal mutations.
+    ///
+    /// # Panics
+    /// Panics if the key length is not 32 bytes.
+    pub fn new_single_key(key: &UnwrappedKey, tweak: u64) -> Self {
+        Self::try_new_single_key(key, tweak).expect("Invalid single-key AES-256-XTS journal key")
     }
 
     /// Encrypts `buffer` using AES-256-XTS with ciphertext stealing into a newly allocated vector.
@@ -382,14 +545,14 @@ impl JournalXtsCipher {
         let out_len = std::cmp::max(buffer.len(), 16);
         let mut out_buf = vec![0u8; out_len];
         let mut tweak = Tweak::new(self.tweak as u128);
-        self.key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
+        self.tweak_key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
         if buffer.as_ptr().cast::<u128>().is_aligned()
             && buffer.len() >= 16
             && out_buf.as_ptr().cast::<u128>().is_aligned()
         {
             let slice = PtrByteSlice::from(buffer);
             let out_slice = MutPtrByteSlice::from(&mut out_buf[..]);
-            self.key.encrypt_with_backend(XtsCtsProcessor::new(tweak, slice, out_slice));
+            self.data_key.encrypt_with_backend(XtsCtsProcessor::new(tweak, slice, out_slice));
         } else {
             self.aligned_buf.resize(out_len.div_ceil(16), 0u128);
             let aligned_bytes = &mut self.aligned_buf.as_mut_bytes()[..out_len];
@@ -398,7 +561,7 @@ impl JournalXtsCipher {
             }
             aligned_bytes[..buffer.len()].copy_from_slice(buffer);
             let slice = MutPtrByteSlice::from(&mut *aligned_bytes);
-            self.key.encrypt_with_backend(XtsCtsProcessor::new_in_place(tweak, slice));
+            self.data_key.encrypt_with_backend(XtsCtsProcessor::new_in_place(tweak, slice));
             out_buf.copy_from_slice(&aligned_bytes[..out_len]);
         }
         self.tweak += 1;
@@ -411,17 +574,17 @@ impl JournalXtsCipher {
         assert!(buffer.len() >= 16);
         let len = buffer.len();
         let mut tweak = Tweak::new(self.tweak as u128);
-        self.key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
+        self.tweak_key.encrypt_block(tweak.as_mut_bytes().try_into().unwrap());
 
         if buffer.as_ptr().cast::<u128>().is_aligned() {
             let slice = MutPtrByteSlice::from(buffer);
-            self.key.decrypt_with_backend(XtsCtsProcessor::new_in_place(tweak, slice));
+            self.data_key.decrypt_with_backend(XtsCtsProcessor::new_in_place(tweak, slice));
         } else {
             self.aligned_buf.resize(buffer.len().div_ceil(16), 0u128);
             let aligned_bytes = &mut self.aligned_buf.as_mut_bytes()[..len];
             aligned_bytes.copy_from_slice(buffer);
             let slice = MutPtrByteSlice::from(aligned_bytes);
-            self.key.decrypt_with_backend(XtsCtsProcessor::new_in_place(tweak, slice));
+            self.data_key.decrypt_with_backend(XtsCtsProcessor::new_in_place(tweak, slice));
             buffer.copy_from_slice(&self.aligned_buf.as_bytes()[..len]);
         }
         self.tweak += 1;
@@ -441,6 +604,16 @@ pub enum JournalCipher {
 }
 
 impl JournalCipher {
+    /// Creates a two-key AES-256-XTS journal cipher from a 64-byte key (`data_key || tweak_key`).
+    /// Rejects keys with the wrong length or identical halves.
+    pub fn try_new_aes256_xts(key: &UnwrappedKey, current_tweak: u64) -> Result<Self, zx::Status> {
+        Ok(JournalCipher::Aes256Xts(Box::new(JournalXtsCipher::try_new(key, current_tweak)?)))
+    }
+
+    /// Creates a two-key AES-256-XTS journal cipher from a 64-byte key (`data_key || tweak_key`).
+    ///
+    /// # Panics
+    /// Panics if the key length is not 64 bytes or if the two 32-byte halves are equal.
     pub fn new_aes256_xts(key: &UnwrappedKey, current_tweak: u64) -> Self {
         JournalCipher::Aes256Xts(Box::new(JournalXtsCipher::new(key, current_tweak)))
     }
@@ -596,12 +769,105 @@ pub trait Crypt: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{JournalCipher, JournalXtsCipher, StreamCipher, UnwrappedKey};
+    use super::{
+        FXFS_KEY_SIZE, FXFS_XTS_KEY_SIZE, JournalCipher, JournalXtsCipher, StreamCipher,
+        UnwrappedKey, XtsKey, derive_xts_key, generate_xts_key,
+    };
     use zerocopy::IntoBytes;
+    use zx_status as zx;
+
+    fn test_xts_key(seed: u8) -> UnwrappedKey {
+        UnwrappedKey::new(derive_xts_key(&[seed; 32]).expect("derive_xts_key").to_vec())
+    }
+
+    #[test]
+    fn test_xts_key_validation_and_debug() {
+        assert_eq!(XtsKey::try_from([0x42u8; FXFS_XTS_KEY_SIZE]), Err(zx::Status::INVALID_ARGS));
+        assert_eq!(
+            XtsKey::try_from([0x42u8; FXFS_KEY_SIZE].as_slice()),
+            Err(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(
+            XtsKey::try_from(&UnwrappedKey::new(vec![0x42; FXFS_XTS_KEY_SIZE])),
+            Err(zx::Status::INVALID_ARGS)
+        );
+        let mut raw = [0xABu8; FXFS_XTS_KEY_SIZE];
+        raw[FXFS_KEY_SIZE..].fill(0xCD);
+        let key = XtsKey::try_from(raw).expect("distinct halves should succeed");
+        assert_eq!(key.data_key(), &[0xABu8; FXFS_KEY_SIZE]);
+        assert_eq!(key.tweak_key(), &[0xCDu8; FXFS_KEY_SIZE]);
+        let dbg = format!("{key:?}");
+        assert!(!dbg.contains("171") && !dbg.contains("ab") && !dbg.contains("AB"), "{dbg}");
+        assert!(!dbg.contains("205") && !dbg.contains("cd") && !dbg.contains("CD"), "{dbg}");
+    }
+
+    #[test]
+    fn test_stream_cipher_try_new_rejects_wrong_length() {
+        assert_eq!(
+            StreamCipher::try_new(&UnwrappedKey::new(vec![0x42; FXFS_XTS_KEY_SIZE]), 0).err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(
+            StreamCipher::try_new(&UnwrappedKey::new(vec![0x42; 16]), 0).err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+        assert!(StreamCipher::try_new(&UnwrappedKey::new(vec![0x42; FXFS_KEY_SIZE]), 0).is_ok());
+    }
+
+    #[test]
+    fn test_derive_xts_key() {
+        let derived = derive_xts_key(&[0x42; 32]).expect("derive_xts_key");
+        // Known-answer test vector for RFC 5869 HKDF-SHA512(salt=None, ikm=[0x42; 32],
+        // info=b"fxfs-aes-256-xts", L=64).
+        assert_eq!(
+            hex::encode(&derived),
+            "95157de7e81159e7b4fb90fdcd62c53513b051b892bc15b53d5ec8cafbb81000\
+             8140c28df56c6a040f80a7c1655d903ce3ae9352eb15e8dd88ce6edcaf188ded"
+        );
+        assert_ne!(derived.data_key(), derived.tweak_key());
+        assert_eq!(derived, derive_xts_key(&[0x42; 32]).expect("deterministic"));
+        assert_ne!(derived, derive_xts_key(&[0x43; 32]).expect("different seed"));
+    }
+
+    #[test]
+    fn test_generate_xts_key() {
+        let mut calls = 0;
+        let (seed, key) = generate_xts_key(|seed| {
+            calls += 1;
+            seed.fill(0x42);
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(seed, [0x42; 32]);
+        // The returned key must be the one that unwrapping the returned seed later derives.
+        assert_eq!(key, derive_xts_key(&seed).expect("derive_xts_key"));
+    }
+
+    #[test]
+    fn test_journal_xts_cipher_rejects_invalid_keys() {
+        assert_eq!(
+            JournalXtsCipher::try_new(&UnwrappedKey::new(vec![0x42; 32]), 0).err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(
+            JournalXtsCipher::try_new(&UnwrappedKey::new(vec![0x42; 64]), 0).err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+        assert_eq!(
+            JournalXtsCipher::try_new_single_key(&UnwrappedKey::new(vec![0x42; 64]), 0).err(),
+            Some(zx::Status::INVALID_ARGS)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid two-key AES-256-XTS journal key")]
+    fn test_journal_xts_cipher_rejects_duplicate_keys() {
+        let key = UnwrappedKey::new(vec![0x42; 64]);
+        let _ = JournalXtsCipher::new(&key, 0);
+    }
 
     #[test]
     fn test_journal_xts_cipher_roundtrip() {
-        let key = UnwrappedKey::new(vec![0x42; 32]);
+        let key = test_xts_key(0x42);
         let mut enc = JournalXtsCipher::new(&key, 0);
         let mut dec = JournalXtsCipher::new(&key, 0);
 
@@ -635,8 +901,20 @@ mod tests {
     }
 
     #[test]
+    fn test_journal_xts_cipher_single_key_roundtrip() {
+        let key = UnwrappedKey::new(vec![0x42; 32]);
+        let mut enc = JournalXtsCipher::new_single_key(&key, 0);
+        let mut dec = JournalXtsCipher::new_single_key(&key, 0);
+
+        let buf: Vec<u8> = (0..25).collect();
+        let mut encrypted = enc.encrypt(&buf);
+        dec.decrypt(&mut encrypted);
+        assert_eq!(encrypted, buf);
+    }
+
+    #[test]
     fn test_journal_cipher_enum() {
-        let key = UnwrappedKey::new(vec![0x33; 32]);
+        let key = test_xts_key(0x33);
         let mut enc = JournalCipher::new_aes256_xts(&key, 0);
         let mut dec = JournalCipher::new_aes256_xts(&key, 0);
 
@@ -679,7 +957,7 @@ mod tests {
 
     #[test]
     fn test_journal_xts_cipher_aligned_and_unaligned_allocations() {
-        let key = UnwrappedKey::new(vec![0x5a; 32]);
+        let key = test_xts_key(0x5a);
         let test_lengths = [1, 5, 16, 25];
         // Enough initialized storage for every test length plus the unaligned offset.
         let backing_size: usize = test_lengths.iter().max().unwrap() + 1;

@@ -7,9 +7,9 @@ mod legacy;
 pub use legacy::{DirTypeV54, ObjectKeyDataV54, ObjectKindV54};
 pub use legacy::{
     EncryptionKeyV56, EncryptionKeysV56, ObjectAttributesV49, ObjectItemV56, ObjectItemV59,
-    ObjectItemV62, ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectKeyDataV63, ObjectKeyV54,
-    ObjectKeyV63, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65,
-    ObjectValueV66,
+    ObjectItemV62, ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectItemV68, ObjectKeyDataV63,
+    ObjectKeyV54, ObjectKeyV63, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62,
+    ObjectValueV65, ObjectValueV66, ObjectValueV68,
 };
 
 // TODO(https://fxbug.dev/294069602): need validation after deserialization.
@@ -1185,14 +1185,14 @@ pub enum FsverityMetadataV50 {
     F2fs(std::ops::Range<u64>),
 }
 
-pub type EncryptionKey = EncryptionKeyV59;
-pub type EncryptionKeyV59 = fxfs_crypto::EncryptionKey;
+pub type EncryptionKey = EncryptionKeyV69;
+pub type EncryptionKeyV69 = fxfs_crypto::EncryptionKey;
 
-pub type EncryptionKeys = EncryptionKeysV59;
+pub type EncryptionKeys = EncryptionKeysV69;
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub struct EncryptionKeysV59(pub(super) Vec<(u64, EncryptionKeyV59)>);
+pub struct EncryptionKeysV69(pub(super) Vec<(u64, EncryptionKeyV69)>);
 
 impl EncryptionKeys {
     pub fn get(&self, id: u64) -> Option<&EncryptionKey> {
@@ -1234,14 +1234,14 @@ impl std::ops::Deref for EncryptionKeys {
 /// ObjectValue is the value of an item in the object store.
 /// Note that the tree stores deltas on objects, so these values describe deltas. Unless specified
 /// otherwise, a value indicates an insert/replace mutation.
-pub type ObjectValue = ObjectValueV68;
+pub type ObjectValue = ObjectValueV69;
 impl Value for ObjectValue {
     const DELETED_MARKER: Self = Self::None;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectValueV68 {
+pub enum ObjectValueV69 {
     /// Some keys have no value (this often indicates a tombstone of some sort).  Records with this
     /// value are always filtered when a major compaction is performed, so the meaning must be the
     /// same as if the item was not present.
@@ -1263,7 +1263,7 @@ pub enum ObjectValueV68 {
         legacy_allocated_size: u64,
     },
     /// Specifies encryption keys to use for an object.
-    Keys(EncryptionKeysV59),
+    Keys(EncryptionKeysV69),
     /// An attribute associated with a file object. |size| is the size of the attribute in bytes.
     Attribute { size: u64, has_overwrite_extents: bool },
     /// An extent associated with an object.
@@ -1443,9 +1443,9 @@ impl ObjectValue {
     }
 }
 
-pub type ObjectItem = ObjectItemV68;
+pub type ObjectItem = ObjectItemV69;
 
-pub type ObjectItemV68 = Item<ObjectKeyV68, ObjectValueV68>;
+pub type ObjectItemV69 = Item<ObjectKeyV68, ObjectValueV69>;
 
 impl ObjectItem {
     pub fn is_tombstone(&self) -> bool {
