@@ -3,25 +3,28 @@
 // found in the LICENSE file.
 
 use super::*;
+use crate::security::Auditable;
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
 use crate::time::utc;
+use crate::vfs::socket::{Socket, SocketAddress, SocketDomain, SocketProtocol, SocketType};
 use crate::vfs::{
     CacheMode, CheckAccessReason, DirEntry, FileOps, FileSystem, FileSystemHandle, FileSystemOps,
-    FileSystemOptions, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsString, Mount,
-    MountInfo, PosixAclEntry, PosixAclTag, TimestampPolicy, WhatToMount, XattrStorage,
-    fs_node_impl_not_dir, fs_node_impl_symlink,
+    FileSystemOptions, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeLinkBehavior, FsNodeOps,
+    FsString, MemoryXattrStorage, Mount, MountInfo, Namespace, PosixAclEntry, PosixAclTag,
+    TimestampPolicy, WhatToMount, XattrStorage, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
 use starnix_sync::Mutex;
 use starnix_uapi::auth::{
     CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FSETID, Capabilities, Credentials, FsCred,
 };
+use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::file_mode::{Access, mode};
 use starnix_uapi::mount_flags::MountpointFlags;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::seal_flags::SealFlags;
 use starnix_uapi::{errno, statfs};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 
@@ -4702,6 +4705,1115 @@ async fn simple_set_posix_acl_keeps_ctime_monotonic() {
                 node.info().time_status_change,
                 UtcInstant::from_nanos(future_ctime.into_nanos() + 1)
             );
+        }
+    })
+    .await;
+}
+
+struct CreationDirState {
+    policy: PosixAclCachePolicy,
+    children: Mutex<BTreeMap<FsString, FsNodeHandle>>,
+    unlinked_names: Mutex<Vec<FsString>>,
+    child_get_access_calls: AtomicUsize,
+    child_get_default_calls: AtomicUsize,
+    child_on_create_calls: Mutex<Vec<(PosixAclKind, PosixAcl)>>,
+    fail_get_default: Mutex<Option<Errno>>,
+    fail_on_create_access: Mutex<Option<Errno>>,
+    fail_on_create_default: Mutex<Option<Errno>>,
+    fail_security_xattr: Mutex<Option<Errno>>,
+}
+
+impl CreationDirState {
+    fn new(policy: PosixAclCachePolicy) -> Arc<Self> {
+        Arc::new(Self {
+            policy,
+            children: Mutex::new(BTreeMap::new()),
+            unlinked_names: Mutex::new(Vec::new()),
+            child_get_access_calls: AtomicUsize::new(0),
+            child_get_default_calls: AtomicUsize::new(0),
+            child_on_create_calls: Mutex::new(Vec::new()),
+            fail_get_default: Mutex::new(None),
+            fail_on_create_access: Mutex::new(None),
+            fail_on_create_default: Mutex::new(None),
+            fail_security_xattr: Mutex::new(None),
+        })
+    }
+}
+
+struct CreationChildOps {
+    dir_state: Arc<CreationDirState>,
+    xattrs: MemoryXattrStorage,
+    uncached_access: Mutex<Option<Arc<PosixAcl>>>,
+    uncached_default: Mutex<Option<Arc<PosixAcl>>>,
+}
+
+impl CreationChildOps {
+    fn new(dir_state: Arc<CreationDirState>) -> Self {
+        Self {
+            dir_state,
+            xattrs: MemoryXattrStorage::default(),
+            uncached_access: Mutex::new(None),
+            uncached_default: Mutex::new(None),
+        }
+    }
+}
+
+impl FsNodeOps for CreationChildOps {
+    fn create_file_ops(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _flags: OpenFlags,
+    ) -> Result<Box<dyn FileOps>, Errno> {
+        error!(ENOTSUP)
+    }
+
+    fn mknod(
+        &self,
+        node: &FsNode,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+        mode: FileMode,
+        _dev: DeviceId,
+        owner: FsCred,
+    ) -> Result<FsNodeHandle, Errno> {
+        let child = node.fs().create_node_and_allocate_node_id(
+            CreationChildOps::new(self.dir_state.clone()),
+            FsNodeInfo::new(mode, owner),
+        );
+        self.dir_state.children.lock().insert(name.to_owned(), child.clone());
+        Ok(child)
+    }
+
+    fn mkdir(
+        &self,
+        node: &FsNode,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+        mode: FileMode,
+        owner: FsCred,
+    ) -> Result<FsNodeHandle, Errno> {
+        let child = node.fs().create_node_and_allocate_node_id(
+            CreationChildOps::new(self.dir_state.clone()),
+            FsNodeInfo::new(mode, owner),
+        );
+        self.dir_state.children.lock().insert(name.to_owned(), child.clone());
+        Ok(child)
+    }
+
+    fn create_symlink(
+        &self,
+        node: &FsNode,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+        _target: &FsStr,
+        owner: FsCred,
+    ) -> Result<FsNodeHandle, Errno> {
+        let child = node.fs().create_node_and_allocate_node_id(
+            InMemorySymlinkOps,
+            FsNodeInfo::new(mode!(IFLNK, 0o777), owner),
+        );
+        self.dir_state.children.lock().insert(name.to_owned(), child.clone());
+        Ok(child)
+    }
+
+    fn create_tmpfile(
+        &self,
+        node: &FsNode,
+        _current_task: &CurrentTask,
+        mode: FileMode,
+        owner: FsCred,
+    ) -> Result<FsNodeHandle, Errno> {
+        Ok(node.fs().create_node_and_allocate_node_id(
+            CreationChildOps::new(self.dir_state.clone()),
+            FsNodeInfo::new(mode, owner),
+        ))
+    }
+
+    fn unlink(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+        _child: &FsNodeHandle,
+    ) -> Result<(), Errno> {
+        self.dir_state.children.lock().remove(name);
+        self.dir_state.unlinked_names.lock().push(name.to_owned());
+        Ok(())
+    }
+
+    fn get_xattr(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+        _size: usize,
+    ) -> Result<ValueOrSize<Box<[u8]>>, Errno> {
+        Ok(ValueOrSize::Value(self.xattrs.get_xattr(name)?))
+    }
+
+    fn set_xattr(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+        value: &[u8],
+        op: XattrOp,
+    ) -> Result<(), Errno> {
+        if name.starts_with(b"security.") {
+            if let Some(err) = self.dir_state.fail_security_xattr.lock().clone() {
+                return Err(err);
+            }
+        }
+        self.xattrs.set_xattr(name, value, op)
+    }
+
+    fn remove_xattr(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        name: &FsStr,
+    ) -> Result<(), Errno> {
+        self.xattrs.remove_xattr(name)
+    }
+
+    fn list_xattrs(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _size: usize,
+    ) -> Result<ValueOrSize<Vec<FsString>>, Errno> {
+        Ok(ValueOrSize::Value(self.xattrs.list_xattrs()?))
+    }
+
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        self.dir_state.policy
+    }
+
+    fn get_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+    ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+        let record_call = || match kind {
+            PosixAclKind::Access => {
+                self.dir_state.child_get_access_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            PosixAclKind::Default => {
+                self.dir_state.child_get_default_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        match self.dir_state.policy {
+            PosixAclCachePolicy::InMemory => {
+                panic!("VFS must never call get_posix_acl on InMemory nodes")
+            }
+            PosixAclCachePolicy::Cached => {
+                record_call();
+                if kind == PosixAclKind::Default {
+                    if let Some(err) = self.dir_state.fail_get_default.lock().clone() {
+                        return Err(err);
+                    }
+                }
+                node.xattr_get_posix_acl(current_task, kind)
+            }
+            PosixAclCachePolicy::Uncached => {
+                record_call();
+                if kind == PosixAclKind::Default {
+                    if let Some(err) = self.dir_state.fail_get_default.lock().clone() {
+                        return Err(err);
+                    }
+                }
+                match kind {
+                    PosixAclKind::Access => Ok(self.uncached_access.lock().clone()),
+                    PosixAclKind::Default => Ok(self.uncached_default.lock().clone()),
+                }
+            }
+        }
+    }
+
+    fn set_posix_acl(
+        &self,
+        node: &FsNode,
+        current_task: &CurrentTask,
+        kind: PosixAclKind,
+        op: PosixAclSetOp,
+    ) -> Result<(), Errno> {
+        if let PosixAclSetOp::OnCreate { ref acl } = op {
+            match kind {
+                PosixAclKind::Access => {
+                    if let Some(err) = self.dir_state.fail_on_create_access.lock().clone() {
+                        return Err(err);
+                    }
+                }
+                PosixAclKind::Default => {
+                    if let Some(err) = self.dir_state.fail_on_create_default.lock().clone() {
+                        return Err(err);
+                    }
+                }
+            }
+            self.dir_state.child_on_create_calls.lock().push((kind, (**acl).clone()));
+        }
+        match self.dir_state.policy {
+            PosixAclCachePolicy::InMemory => {
+                panic!("VFS must never call set_posix_acl on InMemory nodes")
+            }
+            PosixAclCachePolicy::Cached => {
+                node.xattr_set_posix_acl(current_task, kind, op, |_info, _mode_changed| Ok(()))
+            }
+            PosixAclCachePolicy::Uncached => {
+                let stored = match op {
+                    PosixAclSetOp::FromXattr { acl, .. } => match kind {
+                        PosixAclKind::Access => acl.filter(|acl| !acl.is_minimal()),
+                        PosixAclKind::Default => acl,
+                    },
+                    PosixAclSetOp::OnCreate { acl } => {
+                        if kind == PosixAclKind::Access && acl.is_minimal() {
+                            None
+                        } else {
+                            Some(acl)
+                        }
+                    }
+                };
+                match kind {
+                    PosixAclKind::Access => *self.uncached_access.lock() = stored,
+                    PosixAclKind::Default => *self.uncached_default.lock() = stored,
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+struct NamedTestFsOps {
+    name: &'static str,
+    supports_acl: bool,
+}
+
+impl FileSystemOps for NamedTestFsOps {
+    fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+        Ok(Default::default())
+    }
+
+    fn name(&self) -> &'static FsStr {
+        self.name.into()
+    }
+
+    fn supports_posix_acl(&self) -> bool {
+        self.supports_acl
+    }
+}
+
+fn create_creation_test_ns(
+    current_task: &CurrentTask,
+    fs_name: &'static str,
+    supports_acl: bool,
+    policy: PosixAclCachePolicy,
+) -> (Arc<Namespace>, Arc<CreationDirState>) {
+    let dir_state = CreationDirState::new(policy);
+    let fs = FileSystem::new(
+        current_task.kernel(),
+        CacheMode::Permanent,
+        NamedTestFsOps { name: fs_name, supports_acl },
+        FileSystemOptions::default(),
+    )
+    .expect("create test fs");
+    fs.create_root(1, CreationChildOps::new(dir_state.clone()));
+    (Namespace::new(fs), dir_state)
+}
+
+#[::fuchsia::test]
+async fn create_node_default_acl_inheritance_in_memory() {
+    spawn_kernel_and_run(async |current_task| {
+        let (ns, _dir_state) = create_creation_test_ns(
+            &current_task,
+            "test_posix_acl_fs",
+            true,
+            PosixAclCachePolicy::InMemory,
+        );
+        let root = ns.root();
+        let root_node = &root.entry.node;
+        let mount = MountInfo::detached();
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        root_node.update_info(|info| {
+            info.uid = 1000;
+            info.gid = 1000;
+            info.mode = mode!(IFDIR, 0o777);
+        });
+
+        // 1. Without a default ACL, UmaskOrDefaultAcl applies umask and allocates no rare_data.
+        current_task.fs().set_umask(FileMode::from_bits(0o027));
+        let plain_file = root
+            .create_node(&current_task, "plain_file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+            .expect("create plain_file");
+        assert_eq!(plain_file.entry.node.info().mode, mode!(IFREG, 0o640));
+        assert!(plain_file.entry.node.rare_data.get().is_none());
+        assert_eq!(
+            plain_file.entry.node.flags.load(Ordering::Acquire)
+                & (FsNodeFlags::NO_ACCESS_ACL | FsNodeFlags::NO_DEFAULT_ACL),
+            FsNodeFlags::NO_ACCESS_ACL | FsNodeFlags::NO_DEFAULT_ACL
+        );
+
+        // bind_socket without a default ACL applies umask once.
+        let plain_sock = Socket::new(
+            &current_task,
+            SocketDomain::Unix,
+            SocketType::Stream,
+            SocketProtocol::default(),
+            /* kernel_private = */ false,
+        )
+        .expect("create plain_sock");
+        let plain_sock_node = root
+            .bind_socket(
+                &current_task,
+                "plain_sock".into(),
+                plain_sock.clone(),
+                SocketAddress::Unix("plain_sock".into()),
+                mode!(IFSOCK, 0o777),
+            )
+            .expect("bind plain_sock");
+        assert_eq!(plain_sock_node.entry.node.info().mode, mode!(IFSOCK, 0o750));
+        assert!(plain_sock_node.entry.node.has_no_access_acl());
+        plain_sock.close(&current_task);
+
+        // 2. Extended default ACL with restrictive umask (0o077):
+        //    - UmaskOrDefaultAcl suppresses umask and inherits access (+ default on dirs).
+        //    - Verbatim skips both umask and default ACL inheritance.
+        //    - UmaskThenDefaultAcl (bind_socket) applies umask FIRST, then inherits default ACL.
+        let ext_default = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RWX),
+            entry(PosixAclTag::User(2000), RW),
+            entry(PosixAclTag::GroupObj, RX),
+            entry(PosixAclTag::Mask, RWX),
+            entry(PosixAclTag::Other, R),
+        ])
+        .expect("valid ext_default");
+        root_node
+            .set_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                &ext_default.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("set ext_default");
+        current_task.fs().set_umask(FileMode::from_bits(0o077));
+
+        // User-facing file creation: umask suppressed; mode = 0o666 & 0o774 = 0o664.
+        let acl_file = root
+            .create_node(&current_task, "acl_file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+            .expect("create acl_file");
+        assert_eq!(acl_file.entry.node.info().mode, mode!(IFREG, 0o664));
+        let expected_file_acl = ext_default.inherit_for_child(mode!(IFREG, 0o666));
+        assert_eq!(
+            acl_file.entry.node.get_posix_acl(&current_task, PosixAclKind::Access).unwrap(),
+            expected_file_acl.access.map(Arc::new)
+        );
+        assert_eq!(
+            acl_file.entry.node.get_posix_acl(&current_task, PosixAclKind::Default).unwrap(),
+            None
+        );
+        assert!(
+            acl_file.entry.node.flags.load(Ordering::Acquire).contains(FsNodeFlags::NO_DEFAULT_ACL)
+        );
+        // Enforce inherited ACL: uid 2000 gets RW via named User(2000) & Mask(rw-).
+        current_task.set_creds(Credentials::with_ids(2000, 2000));
+        assert_eq!(
+            acl_file.entry.node.check_access(
+                &current_task,
+                &mount,
+                RW,
+                CheckAccessReason::InternalPermissionChecks,
+                Auditable::None,
+            ),
+            Ok(())
+        );
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+
+        // User-facing subdirectory creation: umask suppressed; inherits both Access & Default.
+        let acl_dir = root
+            .create_node(&current_task, "acl_dir".into(), mode!(IFDIR, 0o750), DeviceId::NONE)
+            .expect("create acl_dir");
+        assert_eq!(acl_dir.entry.node.info().mode, mode!(IFDIR, 0o750));
+        let expected_dir_acl = ext_default.inherit_for_child(mode!(IFDIR, 0o750));
+        assert_eq!(
+            acl_dir.entry.node.get_posix_acl(&current_task, PosixAclKind::Access).unwrap(),
+            expected_dir_acl.access.map(Arc::new)
+        );
+        assert_eq!(
+            acl_dir.entry.node.get_posix_acl(&current_task, PosixAclKind::Default).unwrap(),
+            Some(Arc::new(ext_default.clone()))
+        );
+
+        // Symlinks never inherit default ACLs.
+        let sym = root
+            .create_symlink(&current_task, "sym".into(), "target".into())
+            .expect("create symlink");
+        assert_eq!(
+            sym.entry.node.flags.load(Ordering::Acquire)
+                & (FsNodeFlags::NO_ACCESS_ACL | FsNodeFlags::NO_DEFAULT_ACL),
+            FsNodeFlags::NO_ACCESS_ACL | FsNodeFlags::NO_DEFAULT_ACL
+        );
+
+        // Verbatim FsNode::create_node skips both umask and parent default ACL.
+        let verbatim_node = root_node
+            .create_node(
+                &current_task,
+                &mount,
+                "verbatim".into(),
+                mode!(IFREG, 0o666),
+                DeviceId::NONE,
+            )
+            .expect("create verbatim");
+        assert_eq!(verbatim_node.info().mode, mode!(IFREG, 0o666));
+        assert!(verbatim_node.has_no_access_acl());
+        assert!(verbatim_node.rare_data.get().is_none());
+
+        // O_TMPFILE (NamespaceNode::create_tmpfile -> UmaskOrDefaultAcl) suppresses umask and
+        // inherits the parent's default ACL; create_tmpfile and create_tmpfile_internal
+        // (Verbatim) skip both umask and default ACL.
+        let user_tmp = root
+            .create_tmpfile(&current_task, mode!(IFREG, 0o666), OpenFlags::RDWR)
+            .expect("create user tmpfile");
+        assert_eq!(user_tmp.entry.node.info().mode, mode!(IFREG, 0o664));
+        assert_eq!(
+            user_tmp.entry.node.get_posix_acl(&current_task, PosixAclKind::Access).unwrap(),
+            ext_default.inherit_for_child(mode!(IFREG, 0o666)).access.map(Arc::new)
+        );
+
+        let verbatim_tmp = root_node
+            .create_tmpfile(&current_task, &mount, mode!(IFREG, 0o666), FsNodeLinkBehavior::Allowed)
+            .expect("create verbatim tmpfile");
+        assert_eq!(verbatim_tmp.info().mode, mode!(IFREG, 0o666));
+        assert!(verbatim_tmp.has_no_access_acl());
+        assert!(verbatim_tmp.rare_data.get().is_none());
+
+        let internal_tmp = root_node
+            .create_tmpfile_internal(
+                &current_task,
+                mode!(IFREG, 0o666),
+                FsNodeLinkBehavior::Disallowed,
+            )
+            .expect("create internal tmpfile");
+        assert_eq!(internal_tmp.info().mode, mode!(IFREG, 0o666));
+        assert!(internal_tmp.has_no_access_acl());
+
+        // UmaskThenDefaultAcl (bind_socket): with umask 0o022 on IFSOCK|0o777, umask produces
+        // 0o755 FIRST, and then ext_default (u::rwx, u:2000:rw-, g::r-x, m::rwx, o::r--)
+        // intersects to 0o754 with Mask=r-x and Other=r--.
+        current_task.fs().set_umask(FileMode::from_bits(0o022));
+        let acl_sock = Socket::new(
+            &current_task,
+            SocketDomain::Unix,
+            SocketType::Stream,
+            SocketProtocol::default(),
+            /* kernel_private = */ false,
+        )
+        .expect("create acl_sock");
+        let acl_sock_node = root
+            .bind_socket(
+                &current_task,
+                "acl_sock".into(),
+                acl_sock.clone(),
+                SocketAddress::Unix("acl_sock".into()),
+                mode!(IFSOCK, 0o777),
+            )
+            .expect("bind acl_sock");
+        assert_eq!(acl_sock_node.entry.node.info().mode, mode!(IFSOCK, 0o754));
+        let expected_sock_acl = ext_default.inherit_for_child(mode!(IFSOCK, 0o755));
+        assert_eq!(
+            acl_sock_node.entry.node.get_posix_acl(&current_task, PosixAclKind::Access).unwrap(),
+            expected_sock_acl.access.map(Arc::new)
+        );
+        acl_sock.close(&current_task);
+
+        // 3. Minimal default ACL: suppresses umask; files inherit no access ACL (zero
+        //    rare_data), while subdirs inherit no access ACL + the minimal default ACL.
+        let min_default = PosixAcl::from_mode(mode!(IFDIR, 0o750));
+        root_node
+            .set_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                &min_default.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("set min_default");
+        current_task.fs().set_umask(FileMode::from_bits(0o077));
+
+        let min_file = root
+            .create_node(&current_task, "min_file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+            .expect("create min_file");
+        assert_eq!(min_file.entry.node.info().mode, mode!(IFREG, 0o640));
+        assert!(min_file.entry.node.has_no_access_acl());
+        assert!(min_file.entry.node.rare_data.get().is_none());
+
+        let min_subdir = root
+            .create_node(&current_task, "min_subdir".into(), mode!(IFDIR, 0o777), DeviceId::NONE)
+            .expect("create min_subdir");
+        assert_eq!(min_subdir.entry.node.info().mode, mode!(IFDIR, 0o750));
+        assert!(min_subdir.entry.node.has_no_access_acl());
+        assert_eq!(
+            min_subdir.entry.node.get_posix_acl(&current_task, PosixAclKind::Default).unwrap(),
+            Some(Arc::new(min_default))
+        );
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn create_node_cached_and_uncached_on_create_and_negative_flags() {
+    spawn_kernel_and_run(async |current_task| {
+        let mount = MountInfo::detached();
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+
+        // Part A: Cached policy.
+        let (cached_ns, cached_state) = create_creation_test_ns(
+            &current_task,
+            "test_posix_acl_fs",
+            true,
+            PosixAclCachePolicy::Cached,
+        );
+        let cached_root = cached_ns.root();
+        cached_root.entry.node.update_info(|info| {
+            info.uid = 1000;
+            info.gid = 1000;
+            info.mode = mode!(IFDIR, 0o777);
+        });
+
+        // A1. Parent has no default ACL: new file, new dir, and O_TMPFILE all get
+        //     NO_ACCESS_ACL | NO_DEFAULT_ACL immediately, zero rare_data allocation, and
+        //     zero OnCreate / child get_posix_acl calls.
+        let no_acl_file = cached_root
+            .create_node(&current_task, "f0".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+            .expect("create f0");
+        let no_acl_dir = cached_root
+            .create_node(&current_task, "d0".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+            .expect("create d0");
+        let no_acl_tmp = cached_root
+            .create_tmpfile(&current_task, mode!(IFREG, 0o600), OpenFlags::RDWR)
+            .expect("create tmp0");
+        assert!(cached_state.child_on_create_calls.lock().is_empty());
+        let prev_access_gets = cached_state.child_get_access_calls.load(Ordering::SeqCst);
+        let prev_default_gets = cached_state.child_get_default_calls.load(Ordering::SeqCst);
+        for node in [&no_acl_file.entry.node, &no_acl_dir.entry.node, &no_acl_tmp.entry.node] {
+            assert_eq!(
+                node.flags.load(Ordering::Acquire)
+                    & (FsNodeFlags::NO_ACCESS_ACL
+                        | FsNodeFlags::NO_DEFAULT_ACL
+                        | FsNodeFlags::HAS_POSIX_ACL_CACHE),
+                FsNodeFlags::NO_ACCESS_ACL | FsNodeFlags::NO_DEFAULT_ACL
+            );
+            assert!(node.rare_data.get().is_none());
+            assert_eq!(node.get_posix_acl(&current_task, PosixAclKind::Access), Ok(None));
+            assert_eq!(node.get_posix_acl(&current_task, PosixAclKind::Default), Ok(None));
+        }
+        assert_eq!(cached_state.child_get_access_calls.load(Ordering::SeqCst), prev_access_gets);
+        assert_eq!(cached_state.child_get_default_calls.load(Ordering::SeqCst), prev_default_gets);
+
+        // A2. Parent has minimal default ACL: new subdir invokes OnCreate(Default) only and
+        //     marks Access absent (both flag and cache slot).
+        let min_default = PosixAcl::from_mode(mode!(IFDIR, 0o750));
+        cached_root
+            .entry
+            .node
+            .set_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                &min_default.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("set min_default on cached_root");
+        let min_dir = cached_root
+            .create_node(&current_task, "d_min".into(), mode!(IFDIR, 0o777), DeviceId::NONE)
+            .expect("create d_min");
+        assert_eq!(
+            *cached_state.child_on_create_calls.lock(),
+            vec![(PosixAclKind::Default, min_default.clone())]
+        );
+        let min_dir_flags = min_dir.entry.node.flags.load(Ordering::Acquire);
+        assert!(min_dir_flags.contains(FsNodeFlags::HAS_POSIX_ACL_CACHE));
+        assert!(min_dir_flags.contains(FsNodeFlags::NO_ACCESS_ACL));
+        assert!(!min_dir_flags.contains(FsNodeFlags::NO_DEFAULT_ACL));
+        let gets_before = (
+            cached_state.child_get_access_calls.load(Ordering::SeqCst),
+            cached_state.child_get_default_calls.load(Ordering::SeqCst),
+        );
+        assert_eq!(min_dir.entry.node.get_posix_acl(&current_task, PosixAclKind::Access), Ok(None));
+        assert_eq!(
+            min_dir.entry.node.get_posix_acl(&current_task, PosixAclKind::Default),
+            Ok(Some(Arc::new(min_default)))
+        );
+        assert_eq!(
+            (
+                cached_state.child_get_access_calls.load(Ordering::SeqCst),
+                cached_state.child_get_default_calls.load(Ordering::SeqCst),
+            ),
+            gets_before
+        );
+
+        // A3. Parent has extended default ACL: file invokes OnCreate(Access) and marks Default
+        //     absent; subdir invokes OnCreate(Access) and OnCreate(Default).
+        cached_state.child_on_create_calls.lock().clear();
+        let ext_default = sample_extended_acl();
+        cached_root
+            .entry
+            .node
+            .set_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                &ext_default.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("set ext_default on cached_root");
+
+        let ext_file = cached_root
+            .create_node(&current_task, "f_ext".into(), mode!(IFREG, 0o660), DeviceId::NONE)
+            .expect("create f_ext");
+        let expected_ext_file_acl =
+            ext_default.inherit_for_child(mode!(IFREG, 0o660)).access.unwrap();
+        assert_eq!(
+            *cached_state.child_on_create_calls.lock(),
+            vec![(PosixAclKind::Access, expected_ext_file_acl.clone())]
+        );
+        assert!(
+            ext_file.entry.node.flags.load(Ordering::Acquire).contains(FsNodeFlags::NO_DEFAULT_ACL)
+        );
+        assert!(!ext_file.entry.node.has_no_access_acl());
+
+        let gets_before_ext_file = (
+            cached_state.child_get_access_calls.load(Ordering::SeqCst),
+            cached_state.child_get_default_calls.load(Ordering::SeqCst),
+        );
+        assert_eq!(
+            ext_file.entry.node.get_posix_acl(&current_task, PosixAclKind::Access),
+            Ok(Some(Arc::new(expected_ext_file_acl)))
+        );
+        assert_eq!(
+            ext_file.entry.node.get_posix_acl(&current_task, PosixAclKind::Default),
+            Ok(None)
+        );
+        assert_eq!(
+            (
+                cached_state.child_get_access_calls.load(Ordering::SeqCst),
+                cached_state.child_get_default_calls.load(Ordering::SeqCst),
+            ),
+            gets_before_ext_file
+        );
+
+        cached_state.child_on_create_calls.lock().clear();
+        let ext_dir = cached_root
+            .create_node(&current_task, "d_ext".into(), mode!(IFDIR, 0o770), DeviceId::NONE)
+            .expect("create d_ext");
+        let expected_ext_dir_acl =
+            ext_default.inherit_for_child(mode!(IFDIR, 0o770)).access.unwrap();
+        assert_eq!(
+            *cached_state.child_on_create_calls.lock(),
+            vec![
+                (PosixAclKind::Access, expected_ext_dir_acl.clone()),
+                (PosixAclKind::Default, ext_default.clone()),
+            ]
+        );
+        let gets_before_ext_dir = (
+            cached_state.child_get_access_calls.load(Ordering::SeqCst),
+            cached_state.child_get_default_calls.load(Ordering::SeqCst),
+        );
+        assert_eq!(
+            ext_dir.entry.node.get_posix_acl(&current_task, PosixAclKind::Access),
+            Ok(Some(Arc::new(expected_ext_dir_acl)))
+        );
+        assert_eq!(
+            ext_dir.entry.node.get_posix_acl(&current_task, PosixAclKind::Default),
+            Ok(Some(Arc::new(ext_default.clone())))
+        );
+        assert_eq!(
+            (
+                cached_state.child_get_access_calls.load(Ordering::SeqCst),
+                cached_state.child_get_default_calls.load(Ordering::SeqCst),
+            ),
+            gets_before_ext_dir
+        );
+
+        // Part B: Uncached policy (e.g., OverlayFs) never sets NO_*_ACL or HAS_POSIX_ACL_CACHE.
+        let (uncached_ns, uncached_state) = create_creation_test_ns(
+            &current_task,
+            "test_posix_acl_fs",
+            true,
+            PosixAclCachePolicy::Uncached,
+        );
+        let uncached_root = uncached_ns.root();
+        uncached_root.entry.node.update_info(|info| {
+            info.uid = 1000;
+            info.gid = 1000;
+            info.mode = mode!(IFDIR, 0o777);
+        });
+
+        let u_plain = uncached_root
+            .create_node(&current_task, "u0".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+            .expect("create u0");
+        assert_eq!(
+            u_plain.entry.node.flags.load(Ordering::Acquire)
+                & (FsNodeFlags::NO_ACCESS_ACL
+                    | FsNodeFlags::NO_DEFAULT_ACL
+                    | FsNodeFlags::HAS_POSIX_ACL_CACHE
+                    | FsNodeFlags::DONT_CACHE_POSIX_ACL),
+            FsNodeFlags::DONT_CACHE_POSIX_ACL | FsNodeFlags::NO_DEFAULT_ACL
+        );
+        assert!(uncached_state.child_on_create_calls.lock().is_empty());
+
+        uncached_root
+            .entry
+            .node
+            .set_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                &ext_default.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("set ext_default on uncached_root");
+        let u_dir = uncached_root
+            .create_node(&current_task, "ud".into(), mode!(IFDIR, 0o770), DeviceId::NONE)
+            .expect("create ud");
+        assert_eq!(
+            u_dir.entry.node.flags.load(Ordering::Acquire)
+                & (FsNodeFlags::NO_ACCESS_ACL
+                    | FsNodeFlags::NO_DEFAULT_ACL
+                    | FsNodeFlags::HAS_POSIX_ACL_CACHE
+                    | FsNodeFlags::DONT_CACHE_POSIX_ACL),
+            FsNodeFlags::DONT_CACHE_POSIX_ACL
+        );
+        assert_eq!(uncached_state.child_on_create_calls.lock().len(), 2);
+        assert_eq!(
+            u_dir.entry.node.get_posix_acl(&current_task, PosixAclKind::Default),
+            Ok(Some(Arc::new(ext_default)))
+        );
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn create_node_unlinks_child_on_posix_acl_init_failure() {
+    spawn_kernel_and_run(async |current_task| {
+        let (ns, dir_state) = create_creation_test_ns(
+            &current_task,
+            "test_posix_acl_fs",
+            true,
+            PosixAclCachePolicy::Cached,
+        );
+        let root = ns.root();
+        let mount = MountInfo::detached();
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        root.entry.node.update_info(|info| {
+            info.uid = 1000;
+            info.gid = 1000;
+            info.mode = mode!(IFDIR, 0o777);
+        });
+
+        let ext_default = sample_extended_acl();
+        root.entry
+            .node
+            .set_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                &ext_default.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("set ext_default");
+
+        // Case 1: OnCreate(Access) fails with ENOSPC -> child file is unlinked.
+        *dir_state.fail_on_create_access.lock() = Some(errno!(ENOSPC));
+        assert_eq!(
+            root.create_node(
+                &current_task,
+                "fail_access".into(),
+                mode!(IFREG, 0o660),
+                DeviceId::NONE,
+            )
+            .err(),
+            Some(errno!(ENOSPC))
+        );
+        assert!(dir_state.children.lock().is_empty());
+        assert_eq!(*dir_state.unlinked_names.lock(), vec![FsString::from("fail_access")]);
+
+        // Case 2: OnCreate(Access) succeeds, OnCreate(Default) fails with EIO -> child dir is
+        // unlinked.
+        *dir_state.fail_on_create_access.lock() = None;
+        *dir_state.fail_on_create_default.lock() = Some(errno!(EIO));
+        dir_state.unlinked_names.lock().clear();
+        assert_eq!(
+            root.create_node(
+                &current_task,
+                "fail_default".into(),
+                mode!(IFDIR, 0o770),
+                DeviceId::NONE,
+            )
+            .err(),
+            Some(errno!(EIO))
+        );
+        assert!(dir_state.children.lock().is_empty());
+        assert_eq!(*dir_state.unlinked_names.lock(), vec![FsString::from("fail_default")]);
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn create_node_unlinks_child_on_security_init_failure() {
+    spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+        let policy_bytes =
+            include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
+                .to_vec();
+        security_server.set_enforcing(false);
+        security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
+
+        // "tmpfs" has `fs_use_xattr` in `hooks_tests_policy`, so `init_new_node_security_on_create`
+        // persists `security.selinux` via `new_node.ops().set_xattr(...)`.
+        let (ns, dir_state) =
+            create_creation_test_ns(current_task, "tmpfs", true, PosixAclCachePolicy::Cached);
+        security::file_system_resolve_security(current_task, &ns.root().entry.node.fs())
+            .expect("resolve fs security");
+        let root = ns.root();
+        root.entry.node.update_info(|info| {
+            info.mode = mode!(IFDIR, 0o777);
+        });
+
+        *dir_state.fail_security_xattr.lock() = Some(errno!(EIO));
+        assert_eq!(
+            root.create_node(
+                current_task,
+                "fail_selinux".into(),
+                mode!(IFREG, 0o644),
+                DeviceId::NONE,
+            )
+            .err(),
+            Some(errno!(EIO))
+        );
+        assert!(dir_state.children.lock().is_empty());
+        assert_eq!(*dir_state.unlinked_names.lock(), vec![FsString::from("fail_selinux")]);
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn create_node_denied_mknod_skips_parent_default_acl_lookup() {
+    spawn_kernel_and_run(async |current_task| {
+        for policy in [PosixAclCachePolicy::Cached, PosixAclCachePolicy::Uncached] {
+            let (ns, dir_state) =
+                create_creation_test_ns(&current_task, "test_posix_acl_fs", true, policy);
+            let root = ns.root();
+            root.entry.node.update_info(|info| {
+                info.uid = 1000;
+                info.gid = 1000;
+                info.mode = mode!(IFDIR, 0o777);
+            });
+
+            // Unprivileged caller lacks CAP_MKNOD, so creating a character device fails with
+            // EPERM before `prepare_child_posix_acl` queries the parent's default ACL.
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(
+                root.create_node(
+                    &current_task,
+                    "denied_chr".into(),
+                    mode!(IFCHR, 0o660),
+                    DeviceId::new(1, 3),
+                )
+                .err(),
+                Some(errno!(EPERM))
+            );
+            assert_eq!(dir_state.child_get_default_calls.load(Ordering::SeqCst), 0);
+
+            // A permitted regular file creation reaches `prepare_child_posix_acl` and queries
+            // the cold/uncached parent directory's default ACL once.
+            root.create_node(
+                &current_task,
+                "allowed_reg".into(),
+                mode!(IFREG, 0o660),
+                DeviceId::NONE,
+            )
+            .expect("regular file creation succeeds");
+            assert_eq!(dir_state.child_get_default_calls.load(Ordering::SeqCst), 1);
+        }
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn create_node_sgid_with_default_acl_inheritance() {
+    spawn_kernel_and_run(async |current_task| {
+        const PARENT_GID: gid_t = 4000;
+        let (ns, _dir_state) = create_creation_test_ns(
+            &current_task,
+            "test_posix_acl_fs",
+            true,
+            PosixAclCachePolicy::InMemory,
+        );
+        let root = ns.root();
+        let mount = MountInfo::detached();
+        root.entry.node.update_info(|info| {
+            info.uid = 1000;
+            info.gid = PARENT_GID;
+            info.mode = FileMode::IFDIR | FileMode::ISGID | FileMode::from_bits(0o777);
+        });
+
+        // Default ACL whose Mask preserves IXGRP (`RWX`).
+        let rwx_default = sample_extended_acl();
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        root.entry
+            .node
+            .set_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                &rwx_default.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("set rwx_default");
+
+        // Subdirectory inherits S_ISGID and parent GID alongside both access and default ACLs.
+        let subdir = root
+            .create_node(&current_task, "sgid_sub".into(), mode!(IFDIR, 0o777), DeviceId::NONE)
+            .expect("create sgid_sub");
+        assert_eq!(subdir.entry.node.info().gid, PARENT_GID);
+        assert_eq!(
+            subdir.entry.node.info().mode,
+            FileMode::IFDIR | FileMode::ISGID | FileMode::from_bits(0o770)
+        );
+        assert_eq!(
+            subdir.entry.node.get_posix_acl(&current_task, PosixAclKind::Access).unwrap(),
+            Some(Arc::new(rwx_default.inherit_for_child(mode!(IFDIR, 0o777)).access.unwrap()))
+        );
+        assert_eq!(
+            subdir.entry.node.get_posix_acl(&current_task, PosixAclKind::Default).unwrap(),
+            Some(Arc::new(rwx_default.clone()))
+        );
+
+        // Non-directory with S_ISGID when default ACL preserves IXGRP:
+        // - Caller outside PARENT_GID without CAP_FSETID clears S_ISGID.
+        let cleared = root
+            .create_node(
+                &current_task,
+                "sgid_cleared".into(),
+                FileMode::IFREG | FileMode::ISGID | FileMode::from_bits(0o777),
+                DeviceId::NONE,
+            )
+            .expect("create sgid_cleared");
+        assert_eq!(cleared.entry.node.info().gid, PARENT_GID);
+        assert_eq!(cleared.entry.node.info().mode, mode!(IFREG, 0o770));
+        assert_eq!(
+            cleared.entry.node.get_posix_acl(&current_task, PosixAclKind::Access).unwrap(),
+            Some(Arc::new(rwx_default.inherit_for_child(mode!(IFREG, 0o777)).access.unwrap()))
+        );
+
+        // - Caller in PARENT_GID retains S_ISGID.
+        current_task.set_creds(Credentials::with_ids(1000, PARENT_GID));
+        let kept_gid = root
+            .create_node(
+                &current_task,
+                "sgid_kept_gid".into(),
+                FileMode::IFREG | FileMode::ISGID | FileMode::from_bits(0o777),
+                DeviceId::NONE,
+            )
+            .expect("create sgid_kept_gid");
+        assert_eq!(
+            kept_gid.entry.node.info().mode,
+            FileMode::IFREG | FileMode::ISGID | FileMode::from_bits(0o770)
+        );
+
+        // - Caller outside PARENT_GID with CAP_FSETID retains S_ISGID.
+        let mut fsetid_creds = Credentials::with_ids(1000, 1000);
+        fsetid_creds.cap_effective = CAP_FSETID;
+        current_task.set_creds(fsetid_creds);
+        let kept_cap = root
+            .create_node(
+                &current_task,
+                "sgid_kept_cap".into(),
+                FileMode::IFREG | FileMode::ISGID | FileMode::from_bits(0o777),
+                DeviceId::NONE,
+            )
+            .expect("create sgid_kept_cap");
+        assert_eq!(
+            kept_cap.entry.node.info().mode,
+            FileMode::IFREG | FileMode::ISGID | FileMode::from_bits(0o770)
+        );
+
+        // Default ACL whose Mask strips IXGRP (`RW`): unprivileged caller outside PARENT_GID
+        // retains S_ISGID because default ACL inheritance clears IXGRP before `can_retain_sgid`.
+        let rw_mask_default = PosixAcl::new(vec![
+            entry(PosixAclTag::UserObj, RWX),
+            entry(PosixAclTag::User(2000), RW),
+            entry(PosixAclTag::GroupObj, RW),
+            entry(PosixAclTag::Mask, RW),
+            entry(PosixAclTag::Other, NONE),
+        ])
+        .expect("valid rw_mask_default");
+        current_task.set_creds(Credentials::with_ids(1000, 1000));
+        root.entry
+            .node
+            .set_xattr(
+                &current_task,
+                &mount,
+                PosixAclKind::Default.xattr_name(),
+                &rw_mask_default.to_xattr(),
+                XattrOp::Set,
+            )
+            .expect("set rw_mask_default");
+        let kept_no_ixgrp = root
+            .create_node(
+                &current_task,
+                "sgid_kept_no_ixgrp".into(),
+                FileMode::IFREG | FileMode::ISGID | FileMode::from_bits(0o777),
+                DeviceId::NONE,
+            )
+            .expect("create sgid_kept_no_ixgrp");
+        assert_eq!(kept_no_ixgrp.entry.node.info().gid, PARENT_GID);
+        assert_eq!(
+            kept_no_ixgrp.entry.node.info().mode,
+            FileMode::IFREG | FileMode::ISGID | FileMode::from_bits(0o760)
+        );
+    })
+    .await;
+}
+
+#[::fuchsia::test]
+async fn create_node_parent_default_acl_lookup_error_aborts_before_create() {
+    spawn_kernel_and_run(async |current_task| {
+        for policy in [PosixAclCachePolicy::Cached, PosixAclCachePolicy::Uncached] {
+            let (ns, dir_state) =
+                create_creation_test_ns(&current_task, "test_posix_acl_fs", true, policy);
+            let root = ns.root();
+            root.entry.node.update_info(|info| {
+                info.uid = 1000;
+                info.gid = 1000;
+                info.mode = mode!(IFDIR, 0o777);
+            });
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            *dir_state.fail_get_default.lock() = Some(errno!(EIO));
+
+            assert_eq!(
+                root.create_node(
+                    &current_task,
+                    "err_file".into(),
+                    mode!(IFREG, 0o644),
+                    DeviceId::NONE,
+                )
+                .err(),
+                Some(errno!(EIO))
+            );
+            assert_eq!(
+                root.create_node(
+                    &current_task,
+                    "err_dir".into(),
+                    mode!(IFDIR, 0o755),
+                    DeviceId::NONE,
+                )
+                .err(),
+                Some(errno!(EIO))
+            );
+            assert!(dir_state.children.lock().is_empty());
+            assert!(dir_state.unlinked_names.lock().is_empty());
         }
     })
     .await;

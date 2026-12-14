@@ -9,8 +9,8 @@ use crate::signals::{SignalInfo, send_standard_signal};
 use crate::task::{CurrentTask, WaitQueue, Waiter, register_delayed_release};
 use crate::time::utc;
 use crate::vfs::fs_node_posix_acl::{
-    AccessCheckSnapshot, CachedPosixAcl, PosixAclCache, PosixAclCachePolicy, PosixAclKind,
-    PosixAclSetOp,
+    AccessCheckSnapshot, CachedPosixAcl, ChildCreationMode, PosixAclCache, PosixAclCachePolicy,
+    PosixAclKind, PosixAclSetOp,
 };
 use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, PipeHandle};
@@ -1737,7 +1737,8 @@ impl FsNode {
         }
     }
 
-    /// Creates a child node using `mode` verbatim without applying `current_task.fs().umask()`.
+    /// Creates a child node using `mode` verbatim without applying `current_task.fs().umask()` or
+    /// inheriting parent default POSIX ACLs.
     ///
     /// Intended for internal creation paths (such as overlay upper-layer creation or callers that
     /// have already computed the final mode). User-facing creation paths should go through
@@ -1757,16 +1758,13 @@ impl FsNode {
             name,
             mode,
             dev,
-            /* apply_umask = */ false,
+            ChildCreationMode::Verbatim,
         )
     }
 
-    /// Creates a child node for user-facing creation paths, applying `current_task.fs().umask()`
-    /// to `mode`.
-    ///
-    /// Unlike [`Self::create_node`], which uses `mode` verbatim for internal creation paths, this
-    /// variant handles `umask` inside `FsNode` so filesystems supporting POSIX ACLs can suppress
-    /// `umask` when inheriting a parent directory's default ACL.
+    /// Creates a child node for user-facing creation paths, inheriting any parent default POSIX
+    /// ACL (suppressing `current_task.fs().umask()`) or applying `umask` when no default ACL is
+    /// present.
     pub(super) fn create_node_with_umask(
         &self,
         current_task: &CurrentTask,
@@ -1781,13 +1779,33 @@ impl FsNode {
             name,
             mode,
             dev,
-            /* apply_umask = */ true,
+            ChildCreationMode::UmaskOrDefaultAcl,
+        )
+    }
+
+    /// Creates a child socket node for `bind(2)`, applying `current_task.fs().umask()` first and
+    /// then inheriting any parent default POSIX ACL on top of the umask-adjusted mode.
+    pub(super) fn create_node_for_bind(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        name: &FsStr,
+        mode: FileMode,
+    ) -> Result<FsNodeHandle, Errno> {
+        self.create_node_via_dir_ops(
+            current_task,
+            mount,
+            name,
+            mode,
+            DeviceId::NONE,
+            ChildCreationMode::UmaskThenDefaultAcl,
         )
     }
 
     /// Creates a regular file node with the given `ops` and verbatim `mode` (without applying
-    /// `current_task.fs().umask()`), running standard directory write/create access checks, child
-    /// metadata inheritance, and LSM security initialization.
+    /// `current_task.fs().umask()` or inheriting parent default POSIX ACLs), running standard
+    /// directory write/create access checks, child metadata inheritance, and LSM security
+    /// initialization.
     ///
     /// Only sound for in-memory virtual filesystems that allocate node IDs internally via
     /// [`FileSystem::create_node_and_allocate_node_id`], as this bypasses `FsNodeOps::mknod`.
@@ -1814,7 +1832,8 @@ impl FsNode {
             name,
             mode,
             DeviceId::NONE,
-            /* apply_umask = */ false,
+            ChildCreationMode::Verbatim,
+            /* unlink_on_error = */ false,
             |dir, mode, owner| {
                 Ok(dir.fs().create_node_and_allocate_node_id(ops, FsNodeInfo::new(mode, owner)))
             },
@@ -1828,7 +1847,7 @@ impl FsNode {
         name: &FsStr,
         mode: FileMode,
         dev: DeviceId,
-        apply_umask: bool,
+        creation_mode: ChildCreationMode,
     ) -> Result<FsNodeHandle, Errno> {
         self.create_node_internal(
             current_task,
@@ -1836,7 +1855,8 @@ impl FsNode {
             name,
             mode,
             dev,
-            apply_umask,
+            creation_mode,
+            /* unlink_on_error = */ true,
             |dir, mode, owner| {
                 if mode.is_dir() {
                     dir.ops().mkdir(dir, current_task, name, mode, owner)
@@ -1854,7 +1874,8 @@ impl FsNode {
         name: &FsStr,
         mut mode: FileMode,
         dev: DeviceId,
-        apply_umask: bool,
+        creation_mode: ChildCreationMode,
+        unlink_on_error: bool,
         make_node: impl FnOnce(&Self, FileMode, FsCred) -> Result<FsNodeHandle, Errno>,
     ) -> Result<FsNodeHandle, Errno> {
         assert!(
@@ -1870,10 +1891,6 @@ impl FsNode {
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Name(name),
         )?;
-
-        if apply_umask {
-            mode = current_task.fs().apply_umask(mode);
-        }
 
         if mode.is_dir() {
             // Even though the man page for mknod(2) says that mknod "cannot be used to create
@@ -1902,6 +1919,9 @@ impl FsNode {
             }
         }
 
+        let (child_access_acl, child_default_acl) =
+            self.prepare_child_posix_acl(current_task, &mut mode, creation_mode)?;
+
         // Propagate sticky bit(s) from parent directory to the child.
         let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
@@ -1911,8 +1931,22 @@ impl FsNode {
         // Newly created nodes do not have pre-existing file capabilities.
         new_node.set_has_no_privileges_if_not_suid_or_sgid();
 
-        // Allow the LSM to apply a security label to the new node.
-        self.init_new_node_security_on_create(current_task, &new_node, name)?;
+        // Initialize inherited POSIX ACLs and allow the LSM to apply a security label to the new
+        // node. If either post-create step fails, unlink any backing directory entry created via
+        // `FsNodeOps::{mkdir,mknod}` before returning. Note that for stacked filesystems such as
+        // `OverlayFs`, best-effort rollback via `unlink` has a known limitation if `mkdir`/`mknod`
+        // overwrote an upper whiteout masking a lower entry (creating a replacement whiteout in
+        // `work` can fail again on `ENOSPC` or cannot rename an `IFCHR` whiteout over a newly
+        // created `IFDIR`), matching `init_new_node_security_on_create`.
+        if let Err(err) = new_node
+            .init_posix_acls_on_create(current_task, child_access_acl, child_default_acl)
+            .and_then(|()| self.init_new_node_security_on_create(current_task, &new_node, name))
+        {
+            if unlink_on_error {
+                let _ = self.ops().unlink(self, current_task, name, &new_node);
+            }
+            return Err(err);
+        }
 
         Ok(new_node)
     }
@@ -1985,7 +2019,7 @@ impl FsNode {
     }
 
     /// Creates an anonymous temporary file using `mode` verbatim without applying
-    /// `current_task.fs().umask()`.
+    /// `current_task.fs().umask()` or inheriting parent default POSIX ACLs.
     ///
     /// Intended for internal creation paths. User-facing `O_TMPFILE` creation paths should go
     /// through [`NamespaceNode::create_tmpfile`] (which delegates to
@@ -2002,16 +2036,13 @@ impl FsNode {
             mount,
             mode,
             link_behavior,
-            /* apply_umask = */ false,
+            ChildCreationMode::Verbatim,
         )
     }
 
-    /// Creates an anonymous temporary file for user-facing `O_TMPFILE` creation paths, applying
-    /// `current_task.fs().umask()` to `mode`.
-    ///
-    /// Unlike [`Self::create_tmpfile`], which uses `mode` verbatim for internal creation paths,
-    /// this variant handles `umask` inside `FsNode` so filesystems supporting POSIX ACLs can
-    /// suppress `umask` when inheriting a parent directory's default ACL.
+    /// Creates an anonymous temporary file for user-facing `O_TMPFILE` creation paths, inheriting
+    /// any parent default POSIX ACL (suppressing `current_task.fs().umask()`) or applying `umask`
+    /// when no default ACL is present.
     pub(super) fn create_tmpfile_with_umask(
         &self,
         current_task: &CurrentTask,
@@ -2024,13 +2055,13 @@ impl FsNode {
             mount,
             mode,
             link_behavior,
-            /* apply_umask = */ true,
+            ChildCreationMode::UmaskOrDefaultAcl,
         )
     }
 
     /// Creates an unlinked regular file child for a kernel-internal operation without checking
-    /// directory write or search access or applying `current_task.fs().umask()`, while still
-    /// initializing the new node's security label.
+    /// directory write or search access, applying `current_task.fs().umask()`, or inheriting
+    /// parent default POSIX ACLs, while still initializing the new node's security label.
     pub(super) fn create_tmpfile_internal(
         &self,
         current_task: &CurrentTask,
@@ -2041,7 +2072,7 @@ impl FsNode {
             current_task,
             mode,
             link_behavior,
-            /* apply_umask = */ false,
+            ChildCreationMode::Verbatim,
         )
     }
 
@@ -2051,7 +2082,7 @@ impl FsNode {
         mount: &MountInfo,
         mode: FileMode,
         link_behavior: FsNodeLinkBehavior,
-        apply_umask: bool,
+        creation_mode: ChildCreationMode,
     ) -> Result<FsNodeHandle, Errno> {
         let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
@@ -2061,7 +2092,7 @@ impl FsNode {
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Location(std::panic::Location::caller()),
         )?;
-        self.create_tmpfile_unchecked(current_task, mode, link_behavior, apply_umask)
+        self.create_tmpfile_unchecked(current_task, mode, link_behavior, creation_mode)
     }
 
     fn create_tmpfile_unchecked(
@@ -2069,15 +2100,15 @@ impl FsNode {
         current_task: &CurrentTask,
         mut mode: FileMode,
         link_behavior: FsNodeLinkBehavior,
-        apply_umask: bool,
+        creation_mode: ChildCreationMode,
     ) -> Result<FsNodeHandle, Errno> {
-        if apply_umask {
-            mode = current_task.fs().apply_umask(mode);
-        }
+        let (child_access_acl, child_default_acl) =
+            self.prepare_child_posix_acl(current_task, &mut mode, creation_mode)?;
         let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
         let node = self.ops().create_tmpfile(self, current_task, mode, owner)?;
         node.set_has_no_privileges_if_not_suid_or_sgid();
+        node.init_posix_acls_on_create(current_task, child_access_acl, child_default_acl)?;
         self.init_new_node_security_on_create(current_task, &node, "".into())?;
         if link_behavior == FsNodeLinkBehavior::Disallowed {
             node.ensure_rare_data().link_behavior.set(link_behavior).unwrap();

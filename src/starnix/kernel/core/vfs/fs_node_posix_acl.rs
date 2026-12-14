@@ -220,6 +220,25 @@ pub enum PosixAclSetOp {
     OnCreate { acl: Arc<PosixAcl> },
 }
 
+/// Controls how `umask(2)` and parent default POSIX.1e ACL inheritance are applied when creating a
+/// child node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildCreationMode {
+    /// Use `mode` verbatim without applying `umask` or inheriting parent default POSIX ACLs.
+    ///
+    /// Intended for internal creation paths (such as overlay upper-layer staging or kernel-internal
+    /// anonymous temporary files).
+    Verbatim,
+    /// User-facing creation (`open(O_CREAT)`, `mkdir`, `mknod`, `O_TMPFILE`): inherit the parent
+    /// directory's default POSIX ACL (suppressing `umask` when present), or apply `umask` when no
+    /// default ACL exists.
+    UmaskOrDefaultAcl,
+    /// UNIX domain socket `bind(2)`: apply `umask` first (matching Linux `unix_bind_bsd` computing
+    /// `mode & ~current_umask()` before `vfs_mknod`), then inherit any parent default POSIX ACL on
+    /// top of the umask-adjusted mode.
+    UmaskThenDefaultAcl,
+}
+
 /// State of a single cached POSIX ACL slot on an [`FsNode`].
 #[derive(Clone, Debug, Default)]
 pub(super) enum CachedPosixAcl {
@@ -952,6 +971,113 @@ impl FsNode {
                 }
             }
         }
+    }
+
+    /// Computes a child node's final permission bits and inherited `(access_acl, default_acl)`
+    /// according to `creation_mode`.
+    ///
+    /// - [`ChildCreationMode::Verbatim`]: leaves `mode` untouched and skips parent default ACL
+    ///   inheritance.
+    /// - [`ChildCreationMode::UmaskOrDefaultAcl`]: inherits this parent directory's default ACL
+    ///   (suppressing `umask`) when present, or applies `umask` otherwise.
+    /// - [`ChildCreationMode::UmaskThenDefaultAcl`]: applies `umask` first and then inherits this
+    ///   parent directory's default ACL on top of the umask-adjusted mode.
+    pub(super) fn prepare_child_posix_acl(
+        &self,
+        current_task: &CurrentTask,
+        mode: &mut FileMode,
+        creation_mode: ChildCreationMode,
+    ) -> Result<(Option<Arc<PosixAcl>>, Option<Arc<PosixAcl>>), Errno> {
+        if creation_mode == ChildCreationMode::Verbatim {
+            return Ok((None, None));
+        }
+        if let Some(default_acl) = self.get_posix_acl(current_task, PosixAclKind::Default)? {
+            if creation_mode == ChildCreationMode::UmaskThenDefaultAcl {
+                *mode = current_task.fs().apply_umask(*mode);
+            }
+            let inherited = default_acl.inherit_for_child(*mode);
+            *mode = inherited.mode;
+            Ok((inherited.access.map(Arc::new), inherited.default.map(Arc::new)))
+        } else {
+            *mode = current_task.fs().apply_umask(*mode);
+            Ok((None, None))
+        }
+    }
+
+    /// Initializes POSIX.1e ACLs and negative fast-path flags on a newly created child node.
+    pub(super) fn init_posix_acls_on_create(
+        &self,
+        current_task: &CurrentTask,
+        access_acl: Option<Arc<PosixAcl>>,
+        default_acl: Option<Arc<PosixAcl>>,
+    ) -> Result<(), Errno> {
+        if !self.fs().supports_posix_acl() || self.is_private() || self.is_lnk() {
+            debug_assert!(access_acl.is_none() && default_acl.is_none());
+            return Ok(());
+        }
+
+        // Minimal access ACLs are represented solely by Unix mode bits and are never stored.
+        let access_acl = access_acl.filter(|acl| !acl.is_minimal());
+        let default_acl = default_acl.filter(|_| self.is_dir());
+
+        let policy = self.ops().posix_acl_cache_policy();
+        if policy == PosixAclCachePolicy::InMemory {
+            if access_acl.is_none() && default_acl.is_none() {
+                return Ok(());
+            }
+            let mut cache = self.ensure_posix_acl_cache_and_lock();
+            let mut set_flags = FsNodeFlags::empty();
+            let mut clear_flags = FsNodeFlags::empty();
+            for (kind, acl) in
+                [(PosixAclKind::Access, access_acl), (PosixAclKind::Default, default_acl)]
+            {
+                match acl {
+                    Some(acl) => {
+                        cache.slot_mut(kind).acl = CachedPosixAcl::Present(acl);
+                        clear_flags |= kind.no_acl_flag();
+                    }
+                    None => {
+                        cache.slot_mut(kind).acl = CachedPosixAcl::Absent;
+                        set_flags |= kind.no_acl_flag();
+                    }
+                }
+            }
+            self.flags.update(
+                set_flags,
+                set_flags | clear_flags,
+                Ordering::Release,
+                Ordering::Acquire,
+            );
+            return Ok(());
+        }
+
+        let has_access = access_acl.is_some();
+        let has_default = default_acl.is_some();
+        if let Some(acl) = access_acl {
+            self.ops().set_posix_acl(
+                self,
+                current_task,
+                PosixAclKind::Access,
+                PosixAclSetOp::OnCreate { acl },
+            )?;
+        }
+        if let Some(acl) = default_acl {
+            self.ops().set_posix_acl(
+                self,
+                current_task,
+                PosixAclKind::Default,
+                PosixAclSetOp::OnCreate { acl },
+            )?;
+        }
+        if policy == PosixAclCachePolicy::Cached {
+            if !has_access {
+                self.set_cached_posix_acl_absent(PosixAclKind::Access, None);
+            }
+            if !has_default {
+                self.set_cached_posix_acl_absent(PosixAclKind::Default, None);
+            }
+        }
+        Ok(())
     }
 
     fn posix_acl_cache(&self) -> &LockDepMutex<PosixAclCache, FsNodePosixAclLock> {

@@ -1735,7 +1735,7 @@ impl NamespaceNode {
     ) -> Result<NamespaceNode, Errno> {
         let dir_entry =
             self.entry.create_entry(current_task, &self.mount, name, |dir, mount, name| {
-                let node = dir.create_node(current_task, mount, name, mode, DeviceId::NONE)?;
+                let node = dir.create_node_for_bind(current_task, mount, name, mode)?;
                 if let Some(unix_socket) = socket.downcast_socket::<UnixSocket>() {
                     unix_socket.bind_socket_to_node(&socket, socket_address, &node)?;
                 } else {
