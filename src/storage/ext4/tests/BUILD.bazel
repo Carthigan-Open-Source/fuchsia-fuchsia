@@ -51,7 +51,7 @@ fuchsia_package_resource_group(
     srcs = [":generate_test_img"],
     basename_only = True,
     dest = "data/test-image",
-    visibility = ["//src/starnix/kernel/core:__pkg__"],
+    visibility = ["//src/starnix/modules/remote_bundle:__pkg__"],
 )
 
 fx_unittest_package(

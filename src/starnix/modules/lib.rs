@@ -20,7 +20,7 @@ use starnix_core::device::kobject::DeviceMetadata;
 use starnix_core::device::mem::{DevRandom, mem_device_init};
 use starnix_core::device::{DeviceMode, simple_device_ops};
 use starnix_core::fs::devtmpfs::dev_tmp_fs;
-use starnix_core::fs::fuchsia::{RemoteBundle, new_remote_fs, new_remote_vol};
+use starnix_core::fs::fuchsia::{new_remote_fs, new_remote_vol};
 use starnix_core::fs::sysfs::sys_fs;
 use starnix_core::fs::tmpfs::tmp_fs;
 use starnix_core::task::{Kernel, ThreadLockupDetector};
@@ -68,6 +68,7 @@ use starnix_modules_pstore::PstoreFs;
 pub use starnix_modules_remote_block_device::{
     RemoteBlockDeviceRegistry, remote_block_device_init,
 };
+pub use starnix_modules_remote_bundle::RemoteBundle;
 use starnix_modules_rtc::rtc_device_init;
 use starnix_modules_selinuxfs::selinux_fs;
 use starnix_modules_system_mode::init_system_mode;

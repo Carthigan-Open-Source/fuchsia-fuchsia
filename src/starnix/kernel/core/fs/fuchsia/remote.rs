@@ -62,10 +62,7 @@ use syncio::zxio::{
     ZXIO_OBJECT_TYPE_NONE, ZXIO_OBJECT_TYPE_PACKET_SOCKET, ZXIO_OBJECT_TYPE_RAW_SOCKET,
     ZXIO_OBJECT_TYPE_STREAM_SOCKET, ZXIO_OBJECT_TYPE_SYNCHRONOUS_DATAGRAM_SOCKET,
 };
-use syncio::{
-    AllocateMode, XattrSetMode, Zxio, zxio_fsverity_descriptor_t, zxio_node_attr_has_t,
-    zxio_node_attributes_t,
-};
+use syncio::{AllocateMode, XattrSetMode, Zxio, zxio_fsverity_descriptor_t, zxio_node_attr_has_t};
 use zx::Counter;
 
 fn is_special(file_info: &fio::FileInfo) -> bool {
@@ -1373,41 +1370,9 @@ const NODE_INFO_ATTRIBUTES: fio::NodeAttributesQuery = fio::NodeAttributesQuery:
     .union(fio::NodeAttributesQuery::CHANGE_TIME)
     .union(fio::NodeAttributesQuery::ACCESS_TIME);
 
-/// Updates info from attrs if they are set.
+/// Updates info from FIDL attributes if they are set.
 ///
 // Keep in sync with `NODE_INFO_ATTRIBUTES`.
-pub(super) fn update_info_from_attrs(info: &mut FsNodeInfo, attrs: &zxio_node_attributes_t) {
-    // TODO - store these in FsNodeState and convert on fstat
-    if attrs.has.content_size {
-        info.size = attrs.content_size.try_into().unwrap_or(usize::MAX);
-    }
-    if attrs.has.storage_size {
-        info.blocks = usize::try_from(attrs.storage_size)
-            .unwrap_or(usize::MAX)
-            .div_ceil(DEFAULT_BYTES_PER_BLOCK)
-    }
-    info.blksize = DEFAULT_BYTES_PER_BLOCK;
-    if attrs.has.link_count {
-        info.link_count = attrs.link_count.try_into().unwrap_or(usize::MAX);
-    }
-    if attrs.has.modification_time {
-        info.time_modify =
-            UtcInstant::from_nanos(attrs.modification_time.try_into().unwrap_or(i64::MAX));
-    }
-    if attrs.has.change_time {
-        info.time_status_change =
-            UtcInstant::from_nanos(attrs.change_time.try_into().unwrap_or(i64::MAX));
-    }
-    if attrs.has.access_time {
-        info.time_access = UtcInstant::from_nanos(attrs.access_time.try_into().unwrap_or(i64::MAX));
-    }
-    // The following are only read once so they're not included in `NODE_INFO_ATTRIBUTES`.
-    if attrs.has.casefold {
-        info.casefold = attrs.casefold;
-    }
-}
-
-/// Same as `update_info_from_attr` but uses FIDL.
 fn update_info_from_fidl(
     info: &mut FsNodeInfo,
     mutable: &fio::MutableNodeAttributes,

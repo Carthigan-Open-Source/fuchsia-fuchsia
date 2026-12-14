@@ -5,11 +5,12 @@
 use anyhow::{Error, anyhow, bail};
 use fidl_fuchsia_io as fio;
 use fs_args::MountParams;
-use starnix_core::fs::fuchsia::{RemoteBundle, new_remotefs_in_root};
+use starnix_core::fs::fuchsia::new_remotefs_in_root;
 use starnix_core::fs::tmpfs::TmpFs;
 use starnix_core::task::{CurrentTask, Kernel};
 use starnix_core::vfs::{FileSystemHandle, FileSystemOptions, FsString};
 use starnix_logging::log_info;
+use starnix_modules::RemoteBundle;
 
 use starnix_uapi::mount_flags::{MountFlags, MountpointFlags};
 

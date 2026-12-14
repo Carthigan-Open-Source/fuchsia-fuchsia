@@ -2,12 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::fs::fuchsia::update_info_from_attrs;
-use crate::mm::memory::MemoryObject;
-use crate::mm::{ProtectionFlags, VMEX_RESOURCE};
-use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
-use crate::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
-use crate::vfs::{
+use anyhow::{Error, anyhow};
+use ext4_metadata::{Metadata, Node, NodeInfo};
+use fidl_fuchsia_io as fio;
+use fs_args::MountParams;
+use starnix_core::mm::memory::MemoryObject;
+use starnix_core::mm::{ProtectionFlags, VMEX_RESOURCE};
+use starnix_core::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
+use starnix_core::task::{CurrentTask, EventHandler, Kernel, WaitCanceler, Waiter};
+use starnix_core::vfs::{
     CacheConfig, CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType, DirentSink,
     FileObject, FileOps, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FileToken,
     FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, InputBuffer, OutputBuffer,
@@ -15,11 +18,6 @@ use crate::vfs::{
     fileops_impl_directory, fileops_impl_noop_sync, fileops_impl_seekable,
     fs_node_impl_dir_readonly, fs_node_impl_not_dir, fs_node_impl_symlink,
 };
-use anyhow::{Error, anyhow};
-use ext4_metadata::{Metadata, Node, NodeInfo};
-use fidl_fuchsia_io as fio;
-use fs_args::MountParams;
-use once_cell::sync::OnceCell;
 use starnix_logging::{impossible_error, log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepWriteGuard, LockGuarded,
@@ -34,9 +32,8 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{XATTR_NAME_CAPS, errno, error, from_status_like_fdio, off_t, statfs};
 use std::io::Read;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use syncio::{zxio_node_attr_has_t, zxio_node_attributes_t};
+use std::sync::{Arc, OnceLock};
 
 const REMOTE_BUNDLE_NODE_LRU_CAPACITY: usize = 1024;
 
@@ -208,7 +205,7 @@ impl FileSystemOps for RemoteBundle {
 
 struct File {
     inner: LockDepMutex<Inner, RemoteBundleInnerLock>,
-    exec_memory: OnceCell<Arc<MemoryObject>>,
+    exec_memory: OnceLock<Arc<MemoryObject>>,
 
     /// Set once `fetch_and_refresh_info` has filled in the size attributes from the backing memory.
     /// Files in a remote bundle are immutable blobs, so the cached `FsNodeInfo` stays accurate from
@@ -266,21 +263,13 @@ impl FsNodeOps for File {
         }
         let memory = self.inner.lock().get_memory()?;
         let content_size = memory.get_content_size();
-        let attrs = zxio_node_attributes_t {
-            content_size: content_size,
-            // TODO(https://fxbug.dev/293607051): Plumb through storage size from underlying connection.
-            storage_size: content_size,
-            link_count: 1,
-            has: zxio_node_attr_has_t {
-                content_size: true,
-                storage_size: true,
-                link_count: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
         let mut info = info.write();
-        update_info_from_attrs(&mut info, &attrs);
+        info.size = content_size.try_into().unwrap_or(usize::MAX);
+        // TODO(https://fxbug.dev/293607051): Plumb through storage size from underlying connection.
+        info.blocks =
+            usize::try_from(content_size).unwrap_or(usize::MAX).div_ceil(DEFAULT_BYTES_PER_BLOCK);
+        info.blksize = DEFAULT_BYTES_PER_BLOCK;
+        info.link_count = 1;
         // Relaxed is sufficient: the flag is stored while the info write lock is held, and a
         // thread that observes it then takes the read lock, which orders the refreshed info. The
         // flag is not used to synchronize anything else.
@@ -370,16 +359,17 @@ impl FileOps for MemoryFile {
     ) -> Result<Arc<MemoryObject>, Errno> {
         if prot.contains(ProtectionFlags::EXEC) {
             let file_node = file.node().downcast_ops::<File>().unwrap();
-            file_node
+            Ok(file_node
                 .exec_memory
-                .get_or_try_init(|| {
+                .get_or_init(|| {
                     self.memory
                         .duplicate_handle(zx::Rights::SAME_RIGHTS)
                         .and_then(|m| m.replace_as_executable(&VMEX_RESOURCE))
                         .map(Arc::new)
                         .map_err(impossible_error)
+                        .unwrap()
                 })
-                .cloned()
+                .clone())
         } else {
             Ok(self.memory.clone())
         }
@@ -521,7 +511,7 @@ impl FsNodeOps for DirectoryObject {
                     ino,
                     File {
                         inner: Inner::NeedsVmo(file).into(),
-                        exec_memory: OnceCell::new(),
+                        exec_memory: OnceLock::new(),
                         info_refreshed: LockGuarded::new(AtomicBool::new(false)),
                     },
                     info,
@@ -610,16 +600,15 @@ fn to_fs_node_info(metadata_node: &ext4_metadata::Node) -> FsNodeInfo {
 
 #[cfg(test)]
 mod test {
-    use super::File;
-    use crate::fs::fuchsia::RemoteBundle;
-    use crate::mm::ProtectionFlags;
-    use crate::testing::spawn_kernel_and_run_with_pkgfs;
-    use crate::vfs::buffers::VecOutputBuffer;
-    use crate::vfs::{
-        DirectoryEntryType, DirentSink, FileSystemOptions, FsStr, LookupContext, Namespace,
-        SymlinkMode, SymlinkTarget,
-    };
+    use super::{File, RemoteBundle};
     use fidl_fuchsia_io as fio;
+    use starnix_core::mm::ProtectionFlags;
+    use starnix_core::testing::spawn_kernel_and_run_with_pkgfs;
+    use starnix_core::vfs::buffers::VecOutputBuffer;
+    use starnix_core::vfs::{
+        DirectoryEntryType, DirentSink, FileSystemOptions, FsStr, LookupContext, Namespace,
+        SymlinkMode, SymlinkTarget, ValueOrSize,
+    };
     use starnix_uapi::errors::Errno;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::open_flags::OpenFlags;
@@ -705,30 +694,31 @@ mod test {
                 test_file.get_file_token(&current_task).expect("get_file_token failed");
             assert_eq!(file_token.offset, 0);
 
+            let ValueOrSize::Value(xattr_a) = test_file
+                .node()
+                .get_xattr(&current_task, &test_dir.mount, "user.a".into(), usize::MAX)
+                .expect("get_xattr failed")
+            else {
+                panic!("expected ValueOrSize::Value");
+            };
+            assert_eq!(&*xattr_a, b"apple");
+
+            let ValueOrSize::Value(xattr_b) = test_file
+                .node()
+                .get_xattr(&current_task, &test_dir.mount, "user.b".into(), usize::MAX)
+                .expect("get_xattr failed")
+            else {
+                panic!("expected ValueOrSize::Value");
+            };
+            assert_eq!(&*xattr_b, b"ball");
+
+            let ValueOrSize::Value(xattrs) =
+                test_file.node().list_xattrs(&current_task, usize::MAX).expect("list_xattr failed")
+            else {
+                panic!("expected ValueOrSize::Value");
+            };
             assert_eq!(
-                &*test_file
-                    .node()
-                    .get_xattr(&current_task, &test_dir.mount, "user.a".into(), usize::MAX)
-                    .expect("get_xattr failed")
-                    .unwrap(),
-                b"apple"
-            );
-            assert_eq!(
-                &*test_file
-                    .node()
-                    .get_xattr(&current_task, &test_dir.mount, "user.b".into(), usize::MAX)
-                    .expect("get_xattr failed")
-                    .unwrap(),
-                b"ball"
-            );
-            assert_eq!(
-                test_file
-                    .node()
-                    .list_xattrs(&current_task, usize::MAX)
-                    .expect("list_xattr failed")
-                    .unwrap()
-                    .into_iter()
-                    .collect::<HashSet<_>>(),
+                xattrs.into_iter().collect::<HashSet<_>>(),
                 ["user.a".into(), "user.b".into()].into_iter().collect::<HashSet<_>>(),
             );
 

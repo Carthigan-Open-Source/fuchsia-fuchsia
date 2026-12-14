@@ -21,7 +21,6 @@ exports_files(
     [
         "mod.rs",
         "remote.rs",
-        "remote_bundle.rs",
         "remote_posix_acl_tests.rs",
         "remote_unix_domain_socket.rs",
         "remote_volume.rs",

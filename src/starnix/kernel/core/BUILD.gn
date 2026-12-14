@@ -51,7 +51,6 @@ rustc_library("core") {
   sources += [
     "//src/starnix/kernel/core/fs/fuchsia/mod.rs",
     "//src/starnix/kernel/core/fs/fuchsia/remote.rs",
-    "//src/starnix/kernel/core/fs/fuchsia/remote_bundle.rs",
     "//src/starnix/kernel/core/fs/fuchsia/remote_posix_acl_tests.rs",
     "//src/starnix/kernel/core/fs/fuchsia/remote_unix_domain_socket.rs",
     "//src/starnix/kernel/core/fs/fuchsia/remote_volume.rs",
@@ -404,7 +403,6 @@ rustc_library("core") {
     "//src/starnix/lib/thread_lockup_detector",
     "//src/starnix/lib/usercopy",
     "//src/storage/crypt/starnix:lib",
-    "//src/storage/ext4/lib/metadata",
     "//src/storage/fidl/fuchsia.storage.cache:fuchsia.storage.cache_rust",
     "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
     "//src/storage/fxfs/remote_volume",
