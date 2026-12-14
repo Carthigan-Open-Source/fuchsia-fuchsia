@@ -37,11 +37,9 @@
 #include <fbl/ref_ptr.h>
 #include <safemath/checked_math.h>
 
-#include "src/storage/lib/block_client/cpp/block_device.h"
 #include "src/storage/lib/operation/operation.h"
 #include "src/storage/lib/vfs/cpp/journal/format.h"
 #include "src/storage/lib/vfs/cpp/transaction/buffered_operations_builder.h"
-#include "src/storage/lib/vfs/cpp/transaction/device_transaction_handler.h"
 #include "src/storage/lib/vfs/cpp/transaction/transaction_handler.h"
 #include "src/storage/minfs/allocator/allocator.h"
 #include "src/storage/minfs/bcache.h"
@@ -55,8 +53,10 @@
 #ifdef __Fuchsia__
 
 #include "src/storage/lib/background_loop/background_loop.h"
+#include "src/storage/lib/block_client/cpp/block_device.h"
 #include "src/storage/lib/block_client/cpp/reader_writer.h"
 #include "src/storage/lib/buffer/owned_vmoid.h"
+#include "src/storage/lib/vfs/cpp/transaction/device_transaction_handler.h"
 
 #endif
 
