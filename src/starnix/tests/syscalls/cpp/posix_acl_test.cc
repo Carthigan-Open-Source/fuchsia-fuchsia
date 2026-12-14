@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <lib/fit/defer.h>
+#include <stdio.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -23,6 +25,7 @@
 #include <vector>
 
 #include <linux/capability.h>
+#include <linux/memfd.h>
 #include <linux/posix_acl_xattr.h>
 
 // Must be included after <linux/*.h> to avoid conflicts between Bionic UAPI and glibc headers.
@@ -34,6 +37,30 @@
 #include "src/starnix/tests/syscalls/cpp/posix_acl_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
+
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
+
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
+
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 0x0020
+#endif
 
 namespace {
 
@@ -145,6 +172,12 @@ fbl::unique_fd BindUnixSocket(const std::string& socket_path, int type = SOCK_ST
   return sock;
 }
 
+int ConnectUnixSocket(int fd, const std::string& socket_path) {
+  return RunWithSocketAddr(socket_path, [&](const struct sockaddr_un& addr) {
+    return connect(fd, reinterpret_cast<const struct sockaddr*>(&addr), sizeof(addr));
+  });
+}
+
 // Returns `preferred` when the process can map arbitrary UIDs/GIDs (Starnix or root Linux), or
 // falls back to the caller's mapped UID/GID inside single-UID user namespaces (`unshare -Ur`).
 uid_t TestNamedUid(uid_t preferred) { return CanSwitchUids(preferred) ? preferred : geteuid(); }
@@ -171,6 +204,7 @@ class PosixAclTest : public ::testing::TestWithParam<std::string_view> {
     base_dir_ = std::move(mount_dir);
   }
 
+  const std::string& temp_dir() const { return temp_dir_.path(); }
   std::string Path(std::string_view rel) const { return base_dir_ + "/" + std::string(rel); }
 
   static fbl::unique_fd CreateFile(const std::string& path, mode_t mode) {
@@ -1267,9 +1301,784 @@ TEST(TmpfsPosixAclMountTest, RejectsAclAndNoaclMountOptions) {
   }
 }
 
+TEST_P(PosixAclTest, AndroidWorkProfileDownloadManagerWorkflow) {
+  constexpr uid_t kDownloadManagerUid = 10100;
+  constexpr gid_t kDownloadManagerGid = 10100;
+  constexpr uid_t kPersonalAppUid = 10200;
+  constexpr gid_t kPersonalAppGid = 10200;
+  constexpr uid_t kWorkProfileAppUid = 1010200;
+  constexpr gid_t kWorkProfileAppGid = 1010200;
+  constexpr gid_t kMediaRwGid = 1078;
+  constexpr uid_t kUnrelatedAppUid = 10300;
+  constexpr gid_t kUnrelatedAppGid = 10300;
+
+  if (!CanSwitchUids(kWorkProfileAppUid) || !test_helper::HasCapabilityEffective(CAP_CHOWN) ||
+      !test_helper::HasCapabilityEffective(CAP_FOWNER) ||
+      !test_helper::HasCapabilityEffective(CAP_DAC_READ_SEARCH)) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching and "
+           "CHOWN/FOWNER/DAC_READ_SEARCH.";
+    GTEST_SKIP() << "Requires multi-UID switching up to kWorkProfileAppUid and "
+                    "CAP_CHOWN/CAP_FOWNER/CAP_DAC_READ_SEARCH.";
+  }
+
+  std::string downloads = Path("downloads");
+  ASSERT_NO_FATAL_FAILURE(CreateDir(downloads, 0700));
+  ASSERT_THAT(chown(downloads.c_str(), kDownloadManagerUid, kDownloadManagerGid),
+              SyscallSucceeds());
+
+  const std::vector<AclEntry> downloads_access_acl = {
+      UserObj(kPermRWX),   User(kPersonalAppUid, kPermRWX),
+      GroupObj(kPermNone), Group(kMediaRwGid, kPermRWX),
+      Mask(kPermRWX),      Other(kPermExec),
+  };
+  const std::vector<AclEntry> shared_acl = {
+      UserObj(kPermRWX),   User(kPersonalAppUid, kPermRWX),
+      GroupObj(kPermNone), Group(kMediaRwGid, kPermRWX),
+      Mask(kPermRWX),      Other(kPermNone),
+  };
+  ASSERT_THAT(SetAcl(downloads, kAccessXattr, downloads_access_acl), SyscallSucceeds());
+  ASSERT_THAT(SetAcl(downloads, kDefaultXattr, shared_acl), SyscallSucceeds());
+
+  std::string work_subdir = downloads + "/work";
+  std::string report_file = work_subdir + "/report.pdf";
+
+  // DownloadManager creates subdir and file under restrictive umask(0077); default ACL must
+  // suppress umask and propagate cross-profile sharing automatically.
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kDownloadManagerUid, kDownloadManagerGid));
+    ScopedUmask guard(0077);
+    ASSERT_THAT(mkdir(work_subdir.c_str(), 0777), SyscallSucceeds());
+    fbl::unique_fd fd(open(report_file.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    const char payload[] = "work-report";
+    ASSERT_THAT(write(fd.get(), payload, sizeof(payload)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(payload))));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  EXPECT_EQ(GetFileMode(work_subdir), 0770u);
+  EXPECT_EQ(GetFileMode(report_file), 0660u);
+  EXPECT_THAT(GetAcl(work_subdir, kDefaultXattr), SyscallResultIsOk(shared_acl));
+  EXPECT_THAT(GetAcl(report_file, kDefaultXattr), SyscallResultIsErrno(ENODATA));
+
+  auto expect_open = [&](const char* phase, uid_t uid, gid_t gid, std::vector<gid_t> groups,
+                         int flags, int expected_errno) {
+    SCOPED_TRACE(phase);
+    SCOPED_TRACE(uid);
+    helper.RunInForkedProcess([&, uid, gid, groups = std::move(groups), flags, expected_errno] {
+      ASSERT_TRUE(SwitchToUnprivilegedUser(uid, gid, /*keep_caps=*/false, groups));
+      if (expected_errno == 0) {
+        fbl::unique_fd fd(open(report_file.c_str(), flags));
+        EXPECT_TRUE(fd.is_valid()) << strerror(errno);
+      } else {
+        EXPECT_THAT(open(report_file.c_str(), flags), SyscallFailsWithErrno(expected_errno));
+      }
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  };
+
+  // PersonalApp (named UID) and WorkProfileApp (supplementary media_rw GID) can read/write;
+  // UnrelatedApp is denied.
+  ASSERT_NO_FATAL_FAILURE(expect_open("initial", kPersonalAppUid, kPersonalAppGid, {}, O_RDWR, 0));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_open("initial", kWorkProfileAppUid, kWorkProfileAppGid, {kMediaRwGid}, O_RDWR, 0));
+
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kUnrelatedAppUid, kUnrelatedAppGid));
+    EXPECT_THAT(access(work_subdir.c_str(), R_OK | X_OK), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(open(report_file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // chmod 0600 masks off all named/group entries while preserving owner access; chmod 0660
+  // restores access.
+  ASSERT_THAT(chmod(report_file.c_str(), 0600), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(
+      expect_open("chmod_0600", kDownloadManagerUid, kDownloadManagerGid, {}, O_RDWR, 0));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_open("chmod_0600", kPersonalAppUid, kPersonalAppGid, {}, O_RDONLY, EACCES));
+  ASSERT_NO_FATAL_FAILURE(expect_open("chmod_0600", kWorkProfileAppUid, kWorkProfileAppGid,
+                                      {kMediaRwGid}, O_RDONLY, EACCES));
+
+  ASSERT_THAT(chmod(report_file.c_str(), 0660), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(
+      expect_open("chmod_0660", kPersonalAppUid, kPersonalAppGid, {}, O_RDWR, 0));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_open("chmod_0660", kWorkProfileAppUid, kWorkProfileAppGid, {kMediaRwGid}, O_RDWR, 0));
+}
+
+TEST_P(PosixAclTest, OwnershipCapFownerAndSetgidClearing) {
+  if (!CanSwitchUids() || !test_helper::HasCapabilityEffective(CAP_CHOWN) ||
+      !test_helper::HasCapabilityEffective(CAP_FOWNER) ||
+      !test_helper::HasCapabilityEffective(CAP_FSETID)) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching and CAP_CHOWN/CAP_FOWNER/"
+           "CAP_FSETID.";
+    GTEST_SKIP() << "Requires multi-UID switching and CAP_CHOWN/CAP_FOWNER/CAP_FSETID.";
+  }
+
+  constexpr uid_t kOwnerUid = 2000;
+  constexpr gid_t kFileGid = 3000;
+  constexpr uid_t kOtherUid = 2001;
+  constexpr gid_t kOtherGid = 3001;
+
+  std::string file = Path("sgid_file");
+  {
+    fbl::unique_fd fd = CreateFile(file, 0660);
+    ASSERT_TRUE(fd.is_valid());
+  }
+  ASSERT_THAT(chown(file.c_str(), kOwnerUid, kFileGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(file.c_str(), S_ISGID | 0660), SyscallSucceeds());
+  ASSERT_EQ(GetFileMode(file), static_cast<mode_t>(S_ISGID | 0660));
+
+  const std::vector<AclEntry> valid_acl = {
+      UserObj(kPermRW), User(kOtherUid, kPermRead), GroupObj(kPermRW),
+      Mask(kPermRW),    Other(kPermNone),
+  };
+  const std::vector<AclEntry> minimal_acl = {
+      UserObj(kPermRW),
+      GroupObj(kPermRW),
+      Other(kPermNone),
+  };
+  const std::vector<AclEntry> valid_dir_acl = {
+      UserObj(kPermRWX), User(kOtherUid, kPermRead), GroupObj(kPermRWX),
+      Mask(kPermRWX),    Other(kPermNone),
+  };
+  const std::vector<uint8_t> header_only = EncodeAcl({});
+
+  test_helper::ForkHelper helper;
+
+  // Non-owner without CAP_FOWNER gets EPERM for access ACL, while on a non-directory Linux checks
+  // `!S_ISDIR` before ownership (EACCES for non-empty default ACL, success for empty/header-only/
+  // remove), and malformed payloads still fail with EINVAL first.
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOtherUid, kOtherGid));
+    EXPECT_THAT(SetAcl(file, kAccessXattr, valid_acl), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr(file.c_str(), kAccessXattr), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(SetAcl(file, kDefaultXattr, valid_acl), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(setxattr(file.c_str(), kDefaultXattr, header_only.data(), header_only.size(), 0),
+                SyscallSucceeds());
+    EXPECT_THAT(setxattr(file.c_str(), kDefaultXattr, "", 0, 0), SyscallSucceeds());
+    EXPECT_THAT(removexattr(file.c_str(), kDefaultXattr), SyscallSucceeds());
+
+    const uint8_t truncated[2] = {2, 0};
+    EXPECT_THAT(setxattr(file.c_str(), kDefaultXattr, truncated, sizeof(truncated), 0),
+                SyscallFailsWithErrno(EINVAL));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(file), static_cast<mode_t>(S_ISGID | 0660));
+
+  // Non-owner WITH CAP_FOWNER (and without CAP_FSETID, not in kFileGid) succeeds and clears
+  // S_ISGID.
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOtherUid, kOtherGid, /*keep_caps=*/true));
+    ASSERT_NO_FATAL_FAILURE(KeepOnlyCapability(CAP_FOWNER));
+    ASSERT_THAT(SetAcl(file, kAccessXattr, valid_acl), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(file), 0660u);
+
+  // Owner NOT in kFileGid and lacking CAP_FSETID clears S_ISGID on access ACL update.
+  ASSERT_THAT(chmod(file.c_str(), S_ISGID | 0660), SyscallSucceeds());
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOwnerUid, kOtherGid));
+    ASSERT_THAT(SetAcl(file, kAccessXattr, valid_acl), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(file), 0660u);
+
+  // Setting a minimal access ACL as owner outside kFileGid still clears S_ISGID (CVE-2016-7097).
+  ASSERT_THAT(chmod(file.c_str(), S_ISGID | 0660), SyscallSucceeds());
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOwnerUid, kOtherGid));
+    ASSERT_THAT(SetAcl(file, kAccessXattr, minimal_acl), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(file), 0660u);
+  EXPECT_THAT(GetAcl(file, kAccessXattr), SyscallResultIsErrno(ENODATA));
+
+  // Owner IN supplementary group kFileGid preserves S_ISGID without CAP_FSETID.
+  ASSERT_THAT(chmod(file.c_str(), S_ISGID | 0660), SyscallSucceeds());
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOwnerUid, kOtherGid, /*keep_caps=*/false, {kFileGid}));
+    ASSERT_THAT(SetAcl(file, kAccessXattr, valid_acl), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(file), static_cast<mode_t>(S_ISGID | 0660));
+
+  // Owner NOT in kFileGid WITH CAP_FSETID preserves S_ISGID.
+  ASSERT_THAT(chmod(file.c_str(), S_ISGID | 0660), SyscallSucceeds());
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOwnerUid, kOtherGid, /*keep_caps=*/true));
+    ASSERT_NO_FATAL_FAILURE(KeepOnlyCapability(CAP_FSETID));
+    ASSERT_THAT(SetAcl(file, kAccessXattr, valid_acl), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(file), static_cast<mode_t>(S_ISGID | 0660));
+
+  // Setting a default ACL on a setgid directory preserves S_ISGID even when owner is not in group.
+  std::string sgid_dir = Path("sgid_dir");
+  ASSERT_NO_FATAL_FAILURE(CreateDir(sgid_dir, 0770));
+  ASSERT_THAT(chown(sgid_dir.c_str(), kOwnerUid, kFileGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(sgid_dir.c_str(), S_ISGID | 0770), SyscallSucceeds());
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOwnerUid, kOtherGid));
+    ASSERT_THAT(SetAcl(sgid_dir, kDefaultXattr, valid_acl), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(sgid_dir), static_cast<mode_t>(S_ISGID | 0770));
+
+  // Non-owner without CAP_FOWNER gets EPERM setting or removing a directory's default ACL.
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOtherUid, kOtherGid));
+    EXPECT_THAT(SetAcl(sgid_dir, kDefaultXattr, valid_acl), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(removexattr(sgid_dir.c_str(), kDefaultXattr), SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Non-owner with CAP_FOWNER can set and remove a directory's default ACL while preserving
+  // S_ISGID.
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOtherUid, kOtherGid, /*keep_caps=*/true));
+    ASSERT_NO_FATAL_FAILURE(KeepOnlyCapability(CAP_FOWNER));
+    ASSERT_THAT(SetAcl(sgid_dir, kDefaultXattr, valid_acl), SyscallSucceeds());
+    ASSERT_THAT(removexattr(sgid_dir.c_str(), kDefaultXattr), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(sgid_dir), static_cast<mode_t>(S_ISGID | 0770));
+  EXPECT_THAT(GetAcl(sgid_dir, kDefaultXattr), SyscallResultIsErrno(ENODATA));
+
+  // Setting an access ACL on a setgid directory as owner outside kFileGid clears S_ISGID,
+  // contrasting with default ACL updates above.
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(SwitchToUnprivilegedUser(kOwnerUid, kOtherGid));
+    ASSERT_THAT(SetAcl(sgid_dir, kAccessXattr, valid_dir_acl), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+  EXPECT_EQ(GetFileMode(sgid_dir), 0770u);
+}
+
+TEST_P(PosixAclTest, EnotsupBeforeEpermOnNonAclFsAndSymlinks) {
+  std::string target = Path("link_target");
+  {
+    fbl::unique_fd fd = CreateFile(target, 0644);
+    ASSERT_TRUE(fd.is_valid());
+  }
+  std::string link = Path("acl_symlink");
+  ASSERT_THAT(symlink(target.c_str(), link.c_str()), SyscallSucceeds());
+
+  const std::vector<AclEntry> minimal = {UserObj(kPermRW), GroupObj(kPermRead), Other(kPermRead)};
+  const std::vector<uint8_t> encoded = EncodeAcl(minimal);
+
+  auto verify_enotsup = [&](const std::string& path, bool use_l_variants) {
+    char buf[64];
+    for (const char* name : {kAccessXattr, kDefaultXattr}) {
+      SCOPED_TRACE(path);
+      SCOPED_TRACE(name);
+      if (use_l_variants) {
+        EXPECT_THAT(lgetxattr(path.c_str(), name, buf, sizeof(buf)),
+                    SyscallFailsWithErrno(EOPNOTSUPP));
+        EXPECT_THAT(lsetxattr(path.c_str(), name, encoded.data(), encoded.size(), 0),
+                    SyscallFailsWithErrno(EOPNOTSUPP));
+        EXPECT_THAT(lremovexattr(path.c_str(), name), SyscallFailsWithErrno(EOPNOTSUPP));
+      } else {
+        EXPECT_THAT(getxattr(path.c_str(), name, buf, sizeof(buf)),
+                    SyscallFailsWithErrno(EOPNOTSUPP));
+        EXPECT_THAT(setxattr(path.c_str(), name, encoded.data(), encoded.size(), 0),
+                    SyscallFailsWithErrno(EOPNOTSUPP));
+        EXPECT_THAT(removexattr(path.c_str(), name), SyscallFailsWithErrno(EOPNOTSUPP));
+      }
+    }
+  };
+
+  // Symlink in ACL-capable fs and node in non-ACL fs (/proc/version) return EOPNOTSUPP as root.
+  verify_enotsup(link, /*use_l_variants=*/true);
+  verify_enotsup("/proc/version", /*use_l_variants=*/false);
+
+  // Even as an unprivileged non-owner without CAP_FOWNER, EOPNOTSUPP takes precedence over EPERM.
+  if (CanSwitchUids()) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(SwitchToUnprivilegedUser(2005, 2005));
+      verify_enotsup(link, /*use_l_variants=*/true);
+      verify_enotsup("/proc/version", /*use_l_variants=*/false);
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+  }
+}
+
+TEST_P(PosixAclTest, ReadOnlyMountReturnsErofs) {
+  std::string rw_dir = temp_dir() + "/ro_backing";
+  auto rw_mount = test_helper::ScopedMount::CreateDirAndMount("none", rw_dir,
+                                                              std::string(GetParam()), 0, nullptr);
+  ASSERT_THAT(rw_mount, SyscallResultIsOk());
+  ASSERT_THAT(chmod(rw_dir.c_str(), 0755), SyscallSucceeds());
+
+  std::string rw_file = rw_dir + "/file";
+  {
+    fbl::unique_fd fd = CreateFile(rw_file, 0600);
+    ASSERT_TRUE(fd.is_valid());
+  }
+  std::string rw_sub = rw_dir + "/sub";
+  ASSERT_NO_FATAL_FAILURE(CreateDir(rw_sub, 0700));
+
+  const uid_t named_uid = TestNamedUid(2001);
+  const std::vector<AclEntry> file_acl = {
+      UserObj(kPermRW), User(named_uid, kPermRead), GroupObj(kPermNone),
+      Mask(kPermRead),  Other(kPermNone),
+  };
+  const std::vector<AclEntry> dir_default = {
+      UserObj(kPermRWX), User(named_uid, kPermRX), GroupObj(kPermNone),
+      Mask(kPermRX),     Other(kPermNone),
+  };
+  ASSERT_THAT(SetAcl(rw_file, kAccessXattr, file_acl), SyscallSucceeds());
+  ASSERT_THAT(SetAcl(rw_sub, kDefaultXattr, dir_default), SyscallSucceeds());
+
+  // 1. Read-only bind mount rejects all ACL mutations with EROFS while reads and enforcement work.
+  std::string bind_dir = temp_dir() + "/ro_bind";
+  ASSERT_NO_FATAL_FAILURE(CreateDir(bind_dir, 0755));
+  auto bind_mount = test_helper::ScopedMount::Mount(rw_dir, bind_dir, "", MS_BIND, nullptr);
+  ASSERT_THAT(bind_mount, SyscallResultIsOk());
+  ASSERT_THAT(mount(nullptr, bind_dir.c_str(), nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  auto verify_ro_mount = [&](const std::string& mount_root) {
+    SCOPED_TRACE(mount_root);
+    std::string ro_file = mount_root + "/file";
+    std::string ro_sub = mount_root + "/sub";
+    fbl::unique_fd ro_fd(open(ro_file.c_str(), O_RDONLY));
+    ASSERT_TRUE(ro_fd.is_valid()) << strerror(errno);
+
+    // Reads continue to succeed.
+    EXPECT_THAT(GetAcl(ro_file, kAccessXattr), SyscallResultIsOk(file_acl));
+    EXPECT_THAT(GetAcl(ro_sub, kDefaultXattr), SyscallResultIsOk(dir_default));
+    auto listed = FListXattrs(ro_fd.get());
+    ASSERT_THAT(listed, SyscallResultIsOk());
+    EXPECT_THAT(listed.value(), Contains(kAccessXattr));
+
+    // All mutations (valid, header-only, empty, malformed, remove) fail with EROFS.
+    const std::vector<uint8_t> header_only = EncodeAcl({});
+    const uint8_t malformed[2] = {2, 0};
+    for (const char* name : {kAccessXattr, kDefaultXattr}) {
+      SCOPED_TRACE(name);
+      EXPECT_THAT(SetAcl(ro_file, name, file_acl), SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(FSetAcl(ro_fd.get(), name, file_acl), SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(setxattr(ro_file.c_str(), name, header_only.data(), header_only.size(), 0),
+                  SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(setxattr(ro_file.c_str(), name, "", 0, 0), SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(setxattr(ro_file.c_str(), name, malformed, sizeof(malformed), 0),
+                  SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(removexattr(ro_file.c_str(), name), SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(fremovexattr(ro_fd.get(), name), SyscallFailsWithErrno(EROFS));
+    }
+    EXPECT_THAT(SetAcl(ro_sub, kDefaultXattr, dir_default), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(removexattr(ro_sub.c_str(), kDefaultXattr), SyscallFailsWithErrno(EROFS));
+
+    // Enforcement still honors the ACL on the read-only mount.
+    if (CanSwitchUids()) {
+      test_helper::ForkHelper helper;
+      helper.RunInForkedProcess([&] {
+        ASSERT_TRUE(SwitchToUnprivilegedUser(named_uid, named_uid));
+        fbl::unique_fd rfd(open(ro_file.c_str(), O_RDONLY));
+        EXPECT_TRUE(rfd.is_valid()) << strerror(errno);
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+      helper.RunInForkedProcess([&] {
+        ASSERT_TRUE(SwitchToUnprivilegedUser(2002, 2002));
+        EXPECT_THAT(open(ro_file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+        // EROFS takes precedence over non-owner EPERM.
+        EXPECT_THAT(SetAcl(ro_file, kAccessXattr, file_acl), SyscallFailsWithErrno(EROFS));
+        EXPECT_THAT(removexattr(ro_file.c_str(), kAccessXattr), SyscallFailsWithErrno(EROFS));
+        EXPECT_THAT(SetAcl(ro_sub, kDefaultXattr, dir_default), SyscallFailsWithErrno(EROFS));
+        EXPECT_THAT(removexattr(ro_sub.c_str(), kDefaultXattr), SyscallFailsWithErrno(EROFS));
+      });
+      ASSERT_TRUE(helper.WaitForChildren());
+    } else {
+      ASSERT_FALSE(test_helper::IsStarnix())
+          << "Starnix syscall test must support multi-UID switching.";
+    }
+
+    // Rejected mutations must leave stored ACLs intact.
+    EXPECT_THAT(GetAcl(ro_file, kAccessXattr), SyscallResultIsOk(file_acl));
+    EXPECT_THAT(GetAcl(ro_sub, kDefaultXattr), SyscallResultIsOk(dir_default));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(verify_ro_mount(bind_dir));
+
+  // Mutations through the original read-write mount still succeed while the bind mount is RO.
+  const std::vector<AclEntry> updated_file_acl = {
+      UserObj(kPermRW), User(named_uid, kPermRW), GroupObj(kPermNone),
+      Mask(kPermRW),    Other(kPermNone),
+  };
+  ASSERT_THAT(SetAcl(rw_file, kAccessXattr, updated_file_acl), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(bind_dir + "/file", kAccessXattr), SyscallResultIsOk(updated_file_acl));
+  ASSERT_THAT(SetAcl(rw_file, kAccessXattr, file_acl), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(bind_dir + "/file", kAccessXattr), SyscallResultIsOk(file_acl));
+
+  // 2. Direct remount MS_REMOUNT | MS_RDONLY also rejects mutations with EROFS.
+  bind_mount.value().Unmount();
+  ASSERT_THAT(mount(nullptr, rw_dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(verify_ro_mount(rw_dir));
+}
+
+TEST_P(PosixAclTest, OpenUnlinkedDirectoryOperations) {
+  std::string dir = Path("unlinked_dir");
+  ASSERT_NO_FATAL_FAILURE(CreateDir(dir, 0700));
+
+  const uid_t access_uid = TestNamedUid(2001);
+  const uid_t default_uid = TestNamedUid(2002);
+  const std::vector<AclEntry> access_acl = {
+      UserObj(kPermRWX), User(access_uid, kPermRX), GroupObj(kPermNone),
+      Mask(kPermRX),     Other(kPermNone),
+  };
+  const std::vector<AclEntry> default_acl = {
+      UserObj(kPermRWX), User(default_uid, kPermRWX), GroupObj(kPermNone), Mask(kPermRWX),
+      Other(kPermNone),
+  };
+  ASSERT_THAT(SetAcl(dir, kAccessXattr, access_acl), SyscallSucceeds());
+  ASSERT_THAT(SetAcl(dir, kDefaultXattr, default_acl), SyscallSucceeds());
+  ASSERT_THAT(setxattr(dir.c_str(), "user.tag", "ok", 2, 0), SyscallSucceeds());
+
+  fbl::unique_fd dir_fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(dir_fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(rmdir(dir.c_str()), SyscallSucceeds());
+
+  // fgetxattr and flistxattr continue to work on the open unlinked directory.
+  EXPECT_THAT(FGetAcl(dir_fd.get(), kAccessXattr), SyscallResultIsOk(access_acl));
+  EXPECT_THAT(FGetAcl(dir_fd.get(), kDefaultXattr), SyscallResultIsOk(default_acl));
+  auto listed = FListXattrs(dir_fd.get());
+  ASSERT_THAT(listed, SyscallResultIsOk());
+  EXPECT_THAT(listed.value(), Contains(kAccessXattr));
+  EXPECT_THAT(listed.value(), Contains(kDefaultXattr));
+  EXPECT_THAT(listed.value(), Contains("user.tag"));
+
+  // faccessat on the unlinked directory enforces its access ACL.
+  if (CanSwitchUids()) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(SwitchToUnprivilegedUser(access_uid, access_uid));
+      EXPECT_THAT(faccessat(dir_fd.get(), ".", R_OK | X_OK, 0), SyscallSucceeds());
+      EXPECT_THAT(faccessat(dir_fd.get(), ".", W_OK, 0), SyscallFailsWithErrno(EACCES));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+  }
+
+  // fchmod and fsetxattr continue to update ACLs on the open unlinked directory.
+  ASSERT_THAT(fchmod(dir_fd.get(), 0700), SyscallSucceeds());
+  EXPECT_THAT(FGetAcl(dir_fd.get(), kAccessXattr), SyscallResultIsOk(std::vector<AclEntry>{
+                                                       UserObj(kPermRWX),
+                                                       User(access_uid, kPermRX),
+                                                       GroupObj(kPermNone),
+                                                       Mask(kPermNone),
+                                                       Other(kPermNone),
+                                                   }));
+  if (CanSwitchUids()) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(SwitchToUnprivilegedUser(access_uid, access_uid));
+      EXPECT_THAT(faccessat(dir_fd.get(), ".", R_OK, 0), SyscallFailsWithErrno(EACCES));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+  }
+
+  ASSERT_THAT(FSetAcl(dir_fd.get(), kAccessXattr, access_acl), SyscallSucceeds());
+  EXPECT_EQ(GetFdMode(dir_fd.get()), 0750u);
+  EXPECT_THAT(FGetAcl(dir_fd.get(), kAccessXattr), SyscallResultIsOk(access_acl));
+  ASSERT_THAT(fremovexattr(dir_fd.get(), kAccessXattr), SyscallSucceeds());
+  EXPECT_THAT(FGetAcl(dir_fd.get(), kAccessXattr), SyscallResultIsErrno(ENODATA));
+
+  // A rename-replaced open directory also keeps its original ACLs accessible via fd.
+  std::string src_dir = Path("rename_src");
+  std::string dst_dir = Path("rename_dst");
+  ASSERT_NO_FATAL_FAILURE(CreateDir(src_dir, 0700));
+  ASSERT_NO_FATAL_FAILURE(CreateDir(dst_dir, 0700));
+  ASSERT_THAT(SetAcl(dst_dir, kAccessXattr, access_acl), SyscallSucceeds());
+  fbl::unique_fd replaced_fd(open(dst_dir.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(replaced_fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(rename(src_dir.c_str(), dst_dir.c_str()), SyscallSucceeds());
+
+  EXPECT_THAT(FGetAcl(replaced_fd.get(), kAccessXattr), SyscallResultIsOk(access_acl));
+  EXPECT_THAT(GetAcl(dst_dir, kAccessXattr), SyscallResultIsErrno(ENODATA));
+}
+
+TEST_P(PosixAclTest, SpecialFileAcls) {
+  const uid_t named_uid = TestNamedUid(2001);
+  const std::vector<AclEntry> special_acl = {
+      UserObj(kPermRW), User(named_uid, kPermRW), GroupObj(kPermNone),
+      Mask(kPermRW),    Other(kPermNone),
+  };
+
+  // FIFO node ACLs.
+  std::string fifo = Path("acl_fifo");
+  {
+    ScopedUmask guard(0);
+    ASSERT_THAT(mkfifo(fifo.c_str(), 0600), SyscallSucceeds());
+  }
+  struct stat fifo_before{};
+  ASSERT_THAT(stat(fifo.c_str(), &fifo_before), SyscallSucceeds());
+  ASSERT_TRUE(WaitForCtimeTick(fifo_before.st_ctim));
+
+  ASSERT_THAT(SetAcl(fifo, kAccessXattr, special_acl), SyscallSucceeds());
+  struct stat fifo_after{};
+  ASSERT_THAT(stat(fifo.c_str(), &fifo_after), SyscallSucceeds());
+  EXPECT_TRUE(TimespecStrictlyAfter(fifo_after.st_ctim, fifo_before.st_ctim))
+      << "expected FIFO ctime to advance after setxattr(" << kAccessXattr << ")";
+  EXPECT_EQ(fifo_after.st_mode & 07777u, 0660u);
+  EXPECT_THAT(GetAcl(fifo, kAccessXattr), SyscallResultIsOk(special_acl));
+  auto fifo_list = ListXattrs(fifo);
+  ASSERT_THAT(fifo_list, SyscallResultIsOk());
+  EXPECT_THAT(fifo_list.value(), Contains(kAccessXattr));
+
+  if (CanSwitchUids()) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(SwitchToUnprivilegedUser(named_uid, named_uid));
+      fbl::unique_fd fd(open(fifo.c_str(), O_RDONLY | O_NONBLOCK));
+      EXPECT_TRUE(fd.is_valid()) << strerror(errno);
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(SwitchToUnprivilegedUser(2002, 2002));
+      EXPECT_THAT(open(fifo.c_str(), O_RDONLY | O_NONBLOCK), SyscallFailsWithErrno(EACCES));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+  }
+
+  ASSERT_THAT(chmod(fifo.c_str(), 0600), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(fifo, kAccessXattr), SyscallResultIsOk(std::vector<AclEntry>{
+                                              UserObj(kPermRW),
+                                              User(named_uid, kPermRW),
+                                              GroupObj(kPermNone),
+                                              Mask(kPermNone),
+                                              Other(kPermNone),
+                                          }));
+  ASSERT_THAT(removexattr(fifo.c_str(), kAccessXattr), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(fifo, kAccessXattr), SyscallResultIsErrno(ENODATA));
+
+  // UNIX domain socket node ACLs.
+  std::string sock_path = Path("acl_sock");
+  fbl::unique_fd server_sock;
+  {
+    ScopedUmask guard(0077);
+    server_sock = BindUnixSocket(sock_path);
+    ASSERT_TRUE(server_sock.is_valid()) << strerror(errno);
+  }
+  ASSERT_THAT(listen(server_sock.get(), 4), SyscallSucceeds());
+  struct stat sock_before{};
+  ASSERT_THAT(stat(sock_path.c_str(), &sock_before), SyscallSucceeds());
+  ASSERT_TRUE(WaitForCtimeTick(sock_before.st_ctim));
+
+  ASSERT_THAT(SetAcl(sock_path, kAccessXattr, special_acl), SyscallSucceeds());
+  struct stat sock_after{};
+  ASSERT_THAT(stat(sock_path.c_str(), &sock_after), SyscallSucceeds());
+  EXPECT_TRUE(TimespecStrictlyAfter(sock_after.st_ctim, sock_before.st_ctim))
+      << "expected UNIX socket ctime to advance after setxattr(" << kAccessXattr << ")";
+  EXPECT_EQ(sock_after.st_mode & 07777u, 0660u);
+  EXPECT_THAT(GetAcl(sock_path, kAccessXattr), SyscallResultIsOk(special_acl));
+
+  auto expect_connect = [&](uid_t uid, int expected_errno) {
+    SCOPED_TRACE(uid);
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_THAT(chdir(Path("").c_str()), SyscallSucceeds());
+      ASSERT_TRUE(SwitchToUnprivilegedUser(uid, uid));
+      fbl::unique_fd client(socket(AF_UNIX, SOCK_STREAM, 0));
+      ASSERT_TRUE(client.is_valid()) << strerror(errno);
+      int res = ConnectUnixSocket(client.get(), "acl_sock");
+      if (expected_errno == 0) {
+        EXPECT_THAT(res, SyscallSucceeds());
+      } else {
+        EXPECT_THAT(res, SyscallFailsWithErrno(expected_errno));
+      }
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  };
+
+  if (CanSwitchUids()) {
+    ASSERT_NO_FATAL_FAILURE(expect_connect(named_uid, 0));
+    ASSERT_NO_FATAL_FAILURE(expect_connect(2002, EACCES));
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+  }
+
+  ASSERT_THAT(chmod(sock_path.c_str(), 0600), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(sock_path, kAccessXattr), SyscallResultIsOk(std::vector<AclEntry>{
+                                                   UserObj(kPermRW),
+                                                   User(named_uid, kPermRW),
+                                                   GroupObj(kPermNone),
+                                                   Mask(kPermNone),
+                                                   Other(kPermNone),
+                                               }));
+  if (CanSwitchUids()) {
+    ASSERT_NO_FATAL_FAILURE(expect_connect(named_uid, EACCES));
+  }
+  ASSERT_THAT(removexattr(sock_path.c_str(), kAccessXattr), SyscallSucceeds());
+  EXPECT_THAT(GetAcl(sock_path, kAccessXattr), SyscallResultIsErrno(ENODATA));
+}
+
 INSTANTIATE_TEST_SUITE_P(PosixAcl, PosixAclTest, ::testing::Values("tmpfs"),
                          [](const testing::TestParamInfo<std::string_view>& info) {
                            return std::string(info.param);
                          });
+
+TEST(PosixAclMemfdTest, SealExecBlocksExecBitChangesViaAcl) {
+  if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(7, 4)) {
+    GTEST_SKIP() << "Linux kernels prior to 7.4 may allow fsetxattr(system.posix_acl_access) "
+                    "to bypass F_SEAL_EXEC without the CVE-2026-99579 fix.";
+  }
+
+  // 1. Non-executable memfd sealed with `MFD_NOEXEC_SEAL` rejects adding any execute bit.
+  fbl::unique_fd fd(
+      test_helper::MemFdCreate("posix_acl_noexec", MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  ASSERT_EQ(fcntl(fd.get(), F_GET_SEALS), F_SEAL_EXEC);
+
+  // Initial mode has no execute bits (0666). Setting a non-exec access ACL succeeds.
+  const uid_t named_uid = TestNamedUid(2001);
+  const std::vector<AclEntry> non_exec_acl = {
+      UserObj(kPermRW), User(named_uid, kPermRW), GroupObj(kPermRead),
+      Mask(kPermRW),    Other(kPermNone),
+  };
+  ASSERT_THAT(FSetAcl(fd.get(), kAccessXattr, non_exec_acl), SyscallSucceeds());
+  EXPECT_EQ(GetFdMode(fd.get()), 0660u);
+  EXPECT_THAT(FGetAcl(fd.get(), kAccessXattr), SyscallResultIsOk(non_exec_acl));
+
+  // Attempting to set any execute bit via access ACL fails with EPERM and preserves mode + ACL.
+  const std::vector<std::pair<const char*, std::vector<AclEntry>>> exec_acls = {
+      {
+          "owner_exec",
+          {
+              UserObj(kPermRWX),
+              User(named_uid, kPermRW),
+              GroupObj(kPermRead),
+              Mask(kPermRW),
+              Other(kPermNone),
+          },
+      },
+      {
+          "mask_exec",
+          {
+              UserObj(kPermRW),
+              User(named_uid, kPermRWX),
+              GroupObj(kPermRead),
+              Mask(kPermRWX),
+              Other(kPermNone),
+          },
+      },
+      {
+          "other_exec",
+          {
+              UserObj(kPermRW),
+              User(named_uid, kPermRW),
+              GroupObj(kPermRead),
+              Mask(kPermRW),
+              Other(kPermExec),
+          },
+      },
+      {"minimal_exec", {UserObj(kPermRWX), GroupObj(kPermRead), Other(kPermNone)}},
+  };
+  for (const auto& [label, acl] : exec_acls) {
+    SCOPED_TRACE(label);
+    EXPECT_THAT(FSetAcl(fd.get(), kAccessXattr, acl), SyscallFailsWithErrno(EPERM));
+  }
+  EXPECT_EQ(GetFdMode(fd.get()), 0660u);
+  EXPECT_THAT(FGetAcl(fd.get(), kAccessXattr), SyscallResultIsOk(non_exec_acl));
+
+  // Named-entry execute bits capped by a non-exec mask preserve mode 0660 and succeed.
+  const std::vector<AclEntry> masked_exec_acl = {
+      UserObj(kPermRW), User(named_uid, kPermRWX), GroupObj(kPermRead),
+      Mask(kPermRW),    Other(kPermNone),
+  };
+  ASSERT_THAT(FSetAcl(fd.get(), kAccessXattr, masked_exec_acl), SyscallSucceeds());
+  EXPECT_EQ(GetFdMode(fd.get()), 0660u);
+  EXPECT_THAT(FGetAcl(fd.get(), kAccessXattr), SyscallResultIsOk(masked_exec_acl));
+
+  // Removing the access ACL preserves mode 0660 and F_SEAL_EXEC.
+  ASSERT_THAT(fremovexattr(fd.get(), kAccessXattr), SyscallSucceeds());
+  EXPECT_THAT(FGetAcl(fd.get(), kAccessXattr), SyscallResultIsErrno(ENODATA));
+  EXPECT_EQ(GetFdMode(fd.get()), 0660u);
+  EXPECT_EQ(fcntl(fd.get(), F_GET_SEALS), F_SEAL_EXEC);
+
+  // 2. Symmetric case: initially executable memfd sealed with `F_SEAL_EXEC` allows ACL updates
+  // that preserve execute bits, and rejects removing any execute bit with EPERM.
+  fbl::unique_fd exec_fd(test_helper::MemFdCreate("posix_acl_exec", MFD_EXEC | MFD_ALLOW_SEALING));
+  ASSERT_TRUE(exec_fd.is_valid()) << strerror(errno);
+  ASSERT_EQ(GetFdMode(exec_fd.get()), 0777u);
+  ASSERT_THAT(fcntl(exec_fd.get(), F_ADD_SEALS, F_SEAL_EXEC), SyscallSucceeds());
+  int seals = fcntl(exec_fd.get(), F_GET_SEALS);
+  ASSERT_THAT(seals, SyscallSucceeds());
+  ASSERT_NE(static_cast<unsigned int>(seals) & static_cast<unsigned int>(F_SEAL_EXEC), 0u);
+
+  const std::vector<AclEntry> preserved_exec_acl = {
+      UserObj(kPermRX), User(named_uid, kPermRead), GroupObj(kPermRead),
+      Mask(kPermRX),    Other(kPermExec),
+  };
+  ASSERT_THAT(FSetAcl(exec_fd.get(), kAccessXattr, preserved_exec_acl), SyscallSucceeds());
+  EXPECT_EQ(GetFdMode(exec_fd.get()), 0551u);
+  EXPECT_THAT(FGetAcl(exec_fd.get(), kAccessXattr), SyscallResultIsOk(preserved_exec_acl));
+
+  const std::vector<std::pair<const char*, std::vector<AclEntry>>> drop_exec_acls = {
+      {
+          "drop_owner_exec",
+          {
+              UserObj(kPermRW),
+              User(named_uid, kPermRead),
+              GroupObj(kPermRead),
+              Mask(kPermRX),
+              Other(kPermExec),
+          },
+      },
+      {
+          "drop_mask_exec",
+          {
+              UserObj(kPermRX),
+              User(named_uid, kPermRead),
+              GroupObj(kPermRead),
+              Mask(kPermRead),
+              Other(kPermExec),
+          },
+      },
+      {
+          "drop_other_exec",
+          {
+              UserObj(kPermRX),
+              User(named_uid, kPermRead),
+              GroupObj(kPermRead),
+              Mask(kPermRX),
+              Other(kPermRead),
+          },
+      },
+      {"drop_minimal_exec", {UserObj(kPermRW), GroupObj(kPermRX), Other(kPermExec)}},
+  };
+  for (const auto& [label, acl] : drop_exec_acls) {
+    SCOPED_TRACE(label);
+    EXPECT_THAT(FSetAcl(exec_fd.get(), kAccessXattr, acl), SyscallFailsWithErrno(EPERM));
+  }
+  EXPECT_EQ(GetFdMode(exec_fd.get()), 0551u);
+  EXPECT_THAT(FGetAcl(exec_fd.get(), kAccessXattr), SyscallResultIsOk(preserved_exec_acl));
+
+  ASSERT_THAT(fremovexattr(exec_fd.get(), kAccessXattr), SyscallSucceeds());
+  EXPECT_THAT(FGetAcl(exec_fd.get(), kAccessXattr), SyscallResultIsErrno(ENODATA));
+  EXPECT_EQ(GetFdMode(exec_fd.get()), 0551u);
+  int seals_after = fcntl(exec_fd.get(), F_GET_SEALS);
+  ASSERT_THAT(seals_after, SyscallSucceeds());
+  EXPECT_NE(static_cast<unsigned int>(seals_after) & static_cast<unsigned int>(F_SEAL_EXEC), 0u);
+}
 
 }  // namespace
