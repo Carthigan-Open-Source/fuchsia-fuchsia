@@ -1,0 +1,85 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The bare binary only runs inside its custom-manifest component;
+# the test runs through the :do_not_disturb_tests fx_test.
+rustc_test(
+    name = "do_not_disturb_integration_test",
+    srcs = ["lib.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "lib.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component-test",
+        "//src/settings/service/integration_tests/utils",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin",
+    testonly = True,
+    binary = ":do_not_disturb_integration_test",
+    binary_name = "do_not_disturb_integration_test",
+)
+
+fx_component_manifest(
+    name = "do_not_disturb_integration_test_manifest",
+    testonly = True,
+    component_name = "do_not_disturb_integration_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/do_not_disturb_integration_test.cml",
+)
+
+fx_test_component(
+    name = "do_not_disturb_integration_test_component",
+    compiled_manifest = ":do_not_disturb_integration_test_manifest",
+    deps = [":bin"],
+)
+
+resource(
+    name = "tests_config",
+    srcs = ["testdata/interface_configuration.json"],
+    outputs = ["do_not_disturb_integration_test_pkg/interface_configuration.json"],
+)
+
+fx_package(
+    name = "do_not_disturb_integration_test_pkg",
+    package_name = "do_not_disturb_integration_test",
+    components = [
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+        "//src/settings/service:setui_service_v2",
+    ],
+    resources = [":tests_config"],
+    subpackages = ["//src/sys/stash:pkg"],
+    test_components = [":do_not_disturb_integration_test_component"],
+)
+
+fx_test(
+    name = "do_not_disturb_tests",
+    package = ":do_not_disturb_integration_test_pkg",
+)
