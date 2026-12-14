@@ -60,7 +60,7 @@ driver_component(
 board_dml_outputs(
     name = "gen-board-config",
     board_name = "fake-board-dml",
-    dml = "tests/fake-board.dml",
+    dml = "//src/devices/tests/generic-board/tests:fake-board.dml",
 )
 
 # Resource for the generated config

@@ -10,11 +10,6 @@ group("drivers") {
   ]
 }
 
-group("tests") {
-  testonly = true
-  deps = [ "tests:generic-board-test-package" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -87,7 +82,7 @@ fuchsia_driver_component("generic-board-component") {
 
 fuchsia_board_dml("gen-board-config") {
   board_name = "fake-board-dml"
-  dml = "tests/fake-board.dml"
+  dml = "//src/devices/tests/generic-board/tests/fake-board.dml"
 }
 
 resource("board-config") {
