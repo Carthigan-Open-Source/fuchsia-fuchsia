@@ -318,6 +318,40 @@ class TestStartHandler(DaemonTestCase):
             },
         )
 
+    async def test_start_handler_core_file_sets_and_resets_on_failure(
+        self,
+    ) -> None:
+        daemon = Daemon(port=None)
+        self.addAsyncCleanup(daemon.cleanup_session_resources)
+
+        with (
+            mock.patch.object(
+                daemon, "_start_dap_server", autospec=True, return_value=None
+            ),
+            mock.patch.object(
+                daemon, "_connect_to_dap", autospec=True, return_value=False
+            ),
+        ):
+            failed_resp = await start.handle(
+                daemon, StartRequest(core_file="/tmp/crash.a.zst")
+            )
+        self.assertFalse(failed_resp.success)
+        self.assertIsNone(daemon.core_file)
+
+        with (
+            mock.patch.object(
+                daemon, "_start_dap_server", autospec=True, return_value=None
+            ),
+            mock.patch.object(
+                daemon, "_connect_to_dap", autospec=True, return_value=True
+            ),
+        ):
+            ok_resp = await start.handle(
+                daemon, StartRequest(core_file="/tmp/crash.a.zst")
+            )
+        self.assertTrue(ok_resp.success)
+        self.assertEqual(daemon.core_file, "/tmp/crash.a.zst")
+
 
 if __name__ == "__main__":
     unittest.main()

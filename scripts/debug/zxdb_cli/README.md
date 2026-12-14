@@ -56,6 +56,15 @@ stopping the daemon.
    Daemon is ready.
    ```
 
+   To debug a core dump (minidump or zxdump) offline without a connected device:
+   ```bash
+   fx debug cli start --core-file /path/to/dump.a.zst
+   ```
+   Single-process dumps attach their process automatically (`get-state`,
+   `stack-trace`, `async-backtrace`). For job archives, list processes with
+   `fx debug cli console ps` and attach by KOID with
+   `fx debug cli attach <koid>`.
+
 2. **Attach to a process** (e.g., attaching to `cobalt.cm`):
    ```bash
    fx debug cli attach cobalt.cm
@@ -353,7 +362,7 @@ For programmatic environments or agents, the same operations can be invoked via 
 
 | Command | CLI Syntax | JSON Command |
 |---|---|---|
-| `start` | `start [--port <p>]` | `start` |
+| `start` | `start [--port <p>] [--core-file <path>]` | `start` |
 | `stop` | `stop` | `stop` |
 | `driver-list` | `driver-list [<filter>]` or `driver-list -f <filter>` | `driver-list` |
 | `attach` | `attach (<filter> \| --driver <d> \| --node <n>)` | `attach` |

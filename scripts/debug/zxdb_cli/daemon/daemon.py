@@ -349,6 +349,7 @@ class Daemon:
         self._initial_port = port
         self.port = port
         self.connect_to_existing: bool | None = None
+        self.core_file: str | None = None
         self.processes: dict[int, Process] = {}
         self.threads: dict[int, Thread] = {}
         self.next_target_id = 1
@@ -476,6 +477,15 @@ class Daemon:
                     f"cannot switch to {req.connect}"
                 ),
             )
+        if req.core_file != self.core_file:
+            return Response(
+                success=False,
+                message=(
+                    f"Daemon already running with "
+                    f"core_file={self.core_file!r}, "
+                    f"cannot switch to {req.core_file!r}"
+                ),
+            )
         return Response(
             success=True,
             body={
@@ -501,6 +511,7 @@ class Daemon:
         self.dap_ready_event.clear()
         self.port = self._initial_port
         self.connect_to_existing = None
+        self.core_file = None
 
     async def _close_zxdb_streams(self) -> None:
         if self.zxdb_writer is not None:
@@ -587,6 +598,23 @@ class Daemon:
         )
 
     def _build_dap_connect_args(self) -> Sequence[str]:
+        if self.core_file is not None:
+            port_args = (
+                ("--zxdb-args", f"--debug-adapter-port={self.port}")
+                if self.port is not None
+                else ()
+            )
+            return (
+                "debug",
+                "core",
+                "--zxdb-args",
+                "--enable-debug-adapter",
+                "--zxdb-args",
+                f"--signal-when-ready={os.getpid()}",
+                *port_args,
+                "--",
+                self.core_file,
+            )
         args = (
             "debug",
             "connect",
@@ -600,10 +628,11 @@ class Daemon:
         return args
 
     async def _start_dap_server(self) -> Response[Any] | None:
-        try:
-            await self.target_repo.ensure_serving()
-        except TargetRepoError as e:
-            return Response(success=False, message=str(e))
+        if self.core_file is None:
+            try:
+                await self.target_repo.ensure_serving()
+            except TargetRepoError as e:
+                return Response(success=False, message=str(e))
         if self.stop_event.is_set():
             return Response(success=False, message="Daemon stopping")
 

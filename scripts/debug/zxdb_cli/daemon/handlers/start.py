@@ -25,6 +25,7 @@ async def handle(daemon: Daemon, req: StartRequest) -> Response[Any]:
     startup_success = False
     try:
         daemon.connect_to_existing = req.connect
+        daemon.core_file = req.core_file
 
         # An explicit port requested by the user or already configured on the daemon
         # takes precedence. The default DAP port or a randomly picked port are only

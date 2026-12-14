@@ -78,7 +78,7 @@ also accepts `--max-matching-frames`. In `--json` requests, you can omit
 
 | Subcommand (aliases) | CLI syntax | `--json` payload |
 | --- | --- | --- |
-| `start` | `start [--port <port>] [--connect]` | `{"command": "start", "port": <opt_int>, "connect": <opt_bool>}` |
+| `start` | `start [--port <port>] [--connect \| --core-file <path>]` | `{"command": "start", "port": <opt_int>, "connect": <opt_bool>}` or `{"command": "start", "port": <opt_int>, "core_file": "<path>"}` |
 | `stop` | `stop` | `{"command": "stop"}` |
 | `schema` | `schema [--indent <n>]` | *(Local CLI subcommand only)* |
 | `get-state` (`get_state`, `getState`) | `get-state` | `{"command": "get-state"}` *(Returns `threads`, `processes`, `breakpoints`, `watchpoints`, `function_breakpoints`, `tracepoints`)* |

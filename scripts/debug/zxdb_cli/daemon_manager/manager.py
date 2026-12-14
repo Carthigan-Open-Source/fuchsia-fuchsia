@@ -350,6 +350,7 @@ class DaemonManager:
         session_id: str | None = None,
         *,
         reuse_existing_daemon: bool | None = None,
+        core_file: Path | str | None = None,
     ) -> None:
         normalized_session_id = session.normalize_session_id(session_id)
         if session_id is not None and normalized_session_id is None:
@@ -369,6 +370,9 @@ class DaemonManager:
             self.socket_path = UDS_PATH if socket_path is None else socket_path
         self.port = port
         self.connect_to_existing = connect_to_existing
+        self.core_file: str | None = (
+            str(core_file) if core_file is not None else None
+        )
         self.reuse_existing_daemon = (
             connect_to_existing
             if reuse_existing_daemon is None
@@ -609,7 +613,11 @@ class DaemonManager:
                         f"Error connecting to daemon: {e}"
                     )
 
-                start_req = StartRequest(port=self.port, connect=connect_flag)
+                start_req = StartRequest(
+                    port=self.port,
+                    connect=connect_flag,
+                    core_file=self.core_file,
+                )
                 writer.write(serialize(start_req).encode("utf-8"))
                 await writer.drain()
                 response_line = await reader.readline()
