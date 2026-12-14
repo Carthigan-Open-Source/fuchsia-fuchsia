@@ -29,17 +29,22 @@
 #include <tuple>
 #include <utility>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
 
 #include "src/lib/files/file.h"
 #include "src/lib/fxl/strings/string_printf.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/posix_acl_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
+using testing::AllOf;
+using testing::Contains;
 using testing::ElementsAre;
 using testing::IsEmpty;
+using testing::Not;
 
 namespace {
 
@@ -185,14 +190,50 @@ class OverlayFsTest : public ::testing::Test {
     ASSERT_THAT(mkdir(work_.c_str(), 0700), SyscallSucceeds());
   }
 
-  void Mount() {
+  void Mount(unsigned long mount_flags = 0) {
     std::string options = fxl::StringPrintf("lowerdir=%s,upperdir=%s,workdir=%s", lower_.c_str(),
                                             upper_.c_str(), work_.c_str());
-    ASSERT_THAT(mount(nullptr, overlay_.c_str(), "overlay", 0, options.c_str()), SyscallSucceeds());
+    ASSERT_THAT(mount(nullptr, overlay_.c_str(), "overlay", mount_flags, options.c_str()),
+                SyscallSucceeds());
   }
 
   std::string ReadOverlayFileContent(const std::string& file) {
     return ReadFileContent(overlay_ + file);
+  }
+
+  template <typename Fn>
+  void ExpectXattrCtimeUpdate(const std::string& overlay_path, const std::string& upper_path,
+                              std::string_view label, bool expect_advance, Fn&& op,
+                              bool follow_links = true) {
+    SCOPED_TRACE(label);
+    auto do_stat = [&](const char* path, struct stat* st) {
+      return follow_links ? stat(path, st) : lstat(path, st);
+    };
+    struct stat before{};
+    ASSERT_THAT(do_stat(overlay_path.c_str(), &before), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+    ASSERT_NO_FATAL_FAILURE(op());
+    struct stat after1{};
+    struct stat after2{};
+    struct stat upper_after{};
+    ASSERT_THAT(do_stat(overlay_path.c_str(), &after1), SyscallSucceeds());
+    ASSERT_THAT(do_stat(overlay_path.c_str(), &after2), SyscallSucceeds());
+    ASSERT_THAT(do_stat(upper_path.c_str(), &upper_after), SyscallSucceeds());
+    if (expect_advance) {
+      EXPECT_GT(std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec),
+                std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+    } else {
+      EXPECT_EQ(std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec),
+                std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+    }
+    EXPECT_EQ(std::tie(after2.st_ctim.tv_sec, after2.st_ctim.tv_nsec),
+              std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
+    EXPECT_EQ(std::tie(upper_after.st_ctim.tv_sec, upper_after.st_ctim.tv_nsec),
+              std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
+    EXPECT_EQ(std::tie(after1.st_mtim.tv_sec, after1.st_mtim.tv_nsec),
+              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+    EXPECT_EQ(std::tie(upper_after.st_mtim.tv_sec, upper_after.st_mtim.tv_nsec),
+              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
   }
 
   test_helper::ScopedTempDir temp_dir_;
@@ -2848,40 +2889,6 @@ TEST_F(OverlayFsTest, SetAndRemoveXattrUpdateCtimeNotMtime) {
   fbl::unique_fd fd(open(upper_overlay_path.c_str(), O_RDWR));
   ASSERT_TRUE(fd.is_valid()) << strerror(errno);
 
-  auto expect_ctime_update = [&](const std::string& overlay_path, const std::string& upper_path,
-                                 const std::string& label, bool expect_advance, auto&& op,
-                                 bool follow_links = true) {
-    SCOPED_TRACE(label);
-    auto do_stat = [&](const char* path, struct stat* st) {
-      return follow_links ? stat(path, st) : lstat(path, st);
-    };
-    struct stat before{};
-    ASSERT_THAT(do_stat(overlay_path.c_str(), &before), SyscallSucceeds());
-    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
-    op();
-    struct stat after1{};
-    struct stat after2{};
-    struct stat upper_after{};
-    ASSERT_THAT(do_stat(overlay_path.c_str(), &after1), SyscallSucceeds());
-    ASSERT_THAT(do_stat(overlay_path.c_str(), &after2), SyscallSucceeds());
-    ASSERT_THAT(do_stat(upper_path.c_str(), &upper_after), SyscallSucceeds());
-    if (expect_advance) {
-      EXPECT_GT(std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec),
-                std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
-    } else {
-      EXPECT_EQ(std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec),
-                std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
-    }
-    EXPECT_EQ(std::tie(after2.st_ctim.tv_sec, after2.st_ctim.tv_nsec),
-              std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
-    EXPECT_EQ(std::tie(upper_after.st_ctim.tv_sec, upper_after.st_ctim.tv_nsec),
-              std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
-    EXPECT_EQ(std::tie(after1.st_mtim.tv_sec, after1.st_mtim.tv_nsec),
-              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
-    EXPECT_EQ(std::tie(upper_after.st_mtim.tv_sec, upper_after.st_mtim.tv_nsec),
-              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
-  };
-
   struct XattrSyscallVariant {
     const char* name;
     std::function<int(const char*, const void*, size_t, int)> set_fn;
@@ -2916,39 +2923,40 @@ TEST_F(OverlayFsTest, SetAndRemoveXattrUpdateCtimeNotMtime) {
   };
 
   for (const auto& variant : variants) {
-    expect_ctime_update(upper_overlay_path, upper_backing_path,
-                        std::string(variant.name) + " XATTR_REPLACE missing", false, [&] {
-                          EXPECT_THAT(variant.set_fn(kAttr, "v1", 2, XATTR_REPLACE),
-                                      SyscallFailsWithErrno(ENODATA));
-                        });
-    expect_ctime_update(
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectXattrCtimeUpdate(upper_overlay_path, upper_backing_path,
+                               std::string(variant.name) + " XATTR_REPLACE missing", false, [&] {
+                                 EXPECT_THAT(variant.set_fn(kAttr, "v1", 2, XATTR_REPLACE),
+                                             SyscallFailsWithErrno(ENODATA));
+                               }));
+    ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
         upper_overlay_path, upper_backing_path, std::string(variant.name) + " remove missing",
-        false, [&] { EXPECT_THAT(variant.remove_fn(kAttr), SyscallFailsWithErrno(ENODATA)); });
-    expect_ctime_update(
+        false, [&] { EXPECT_THAT(variant.remove_fn(kAttr), SyscallFailsWithErrno(ENODATA)); }));
+    ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
         upper_overlay_path, upper_backing_path, std::string(variant.name) + " create", true,
-        [&] { ASSERT_THAT(variant.set_fn(kAttr, "v1", 2, XATTR_CREATE), SyscallSucceeds()); });
-    expect_ctime_update(upper_overlay_path, upper_backing_path,
-                        std::string(variant.name) + " XATTR_CREATE existing", false, [&] {
-                          EXPECT_THAT(variant.set_fn(kAttr, "v2", 2, XATTR_CREATE),
-                                      SyscallFailsWithErrno(EEXIST));
-                        });
-    expect_ctime_update(
+        [&] { ASSERT_THAT(variant.set_fn(kAttr, "v1", 2, XATTR_CREATE), SyscallSucceeds()); }));
+    ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+        upper_overlay_path, upper_backing_path,
+        std::string(variant.name) + " XATTR_CREATE existing", false, [&] {
+          EXPECT_THAT(variant.set_fn(kAttr, "v2", 2, XATTR_CREATE), SyscallFailsWithErrno(EEXIST));
+        }));
+    ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
         upper_overlay_path, upper_backing_path, std::string(variant.name) + " replace", true,
-        [&] { ASSERT_THAT(variant.set_fn(kAttr, "v2", 2, XATTR_REPLACE), SyscallSucceeds()); });
-    expect_ctime_update(upper_overlay_path, upper_backing_path,
-                        std::string(variant.name) + " remove", true,
-                        [&] { ASSERT_THAT(variant.remove_fn(kAttr), SyscallSucceeds()); });
+        [&] { ASSERT_THAT(variant.set_fn(kAttr, "v2", 2, XATTR_REPLACE), SyscallSucceeds()); }));
+    ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+        upper_overlay_path, upper_backing_path, std::string(variant.name) + " remove", true,
+        [&] { ASSERT_THAT(variant.remove_fn(kAttr), SyscallSucceeds()); }));
   }
 
   // Direct `setxattr` copying up a lower-layer file advances `st_ctim` (matching upper and
   // persisting across repeat `stat()`) while preserving `st_mtim` on both layers.
   std::string lower_overlay_path = overlay_ + "/lower_xattr";
   std::string lower_upper_path = upper_ + "/lower_xattr";
-  expect_ctime_update(
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
       lower_overlay_path, lower_upper_path, "lower file setxattr copy-up", true, [&] {
         ASSERT_THAT(setxattr(lower_overlay_path.c_str(), kAttr, "v5", 2, XATTR_CREATE),
                     SyscallSucceeds());
-      });
+      }));
 
   // `lsetxattr` / `lremovexattr` on a lower-layer symlink copies up the symlink and advances its
   // `st_ctim` on both overlay and upper without changing `st_mtim` or modifying lower.
@@ -2958,19 +2966,19 @@ TEST_F(OverlayFsTest, SetAndRemoveXattrUpdateCtimeNotMtime) {
   struct stat missing_upper_symlink{};
   ASSERT_THAT(lstat(lower_symlink_upper.c_str(), &missing_upper_symlink),
               SyscallFailsWithErrno(ENOENT));
-  expect_ctime_update(
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
       lower_symlink_overlay, lower_symlink_upper, "lower symlink lsetxattr copy-up", true,
       [&] {
         ASSERT_THAT(lsetxattr(lower_symlink_overlay.c_str(), kSymlinkAttr, "sv1", 3, XATTR_CREATE),
                     SyscallSucceeds());
       },
-      /*follow_links=*/false);
-  expect_ctime_update(
+      /*follow_links=*/false));
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
       lower_symlink_overlay, lower_symlink_upper, "lower symlink lremovexattr", true,
       [&] {
         ASSERT_THAT(lremovexattr(lower_symlink_overlay.c_str(), kSymlinkAttr), SyscallSucceeds());
       },
-      /*follow_links=*/false);
+      /*follow_links=*/false));
   EXPECT_THAT(lgetxattr((lower_ + "/lower_symlink").c_str(), kSymlinkAttr, nullptr, 0),
               SyscallFailsWithErrno(ENODATA));
 }
@@ -3081,4 +3089,867 @@ TEST_F(OverlayFsTest, ReadImpliesExecAndSmapsNoExec) {
     EXPECT_FALSE(rie_smaps->ContainsFlag("me"));
   }
 }
+
+class OverlayFsPosixAclTest : public OverlayFsTest {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(OverlayFsTest::SetUp());
+    if (IsSkipped()) {
+      ASSERT_FALSE(test_helper::IsStarnix()) << "Starnix syscall test must run with CAP_SYS_ADMIN.";
+      return;
+    }
+    ASSERT_THAT(chmod(temp_dir_.path().c_str(), 0711), SyscallSucceeds());
+    ASSERT_THAT(mount(nullptr, lower_.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+    lower_mounted_ = true;
+    ASSERT_THAT(mount(nullptr, upper_base_.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+    upper_mounted_ = true;
+    ASSERT_THAT(chmod(upper_base_.c_str(), 0700), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(InitUpperDirs());
+    ASSERT_THAT(chmod(lower_.c_str(), 0700), SyscallSucceeds());
+    ASSERT_THAT(chmod(upper_.c_str(), 0755), SyscallSucceeds());
+  }
+
+  void TearDown() override {
+    if (overlay_mounted_) {
+      EXPECT_THAT(umount(overlay_.c_str()), SyscallSucceeds());
+    }
+    if (upper_mounted_) {
+      EXPECT_THAT(umount(upper_base_.c_str()), SyscallSucceeds());
+    }
+    if (lower_mounted_) {
+      EXPECT_THAT(umount(lower_.c_str()), SyscallSucceeds());
+    }
+  }
+
+  void MountOverlay(unsigned long mount_flags = 0) {
+    ASSERT_NO_FATAL_FAILURE(Mount(mount_flags));
+    overlay_mounted_ = true;
+  }
+
+  template <typename Fn>
+  void RunAsUser(uid_t uid, gid_t gid, Fn&& fn) {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(uid, gid, /*keep_caps=*/false));
+      fn();
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+
+  static constexpr uid_t kGrantedUid = 65530;
+  static constexpr gid_t kGrantedGid = 65530;
+  static constexpr uid_t kDeniedUid = 65531;
+  static constexpr gid_t kDeniedGid = 65531;
+
+ private:
+  bool lower_mounted_ = false;
+  bool upper_mounted_ = false;
+  bool overlay_mounted_ = false;
+};
+
+TEST_F(OverlayFsPosixAclTest, LowerEnforcementAndCopyUpPreservesAcls) {
+  if (!test_helper::CanSwitchUids()) {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+    GTEST_SKIP() << "Multi-UID switching unavailable";
+  }
+
+  const std::string lower_file = lower_ + "/reg_file";
+  ASSERT_TRUE(files::WriteFile(lower_file, "lower"));
+  const std::vector<posix_acl_helper::AclEntry> file_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::User(kDeniedUid, posix_acl_helper::kPermNone),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermRead),
+  };
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_file, posix_acl_helper::kAccessXattr, file_acl),
+              SyscallSucceeds());
+
+  const std::string lower_dir = lower_ + "/dir";
+  ASSERT_THAT(mkdir(lower_dir.c_str(), 0700), SyscallSucceeds());
+  const std::vector<posix_acl_helper::AclEntry> dir_access_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRWX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRWX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> dir_default_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(kGrantedUid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRWX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_dir, posix_acl_helper::kAccessXattr, dir_access_acl),
+              SyscallSucceeds());
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_dir, posix_acl_helper::kDefaultXattr, dir_default_acl),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  const std::string overlay_file = overlay_ + "/reg_file";
+  const std::string upper_file = upper_ + "/reg_file";
+  const std::string overlay_dir = overlay_ + "/dir";
+  const std::string upper_dir = upper_ + "/dir";
+
+  // Before copy-up, overlay reports lower ACLs and synced mode (0664) via stat/getxattr/listxattr
+  // without promoting to upper.
+  {
+    struct stat file_st{};
+    ASSERT_THAT(stat(overlay_file.c_str(), &file_st), SyscallSucceeds());
+    EXPECT_EQ(file_st.st_mode & 07777u, 0664u);
+  }
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_file, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(file_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_file, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(test_helper::ListXattrs(overlay_file),
+              SyscallResultIsOk(Contains(posix_acl_helper::kAccessXattr)));
+
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_dir, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(dir_access_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_dir, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsOk(dir_default_acl));
+
+  struct stat st{};
+  EXPECT_THAT(lstat(upper_file.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(lstat(upper_dir.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  // Denied user cannot read, write, or create children in lower nodes, and denied attempts must
+  // not trigger copy-up.
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+    EXPECT_THAT(access(overlay_file.c_str(), R_OK), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(open(overlay_file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(open(overlay_file.c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(access(overlay_dir.c_str(), X_OK), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(open((overlay_dir + "/denied_child").c_str(), O_CREAT | O_RDWR, 0666),
+                SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_THAT(lstat(upper_file.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(lstat(upper_dir.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  // Granted user can read lower file without triggering copy-up.
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    EXPECT_THAT(access(overlay_file.c_str(), R_OK | W_OK), SyscallSucceeds());
+    fbl::unique_fd rd_fd(open(overlay_file.c_str(), O_RDONLY));
+    ASSERT_THAT(rd_fd.get(), SyscallSucceeds());
+    char buf[16] = {};
+    ASSERT_THAT(read(rd_fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(5));
+    EXPECT_EQ(std::string_view(buf, 5), "lower");
+  }));
+  EXPECT_THAT(lstat(upper_file.c_str(), &st), SyscallFailsWithErrno(ENOENT));
+
+  // Granted user can write `overlay_file` (triggering copy-up) and create a child in
+  // `overlay_dir` (triggering directory copy-up).
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    fbl::unique_fd fd(open(overlay_file.c_str(), O_RDWR | O_TRUNC));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(write(fd.get(), "upper", 5), SyscallSucceedsWithValue(5));
+
+    fbl::unique_fd child_fd(open((overlay_dir + "/child").c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_THAT(child_fd.get(), SyscallSucceeds());
+  }));
+
+  // Copy-up preserved both regular file and directory ACLs onto upper while leaving lower intact.
+  EXPECT_EQ(ReadFileContent(lower_file), "lower");
+  EXPECT_EQ(ReadFileContent(upper_file), "upper");
+
+  for (const std::string& path : {overlay_file, upper_file}) {
+    SCOPED_TRACE(path);
+    struct stat file_st{};
+    ASSERT_THAT(stat(path.c_str(), &file_st), SyscallSucceeds());
+    EXPECT_EQ(file_st.st_mode & 07777u, 0664u);
+    EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(file_acl));
+  }
+  for (const std::string& path : {overlay_dir, upper_dir}) {
+    SCOPED_TRACE(path);
+    EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(dir_access_acl));
+    EXPECT_THAT(posix_acl_helper::GetAcl(path, posix_acl_helper::kDefaultXattr),
+                SyscallResultIsOk(dir_default_acl));
+  }
+
+  // Enforcement continues after copy-up.
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+    EXPECT_THAT(open(overlay_file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(access(overlay_dir.c_str(), X_OK), SyscallFailsWithErrno(EACCES));
+  }));
+  ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+    fbl::unique_fd fd(open(overlay_file.c_str(), O_RDWR));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(access(overlay_dir.c_str(), X_OK), SyscallSucceeds());
+  }));
+}
+
+TEST_F(OverlayFsPosixAclTest, XattrSetRemoveListAndModeSync) {
+  const uid_t target_uid = test_helper::CanSwitchUids() ? kGrantedUid : geteuid();
+
+  const std::vector<posix_acl_helper::AclEntry> extended_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> dir_access_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> dir_default_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+
+  const std::string lower_file = lower_ + "/file";
+  ASSERT_TRUE(files::WriteFile(lower_file, "data"));
+  ASSERT_THAT(chmod(lower_file.c_str(), 0600), SyscallSucceeds());
+  const std::string lower_remove = lower_ + "/lower_remove_access";
+  ASSERT_TRUE(files::WriteFile(lower_remove, "remove"));
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_remove, posix_acl_helper::kAccessXattr, extended_acl),
+              SyscallSucceeds());
+  const std::string lower_unpriv = lower_ + "/lower_unpriv";
+  ASSERT_TRUE(files::WriteFile(lower_unpriv, "unpriv"));
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_unpriv, posix_acl_helper::kAccessXattr, extended_acl),
+              SyscallSucceeds());
+  const std::string lower_symlink = lower_ + "/lower_symlink";
+  ASSERT_THAT(symlink("lower_unpriv", lower_symlink.c_str()), SyscallSucceeds());
+  const std::string lower_dir = lower_ + "/dir";
+  ASSERT_THAT(mkdir(lower_dir.c_str(), 0700), SyscallSucceeds());
+  const std::string lower_dir_both = lower_ + "/lower_remove_default_dir";
+  ASSERT_THAT(mkdir(lower_dir_both.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(lower_dir_both, posix_acl_helper::kAccessXattr, dir_access_acl),
+      SyscallSucceeds());
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(lower_dir_both, posix_acl_helper::kDefaultXattr, dir_default_acl),
+      SyscallSucceeds());
+  const std::string lower_dir_access_only = lower_ + "/lower_access_only_dir";
+  ASSERT_THAT(mkdir(lower_dir_access_only.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_dir_access_only, posix_acl_helper::kAccessXattr,
+                                       dir_access_acl),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  const std::string overlay_file = overlay_ + "/file";
+  const std::string upper_file = upper_ + "/file";
+  const std::string overlay_dir = overlay_ + "/dir";
+  const std::string upper_dir = upper_ + "/dir";
+
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_file, posix_acl_helper::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_file, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsErrno(ENODATA));
+
+  // Default ACL on a non-directory and malformed / unsupported-version payloads fail without
+  // promoting the lower-only file to `upper_`.
+  EXPECT_THAT(posix_acl_helper::SetAcl(overlay_file, posix_acl_helper::kDefaultXattr, extended_acl),
+              SyscallFailsWithErrno(EACCES));
+  const uint8_t truncated_payload[] = {2, 0, 0};
+  EXPECT_THAT(setxattr(overlay_file.c_str(), posix_acl_helper::kAccessXattr, truncated_payload,
+                       sizeof(truncated_payload), 0),
+              SyscallFailsWithErrno(EINVAL));
+  const std::vector<uint8_t> bad_version_payload = posix_acl_helper::EncodeAcl({}, /*version=*/1);
+  EXPECT_THAT(setxattr(overlay_file.c_str(), posix_acl_helper::kAccessXattr,
+                       bad_version_payload.data(), bad_version_payload.size(), 0),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  const std::vector<posix_acl_helper::AclEntry> missing_mask_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  EXPECT_THAT(
+      posix_acl_helper::SetAcl(overlay_file, posix_acl_helper::kAccessXattr, missing_mask_acl),
+      SyscallFailsWithErrno(EINVAL));
+
+  // Removing or clearing an absent ACL on a lower-only node fails with ENODATA (or succeeds as a
+  // no-op for default ACLs on a non-directory) without promoting the node to `upper_`.
+  const std::vector<uint8_t> header_only_payload = posix_acl_helper::EncodeAcl({});
+  auto expect_clear_acl = [&](const std::string& path, const char* xattr, int expected_errno) {
+    SCOPED_TRACE(path + " " + xattr);
+    const auto matcher = SyscallSucceedsOrFailsWithErrno(expected_errno == 0, expected_errno);
+    EXPECT_THAT(removexattr(path.c_str(), xattr), matcher);
+    EXPECT_THAT(setxattr(path.c_str(), xattr, "", 0, 0), matcher);
+    EXPECT_THAT(
+        setxattr(path.c_str(), xattr, header_only_payload.data(), header_only_payload.size(), 0),
+        matcher);
+  };
+  expect_clear_acl(overlay_file, posix_acl_helper::kAccessXattr, ENODATA);
+  expect_clear_acl(overlay_file, posix_acl_helper::kDefaultXattr, 0);
+  expect_clear_acl(overlay_dir, posix_acl_helper::kAccessXattr, ENODATA);
+  expect_clear_acl(overlay_dir, posix_acl_helper::kDefaultXattr, ENODATA);
+  {
+    struct stat upper_st{};
+    EXPECT_THAT(lstat(upper_file.c_str(), &upper_st), SyscallFailsWithErrno(ENOENT));
+    EXPECT_THAT(lstat(upper_dir.c_str(), &upper_st), SyscallFailsWithErrno(ENOENT));
+  }
+
+  auto expect_acl_state = [](const std::string& overlay_path, const std::string& upper_path,
+                             const char* xattr, mode_t expected_mode,
+                             const std::vector<posix_acl_helper::AclEntry>* expected_acl) {
+    for (const std::string& path : {overlay_path, upper_path}) {
+      SCOPED_TRACE(path + " " + xattr);
+      struct stat st{};
+      ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+      EXPECT_EQ(st.st_mode & 07777u, expected_mode);
+      if (expected_acl != nullptr) {
+        EXPECT_THAT(posix_acl_helper::GetAcl(path, xattr), SyscallResultIsOk(*expected_acl));
+        EXPECT_THAT(test_helper::ListXattrs(path), SyscallResultIsOk(Contains(xattr)));
+      } else {
+        EXPECT_THAT(posix_acl_helper::GetAcl(path, xattr), SyscallResultIsErrno(ENODATA));
+        EXPECT_THAT(test_helper::ListXattrs(path), SyscallResultIsOk(Not(Contains(xattr))));
+      }
+    }
+  };
+
+  // Setting an extended access ACL promotes to upper, syncs mode, and advances ctime without
+  // modifying mtime on both overlay and upper.
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+      overlay_file, upper_file, "set extended access", /*expect_advance=*/true, [&] {
+        ASSERT_THAT(
+            posix_acl_helper::SetAcl(overlay_file, posix_acl_helper::kAccessXattr, extended_acl),
+            SyscallSucceeds());
+      }));
+  ASSERT_NO_FATAL_FAILURE(expect_acl_state(overlay_file, upper_file, posix_acl_helper::kAccessXattr,
+                                           0660u, &extended_acl));
+
+  // Setting a minimal access ACL removes the stored ACL and syncs mode.
+  const std::vector<posix_acl_helper::AclEntry> minimal_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRead),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+      overlay_file, upper_file, "set minimal access", /*expect_advance=*/true, [&] {
+        ASSERT_THAT(
+            posix_acl_helper::SetAcl(overlay_file, posix_acl_helper::kAccessXattr, minimal_acl),
+            SyscallSucceeds());
+      }));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_acl_state(overlay_file, upper_file, posix_acl_helper::kAccessXattr, 0640u, nullptr));
+  // Once promoted to `upper_`, removing or clearing an already-absent access ACL succeeds
+  // idempotently.
+  expect_clear_acl(overlay_file, posix_acl_helper::kAccessXattr, 0);
+
+  // `removexattr(system.posix_acl_access)` on a lower-only file copies up, removes the access ACL
+  // on both overlay and upper while preserving mode bits and advancing ctime without changing
+  // mtime, and leaves the lower file intact.
+  const std::string overlay_remove = overlay_ + "/lower_remove_access";
+  const std::string upper_remove = upper_ + "/lower_remove_access";
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+      overlay_remove, upper_remove, "remove lower access", /*expect_advance=*/true, [&] {
+        ASSERT_THAT(removexattr(overlay_remove.c_str(), posix_acl_helper::kAccessXattr),
+                    SyscallSucceeds());
+      }));
+  ASSERT_NO_FATAL_FAILURE(expect_acl_state(overlay_remove, upper_remove,
+                                           posix_acl_helper::kAccessXattr, 0660u, nullptr));
+  EXPECT_THAT(posix_acl_helper::GetAcl(lower_remove, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(extended_acl));
+
+  // Default ACL set, list, and idempotent removal on an overlay directory preserve directory
+  // mode bits.
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+      overlay_dir, upper_dir, "set default acl", /*expect_advance=*/true, [&] {
+        ASSERT_THAT(
+            posix_acl_helper::SetAcl(overlay_dir, posix_acl_helper::kDefaultXattr, extended_acl),
+            SyscallSucceeds());
+      }));
+  ASSERT_NO_FATAL_FAILURE(expect_acl_state(overlay_dir, upper_dir, posix_acl_helper::kDefaultXattr,
+                                           0700u, &extended_acl));
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+      overlay_dir, upper_dir, "remove default acl", /*expect_advance=*/true, [&] {
+        ASSERT_THAT(removexattr(overlay_dir.c_str(), posix_acl_helper::kDefaultXattr),
+                    SyscallSucceeds());
+      }));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_acl_state(overlay_dir, upper_dir, posix_acl_helper::kDefaultXattr, 0700u, nullptr));
+  expect_clear_acl(overlay_dir, posix_acl_helper::kDefaultXattr, 0);
+
+  // Removing a present default ACL on an unpromoted lower-only directory copies up, advances
+  // ctime, preserves its access ACL and mode on overlay and upper, and leaves lower intact.
+  const std::string overlay_dir_both = overlay_ + "/lower_remove_default_dir";
+  const std::string upper_dir_both = upper_ + "/lower_remove_default_dir";
+  ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+      overlay_dir_both, upper_dir_both, "remove lower default", /*expect_advance=*/true, [&] {
+        ASSERT_THAT(removexattr(overlay_dir_both.c_str(), posix_acl_helper::kDefaultXattr),
+                    SyscallSucceeds());
+      }));
+  ASSERT_NO_FATAL_FAILURE(expect_acl_state(overlay_dir_both, upper_dir_both,
+                                           posix_acl_helper::kDefaultXattr, 0750u, nullptr));
+  ASSERT_NO_FATAL_FAILURE(expect_acl_state(overlay_dir_both, upper_dir_both,
+                                           posix_acl_helper::kAccessXattr, 0750u, &dir_access_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(lower_dir_both, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(dir_access_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(lower_dir_both, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsOk(dir_default_acl));
+
+  // Clearing an absent default ACL on a lower-only directory carrying only an access ACL returns
+  // ENODATA without promoting it to `upper_`.
+  const std::string overlay_dir_access_only = overlay_ + "/lower_access_only_dir";
+  const std::string upper_dir_access_only = upper_ + "/lower_access_only_dir";
+  expect_clear_acl(overlay_dir_access_only, posix_acl_helper::kDefaultXattr, ENODATA);
+  {
+    struct stat upper_st{};
+    EXPECT_THAT(lstat(upper_dir_access_only.c_str(), &upper_st), SyscallFailsWithErrno(ENOENT));
+  }
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_dir_access_only, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(dir_access_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(lower_dir_access_only, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(dir_access_acl));
+
+  // Denied mutations and symlink ACL reads on lower-only nodes must fail without dereferencing
+  // the symlink target or promoting them to `upper_`.
+  const std::string overlay_unpriv = overlay_ + "/lower_unpriv";
+  const std::string overlay_symlink = overlay_ + "/lower_symlink";
+  const std::vector<uint8_t> encoded_acl = posix_acl_helper::EncodeAcl(extended_acl);
+
+  for (const char* xattr : {posix_acl_helper::kAccessXattr, posix_acl_helper::kDefaultXattr}) {
+    SCOPED_TRACE(xattr);
+    EXPECT_THAT(lgetxattr(overlay_symlink.c_str(), xattr, nullptr, 0),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(test_helper::LListXattrs(overlay_symlink), SyscallResultIsOk(Not(Contains(xattr))));
+    EXPECT_THAT(
+        lsetxattr(overlay_symlink.c_str(), xattr, encoded_acl.data(), encoded_acl.size(), 0),
+        SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(lremovexattr(overlay_symlink.c_str(), xattr), SyscallFailsWithErrno(EOPNOTSUPP));
+  }
+
+  if (test_helper::CanSwitchUids()) {
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+      EXPECT_THAT(
+          posix_acl_helper::SetAcl(overlay_unpriv, posix_acl_helper::kAccessXattr, extended_acl),
+          SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(removexattr(overlay_unpriv.c_str(), posix_acl_helper::kAccessXattr),
+                  SyscallFailsWithErrno(EPERM));
+      for (const char* xattr : {posix_acl_helper::kAccessXattr, posix_acl_helper::kDefaultXattr}) {
+        SCOPED_TRACE(xattr);
+        EXPECT_THAT(
+            lsetxattr(overlay_symlink.c_str(), xattr, encoded_acl.data(), encoded_acl.size(), 0),
+            SyscallFailsWithErrno(EOPNOTSUPP));
+        EXPECT_THAT(lremovexattr(overlay_symlink.c_str(), xattr),
+                    SyscallFailsWithErrno(EOPNOTSUPP));
+      }
+    }));
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+  }
+
+  struct stat st{};
+  EXPECT_THAT(lstat((upper_ + "/lower_unpriv").c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(lstat((upper_ + "/lower_symlink").c_str(), &st), SyscallFailsWithErrno(ENOENT));
+}
+
+TEST_F(OverlayFsPosixAclTest, FdXattrOperationsCopyUpLowerFile) {
+  const uid_t target_uid = test_helper::CanSwitchUids() ? kGrantedUid : geteuid();
+  const std::vector<posix_acl_helper::AclEntry> extended_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+
+  const std::string lower_fd_file = lower_ + "/lower_fd_file";
+  ASSERT_TRUE(files::WriteFile(lower_fd_file, "fd_data"));
+  ASSERT_THAT(chmod(lower_fd_file.c_str(), 0600), SyscallSucceeds());
+  const std::string lower_fd_remove = lower_ + "/lower_fd_remove";
+  ASSERT_TRUE(files::WriteFile(lower_fd_remove, "fd_remove"));
+  ASSERT_THAT(
+      posix_acl_helper::SetAcl(lower_fd_remove, posix_acl_helper::kAccessXattr, extended_acl),
+      SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+
+  // `fsetxattr` on an `O_RDONLY` fd opened while lower-only copies up to `upper_` and subsequent
+  // `fgetxattr` / `flistxattr` / `fremovexattr` calls on the same fd observe and mutate upper.
+  {
+    const std::string overlay_fd_file = overlay_ + "/lower_fd_file";
+    const std::string upper_fd_file = upper_ + "/lower_fd_file";
+    fbl::unique_fd fd(open(overlay_fd_file.c_str(), O_RDONLY));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    struct stat fd_st{};
+    ASSERT_THAT(fstat(fd.get(), &fd_st), SyscallSucceeds());
+    EXPECT_EQ(fd_st.st_mode & 07777u, 0600u);
+    EXPECT_THAT(posix_acl_helper::FGetAcl(fd.get(), posix_acl_helper::kAccessXattr),
+                SyscallResultIsErrno(ENODATA));
+    EXPECT_THAT(test_helper::FListXattrs(fd.get()),
+                SyscallResultIsOk(Not(Contains(posix_acl_helper::kAccessXattr))));
+    EXPECT_THAT(fremovexattr(fd.get(), posix_acl_helper::kAccessXattr),
+                SyscallFailsWithErrno(ENODATA));
+    struct stat missing_upper{};
+    EXPECT_THAT(lstat(upper_fd_file.c_str(), &missing_upper), SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+        overlay_fd_file, upper_fd_file, "fsetxattr lower access", /*expect_advance=*/true, [&] {
+          ASSERT_THAT(
+              posix_acl_helper::FSetAcl(fd.get(), posix_acl_helper::kAccessXattr, extended_acl),
+              SyscallSucceeds());
+        }));
+    ASSERT_THAT(fstat(fd.get(), &fd_st), SyscallSucceeds());
+    EXPECT_EQ(fd_st.st_mode & 07777u, 0660u);
+    EXPECT_THAT(posix_acl_helper::FGetAcl(fd.get(), posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(extended_acl));
+    EXPECT_THAT(posix_acl_helper::GetAcl(upper_fd_file, posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(extended_acl));
+    EXPECT_THAT(test_helper::FListXattrs(fd.get()),
+                SyscallResultIsOk(Contains(posix_acl_helper::kAccessXattr)));
+    EXPECT_THAT(posix_acl_helper::GetAcl(lower_fd_file, posix_acl_helper::kAccessXattr),
+                SyscallResultIsErrno(ENODATA));
+
+    ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+        overlay_fd_file, upper_fd_file, "fremovexattr upper access", /*expect_advance=*/true, [&] {
+          ASSERT_THAT(fremovexattr(fd.get(), posix_acl_helper::kAccessXattr), SyscallSucceeds());
+        }));
+    ASSERT_THAT(fstat(fd.get(), &fd_st), SyscallSucceeds());
+    EXPECT_EQ(fd_st.st_mode & 07777u, 0660u);
+    EXPECT_THAT(posix_acl_helper::FGetAcl(fd.get(), posix_acl_helper::kAccessXattr),
+                SyscallResultIsErrno(ENODATA));
+    EXPECT_THAT(posix_acl_helper::GetAcl(upper_fd_file, posix_acl_helper::kAccessXattr),
+                SyscallResultIsErrno(ENODATA));
+    EXPECT_THAT(test_helper::FListXattrs(fd.get()),
+                SyscallResultIsOk(Not(Contains(posix_acl_helper::kAccessXattr))));
+  }
+
+  // `fremovexattr` on an `O_RDONLY` fd opened while lower-only copies up and clears the ACL on
+  // upper while leaving lower intact.
+  {
+    const std::string overlay_fd_remove = overlay_ + "/lower_fd_remove";
+    const std::string upper_fd_remove = upper_ + "/lower_fd_remove";
+    fbl::unique_fd fd(open(overlay_fd_remove.c_str(), O_RDONLY));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    struct stat fd_st{};
+    ASSERT_THAT(fstat(fd.get(), &fd_st), SyscallSucceeds());
+    EXPECT_EQ(fd_st.st_mode & 07777u, 0660u);
+    EXPECT_THAT(posix_acl_helper::FGetAcl(fd.get(), posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(extended_acl));
+    EXPECT_THAT(test_helper::FListXattrs(fd.get()),
+                SyscallResultIsOk(Contains(posix_acl_helper::kAccessXattr)));
+    struct stat missing_upper{};
+    EXPECT_THAT(lstat(upper_fd_remove.c_str(), &missing_upper), SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_NO_FATAL_FAILURE(ExpectXattrCtimeUpdate(
+        overlay_fd_remove, upper_fd_remove, "fremovexattr lower access", /*expect_advance=*/true,
+        [&] {
+          ASSERT_THAT(fremovexattr(fd.get(), posix_acl_helper::kAccessXattr), SyscallSucceeds());
+        }));
+    ASSERT_THAT(fstat(fd.get(), &fd_st), SyscallSucceeds());
+    EXPECT_EQ(fd_st.st_mode & 07777u, 0660u);
+    EXPECT_THAT(posix_acl_helper::FGetAcl(fd.get(), posix_acl_helper::kAccessXattr),
+                SyscallResultIsErrno(ENODATA));
+    EXPECT_THAT(posix_acl_helper::GetAcl(upper_fd_remove, posix_acl_helper::kAccessXattr),
+                SyscallResultIsErrno(ENODATA));
+    EXPECT_THAT(test_helper::FListXattrs(fd.get()),
+                SyscallResultIsOk(Not(Contains(posix_acl_helper::kAccessXattr))));
+    EXPECT_THAT(posix_acl_helper::GetAcl(lower_fd_remove, posix_acl_helper::kAccessXattr),
+                SyscallResultIsOk(extended_acl));
+  }
+}
+
+TEST_F(OverlayFsPosixAclTest, ReadOnlyMountRejectsAclMutationsWithoutCopyUp) {
+  const uid_t target_uid = test_helper::CanSwitchUids() ? kGrantedUid : geteuid();
+  const std::vector<posix_acl_helper::AclEntry> file_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRead),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> dir_access_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> dir_default_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+
+  const std::string lower_file = lower_ + "/ro_file";
+  ASSERT_TRUE(files::WriteFile(lower_file, "readonly"));
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_file, posix_acl_helper::kAccessXattr, file_acl),
+              SyscallSucceeds());
+
+  const std::string lower_dir = lower_ + "/ro_dir";
+  ASSERT_THAT(mkdir(lower_dir.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_dir, posix_acl_helper::kAccessXattr, dir_access_acl),
+              SyscallSucceeds());
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_dir, posix_acl_helper::kDefaultXattr, dir_default_acl),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(MountOverlay(MS_RDONLY));
+
+  const std::string overlay_file = overlay_ + "/ro_file";
+  const std::string overlay_dir = overlay_ + "/ro_dir";
+  fbl::unique_fd ro_fd(open(overlay_file.c_str(), O_RDONLY));
+  ASSERT_THAT(ro_fd.get(), SyscallSucceeds());
+
+  // Reading and listing ACLs on a read-only overlay mount succeed (via path and fd).
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_file, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(file_acl));
+  EXPECT_THAT(test_helper::ListXattrs(overlay_file),
+              SyscallResultIsOk(Contains(posix_acl_helper::kAccessXattr)));
+  EXPECT_THAT(posix_acl_helper::FGetAcl(ro_fd.get(), posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(file_acl));
+  EXPECT_THAT(test_helper::FListXattrs(ro_fd.get()),
+              SyscallResultIsOk(Contains(posix_acl_helper::kAccessXattr)));
+
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_dir, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(dir_access_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_dir, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsOk(dir_default_acl));
+  EXPECT_THAT(test_helper::ListXattrs(overlay_dir),
+              SyscallResultIsOk(AllOf(Contains(posix_acl_helper::kAccessXattr),
+                                      Contains(posix_acl_helper::kDefaultXattr))));
+
+  auto expect_erofs = [&] {
+    for (const char* xattr : {posix_acl_helper::kAccessXattr, posix_acl_helper::kDefaultXattr}) {
+      SCOPED_TRACE(xattr);
+      EXPECT_THAT(posix_acl_helper::SetAcl(overlay_file, xattr, file_acl),
+                  SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(removexattr(overlay_file.c_str(), xattr), SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(posix_acl_helper::FSetAcl(ro_fd.get(), xattr, file_acl),
+                  SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(fremovexattr(ro_fd.get(), xattr), SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(posix_acl_helper::SetAcl(overlay_dir, xattr, dir_access_acl),
+                  SyscallFailsWithErrno(EROFS));
+      EXPECT_THAT(removexattr(overlay_dir.c_str(), xattr), SyscallFailsWithErrno(EROFS));
+    }
+  };
+
+  // Privileged ACL set/remove mutations fail with EROFS.
+  expect_erofs();
+
+  // ACL enforcement and EROFS-before-EPERM precedence for non-owners.
+  if (test_helper::CanSwitchUids()) {
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kGrantedUid, kGrantedGid, [&] {
+      fbl::unique_fd fd(open(overlay_file.c_str(), O_RDONLY));
+      EXPECT_THAT(fd.get(), SyscallSucceeds());
+      EXPECT_THAT(access(overlay_dir.c_str(), X_OK), SyscallSucceeds());
+    }));
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+      EXPECT_THAT(open(overlay_file.c_str(), O_RDONLY), SyscallFailsWithErrno(EACCES));
+      EXPECT_THAT(access(overlay_dir.c_str(), X_OK), SyscallFailsWithErrno(EACCES));
+      expect_erofs();
+    }));
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+  }
+
+  // Neither node was promoted to `upper_` and their lower ACLs remain intact.
+  struct stat st{};
+  EXPECT_THAT(lstat((upper_ + "/ro_file").c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(lstat((upper_ + "/ro_dir").c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_file, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(file_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_dir, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(dir_access_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_dir, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsOk(dir_default_acl));
+}
+
+TEST_F(OverlayFsPosixAclTest, ReadOnlyUpperMountRejectsAclMutationsWithoutCopyUp) {
+  const uid_t target_uid = test_helper::CanSwitchUids() ? kGrantedUid : geteuid();
+  const std::vector<posix_acl_helper::AclEntry> file_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRead),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> updated_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRW),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRW),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRW),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> dir_access_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRX),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermNone),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+  const std::vector<posix_acl_helper::AclEntry> dir_default_acl = {
+      posix_acl_helper::UserObj(posix_acl_helper::kPermRWX),
+      posix_acl_helper::User(target_uid, posix_acl_helper::kPermRead),
+      posix_acl_helper::GroupObj(posix_acl_helper::kPermRX),
+      posix_acl_helper::Mask(posix_acl_helper::kPermRX),
+      posix_acl_helper::Other(posix_acl_helper::kPermNone),
+  };
+
+  const std::string lower_only = lower_ + "/ro_upper_lower_only";
+  ASSERT_TRUE(files::WriteFile(lower_only, "lower_only"));
+  ASSERT_THAT(chmod(lower_only.c_str(), 0600), SyscallSucceeds());
+
+  const std::string lower_with_acl = lower_ + "/ro_upper_lower_acl";
+  ASSERT_TRUE(files::WriteFile(lower_with_acl, "lower_acl"));
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_with_acl, posix_acl_helper::kAccessXattr, file_acl),
+              SyscallSucceeds());
+
+  const std::string lower_dir = lower_ + "/ro_upper_lower_dir";
+  ASSERT_THAT(mkdir(lower_dir.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_dir, posix_acl_helper::kAccessXattr, dir_access_acl),
+              SyscallSucceeds());
+  ASSERT_THAT(posix_acl_helper::SetAcl(lower_dir, posix_acl_helper::kDefaultXattr, dir_default_acl),
+              SyscallSucceeds());
+
+  const std::string upper_with_acl = upper_ + "/ro_upper_file";
+  ASSERT_TRUE(files::WriteFile(upper_with_acl, "upper_acl"));
+  ASSERT_THAT(posix_acl_helper::SetAcl(upper_with_acl, posix_acl_helper::kAccessXattr, file_acl),
+              SyscallSucceeds());
+
+  const std::string upper_no_acl = upper_ + "/ro_upper_no_acl";
+  ASSERT_TRUE(files::WriteFile(upper_no_acl, "upper_no_acl"));
+  ASSERT_THAT(chmod(upper_no_acl.c_str(), 0600), SyscallSucceeds());
+
+  // Mount `overlay_` read-write, then remount the backing `upper_base_` read-only so ACL mutations
+  // pass VFS's overlay mount check and hit OverlayFS's read-only upper check.
+  ASSERT_NO_FATAL_FAILURE(MountOverlay());
+  ASSERT_THAT(mount(nullptr, upper_base_.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  const std::string overlay_lower_only = overlay_ + "/ro_upper_lower_only";
+  const std::string overlay_lower_acl = overlay_ + "/ro_upper_lower_acl";
+  const std::string overlay_lower_dir = overlay_ + "/ro_upper_lower_dir";
+  const std::string overlay_upper_acl = overlay_ + "/ro_upper_file";
+  const std::string overlay_upper_no_acl = overlay_ + "/ro_upper_no_acl";
+  const std::vector<uint8_t> header_only_payload = posix_acl_helper::EncodeAcl({});
+
+  fbl::unique_fd lower_acl_fd(open(overlay_lower_acl.c_str(), O_RDONLY));
+  ASSERT_THAT(lower_acl_fd.get(), SyscallSucceeds());
+  fbl::unique_fd upper_acl_fd(open(overlay_upper_acl.c_str(), O_RDONLY));
+  ASSERT_THAT(upper_acl_fd.get(), SyscallSucceeds());
+
+  // Reads remain permitted across lower-only and upper nodes.
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_lower_acl, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(file_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_lower_dir, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(dir_access_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_lower_dir, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsOk(dir_default_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_upper_acl, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(file_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_upper_no_acl, posix_acl_helper::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+
+  // VFS checks precede OverlayFS's read-only upper check: setting a default ACL on a regular file
+  // fails with EACCES, removing a default ACL on a regular file succeeds without copy-up, and an
+  // unprivileged caller gets EPERM before EROFS.
+  EXPECT_THAT(
+      posix_acl_helper::SetAcl(overlay_lower_only, posix_acl_helper::kDefaultXattr, updated_acl),
+      SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(removexattr(overlay_lower_only.c_str(), posix_acl_helper::kDefaultXattr),
+              SyscallSucceeds());
+  if (test_helper::CanSwitchUids()) {
+    ASSERT_NO_FATAL_FAILURE(RunAsUser(kDeniedUid, kDeniedGid, [&] {
+      EXPECT_THAT(
+          posix_acl_helper::SetAcl(overlay_lower_acl, posix_acl_helper::kAccessXattr, updated_acl),
+          SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(removexattr(overlay_lower_acl.c_str(), posix_acl_helper::kAccessXattr),
+                  SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(
+          posix_acl_helper::SetAcl(overlay_upper_acl, posix_acl_helper::kAccessXattr, updated_acl),
+          SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(removexattr(overlay_upper_acl.c_str(), posix_acl_helper::kAccessXattr),
+                  SyscallFailsWithErrno(EPERM));
+    }));
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "Starnix syscall test must support multi-UID switching.";
+  }
+
+  // Clearing an absent access ACL on a lower-only node under a read-only upper mount returns EROFS
+  // on Linux < 6.7 (including Starnix 6.6.30, where `ovl_set_or_remove_acl` checks upper write
+  // access before checking lower ACLs) and ENODATA on Linux >= 6.7 (ahead of EROFS, without
+  // copy-up). Clearing an ACL-less upper node always returns EROFS.
+  const int absent_lower_acl_errno = test_helper::IsKernelVersionAtLeast(6, 7) ? ENODATA : EROFS;
+  EXPECT_THAT(removexattr(overlay_lower_only.c_str(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(absent_lower_acl_errno));
+  EXPECT_THAT(setxattr(overlay_lower_only.c_str(), posix_acl_helper::kAccessXattr, "", 0, 0),
+              SyscallFailsWithErrno(absent_lower_acl_errno));
+  EXPECT_THAT(setxattr(overlay_lower_only.c_str(), posix_acl_helper::kAccessXattr,
+                       header_only_payload.data(), header_only_payload.size(), 0),
+              SyscallFailsWithErrno(absent_lower_acl_errno));
+
+  EXPECT_THAT(removexattr(overlay_upper_no_acl.c_str(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(setxattr(overlay_upper_no_acl.c_str(), posix_acl_helper::kAccessXattr, "", 0, 0),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(setxattr(overlay_upper_no_acl.c_str(), posix_acl_helper::kAccessXattr,
+                       header_only_payload.data(), header_only_payload.size(), 0),
+              SyscallFailsWithErrno(EROFS));
+
+  // ACL writes on lower-only and upper nodes and removals of present ACLs fail with EROFS.
+  EXPECT_THAT(
+      posix_acl_helper::SetAcl(overlay_lower_only, posix_acl_helper::kAccessXattr, updated_acl),
+      SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(
+      posix_acl_helper::SetAcl(overlay_lower_acl, posix_acl_helper::kAccessXattr, updated_acl),
+      SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(
+      posix_acl_helper::FSetAcl(lower_acl_fd.get(), posix_acl_helper::kAccessXattr, updated_acl),
+      SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(removexattr(overlay_lower_acl.c_str(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fremovexattr(lower_acl_fd.get(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(EROFS));
+
+  EXPECT_THAT(
+      posix_acl_helper::SetAcl(overlay_lower_dir, posix_acl_helper::kAccessXattr, dir_access_acl),
+      SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(
+      posix_acl_helper::SetAcl(overlay_lower_dir, posix_acl_helper::kDefaultXattr, dir_default_acl),
+      SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(removexattr(overlay_lower_dir.c_str(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(removexattr(overlay_lower_dir.c_str(), posix_acl_helper::kDefaultXattr),
+              SyscallFailsWithErrno(EROFS));
+
+  EXPECT_THAT(
+      posix_acl_helper::SetAcl(overlay_upper_acl, posix_acl_helper::kAccessXattr, updated_acl),
+      SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(
+      posix_acl_helper::FSetAcl(upper_acl_fd.get(), posix_acl_helper::kAccessXattr, updated_acl),
+      SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(removexattr(overlay_upper_acl.c_str(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fremovexattr(upper_acl_fd.get(), posix_acl_helper::kAccessXattr),
+              SyscallFailsWithErrno(EROFS));
+
+  // Lower-only nodes were not promoted to `upper_` and existing ACLs remain intact.
+  struct stat st{};
+  EXPECT_THAT(lstat((upper_ + "/ro_upper_lower_only").c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(lstat((upper_ + "/ro_upper_lower_acl").c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(lstat((upper_ + "/ro_upper_lower_dir").c_str(), &st), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_lower_only, posix_acl_helper::kAccessXattr),
+              SyscallResultIsErrno(ENODATA));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_lower_acl, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(file_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_lower_dir, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(dir_access_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_lower_dir, posix_acl_helper::kDefaultXattr),
+              SyscallResultIsOk(dir_default_acl));
+  EXPECT_THAT(posix_acl_helper::GetAcl(overlay_upper_acl, posix_acl_helper::kAccessXattr),
+              SyscallResultIsOk(file_acl));
+}
+
 }  // namespace
