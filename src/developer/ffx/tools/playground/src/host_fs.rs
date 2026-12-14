@@ -208,11 +208,6 @@ impl Node for HostFile {
         ))
     }
 
-    /// Returns information about the filesystem.
-    fn query_filesystem(&self) -> Result<fio::FilesystemInfo, Status> {
-        Err(Status::NOT_SUPPORTED)
-    }
-
     async fn list_extended_attributes(&self) -> Result<Vec<Vec<u8>>, Status> {
         Err(Status::NOT_SUPPORTED)
     }
@@ -276,11 +271,6 @@ impl Node for HostDirectory {
                 | fio::Operations::TRAVERSE
                 | fio::Operations::MODIFY_DIRECTORY,
         ))
-    }
-
-    /// Returns information about the filesystem.
-    fn query_filesystem(&self) -> Result<fio::FilesystemInfo, Status> {
-        Err(Status::NOT_SUPPORTED)
     }
 }
 
