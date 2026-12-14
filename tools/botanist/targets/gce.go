@@ -366,9 +366,10 @@ func (g *GCE) initTarget(ctx context.Context) error {
 	if resolveIPTimeout <= 0 {
 		resolveIPTimeout = defaultResolveIPTimeout
 	}
-	// retry.WithMaxDuration only checks elapsed time between attempts rather than
-	// interrupting an in-flight call or backoff sleep, so each phase below pairs
-	// it with context.WithTimeout.
+	// Bound each retry phase exclusively with context.WithTimeout rather than
+	// pairing it with retry.WithMaxDuration of the same duration; otherwise
+	// WithMaxDuration can stop microseconds before the context timer fires,
+	// leaving ctx.Err() == nil and dropping context.DeadlineExceeded.
 	connectSerial := func(serialCtx context.Context) error {
 		if err := serialCtx.Err(); err != nil {
 			return err
@@ -383,7 +384,7 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		if baseBackoff == nil {
 			baseBackoff = defaultSerialConnectBackoff()
 		}
-		if err := retry.Retry(connectCtx, retry.WithMaxDuration(baseBackoff, connectTimeout), connectFn, connectSerialErrs); err != nil {
+		if err := retry.Retry(connectCtx, baseBackoff, connectFn, connectSerialErrs); err != nil {
 			return wrapContextErr(serialCtx, wrapContextErr(connectCtx, err))
 		}
 		logger.Infof(ctx, "successfully connected to serial")
@@ -404,7 +405,7 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		if baseBackoff == nil {
 			baseBackoff = retry.NewExponentialBackoff(time.Second, 10*time.Second, 2)
 		}
-		if err := retry.Retry(resolveCtx, retry.WithMaxDuration(baseBackoff, resolveIPTimeout), resolveIPFn, resolveIPErrs); err != nil {
+		if err := retry.Retry(resolveCtx, baseBackoff, resolveIPFn, resolveIPErrs); err != nil {
 			return fmt.Errorf("failed to resolve IPv4 for GCE instance %s: %w", g.instanceName, wrapContextErr(parentCtx, wrapContextErr(resolveCtx, err)))
 		}
 		logger.Infof(ctx, "resolved IPv4 address %s for GCE instance %s (nodename %s)", g.ipv4, g.instanceName, g.Nodename())
@@ -452,7 +453,7 @@ func (g *GCE) initTarget(ctx context.Context) error {
 			defer close(createErrs)
 			go logErrors(ctx, "createInstance()", createErrs)
 			createBackoff := g.newCreateInstanceBackoff()
-			return wrapContextErr(createCtx, retry.Retry(createCtx, retry.WithMaxDuration(createBackoff, createInstanceTimeout), func() error {
+			return wrapContextErr(createCtx, retry.Retry(createCtx, createBackoff, func() error {
 				err := createFn()
 				createBackoff.useImageNotReady = isImageNotReadyCreateInstanceError(err)
 				return err
