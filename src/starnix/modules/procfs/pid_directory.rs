@@ -21,17 +21,17 @@ use starnix_core::vfs::pseudo::simple_file::{
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
-    CallbackSymlinkNode, CheckAccessReason, CloseFreeSafe, DirEntry, DirEntryOps,
-    DirectoryEntryType, DirentSink, FdFlags, FdNumber, FileHandle, FileObject, FileOps,
-    FileSystemHandle, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString,
-    MountNamespaceFile, Namespace, ProcMountinfoFile, ProcMountsFile, RevalidateResult, SeekTarget,
-    StatxFlags, SymlinkTarget, default_seek, emit_dotdot, fileops_impl_directory,
+    AppendLockWriteGuard, CallbackSymlinkNode, CheckAccessReason, CloseFreeSafe, DirEntry,
+    DirEntryOps, DirectoryEntryType, DirentSink, FdFlags, FdNumber, FileHandle, FileObject,
+    FileOps, FileSystemHandle, FsNode, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
+    FsString, MountNamespaceFile, Namespace, ProcMountinfoFile, ProcMountsFile, RevalidateResult,
+    SeekTarget, StatxFlags, SymlinkTarget, default_seek, emit_dotdot, fileops_impl_directory,
     fileops_impl_noop_sync, fileops_impl_seekable, fileops_impl_unbounded_seek,
     fs_node_impl_dir_readonly, fs_node_impl_dir_readonly_ops, fs_node_impl_not_dir,
     fs_node_impl_symlink,
 };
 use starnix_logging::{bug_ref, track_stub};
-use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, LockDepWriteGuard};
+use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard, LockDepWriteGuard, WriteProofToken};
 
 use starnix_task_command::TaskCommand;
 use starnix_types::time::duration_to_scheduler_clock;
@@ -1480,9 +1480,13 @@ impl DynamicFileSource for CmdlineFile {
     }
 }
 
-struct PtraceCheckedNode {}
+struct PtraceCheckedNode<F> {
+    target: TaskContainer,
+    mode: PtraceAccessMode,
+    create_ops: F,
+}
 
-impl PtraceCheckedNode {
+impl PtraceCheckedNode<()> {
     pub fn new_node<F, O>(
         target: TaskContainer,
         mode: PtraceAccessMode,
@@ -1504,15 +1508,56 @@ impl PtraceCheckedNode {
         F: Fn(&CurrentTask, Weak<MemoryManager>) -> O + Send + Sync + 'static,
         O: FileOps,
     {
-        SimpleFileNode::new(move |current_task: &CurrentTask| {
-            let task = target.get_task()?;
-            let mm = current_task.mm_access(mode, &task)?;
-            let weak_mm = mm.as_ref().map(Arc::downgrade).unwrap_or_default();
-            if let Some(mm) = mm {
-                register_delayed_call(move |_| drop(mm));
-            }
-            Ok(create_ops(current_task, weak_mm))
-        })
+        PtraceCheckedNode { target, mode, create_ops }
+    }
+}
+
+impl<F, O> FsNodeOps for PtraceCheckedNode<F>
+where
+    F: Fn(&CurrentTask, Weak<MemoryManager>) -> O + Send + Sync + 'static,
+    O: FileOps,
+{
+    fs_node_impl_not_dir!();
+
+    fn create_file_ops(
+        &self,
+        _node: &FsNode,
+        current_task: &CurrentTask,
+        _flags: OpenFlags,
+    ) -> Result<Box<dyn FileOps>, Errno> {
+        let task = self.target.get_task()?;
+        let mm = current_task.mm_access(self.mode, &task)?;
+        let weak_mm = mm.as_ref().map(Arc::downgrade).unwrap_or_default();
+        if let Some(mm) = mm {
+            register_delayed_call(move |_| drop(mm));
+        }
+        Ok(Box::new((self.create_ops)(current_task, weak_mm)))
+    }
+
+    fn truncate(
+        &self,
+        _guard: &AppendLockWriteGuard<'_>,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _file: Option<&FileObject>,
+        _length: u64,
+    ) -> Result<(), Errno> {
+        // O_TRUNC / truncate succeeds on writable procfs entries like /proc/<pid>/mem as a no-op.
+        Ok(())
+    }
+
+    fn update_attributes(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _info: &FsNodeInfo,
+        has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+    ) -> Result<(), Errno> {
+        if has.contains(FsNodeAttrFlags::MODE) {
+            return error!(EPERM);
+        }
+        Ok(())
     }
 }
 
@@ -2387,8 +2432,8 @@ mod tests {
     };
     use starnix_core::vfs::aio::AioContext;
     use starnix_core::vfs::{
-        AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecInputBuffer,
-        VecOutputBuffer, new_memfd,
+        AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, TimeUpdateType,
+        VecInputBuffer, VecOutputBuffer, new_memfd,
     };
     use starnix_sync::{
         DirEntryChildrenRecursiveLevel, FsNodeInfoRecursiveLevel, LockDepRwLock, OverlayFsStateLock,
@@ -4694,6 +4739,76 @@ mod tests {
             let fd = add_test_fd(current_task, OpenFlags::RDONLY);
             let path = format!("/proc/self/fdinfo/{}", fd.raw());
             assert_matches!(current_task.open_file(path.as_str().into(), OpenFlags::RDONLY), Ok(_));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_ptrace_checked_node_rejects_chmod() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.get_pid();
+
+            for entry_name in ["environ", "auxv", "maps", "smaps", "smaps_rollup", "mem", "pagemap"]
+            {
+                let path = format!("/proc/{child_pid}/{entry_name}");
+                let node_ns = lookup_no_follow(current_task, &path).expect("lookup entry");
+                let initial_mode = node_ns.entry.node.info().mode;
+                let initial_ctime = node_ns.entry.node.info().time_status_change;
+                for mode in [mode!(IFREG, 0o555), initial_mode] {
+                    assert_matches!(
+                        node_ns.entry.node.chmod(current_task, &node_ns.mount, mode),
+                        Err(e) if e == errno!(EPERM)
+                    );
+                    assert_eq!(node_ns.entry.node.info().mode, initial_mode);
+                    assert_eq!(node_ns.entry.node.info().time_status_change, initial_ctime);
+                }
+
+                // Direct `update_attributes` calls without `FsNode::chmod()` must also be rejected
+                // by `PtraceCheckedNode::update_attributes()`.
+                assert_matches!(
+                    node_ns.entry.node.update_attributes(
+                        current_task,
+                        FsNodeAttrFlags::empty(),
+                        |info| {
+                            info.chmod(mode!(IFREG, 0o555));
+                            Ok(())
+                        },
+                    ),
+                    Err(e) if e == errno!(EPERM)
+                );
+                assert_eq!(node_ns.entry.node.info().mode, initial_mode);
+
+                // Non-mode updates (chown and timestamp updates) bypass the no-op early return
+                // and must succeed through `PtraceCheckedNode::update_attributes()`.
+                assert_eq!(
+                    node_ns.entry.node.chown(current_task, &node_ns.mount, Some(1000), Some(1000)),
+                    Ok(())
+                );
+                assert_eq!(node_ns.entry.node.info().uid, 1000);
+                assert_eq!(node_ns.entry.node.info().gid, 1000);
+
+                let atime = zx::Instant::from_nanos(12_345_000_000_000);
+                let mtime = zx::Instant::from_nanos(67_890_000_000_000);
+                assert_eq!(
+                    node_ns.entry.node.update_atime_mtime(
+                        current_task,
+                        &node_ns.mount,
+                        TimeUpdateType::Time(atime),
+                        TimeUpdateType::Time(mtime),
+                    ),
+                    Ok(())
+                );
+                assert_eq!(node_ns.entry.node.info().time_access, atime);
+                assert_eq!(node_ns.entry.node.info().time_modify, mtime);
+
+                if entry_name == "mem" {
+                    assert_eq!(
+                        node_ns.entry.node.truncate(current_task, &node_ns.mount, 0),
+                        Ok(())
+                    );
+                }
+            }
         })
         .await;
     }

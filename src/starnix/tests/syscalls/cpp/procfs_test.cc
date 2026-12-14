@@ -4590,4 +4590,66 @@ TEST_F(ProcfsTest, FdInfoFileRequiresPtraceReadAccess) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+TEST_F(ProcfsTest, PtraceCheckedNodesRejectChmod) {
+  const pid_t pid = getpid();
+  for (const char* entry : {"environ", "auxv", "maps", "smaps", "smaps_rollup", "mem", "pagemap"}) {
+    const std::string path = fxl::StringPrintf("%s/%d/%s", proc_path().c_str(), pid, entry);
+    SCOPED_TRACE(path);
+
+    struct stat before{};
+    ASSERT_THAT(stat(path.c_str(), &before), SyscallSucceeds());
+
+    fbl::unique_fd fd(open(path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    for (mode_t mode : {static_cast<mode_t>(0555), static_cast<mode_t>(before.st_mode & 0777u)}) {
+      SCOPED_TRACE(fxl::StringPrintf("mode=0%o", mode));
+
+      EXPECT_THAT(chmod(path.c_str(), mode), SyscallFailsWithErrno(EPERM));
+      struct stat after_chmod{};
+      ASSERT_THAT(stat(path.c_str(), &after_chmod), SyscallSucceeds());
+      EXPECT_EQ(after_chmod.st_mode, before.st_mode);
+
+      EXPECT_THAT(fchmod(fd.get(), mode), SyscallFailsWithErrno(EPERM));
+      struct stat after_fchmod{};
+      ASSERT_THAT(fstat(fd.get(), &after_fchmod), SyscallSucceeds());
+      EXPECT_EQ(after_fchmod.st_mode, before.st_mode);
+    }
+
+    // Non-mode updates (`chown`/`fchown` and `utimensat`/`futimens`) must remain permitted.
+    EXPECT_THAT(chown(path.c_str(), before.st_uid, before.st_gid), SyscallSucceeds());
+    EXPECT_THAT(fchown(fd.get(), before.st_uid, before.st_gid), SyscallSucceeds());
+
+    const struct timespec utimens_times[2] = {
+        {.tv_sec = 12345, .tv_nsec = 0},
+        {.tv_sec = 67890, .tv_nsec = 0},
+    };
+    EXPECT_THAT(utimensat(AT_FDCWD, path.c_str(), utimens_times, 0), SyscallSucceeds());
+    struct stat after_utimens{};
+    ASSERT_THAT(stat(path.c_str(), &after_utimens), SyscallSucceeds());
+    EXPECT_EQ(after_utimens.st_atim.tv_sec, 12345);
+    EXPECT_EQ(after_utimens.st_mtim.tv_sec, 67890);
+
+    const struct timespec futimens_times[2] = {
+        {.tv_sec = 23456, .tv_nsec = 0},
+        {.tv_sec = 78901, .tv_nsec = 0},
+    };
+    EXPECT_THAT(futimens(fd.get(), futimens_times), SyscallSucceeds());
+    struct stat after_futimens{};
+    ASSERT_THAT(fstat(fd.get(), &after_futimens), SyscallSucceeds());
+    EXPECT_EQ(after_futimens.st_atim.tv_sec, 23456);
+    EXPECT_EQ(after_futimens.st_mtim.tv_sec, 78901);
+
+    const struct timespec restore_times[2] = {before.st_atim, before.st_mtim};
+    EXPECT_THAT(futimens(fd.get(), restore_times), SyscallSucceeds());
+
+    if (std::string_view(entry) == "mem") {
+      fbl::unique_fd mem_fd(open(path.c_str(), O_RDWR | O_TRUNC));
+      ASSERT_TRUE(mem_fd.is_valid()) << strerror(errno);
+      EXPECT_THAT(ftruncate(mem_fd.get(), 0), SyscallSucceeds());
+      EXPECT_THAT(truncate(path.c_str(), 0), SyscallSucceeds());
+    }
+  }
+}
+
 }  // namespace
