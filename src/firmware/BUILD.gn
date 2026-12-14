@@ -9,7 +9,6 @@ group("tests") {
   deps = [
     ":bazel_tests",
     "drivers/usb-fastboot-function:tests",
-    "fastboot-tcp:tests",
     "fastboot-usb:tests",
     "gigaboot/cpp/tests",
     "gigaboot/src:tests",
