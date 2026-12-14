@@ -2,6 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_component_manifest")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -17,6 +20,9 @@ rustc_binary(
     ],
     binary_name = "bt-fct-hci",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    # Match GN's implicit crate_name derived from output_name = "bt-fct-hci";
+    # skip in bazel2gn because bazel2gn maps both binary_name and crate_name to GN output_name.
+    crate_name = "bt_fct_hci",  # @bazel2gn:skip
     edition = "2024",
     visibility = ["//vendor/google:__subpackages__"],
     deps = [
@@ -32,6 +38,30 @@ rustc_binary(
         "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:thiserror",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    binary = ":bin",
+    binary_name = "bt-fct-hci",
+)
+
+fx_component_manifest(
+    name = "component-manifest",
+    component_name = "bt-fct-hci",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/bt-fct-hci.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":component-manifest",
+    deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "bt-fct-hci",
+    components = [":component"],
 )
 
 rustc_test(
