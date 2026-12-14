@@ -11,6 +11,7 @@ import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_library.gni")
 import("//build/rust/rustc_staticlib.gni")
 import("//build/test.gni")
+import("//sdk/lib/c/experimental.gni")
 import("//third_party/cobalt/metrics_registry.gni")
 
 resource("config") {
@@ -71,6 +72,9 @@ rustc_binary("bin") {
     "//third_party/rust_crates:zstd",
     "//third_party/zstd",
   ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 
   test_deps = [
     "//sdk/rust/zx",
@@ -241,11 +245,17 @@ fuchsia_package_with_single_component("monitor") {
   package_name = "memory_monitor2"
   manifest = "meta/memory_monitor2.cml"
   deps = [ ":bin" ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_unittest_package("memory-monitor2-tests") {
   package_name = "memory-monitor2-tests"
   deps = [ ":bin_test" ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 fuchsia_unittest_package("memory-monitor2-inspect-tests") {
@@ -317,6 +327,9 @@ test("memory-monitor2-trace-test") {
     "//zircon/system/ulib/trace-test-utils",
     "//zircon/system/ulib/zx",
   ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  deps += experimental_libc_deps
 }
 
 fuchsia_unittest_component("memory-monitor2-trace-test-component") {
@@ -328,6 +341,9 @@ fuchsia_test_package("memory-monitor2-trace-test-pkg") {
   test_specs = {
     environments = [ emu_env ]
   }
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
 }
 
 group("tests") {
