@@ -1,0 +1,109 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb-mass-storage-dml",
+    dml = "meta/usb-mass-storage.dml",
+    driver_name = "usb-mass-storage",
+    includes = ["//sdk/lib/driver/dml:usb.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "usb_mass_storage_bind",
+    bind_output = "usb-mass-storage.bindbc",
+    dml = ":usb-mass-storage-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+cc_driver(
+    name = "usb-mass-storage-driver",
+    srcs = [
+        "driver-export.cc",
+        "usb-mass-storage.cc",
+        "usb-mass-storage.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "usb-mass-storage",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/block/lib/scsi",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/devices/usb/lib/usb:ums",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
+driver_component(
+    name = "usb-mass-storage",
+    dml = ":usb-mass-storage-dml",
+    visibility = [
+        "//build/bazel/rules/drivers:__pkg__",
+        "//src/devices/block:__pkg__",
+    ],
+    deps = [
+        ":usb-mass-storage-driver",
+        ":usb_mass_storage_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "ums",
+    srcs = [
+        "tests/usb-mass-storage.cc",
+        "usb-mass-storage.cc",
+        "usb-mass-storage.h",
+    ],
+    defines = ["UNITTEST"],
+    gn_output_name = "ums-test",
+    tags = ["manual"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/block/lib/scsi",
+        "//src/devices/usb/lib/usb:ums",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//src/storage/lib/block_client/cpp",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zircon-internal",
+        "//zircon/third_party/ulib/safemath",
+    ],
+)
+
+fx_unittest_package(
+    name = "ums-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ums"],
+)
