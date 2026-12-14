@@ -196,7 +196,7 @@ def _build_knobs_text(wf_args):
         arches = wf_args.get("extra_arches") or []
         arch_note = f" (also include: {', '.join(arches)})" if arches else ""
         lines.append(f"- Build and test (Step 2): enabled{arch_note}.")
-    effort = wf_args.get("upstream_effort", "deep")
+    effort = wf_args.get("upstream_effort", "standard")
     lines.append(f"- Upstream Fuchsia review effort (Step 4a): `{effort}`.")
     perf = wf_args.get("perf", "none")
     lines.append(f"- Performance and codegen (Step 5): `{perf}`.")
