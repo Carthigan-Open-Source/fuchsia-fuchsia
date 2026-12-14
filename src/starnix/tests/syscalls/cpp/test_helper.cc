@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
@@ -1453,5 +1454,9 @@ fit::result<int, std::vector<std::string>> LListXattrs(const std::string &path) 
 fit::result<int, std::vector<std::string>> FListXattrs(int fd) {
   return ListXattrsImpl([&](char *data, size_t len) { return flistxattr(fd, data, len); });
 }
+
+ScopedUmask::ScopedUmask(mode_t mask) : prev_(umask(mask)) {}
+
+ScopedUmask::~ScopedUmask() { umask(prev_); }
 
 }  // namespace test_helper

@@ -890,6 +890,25 @@ TEST(TestHelperTest, WaitForCtimeTickRetriesOnEintr) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+TEST(TestHelperTest, ScopedUmaskRestoresPreviousMask) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    umask(0022);
+    {
+      test_helper::ScopedUmask outer(0077);
+      EXPECT_EQ(outer.prev(), mode_t{0022});
+      {
+        test_helper::ScopedUmask inner(0007);
+        EXPECT_EQ(inner.prev(), mode_t{0077});
+        EXPECT_EQ(umask(0007), mode_t{0007});
+      }
+      EXPECT_EQ(umask(0077), mode_t{0077});
+    }
+    EXPECT_EQ(umask(0022), mode_t{0022});
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUserWithGroups) {
   if (!test_helper::CanSwitchUids()) {
     ASSERT_FALSE(test_helper::IsStarnix())

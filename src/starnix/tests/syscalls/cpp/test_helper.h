@@ -906,6 +906,24 @@ fit::result<int, std::vector<std::string>> ListXattrs(const std::string &path);
 fit::result<int, std::vector<std::string>> LListXattrs(const std::string &path);
 fit::result<int, std::vector<std::string>> FListXattrs(int fd);
 
+// RAII guard that sets the process file creation mask via `umask(2)` and restores the previous
+// mask on destruction.
+class [[nodiscard]] ScopedUmask {
+ public:
+  explicit ScopedUmask(mode_t mask);
+  ~ScopedUmask();
+
+  ScopedUmask(const ScopedUmask &) = delete;
+  ScopedUmask &operator=(const ScopedUmask &) = delete;
+  ScopedUmask(ScopedUmask &&) = delete;
+  ScopedUmask &operator=(ScopedUmask &&) = delete;
+
+  mode_t prev() const { return prev_; }
+
+ private:
+  mode_t prev_;
+};
+
 }  // namespace test_helper
 
 #endif  // SRC_STARNIX_TESTS_SYSCALLS_CPP_TEST_HELPER_H_
