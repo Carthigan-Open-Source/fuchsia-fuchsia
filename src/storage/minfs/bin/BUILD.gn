@@ -3,85 +3,53 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/test.gni")
-
-visibility = [ "./*" ]
+import("//build/dist/renamed_binary.gni")
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept above sentinel until :minfs-component migrates (GN get_target_outputs requires :minfs_manifest before :minfs-component)
 fuchsia_component_manifest("minfs_manifest") {
+  visibility = [ "./*" ]
   component_name = "minfs"
   manifest = "meta/minfs.cml"
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/minfs:minfs migrate
-executable("minfs") {
-  sources = [ "main.cc" ]
-  deps = [
-    ":minfs_config_lib",
-    "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
-    "//sdk/lib/fdio",
-    "//sdk/lib/scheduler/cpp",
-    "//sdk/lib/syslog/cpp",
-    "//src/storage/minfs",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/minfs:minfs migrate
-fuchsia_component("minfs-component") {
-  visibility += [ "*" ]
-  cm_label = ":minfs_manifest"
-  deps = [ ":minfs" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/minfs:minfs migrate
-fuchsia_package("package") {
-  visibility += [ "*" ]
-  package_name = "minfs"
-  deps = [ ":minfs-component" ]
-}
-
 group("minfs-test-component") {
-  visibility += [ "*" ]
+  visibility = [ "*" ]
   deps = [
     ":minfs-component",
     "//src/storage/lib/fs_management:fs_management_shard",
   ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/testing:storage_driver_test_support migrate
-test("minfs_component_test") {
-  sources = [ "minfs_test.cc" ]
-  deps = [
-    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
-    "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//src/lib/fxl/test:gtest_main",
-    "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_cpp",
-    "//src/storage/testing:storage_driver_test_support",
-  ]
+# Kept above sentinel so GN minfs-component-test-component finds
+# minfs_component_test at test/.
+renamed_binary("minfs_component_test_in_test_dir") {
+  visibility = [ "./*" ]
+  testonly = true
+  source = "$root_out_dir/minfs_component_test"
+  source_deps = [ ":minfs_component_test" ]
+  dest = "test/minfs_component_test"
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/testing:storage_driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/testing:storage_driver_test_realm migrates
 fuchsia_component("minfs-component-test-component") {
+  visibility = [ "./*" ]
   testonly = true
   manifest = "meta/minfs_component_test.cml"
   deps = [
-    ":minfs_component_test",
+    ":minfs_component_test_in_test_dir",
     "//src/storage/testing:storage_driver_test_realm",
   ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/minfs:minfs, //src/storage/testing:storage_driver_test_realm, //src/storage/testing:storage_driver_test_support migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/testing:storage_driver_test_realm migrates
 fuchsia_test_package("minfs-component-tests") {
+  visibility = [ "./*" ]
   test_components = [ ":minfs-component-test-component" ]
   deps = [ ":minfs-component" ]
 }
 
 group("tests") {
-  visibility += [ "*" ]
+  visibility = [ "*" ]
   testonly = true
   deps = [ ":minfs-component-tests" ]
 }
@@ -111,6 +79,44 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+executable("minfs") {
+  sources = [ "main.cc" ]
+  deps = [
+    ":minfs_config_lib",
+    "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+    "//sdk/lib/fdio",
+    "//sdk/lib/scheduler/cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/storage/minfs",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_component("minfs-component") {
+  cm_label = ":minfs_manifest"
+  visibility = [
+    ":*",
+    "//src/storage/*",
+  ]
+  deps = [ ":minfs" ]
+}
+
 fuchsia_structured_config_cpp_elf_lib("minfs_config_lib") {
   cm_label = ":minfs_manifest"
+}
+
+cc_test_executable("minfs_component_test") {
+  sources = [ "minfs_test.cc" ]
+  deps = [
+    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+    "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/storage/fidl/fuchsia.fs.startup:fuchsia.fs.startup_cpp",
+    "//src/storage/testing:storage_driver_test_support",
+  ]
+  testonly = true
+  emit_tool_path = false
 }

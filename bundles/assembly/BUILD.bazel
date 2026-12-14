@@ -3508,7 +3508,7 @@ assembly_input_bundle(
     bootfs_packages = [
         "//src/storage/gpt/component:package",
         "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-        "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package",
+        "//src/storage/minfs/bin:package",
         "//src/storage/fvm:package",
     ],
 )
@@ -3592,7 +3592,7 @@ assembly_input_bundle(
     ],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-        "//bundles/assembly/bazel_inputs/src/storage/minfs/bin:package",
+        "//src/storage/minfs/bin:package",
         "//src/storage/fvm:package",
     ],
 )
