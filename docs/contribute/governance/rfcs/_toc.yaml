@@ -598,3 +598,5 @@ toc:
     path: /docs/contribute/governance/rfcs/0289_code_review_policy.md
   - title: "RFC-0290: Job Suspension via zx_job_suspend"
     path: /docs/contribute/governance/rfcs/0290_job_suspend.md
+  - title: "RFC-0291: Direct Futex Handoff and Execution Lending via zx_futex_swap"
+    path: /docs/contribute/governance/rfcs/0291_futex_swap.md
