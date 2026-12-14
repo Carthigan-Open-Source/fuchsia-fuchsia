@@ -34,6 +34,7 @@ fx_cc_library(
         "binder_helper.cc",
         "capabilities_helper.cc",
         "io_uring_helper.cc",
+        "posix_acl_helper.cc",
         "test_helper.cc",
     ],
     hdrs = [
@@ -47,6 +48,7 @@ fx_cc_library(
         "fault_test.h",
         "fault_test_suite.h",
         "io_uring_helper.h",
+        "posix_acl_helper.h",
         "proc_test_base.h",
         "syscall_matchers.h",
         "task_test.h",
