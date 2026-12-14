@@ -5,10 +5,11 @@
 //! This file tests the public APIs of FIDL data types.
 
 use assert_matches::assert_matches;
-use fidl_test_external::{
-    FlexibleAnimal, FlexibleButtons, FlexibleEmptyEnum, FlexibleResourceThing, FlexibleValueThing,
-    ResourceRecord, StrictAnimal, StrictButtons, StrictResourceThing, StrictValueThing,
-    ValueRecord,
+#[cfg(target_os = "fuchsia")]
+use fidl_test_external::{FlexibleResourceThing, ResourceRecord, StrictResourceThing};
+use fidl_test_external_common::{
+    FlexibleAnimal, FlexibleButtons, FlexibleEmptyEnum, FlexibleValueThing, StrictAnimal,
+    StrictButtons, StrictValueThing, ValueRecord,
 };
 
 #[test]
@@ -124,12 +125,14 @@ fn flexible_value_union() {
     assert_ne!(number, unknown);
 }
 
+#[cfg(target_os = "fuchsia")]
 #[test]
 fn strict_resource_union() {
     assert_eq!(StrictResourceThing::Number(42).ordinal(), 1);
     assert_eq!(StrictResourceThing::Name("hello".to_owned()).ordinal(), 2);
 }
 
+#[cfg(target_os = "fuchsia")]
 #[test]
 fn flexible_resource_union() {
     assert_eq!(FlexibleResourceThing::Number(42).is_unknown(), false);
@@ -154,6 +157,7 @@ fn value_table() {
     assert_eq!(age, Some(30));
 }
 
+#[cfg(target_os = "fuchsia")]
 #[test]
 fn resource_table() {
     assert_matches!(ResourceRecord::default(), ResourceRecord { name: None, age: None, .. });

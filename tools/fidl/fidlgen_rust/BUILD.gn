@@ -68,10 +68,10 @@ group("goldens") {
   foreach(info, fidl_testdata_info) {
     if (info[denylist_key] + [ "fidlgen_rust" ] - [ "fidlgen_rust" ] ==
         info[denylist_key]) {
-      deps += [
-        "${info.target}_rust",
-        "${info.target}_rust_common",
-      ]
+      deps += [ "${info.target}_rust_common" ]
+      if (!is_host) {
+        deps += [ "${info.target}_rust" ]
+      }
     }
   }
 }

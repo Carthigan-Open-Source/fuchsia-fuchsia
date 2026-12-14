@@ -38,12 +38,13 @@ rustc_test(
     edition = "2024",
     tags = ["manual"],
     deps = [
-        ":test.external_rust",
+        ":test.external_rust_common",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fidl/rust/fidl_message",
         "//third_party/rust_crates/vendor:assert_matches",
     ] + select({
         "@platforms//os:fuchsia": [
+            ":test.external_rust",
             "//sdk/rust/zx",
             "//sdk/testing/fidl/protocols_tests:test.unknown.interactions_rust",
             "//src/lib/fuchsia-async",
