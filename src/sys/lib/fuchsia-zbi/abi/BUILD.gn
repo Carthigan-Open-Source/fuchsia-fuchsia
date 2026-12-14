@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
 import("//build/rust/rustc_test.gni")
 
 # Kept in GN because test-lib, abi_test, and fuchsia-zbi-abi-tests are unwired
