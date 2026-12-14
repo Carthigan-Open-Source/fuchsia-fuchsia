@@ -355,7 +355,10 @@ async fn handle_file(
 
 fn to_open_flags(flags: &impl ProtocolsExt) -> OpenFlags {
     let rights = flags.rights().unwrap_or_default();
-    let mut open_flags = if rights.contains(fio::Operations::WRITE_BYTES) {
+    let can_write_file = !flags.is_node()
+        && flags.is_file_allowed()
+        && rights.contains(fio::Operations::WRITE_BYTES);
+    let mut open_flags = if can_write_file {
         if rights.contains(fio::Operations::READ_BYTES) {
             OpenFlags::RDWR
         } else {
@@ -375,7 +378,7 @@ fn to_open_flags(flags: &impl ProtocolsExt) -> OpenFlags {
         vfs::CreationMode::Never => {}
     };
 
-    if flags.is_truncate() {
+    if can_write_file && flags.is_truncate() {
         open_flags |= OpenFlags::TRUNC;
     }
 
@@ -727,9 +730,18 @@ impl StarnixNodeConnection {
         }
 
         enum OpenStrategy {
-            CreateDir { open_flags: OpenFlags, dir_flags: OpenFlags },
-            LookupExisting { open_flags: OpenFlags, dir_open_flags: Result<OpenFlags, zx::Status> },
-            OpenAt { open_flags: OpenFlags, dir_fallback_err: Option<zx::Status> },
+            CreateDir {
+                open_flags: OpenFlags,
+                dir_flags: OpenFlags,
+            },
+            LookupExisting {
+                file_open_flags: Result<OpenFlags, zx::Status>,
+                dir_open_flags: Result<OpenFlags, zx::Status>,
+            },
+            OpenAt {
+                open_flags: OpenFlags,
+                dir_fallback_err: Option<zx::Status>,
+            },
         }
 
         let creation_mode = flags.creation_mode();
@@ -737,6 +749,20 @@ impl StarnixNodeConnection {
             creation_mode,
             vfs::common::CreationMode::AllowExisting | vfs::common::CreationMode::Always
         ) && flags.create_directory();
+        if (flags.is_node()
+            && (flags.is_truncate() || creation_mode != vfs::common::CreationMode::Never))
+            || (flags.is_file_allowed()
+                && flags.is_truncate()
+                && !flags.rights().unwrap_or_default().contains(fio::Operations::WRITE_BYTES))
+        {
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        if !flags.is_file_allowed()
+            && !create_directory
+            && creation_mode != vfs::common::CreationMode::Never
+        {
+            return Err(zx::Status::NOT_SUPPORTED);
+        }
         // Validate directory/node flags upfront when creating a directory or opening a directory
         // without permitting regular files. For non-creating opens that may resolve to a
         // directory, compute `try_directory_open_flags` only when needed so file-only
@@ -758,8 +784,13 @@ impl StarnixNodeConnection {
             if creation_mode == vfs::common::CreationMode::Never
                 && !open_flags.contains(OpenFlags::TRUNC)
             {
+                let file_open_flags = if flags.is_node() {
+                    Ok(open_flags)
+                } else {
+                    flags.to_file_options().map(|_| open_flags)
+                };
                 OpenStrategy::LookupExisting {
-                    open_flags,
+                    file_open_flags,
                     dir_open_flags: try_directory_open_flags(&flags),
                 }
             } else {
@@ -804,18 +835,19 @@ impl StarnixNodeConnection {
                             f => f?,
                         }
                     }
-                    OpenStrategy::LookupExisting { open_flags, dir_open_flags } => {
+                    OpenStrategy::LookupExisting { file_open_flags, dir_open_flags } => {
                         let target =
                             current_task.lookup_open_node_at(&file.name, path.as_ref().into())?;
-                        if target.entry.node.is_dir() {
-                            let dir_flags = match dir_open_flags {
-                                Ok(dir_flags) => dir_flags,
-                                Err(status) => return Ok(Err(status)),
-                            };
-                            open_node_with_lsm(current_task, &target, dir_flags)?
+                        let resolved_open_flags = if target.entry.node.is_dir() {
+                            dir_open_flags
                         } else {
-                            open_node_with_lsm(current_task, &target, open_flags)?
-                        }
+                            file_open_flags
+                        };
+                        let resolved_open_flags = match resolved_open_flags {
+                            Ok(open_flags) => open_flags,
+                            Err(status) => return Ok(Err(status)),
+                        };
+                        open_node_with_lsm(current_task, &target, resolved_open_flags)?
                     }
                     OpenStrategy::OpenAt { open_flags, dir_fallback_err } => {
                         match current_task.open_namespace_node_at(
@@ -5595,6 +5627,325 @@ mod tests {
                 },
             )
             .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn open_truncate_without_write_fails_before_touching_entry() {
+        spawn_kernel_and_run(async |current_task| {
+            struct CountingFileOps {
+                create_file_ops_calls: Arc<AtomicUsize>,
+            }
+
+            impl FsNodeOps for CountingFileOps {
+                fs_node_impl_not_dir!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    self.create_file_ops_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(DummyFileOps))
+                }
+            }
+
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let ns = Namespace::new(fs);
+            let root = ns.root();
+            root.entry
+                .node
+                .chmod(current_task, &root.mount, FileMode::from_bits(0o777))
+                .expect("chmod root");
+
+            let create_file = |name: &str, mode: u32, contents: &[u8]| {
+                let node = root
+                    .create_node(
+                        current_task,
+                        name.into(),
+                        FileMode::IFREG | FileMode::from_bits(0o666),
+                        DeviceId::NONE,
+                    )
+                    .expect("create file");
+                let file = node.open(current_task, OpenFlags::WRONLY).expect("open file");
+                assert_eq!(
+                    file.write(current_task, &mut VecInputBuffer::new(contents)).expect("write"),
+                    contents.len()
+                );
+                drop(file);
+                node.entry
+                    .node
+                    .chmod(current_task, &node.mount, FileMode::from_bits(mode))
+                    .expect("chmod file");
+                node
+            };
+
+            let _existing = create_file("existing", 0o666, b"keep");
+            let _readonly = create_file("readonly_file", 0o444, b"ro");
+            let unreadable = create_file("unreadable_file", 0o000, b"no");
+
+            root.create_node(
+                current_task,
+                "subdir".into(),
+                FileMode::IFDIR | FileMode::from_bits(0o755),
+                DeviceId::NONE,
+            )
+            .expect("create subdir");
+
+            let counted_opens = Arc::new(AtomicUsize::new(0));
+            root.entry
+                .create_entry(current_task, &root.mount, "counted".into(), |dir, _mount, _name| {
+                    Ok(dir.fs().create_node(
+                        dir.fs().allocate_ino(),
+                        CountingFileOps { create_file_ops_calls: counted_opens.clone() },
+                        FsNodeInfo::new(
+                            FileMode::IFREG | FileMode::from_bits(0o666),
+                            current_task.current_fscred(),
+                        ),
+                    ))
+                })
+                .expect("create counted");
+
+            let root_file =
+                root.open(current_task, OpenFlags::RDONLY | OpenFlags::DIRECTORY).expect("open");
+            let creds = Arc::new(unprivileged_creds(1000, 1000, vec![], Capabilities::empty()));
+
+            // Calling `Directory::open` directly (outside `BaseConnection::handle_open`) with a
+            // non-file/non-directory or `PROTOCOL_NODE` creation mode must fail upfront without
+            // creating an entry.
+            let direct_scope = execution_scope::ExecutionScope::new();
+            let direct_dir = StarnixNodeConnection::new(
+                current_task.kernel(),
+                root_file.to_file_handle(),
+                OpenFlags::RDONLY | OpenFlags::DIRECTORY,
+                creds.clone(),
+                FileServerRegistry::get(current_task.kernel()).get_stats("test"),
+            );
+            for (bad_create_flags, expected_status) in [
+                (
+                    fio::Flags::PROTOCOL_SYMLINK
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::Flags::FILE_TRUNCATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_SYMLINK
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::Flags::FILE_TRUNCATE,
+                    zx::Status::NOT_SUPPORTED,
+                ),
+                (
+                    fio::Flags::PROTOCOL_NODE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MAYBE_CREATE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_NODE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MUST_CREATE,
+                    zx::Status::INVALID_ARGS,
+                ),
+                (
+                    fio::Flags::PROTOCOL_NODE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::PERM_WRITABLE,
+                    zx::Status::INVALID_ARGS,
+                ),
+            ] {
+                let (_client, server) = fidl::endpoints::create_endpoints::<fio::NodeMarker>();
+                let mut open_result = Ok(());
+                bad_create_flags.to_object_request(server).handle(|object_request| {
+                    open_result = directory::entry_container::Directory::open(
+                        direct_dir.clone(),
+                        direct_scope.clone(),
+                        path::Path::validate_and_split("direct_missing").expect("valid path"),
+                        bad_create_flags,
+                        object_request,
+                    );
+                    open_result
+                });
+                assert_eq!(
+                    open_result,
+                    Err(expected_status),
+                    "direct invalid creation must fail upfront for {bad_create_flags:?}"
+                );
+            }
+            assert!(
+                !root.entry.copy_child_names().contains(&FsString::from("direct_missing")),
+                "rejected direct invalid creation must not create an entry"
+            );
+            direct_scope.shutdown();
+            direct_scope.wait().await;
+
+            with_writable_dir_proxy(current_task, &root_file, creds, async |dir_proxy| {
+                // Invalid file/node/directory truncate requests fail upfront with `INVALID_ARGS`
+                // before looking up, creating, or opening any entry (including existing
+                // directories, unwritable/unreadable files under non-root credentials, and missing
+                // paths).
+                for upfront_invalid_flags in [
+                    fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PERM_INHERIT_WRITE | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_WRITABLE | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_SYMLINK
+                        | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_NODE | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_NODE
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MUST_CREATE
+                        | fio::PERM_READABLE
+                        | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MAYBE_CREATE
+                        | fio::PERM_READABLE
+                        | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_CREATE_AS_UNNAMED_TEMPORARY
+                        | fio::PERM_READABLE
+                        | fio::Flags::FILE_TRUNCATE,
+                ] {
+                    for path in [
+                        "existing",
+                        "readonly_file",
+                        "unreadable_file",
+                        "subdir",
+                        "counted",
+                        "missing",
+                    ] {
+                        assert_open_fails(
+                            dir_proxy,
+                            path,
+                            upfront_invalid_flags,
+                            zx::Status::INVALID_ARGS,
+                        )
+                        .await;
+                    }
+                }
+
+                // Writable truncate opens that also allow directories must reject an existing
+                // directory with `INVALID_ARGS` rather than `NOT_FILE`.
+                for dir_trunc_flags in [
+                    fio::PERM_WRITABLE | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PROTOCOL_FILE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::FILE_TRUNCATE,
+                ] {
+                    assert_open_fails(
+                        dir_proxy,
+                        "subdir",
+                        dir_trunc_flags,
+                        zx::Status::INVALID_ARGS,
+                    )
+                    .await;
+                }
+
+                // Non-file protocol requests with `FILE_TRUNCATE` (even with `PERM_WRITABLE`)
+                // must not convert to write/truncate flags or open the entry before failing
+                // with `WRONG_TYPE` on existing entries (and `NOT_FOUND` on missing paths).
+                for non_file_trunc_flags in [
+                    fio::Flags::PROTOCOL_SYMLINK | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_SYMLINK | fio::PERM_WRITABLE | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_SERVICE | fio::Flags::FILE_TRUNCATE,
+                    fio::Flags::PROTOCOL_SERVICE | fio::PERM_WRITABLE | fio::Flags::FILE_TRUNCATE,
+                ] {
+                    for path in
+                        ["existing", "readonly_file", "unreadable_file", "subdir", "counted"]
+                    {
+                        assert_open_fails(
+                            dir_proxy,
+                            path,
+                            non_file_trunc_flags,
+                            zx::Status::WRONG_TYPE,
+                        )
+                        .await;
+                    }
+                    assert_open_fails(
+                        dir_proxy,
+                        "missing",
+                        non_file_trunc_flags,
+                        zx::Status::NOT_FOUND,
+                    )
+                    .await;
+                }
+
+                assert_eq!(
+                    counted_opens.load(Ordering::SeqCst),
+                    0,
+                    "rejected FILE_TRUNCATE opens must not invoke create_file_ops"
+                );
+
+                // `FLAG_MUST_CREATE | PERM_WRITABLE | FILE_TRUNCATE` on an existing file must
+                // fail with `ALREADY_EXISTS` without truncating it.
+                assert_open_fails(
+                    dir_proxy,
+                    "existing",
+                    fio::Flags::PROTOCOL_FILE
+                        | fio::Flags::FLAG_MUST_CREATE
+                        | fio::PERM_WRITABLE
+                        | fio::Flags::FILE_TRUNCATE,
+                    zx::Status::ALREADY_EXISTS,
+                )
+                .await;
+
+                for (path, expected_contents) in
+                    [("existing", b"keep".as_slice()), ("readonly_file", b"ro".as_slice())]
+                {
+                    let (read_proxy, read_server) =
+                        fidl::endpoints::create_proxy::<fio::FileMarker>();
+                    dir_proxy
+                        .open(
+                            path,
+                            fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE,
+                            &fio::Options::default(),
+                            read_server.into_channel(),
+                        )
+                        .expect("reopen file fidl");
+                    assert_eq!(
+                        fuchsia_fs::file::read(&read_proxy).await.expect("read file"),
+                        expected_contents,
+                        "rejected FILE_TRUNCATE must not truncate {path}"
+                    );
+                }
+                assert_eq!(
+                    unreadable.entry.node.info().size,
+                    2,
+                    "rejected FILE_TRUNCATE must not truncate unreadable_file"
+                );
+                assert!(
+                    !root.entry.copy_child_names().contains(&FsString::from("missing")),
+                    "rejected FILE_TRUNCATE must not create missing entry"
+                );
+
+                // Positive check: a valid writable `FILE_TRUNCATE` open truncates `"existing"`.
+                let (trunc_proxy, trunc_server) =
+                    fidl::endpoints::create_proxy::<fio::FileMarker>();
+                dir_proxy
+                    .open(
+                        "existing",
+                        fio::Flags::PROTOCOL_FILE
+                            | fio::PERM_READABLE
+                            | fio::PERM_WRITABLE
+                            | fio::Flags::FILE_TRUNCATE,
+                        &fio::Options::default(),
+                        trunc_server.into_channel(),
+                    )
+                    .expect("truncate existing fidl");
+                assert!(
+                    fuchsia_fs::file::read(&trunc_proxy).await.expect("read truncated").is_empty(),
+                    "valid writable FILE_TRUNCATE should truncate existing file"
+                );
+            })
+            .await;
+            std::mem::drop(ns);
         })
         .await;
     }
