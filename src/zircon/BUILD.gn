@@ -30,11 +30,33 @@ bazel_test_suite("bazel_tests") {
     # exclude_testonly_syscalls skip.
     "//src/zircon/tests/next-vdso/...",
 
-    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
-    # not core/minimal images.
+    # Exported by :bazel_bootfs_tests instead, only in builds that install
+    # them in BootFS.
     "//src/zircon/tests/entropy:entropy-bootfs-test",
     "//src/zircon/tests/exception:exception-bootfs-test",
+    "//src/zircon/tests/futex-ownership:futex-ownership-bootfs-test",
     "//src/zircon/tests/thread-state:thread-state-bootfs-test",
     "//src/zircon/tests/time:time-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-base-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-variant-bootfs-test",
+  ]
+}
+
+# Exports the migrated Bazel `fx_bootfs_test()`s to `tests.json`, only in
+# builds whose product includes the bringup BootFS test files package, which is
+# where the tests are installed (see //src/bringup/tests/BUILD.bazel).
+# `:bazel_tests` excludes them for that reason.
+bazel_test_suite("bazel_bootfs_tests") {
+  visibility = [ "//src/bringup/tests:*" ]
+  tests = [
+    "//src/zircon/tests/entropy:entropy-bootfs-test",
+    "//src/zircon/tests/exception:exception-bootfs-test",
+    "//src/zircon/tests/futex-ownership:futex-ownership-bootfs-test",
+    "//src/zircon/tests/thread-state:thread-state-bootfs-test",
+    "//src/zircon/tests/time:time-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-base-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-variant-bootfs-test",
   ]
 }

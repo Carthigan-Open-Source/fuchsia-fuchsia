@@ -4,15 +4,15 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
 
 # GN bootfs_test("vdso-bootfs-test") expects distribution_entries metadata to install to /boot/test/vdso-test.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/vdso-test", root_build_dir) destination = "test/vdso-test" label = get_label_info(":vdso", "label_with_toolchain") } ] }
 fx_cc_test_binary(
     name = "vdso",
     srcs = ["vdso.cc"],
-    gn_output_name = "vdso-test",
     deps = [
         "//src/lib/elfldltl",
         "//zircon/system/ulib/fbl",
@@ -22,11 +22,9 @@ fx_cc_test_binary(
 )
 
 # GN bootfs_test("vdso-base-bootfs-test") expects distribution_entries metadata to install to /boot/test/vdso-base-test.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/vdso-base-test", root_build_dir) destination = "test/vdso-base-test" label = get_label_info(":vdso-base", "label_with_toolchain") } ] }
 fx_cc_test_binary(
     name = "vdso-base",
     srcs = ["vdso-base.c"],
-    gn_output_name = "vdso-base-test",
     deps = [
         "//sdk/lib/fdio",
         "//src/zircon/lib/zircon",
@@ -35,15 +33,21 @@ fx_cc_test_binary(
 )
 
 # GN bootfs_test("vdso-variant-bootfs-test") expects distribution_entries metadata to install to /boot/test/vdso-variant.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/vdso-variant", root_build_dir) destination = "test/vdso-variant" label = get_label_info(":vdso-variant", "label_with_toolchain") } ] }
 fx_cc_test_binary(
     name = "vdso-variant",
     srcs = ["vdso-variant.c"],
-    data = [":vdso-variant-helper"],
+    data = [":vdso-variant-helper_bin"],
     deps = [
         "//sdk/lib/fdio",
         "//src/zircon/lib/zircon",
     ],
+)
+
+fx_packaged_binary(
+    name = "vdso-variant-helper_bin",
+    testonly = True,
+    binary = ":vdso-variant-helper",
+    binary_name = "vdso-variant-helper",
 )
 
 fx_cc_binary(
@@ -54,4 +58,25 @@ fx_cc_binary(
     deps = [
         "//zircon/system/ulib/zxtest",
     ],
+)
+
+fx_bootfs_test(
+    name = "vdso-variant-bootfs-test",
+    binary = ":vdso-variant",
+    test_name = "vdso-variant",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+fx_bootfs_test(
+    name = "vdso-base-bootfs-test",
+    binary = ":vdso-base",
+    test_name = "vdso-base-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+fx_bootfs_test(
+    name = "vdso-bootfs-test",
+    binary = ":vdso",
+    test_name = "vdso-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

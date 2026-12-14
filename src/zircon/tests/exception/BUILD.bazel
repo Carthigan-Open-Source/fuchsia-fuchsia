@@ -18,8 +18,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# GN bootfs_test("exception-bootfs-test") expects distribution_entries metadata to install to /boot/test/exception-test.
-# @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/exception-test", root_build_dir) destination = "test/exception-test" label = get_label_info(":exception-test", "label_with_toolchain") } ] }
 fx_cc_test_binary(
     name = "exception-test",
     srcs = [
@@ -76,4 +74,5 @@ fx_bootfs_test(
     name = "exception-bootfs-test",
     binary = ":exception-test",
     test_name = "exception-test",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

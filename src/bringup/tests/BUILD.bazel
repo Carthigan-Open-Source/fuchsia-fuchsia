@@ -15,6 +15,14 @@ _BOOTFS_TESTS = [
     "//src/devices/board/lib/smbios:smbios-bootfs-test",
     "//src/devices/tests/devcoordinator-namespace:devcoordinator-namespace-bootfs-test",
     "//src/devices/usb/tests/usb:usb-bootfs-test",
+    "//src/zircon/tests/entropy:entropy-bootfs-test",
+    "//src/zircon/tests/exception:exception-bootfs-test",
+    "//src/zircon/tests/futex-ownership:futex-ownership-bootfs-test",
+    "//src/zircon/tests/thread-state:thread-state-bootfs-test",
+    "//src/zircon/tests/time:time-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-base-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-bootfs-test",
+    "//src/zircon/tests/vdso:vdso-variant-bootfs-test",
 ]
 
 _X64_BOOTFS_TESTS = [

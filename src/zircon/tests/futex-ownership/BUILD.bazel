@@ -13,11 +13,11 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange
 fx_cc_binary(
     name = "futex-ownership",
     testonly = True,
@@ -39,7 +39,6 @@ fx_cc_binary(
         "//zircon/system/ulib/zxtest",
     ],
 )
-# LINT.ThenChange(BUILD.gn)
 
 fx_packaged_binary(
     name = "futex-ownership_packaged_bin",
@@ -75,4 +74,11 @@ fx_package(
 fx_test(
     name = "futex-ownership-test",
     package = ":futex-ownership-test-package",
+)
+
+fx_bootfs_test(
+    name = "futex-ownership-bootfs-test",
+    binary = ":futex-ownership",
+    test_name = "futex-ownership",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

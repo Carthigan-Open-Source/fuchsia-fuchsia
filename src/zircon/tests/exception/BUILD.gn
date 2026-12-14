@@ -2,16 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/testing/bootfs_test.gni")
-
 group("tests") {
   testonly = true
   deps = [ ":exception-tests-package" ]
-}
-
-bootfs_test("exception-bootfs-test") {
-  name = "exception-test"
-  deps = [ ":exception-test" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -54,15 +47,6 @@ cc_test_executable("exception-test") {
   ]
   testonly = true
   emit_tool_path = false
-  metadata = {
-    distribution_entries = [
-      {
-        source = rebase_path("$root_out_dir/exception-test", root_build_dir)
-        destination = "test/exception-test"
-        label = get_label_info(":exception-test", "label_with_toolchain")
-      },
-    ]
-  }
 }
 
 renamed_binary("exception-test-packaged") {
